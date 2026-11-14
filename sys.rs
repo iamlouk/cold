@@ -76,6 +76,24 @@ pub fn write_dec(fd: i32, v: u64) {
     unsafe { write(fd, buf[n..].as_ptr(), buf.len() - n) };
 }
 
+/// Async-signal-safe `0x`-prefixed hex write.
+pub fn write_hex(fd: i32, v: u64) {
+    let mut buf = [0u8; 18];
+    buf[0] = b'0';
+    buf[1] = b'x';
+    let mut started = false;
+    let mut n = 2;
+    for i in (0..16).rev() {
+        let d = ((v >> (i * 4)) & 0xf) as u8;
+        started |= d != 0;
+        if started || i == 0 {
+            buf[n] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+            n += 1;
+        }
+    }
+    unsafe { write(fd, buf.as_ptr(), n) };
+}
+
 /// Install `f` as the SIGTRAP handler (the guest's patched `brk #0` sites)
 /// on an alternate stack, so a guest with a broken sp still gets emulated.
 pub fn install_trap_handler(f: extern "C" fn(i32, *mut c_void, *mut c_void)) {

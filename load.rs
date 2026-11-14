@@ -62,6 +62,14 @@ const LINUX_ENOSYS: u64 = 38;
 static GUEST_BRK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const GUEST_HEAP_SIZE: usize = 1 << 20;
 const EXIT_UNSUPPORTED_SYSCALL: i32 = 127;
+/// The guest executed a `brk` that is not one of our patched syscall sites.
+const EXIT_GUEST_TRAP: i32 = 126;
+
+/// Runtime addresses of the instructions we rewrote from `svc #0` to `brk #0`,
+/// sorted. The SIGTRAP handler uses it to tell our syscall traps apart from a
+/// guest's own `brk` — musl's `a_crash()` is literally `brk #0`, so without
+/// this check a guest crash would be misread as a syscall.
+static SVC_SITES: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
 
 /// aarch64 stub appended after the loaded image (16 bytes):
 ///   ldr x16, #8   ; x16 = host trampoline address (literal at stub+8)
@@ -216,17 +224,21 @@ pub fn load(path: &Path, arch: ArchKind, run: bool, guest_args: &[String], sysro
     let mut svc_patched = 0usize;
     let stub_addr = sys::mmap_rw_jit_at(None, PAGE_SIZE as usize)? as u64;
     if arch == ArchKind::AArch64 {
+        let mut svc_sites = Vec::new();
         for p in loads.iter().filter(|p| p.flags & PF_X != 0) {
             let seg = (base as u64 + p.vaddr - min_vaddr) as usize;
             let mut off = 0u64;
             while off + INSTR_SIZE <= p.filesz {
                 if sys::read_u32(seg + off as usize) == AARCH64_SVC0 {
                     sys::copy_to(seg + off as usize, &AARCH64_BRK0.to_le_bytes());
+                    svc_sites.push((seg + off as usize) as u64);
                     svc_patched += 1;
                 }
                 off += INSTR_SIZE;
             }
         }
+        svc_sites.sort_unstable();
+        let _ = SVC_SITES.set(svc_sites);
         let sp = stack_top.expect("aarch64 run builds a stack");
         write_entry_stub(stub_addr, entry_addr, sp)?;
         // Seal W^X per segment (like a real kernel): executable LOADs flip
@@ -321,6 +333,16 @@ static TRACE_SYSCALLS: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// store the result in x0, skip the 4-byte `brk`, and let the guest continue.
 /// No register convention is involved, so guest code is free to use x16/x17.
 extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_void) {
+    let pc = sys::uc_get(uc, sys::UC_PC);
+    let is_syscall_site = SVC_SITES
+        .get()
+        .is_some_and(|sites| sites.binary_search(&pc).is_ok());
+    if !is_syscall_site {
+        sys::write_str(2, "error: guest trapped at ");
+        sys::write_hex(2, pc);
+        sys::write_str(2, " (not a patched syscall site)\n");
+        unsafe { sys::_exit(EXIT_GUEST_TRAP) }
+    }
     let nr = sys::uc_get(uc, sys::UC_X0 + 8 * 8);
     let mut a = [0u64; 6];
     for (i, slot) in a.iter_mut().enumerate() {
@@ -840,8 +862,9 @@ fn load_dynamic(
             }
         }
     }
-    // Seal executable segments RX (W^X), patch svc -> blr x16 in all images.
+    // Seal executable segments RX (W^X), patch svc -> brk #0 in all images.
     let mut svc_patched = 0usize;
+    let mut svc_sites: Vec<u64> = Vec::new();
     for img in &images {
         let phdrs = parse_phdrs(&img.file, parse_ehdr(&img.file)?.phoff, parse_ehdr(&img.file)?.phnum)?;
         for p in phdrs.iter().filter(|p| p.p_type == PT_LOAD) {
@@ -851,6 +874,7 @@ fn load_dynamic(
                 while off + INSTR_SIZE <= p.filesz {
                     if sys::read_u32(seg + off as usize) == AARCH64_SVC0 {
                         sys::copy_to(seg + off as usize, &AARCH64_BRK0.to_le_bytes());
+                        svc_sites.push((seg + off as usize) as u64);
                         svc_patched += 1;
                     }
                     off += INSTR_SIZE;
@@ -859,6 +883,8 @@ fn load_dynamic(
             }
         }
     }
+    svc_sites.sort_unstable();
+    let _ = SVC_SITES.set(svc_sites);
     for (target, resolver_vaddr, owner_bias) in irel {
         let resolver: extern "C" fn() -> u64 =
             unsafe { std::mem::transmute((owner_bias + resolver_vaddr) as usize) };

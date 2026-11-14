@@ -1,0 +1,11 @@
+; A guest `brk #0` that is NOT one of our patched syscall sites must be
+; reported as a guest trap, not misread as a syscall. (musl's a_crash() is
+; literally `brk #0`, so this distinction matters.)
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/brk_aarch64.s -o %t.d/brk.o
+; RUN: %cold link --arch aarch64 -o %t.d/brk.elf %t.d/brk.o
+; RUN: %cold load --arch aarch64 --run %t.d/brk.elf 2>&1 | %FileCheck %s
+
+; CHECK: error: guest trapped at 0x
+; CHECK-SAME: (not a patched syscall site)
+; CHECK: guest exit code: 126

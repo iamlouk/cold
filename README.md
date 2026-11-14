@@ -61,7 +61,9 @@ translates Linux→Darwin (`write`→stdout, `brk`/`mmap`→a guest heap,
 `exit_group`→`_exit`, ...), writes the result back into `x0`, skips the 4-byte
 `brk`, and returns. No register convention is involved, so guest code is free
 to use `x16`/`x17` (musl does, for its own tail calls — a `blr x16` trampoline
-cannot work). The guest runs in a forked child so its exit status is reported
+cannot work). The handler first checks the trap pc against the table of sites
+we actually patched, so a guest's own `brk` (musl's `a_crash()` is literally
+`brk #0`) is reported as a guest trap instead of being misread as a syscall. The guest runs in a forked child so its exit status is reported
 like `waitpid`.
 
 **arm64 macOS JIT note**: `pthread_jit_write_protect_np(0)` before
