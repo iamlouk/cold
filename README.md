@@ -283,9 +283,18 @@ end-to-end run — so a failure names the step that broke:
 | dynamic | `dynamic-aarch64` (freestanding `.so` + PLT), `rv64-dynamic` |
 | initialisers | `init-aarch64` (array), `init-dt-init` (single), `init-order` (across images) |
 | TLS | `tls-aarch64` (local-exec), `tls-dynamic` (library, TPREL64), `tls-hidden`, `tp-aarch64`, `tls-clobber`, `tls-preempt`, `rv64-tls`, `rv64-tls-dynamic`, `rv64-tp` |
+| combined | `tls-ifunc` (TLS in a library, an ifunc in the executable, and a resolver that reads the TLS variable) |
 | ifunc | `ifunc` (refused on the flat path, with an explanation), `rv64-ifunc`, `glibc-ifunc` (called, natively) |
 | libc | `musl-hello-aarch64`, `glibc-hello`, `musl-hello-rv64`, `glibc-hello-riscv64` |
 
-Unit tests cover the pure functions the loader depends on: relocation encoding
-per arch, the `svc` -> `brk` rewrite, the entry stub's instruction and literal
-encoding, and the aarch64 TLS gap formula (checked against what lld emits).
+Unit tests cover the pure functions the loader and linker depend on: relocation
+encoding per arch, the `svc` -> `brk` rewrite, the entry stub's instruction and
+literal encoding, the aarch64 TLS gap formula (checked against what lld emits),
+the linker's section bucketing and symbol resolution, and the `struct link_map`
+offsets glibc reads.
+
+One test is not a unit test and not a lit test: `aarch64_only_build` builds cold
+with `--no-default-features` in its own target dir and checks the result still
+runs an aarch64 guest and refuses an rv64 one by name. That configuration — no
+submodule, no interpreter — is what an embedder uses, and it was broken for a
+whole commit because nothing built it.

@@ -1066,6 +1066,14 @@ mod linkmap {
     /// `l_info[]`: one `ElfW(Dyn) *` per `DT_*` tag, indexed by tag. The count is
     /// `DT_NUM + DT_THISPROCNUM + DT_VERSIONTAGNUM + DT_EXTRANUM + DT_VALNUM +
     /// DT_ADDRNUM` = 35 + 0 + 16 + 3 + 12 + 11.
+    ///
+    /// TODO: glibc does not index the high tags by their raw value — it remaps
+    /// them through `DT_VERSIONTAGIDX`/`DT_EXTRATAGIDX`/`DT_VALTAGIDX`/
+    /// `DT_ADDRTAGIDX`, so `DT_VERSYM` (0x6ffffff0) lands at index 77-16, not at
+    /// 1879048176. cold only fills the low tags, which is enough for
+    /// `__libc_start_main`; the remapped ones are read by
+    /// `_dl_check_map_versions`, which cold never reaches. Filling them needs
+    /// the remap, and a consumer.
     pub const L_INFO: u64 = 0x40;
     pub const L_INFO_COUNT: i64 = 77;
     pub const L_PHDR: u64 = 0x2a8;
@@ -1893,5 +1901,75 @@ impl std::fmt::Display for LoadReport {
             writeln!(f, "{line}")?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The offsets in `linkmap` are glibc 2.36 aarch64, read off the code that
+    /// dereferences them. This pins the one fact the whole `_rtld_global` build
+    /// rests on: `__libc_start_main` loads `l_info[DT_INIT]` from `+0xa0`.
+    #[test]
+    fn l_info_dt_init_lands_where_glibc_reads_it() {
+        assert_eq!(linkmap::L_INFO + DT_INIT as u64 * 8, 0xa0);
+    }
+
+    /// Every tag cold actually fills has to be inside the array, and the array
+    /// has to end before the next field. A tag at or past `L_INFO_COUNT` is
+    /// silently dropped by the fill loop, so this is the boundary that matters.
+    #[test]
+    fn l_info_covers_every_tag_cold_fills() {
+        let filled = [
+            DT_NEEDED, DT_PLTRELSZ, DT_PLTGOT, DT_HASH, DT_STRTAB, DT_SYMTAB, DT_RELA,
+            DT_RELASZ, DT_RELAENT, DT_STRSZ, DT_SYMENT, DT_INIT, DT_FINI, DT_SONAME,
+            DT_RPATH, DT_REL, DT_RELSZ, DT_RELENT, DT_PLTREL, DT_TEXTREL, DT_JMPREL,
+            DT_BIND_NOW, DT_INIT_ARRAY, DT_FINI_ARRAY, DT_INIT_ARRAYSZ, DT_FINI_ARRAYSZ,
+            DT_RUNPATH, DT_FLAGS, DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ,
+        ];
+        for tag in filled {
+            assert!(
+                (0..linkmap::L_INFO_COUNT).contains(&tag),
+                "DT tag {tag} is outside l_info[{0}]",
+                linkmap::L_INFO_COUNT
+            );
+        }
+        assert!(
+            linkmap::L_INFO + linkmap::L_INFO_COUNT as u64 * 8 <= linkmap::L_PHDR,
+            "l_info runs into l_phdr"
+        );
+    }
+
+    /// The fields are written by offset, so an overlap is a silent corruption of
+    /// whichever one is written second.
+    #[test]
+    fn link_map_fields_do_not_overlap() {
+        let fields = [
+            ("l_addr", linkmap::L_ADDR, 8),
+            ("l_name", linkmap::L_NAME, 8),
+            ("l_ld", linkmap::L_LD, 8),
+            ("l_real", linkmap::L_REAL, 8),
+            ("l_ns", linkmap::L_NS, 8),
+            ("l_info", linkmap::L_INFO, linkmap::L_INFO_COUNT as u64 * 8),
+            ("l_phdr", linkmap::L_PHDR, 8),
+            ("l_entry", linkmap::L_ENTRY, 8),
+            ("l_phnum", linkmap::L_PHNUM, 2),
+            ("name", linkmap::NAME, 1),
+        ];
+        for (i, (an, ao, al)) in fields.iter().enumerate() {
+            assert!(ao + al <= linkmap::SIZE as u64, "{an} runs past the map");
+            for (bn, bo, _) in &fields[i + 1..] {
+                assert!(ao + al <= *bo || *bo < *ao, "{an} overlaps {bn}");
+            }
+        }
+    }
+
+    /// `_dl_ns[0]` is two fields at the base of `_rtld_global`; the second must
+    /// not sit on top of the first.
+    #[test]
+    fn rtld_namespace_fields_are_distinct() {
+        assert_ne!(rtld::NS0_LOADED, rtld::NS0_NLOADED);
+        assert_eq!(rtld::NS0_NLOADED - rtld::NS0_LOADED, 8);
     }
 }

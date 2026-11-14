@@ -422,4 +422,47 @@ mod tests {
             .unwrap_or_else(|e| panic!("failed to run {lit}: {e}"));
         assert!(status.success(), "lit suite failed");
     }
+
+    /// The aarch64-only build: no `rv64` feature, no submodule, no interpreter.
+    ///
+    /// This is the configuration an embedder uses, and it was broken for a whole
+    /// commit without anyone noticing, because nothing built it — the lit suite
+    /// only ever exercises the default build. It cannot live in lit either: it
+    /// needs a second cargo build, which would clobber `COLD_BIN` or fight the
+    /// cargo lock. So it lives here, with its own target dir.
+    #[test]
+    fn aarch64_only_build() {
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let target = std::env::temp_dir().join("cold-aarch64-only");
+        let status = Command::new(env!("CARGO"))
+            .args(["build", "--no-default-features"])
+            .current_dir(manifest)
+            .env("CARGO_TARGET_DIR", &target)
+            .status()
+            .expect("cargo build --no-default-features");
+        assert!(status.success(), "the aarch64-only build must compile");
+
+        let cold = target.join("debug").join("cold");
+        let _ = Command::new("codesign").args(["-s", "-"]).arg(&cold).status();
+
+        // It still runs an aarch64 guest.
+        let out = Command::new(&cold)
+            .args(["run", "examples/hello_musl.elf"])
+            .current_dir(manifest)
+            .output()
+            .expect("run an aarch64 guest");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}");
+        assert!(stdout.contains("hello from musl printf"), "{stdout}");
+
+        // And it refuses an rv64 one by name, rather than failing obscurely.
+        let out = Command::new(&cold)
+            .args(["run", "examples/hello_musl_rv64.elf"])
+            .current_dir(manifest)
+            .output()
+            .expect("run an rv64 guest");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "an rv64 guest must not run: {stderr}");
+        assert!(stderr.contains("built without the rv64 feature"), "{stderr}");
+    }
 }

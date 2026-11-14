@@ -608,3 +608,140 @@ fn emit(
     w.write_at(shoff as usize, &shdrs.buf);
     Ok(w.buf)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn section(name: &str, sh_type: u32, flags: u64, addralign: u64, size: u64) -> Section {
+        Section {
+            name: name.into(),
+            sh_type,
+            flags,
+            addralign,
+            size,
+            data: vec![0; if sh_type == SHT_NOBITS { 0 } else { size as usize }],
+        }
+    }
+
+    fn object(sections: Vec<Section>, symbols: Vec<Symbol>) -> Object {
+        Object { machine: EM_AARCH64, sections, symbols, relas: Vec::new() }
+    }
+
+    fn sym(name: &str, bind: u8, shndx: u16, value: u64) -> Symbol {
+        Symbol { name: name.into(), bind, shndx, value }
+    }
+
+    /// `.bss` is NOBITS *and* writable, so the NOBITS test has to come first or
+    /// it lands in the data bucket and gets file bytes it does not have.
+    #[test]
+    fn bucket_of_prefers_nobits_over_write() {
+        let bss = section(".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, 8, 16);
+        assert_eq!(bucket_of(&bss), BUCKET_BSS);
+        let text = section(".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 4, 16);
+        assert_eq!(bucket_of(&text), BUCKET_TEXT);
+        let data = section(".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 8, 16);
+        assert_eq!(bucket_of(&data), BUCKET_DATA);
+        let rodata = section(".rodata", SHT_PROGBITS, SHF_ALLOC, 8, 16);
+        assert_eq!(bucket_of(&rodata), BUCKET_RODATA);
+    }
+
+    #[test]
+    fn mapping_symbols_are_the_dollar_names() {
+        assert!(is_mapping_symbol(&sym("$x", STB_LOCAL, 1, 0)));
+        assert!(is_mapping_symbol(&sym("$d", STB_LOCAL, 1, 0)));
+        assert!(!is_mapping_symbol(&sym("main", STB_GLOBAL, 1, 0)));
+    }
+
+    #[test]
+    fn local_sym_value_adds_the_section_base() {
+        let placed = [0x1000, u64::MAX];
+        assert_eq!(local_sym_value(&placed, &sym("f", STB_LOCAL, 0, 0x20)).unwrap(), 0x1020);
+        // SHN_ABS is the value itself, not an offset into anything.
+        assert_eq!(local_sym_value(&placed, &sym("k", STB_LOCAL, SHN_ABS, 0x99)).unwrap(), 0x99);
+    }
+
+    /// A symbol in a section that was not placed has no address, and silently
+    /// returning 0 would make it point at the ELF header.
+    #[test]
+    fn local_sym_value_rejects_unplaced_and_out_of_range() {
+        let placed = [0x1000, u64::MAX];
+        let err = local_sym_value(&placed, &sym("s", STB_LOCAL, 1, 0)).unwrap_err();
+        assert!(err.contains("non-allocatable"), "{err}");
+        let err = local_sym_value(&placed, &sym("s", STB_LOCAL, 9, 0)).unwrap_err();
+        assert!(err.contains("out of range"), "{err}");
+    }
+
+    #[test]
+    fn strong_beats_weak_and_two_strong_is_an_error() {
+        let objs = vec![
+            object(vec![], vec![sym("f", STB_WEAK, SHN_ABS, 1)]),
+            object(vec![], vec![sym("f", STB_GLOBAL, SHN_ABS, 2)]),
+        ];
+        let placed = vec![Vec::new(), Vec::new()];
+        let g = resolve_globals(&objs, &placed).unwrap();
+        assert_eq!(g["f"], (2, false), "the strong definition wins");
+
+        let objs = vec![
+            object(vec![], vec![sym("f", STB_GLOBAL, SHN_ABS, 1)]),
+            object(vec![], vec![sym("f", STB_GLOBAL, SHN_ABS, 2)]),
+        ];
+        let err = resolve_globals(&objs, &placed).unwrap_err();
+        assert!(err.contains("duplicate symbol 'f'"), "{err}");
+    }
+
+    /// An undefined weak symbol is 0, not an error: that is the ELF rule, and
+    /// it is what lets a library test for an optional symbol.
+    #[test]
+    fn undefined_weak_is_skipped_not_an_error() {
+        let objs = vec![object(vec![], vec![sym("maybe", STB_WEAK, SHN_UNDEF, 0)])];
+        let placed = vec![Vec::new()];
+        assert!(resolve_globals(&objs, &placed).unwrap().is_empty());
+    }
+
+    #[test]
+    fn tls_sections_are_refused_by_name() {
+        let objs = vec![object(
+            vec![section(".tdata", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, 8, 8)],
+            vec![],
+        )];
+        let err = reject_tls(&objs).unwrap_err();
+        assert!(err.contains(".tdata"), "{err}");
+        assert!(err.contains("link TLS guests with lld"), "{err}");
+    }
+
+    /// The invariant that cost a bug: a bucket's base must be a multiple of
+    /// every alignment inside it, or the placing pass measures from a different
+    /// origin than the sizing pass and a section lands past the end of the range
+    /// sized for it.
+    #[test]
+    fn layout_places_every_section_inside_its_bucket() {
+        let objs = vec![object(
+            vec![
+                section(".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 64, 0x40),
+                section(".rodata", SHT_PROGBITS, SHF_ALLOC, 4096, 0x10),
+                section(".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 32, 0x20),
+                section(".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, 16, 0x30),
+            ],
+            vec![],
+        )];
+        let (layout, placed) = layout(&objs, 0).unwrap();
+        let buckets = [
+            (BUCKET_TEXT, layout.text),
+            (BUCKET_RODATA, layout.rodata),
+            (BUCKET_DATA, layout.data),
+            (BUCKET_BSS, layout.bss),
+        ];
+        for (si, sec) in objs[0].sections.iter().enumerate() {
+            let at = placed[0][si];
+            let (_, region) = buckets[bucket_of(sec)];
+            assert_eq!(at % sec.addralign.max(1), 0, "{} is misaligned", sec.name);
+            assert!(
+                at + sec.image_len() <= region.end(),
+                "{} at {at:#x} runs past its bucket end {:#x}",
+                sec.name,
+                region.end()
+            );
+        }
+    }
+}
