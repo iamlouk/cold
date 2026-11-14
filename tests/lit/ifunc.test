@@ -11,6 +11,8 @@
 ; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -nostdlib -pie -o %t.d/ifunc %examples/ifunc.c %examples/ifuncuser.c
 ; RUN: %cold load --arch aarch64 %t.d/ifunc | %FileCheck %s --check-prefix=LOAD
 ; RUN: %cold load --arch aarch64 --run %t.d/ifunc | %FileCheck %s --check-prefix=EXEC
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -nostdlib -pie -o %t.d/ifuncnull %examples/ifuncnull.c %examples/ifuncuser.c
+; RUN: %not %cold load --arch aarch64 --run %t.d/ifuncnull 2>&1 | %FileCheck %s --check-prefix=NULL
 
 ; Without --run the loader must not execute anything, so the resolver is only
 ; counted, and the relocation it would fill in is not counted as applied.
@@ -21,3 +23,8 @@
 ; EXEC: relocs applied:  2
 ; EXEC: ifunc: 1 resolver(s) called
 ; EXEC: guest exit code: 0
+
+; A resolver that returns 0 is a broken guest, not a loadable program: storing
+; the 0 would leave a null pointer in the IPLT slot and turn the first call into
+; a jump to address zero. The loader names the resolver instead.
+; NULL: error: ifunc resolver at 0x{{[0-9a-f]+}} returned 0; the guest's resolver is broken

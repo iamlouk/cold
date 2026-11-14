@@ -194,6 +194,7 @@ impl Writer {
     pub fn len(&self) -> usize {
         self.buf.len()
     }
+    /// No caller: this exists so clippy's `len_without_is_empty` is satisfied.
     pub fn is_empty(&self) -> bool {
         self.buf.is_empty()
     }
@@ -411,11 +412,7 @@ pub fn parse_object(buf: &[u8]) -> Result<Object, String> {
                 sh.addralign
             ));
         }
-        let data = if sh.sh_type == SHT_NOBITS {
-            Vec::new()
-        } else {
-            section_data(buf, &shdrs, i)?
-        };
+        let data = section_data(buf, &shdrs, i)?;
         sections.push(Section {
             name,
             sh_type: sh.sh_type,

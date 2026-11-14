@@ -17,8 +17,17 @@ pub const SIGBUS: i32 = 10;
 pub const SIGSEGV: i32 = 11;
 /// `brk` traps: the loader's rewritten syscall sites.
 pub const SIGTRAP: i32 = 5;
-const SA_ONSTACK: i32 = 0x4000_0000;
-const SA_SIGINFO: i32 = 0x0400_0000;
+/// Darwin's `SA_ONSTACK`, `SA_SIGINFO` and `SA_NODEFER`. Not Linux's values:
+/// these are read by XNU, not by the guest.
+const SA_ONSTACK: i32 = 0x0001;
+const SA_SIGINFO: i32 = 0x0040;
+/// Do not block the signal while its own handler runs. The SIGTRAP handler
+/// needs this because it runs guest code (`run_pending`'s initialisers), and
+/// that code executes `brk` too: with SIGTRAP blocked the nested trap can never
+/// be delivered and the thread spins on the faulting instruction forever.
+/// The crash handlers must *not* have it — a fault inside a fault handler would
+/// recurse until the stack ran out.
+const SA_NODEFER: i32 = 0x0010;
 const ALTSTACK_SIZE: usize = 64 * 1024;
 const EINTR: i32 = 4;
 
@@ -133,24 +142,38 @@ pub fn write_hex(fd: i32, v: u64) {
 
 /// Install `f` for `sig` on an alternate stack, so a guest with a broken sp
 /// still gets its handler run.
-fn install_handler(sig: i32, f: extern "C" fn(i32, *mut c_void, *mut c_void)) {
+///
+/// Both calls are checked: a handler that silently failed to install turns the
+/// guest's first `brk` into an unhandled SIGTRAP, which looks like a guest bug.
+fn install_handler(
+    sig: i32,
+    f: extern "C" fn(i32, *mut c_void, *mut c_void),
+    flags: i32,
+) -> Result<(), String> {
     unsafe {
         static mut ALTSTACK: [u8; ALTSTACK_SIZE] = [0; ALTSTACK_SIZE];
         let mut ss: stack_t = std::mem::zeroed();
         ss.ss_sp = core::ptr::addr_of_mut!(ALTSTACK) as *mut c_void;
         ss.ss_size = ALTSTACK_SIZE;
         ss.ss_flags = 0;
-        sigaltstack(&ss, std::ptr::null_mut());
+        if sigaltstack(&ss, std::ptr::null_mut()) != 0 {
+            return Err(format!("sigaltstack failed: errno {}", last_errno()));
+        }
         let mut sa: libc_sigaction = std::mem::zeroed();
         sa.sa_sigaction = f as usize;
-        sa.sa_flags = SA_ONSTACK | SA_SIGINFO;
-        sigaction(sig, &sa, std::ptr::null_mut());
+        sa.sa_flags = flags;
+        if sigaction(sig, &sa, std::ptr::null_mut()) != 0 {
+            return Err(format!("sigaction({sig}) failed: errno {}", last_errno()));
+        }
     }
+    Ok(())
 }
 
-/// Install `f` as the SIGTRAP handler (the guest's patched `brk #0` sites).
-pub fn install_trap_handler(f: extern "C" fn(i32, *mut c_void, *mut c_void)) {
-    install_handler(SIGTRAP, f);
+/// Install `f` as the SIGTRAP handler (the guest's patched `brk` sites).
+pub fn install_trap_handler(
+    f: extern "C" fn(i32, *mut c_void, *mut c_void),
+) -> Result<(), String> {
+    install_handler(SIGTRAP, f, SA_ONSTACK | SA_SIGINFO | SA_NODEFER)
 }
 
 /// Append `s` to `buf` at `n` (truncating at the end).
@@ -224,20 +247,26 @@ extern "C" {
 }
 
 /// Run `f` in a forked child; returns the child's exit code (or 128+sig).
+/// Darwin's `struct sigaction`: 16 bytes, with `sa_flags` at 12. `sigset_t` is
+/// one `u32` here, not Linux's 128-byte array — getting that wrong puts
+/// `sa_flags` past the end of the struct the kernel reads, so every flag is
+/// silently dropped.
 #[cfg(target_os = "macos")]
 #[repr(C)]
 pub struct libc_sigaction {
     pub sa_sigaction: usize,
-    pub sa_mask: [u32; 4], // Darwin sigset_t is 4 x u32, so sa_flags sits at offset 24
+    pub sa_mask: u32,
     pub sa_flags: i32,
 }
 
+/// Darwin's `stack_t`: `ss_size` before `ss_flags`, the opposite of Linux's
+/// order. Both layouts are 24 bytes, so only the offsets tell them apart.
 #[cfg(target_os = "macos")]
 #[repr(C)]
 pub struct stack_t {
     pub ss_sp: *mut c_void,
-    pub ss_flags: i32,
     pub ss_size: usize,
+    pub ss_flags: i32,
 }
 
 /// The child's exit code when the guest function returned instead of exiting.
@@ -253,15 +282,16 @@ const SIGNAL_BASE: i32 = 128;
 /// Install the `COLD_DEBUG=1` crash dump. Idempotent, and separate from
 /// `run_in_child` because the loader runs guest code (ifunc resolvers) before
 /// it forks.
-pub fn install_crash_handlers() {
+pub fn install_crash_handlers() -> Result<(), String> {
     if debug_enabled() {
-        install_handler(SIGSEGV, segv_handler);
-        install_handler(SIGBUS, segv_handler);
+        install_handler(SIGSEGV, segv_handler, SA_ONSTACK | SA_SIGINFO)?;
+        install_handler(SIGBUS, segv_handler, SA_ONSTACK | SA_SIGINFO)?;
     }
+    Ok(())
 }
 
 pub fn run_in_child(f: extern "C" fn()) -> Result<i32, String> {
-    install_crash_handlers();
+    install_crash_handlers()?;
     if std::env::var_os(ENV_NO_FORK).is_some() {
         // HACK: no fork, so the guest's exit status is lost — the guest's
         // _exit() takes the whole process down with it.
@@ -371,4 +401,34 @@ pub fn mprotect_exec(addr: usize, len: usize) -> Result<(), String> {
         return Err(format!("mprotect(RX) on JIT memory failed: errno {e} addr {addr:#x} len {len:#x}"));
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+
+    /// These are XNU's layouts, not Linux's, and both mistakes are silent: a
+    /// `sa_flags` past the end of the struct drops every flag, and a swapped
+    /// `stack_t` makes `sigaltstack` fail with `ENOMEM` because it reads
+    /// `ss_size` as 0. Neither shows up as an error, so pin the offsets.
+    #[test]
+    fn darwin_signal_structs_match_the_platform() {
+        assert_eq!(size_of::<libc_sigaction>(), 16);
+        assert_eq!(offset_of!(libc_sigaction, sa_mask), 8);
+        assert_eq!(offset_of!(libc_sigaction, sa_flags), 12);
+
+        assert_eq!(size_of::<stack_t>(), 24);
+        assert_eq!(offset_of!(stack_t, ss_size), 8);
+        assert_eq!(offset_of!(stack_t, ss_flags), 16);
+    }
+
+    /// The Linux values are 0x4000_0000, 0x0400_0000 and 0x4000_0000, and XNU
+    /// would ignore all three.
+    #[test]
+    fn signal_flags_are_darwins() {
+        assert_eq!(SA_ONSTACK, 0x1);
+        assert_eq!(SA_SIGINFO, 0x40);
+        assert_eq!(SA_NODEFER, 0x10);
+    }
 }

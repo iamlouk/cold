@@ -1,10 +1,18 @@
 /* `dlopen` from a glibc guest: load a library that was not on the command line,
  * find a symbol in it, call it, and close it again.
  *
- * Every line printed here is a separate mechanism: the handle proves the library
- * was placed and relocated, the call proves `dlsym` returned a real address, the
- * `dlerror` lines prove the error string is per-call and cleared on read, and the
- * last `dlopen` proves a missing library is reported rather than fatal. */
+ * Every line printed here is a separate mechanism:
+ *   - the handle proves the library was placed and relocated;
+ *   - `plug ran` proves its `svc` sites were patched after the guest started;
+ *   - `plug_name = plug` proves a `R_AARCH64_RELATIVE` in its `.data.rel.ro` got
+ *     the load bias;
+ *   - `plug init` proves its `DT_INIT_ARRAY` entry ran, and ran *during* the
+ *     `dlopen` rather than later;
+ *   - the `dlerror` lines prove the error string is per-call and cleared on read;
+ *   - `after dlclose` proves the library stays mapped, and `same handle` proves
+ *     a second `dlopen` is idempotent;
+ *   - the second library proves the namespace list is walked, and that a
+ *     `DT_NEEDED` of a `dlopen`ed library is followed. */
 #include <dlfcn.h>
 #include <stdio.h>
 
@@ -22,15 +30,15 @@ int main(void) {
         return 2;
     }
     printf("plug_answer() = %d\n", answer());
+    printf("plug_name = %s\n", *(const char **)dlsym(h, "plug_name"));
 
     /* A miss sets the error; reading it clears it, so the second read is NULL. */
     void *missing = dlsym(h, "no_such_symbol");
     printf("missing = %p, dlerror = %s\n", missing, dlerror());
     printf("dlerror again = %s\n", dlerror());
 
-    /* `dlopen(NULL)` is a handle on what is already loaded, so `RTLD_DEFAULT`
-     * finds libc's symbols through it. The plugin is RTLD_LOCAL, so it is not
-     * in that scope: only its own handle sees it. */
+    /* `dlopen(NULL)` is a handle on what is already loaded, and `RTLD_DEFAULT`
+     * is the global scope: libc is in it, the RTLD_LOCAL plugin is not. */
     void *self = dlopen(NULL, RTLD_NOW);
     printf("dlopen(NULL) = %s\n", self ? "ok" : dlerror());
     printf("dlsym(RTLD_DEFAULT, printf) = %s\n",
@@ -38,7 +46,28 @@ int main(void) {
     printf("dlsym(RTLD_DEFAULT, plug_answer) = %s\n",
            dlsym(RTLD_DEFAULT, "plug_answer") ? "found" : "missing");
 
+    /* `dlclose` succeeds but never unloads: cold has no unmap, so the handle
+     * stays valid and the code stays mapped. */
     printf("dlclose = %d\n", dlclose(h));
+    printf("after dlclose, dlsym = %s\n", dlsym(h, "plug_answer") ? "found" : "missing");
+    printf("after dlclose, call = %d\n", answer());
+
+    /* Idempotent: the same library again is the same handle, not a second copy. */
+    void *again = dlopen("libdlopenplug.so", RTLD_NOW);
+    printf("same handle = %s\n", again == h ? "yes" : "no");
+
+    /* A second, different library, whose own DT_NEEDED has to be loaded too.
+     * This is also what makes `link_into_namespace` walk a non-empty list. */
+    void *chain = dlopen("libdlopenchain.so", RTLD_NOW);
+    if (!chain) {
+        printf("chain failed: %s\n", dlerror());
+        return 3;
+    }
+    int (*chain_answer)(void) = (int (*)(void))dlsym(chain, "chain_answer");
+    printf("chain_answer() = %d\n", chain_answer ? chain_answer() : -1);
+    /* The dependency is in the plugin's scope, not the global one. */
+    printf("dlsym(RTLD_DEFAULT, chain_value) = %s\n",
+           dlsym(RTLD_DEFAULT, "chain_value") ? "found" : "missing");
 
     void *bad = dlopen("libnosuchplugin.so", RTLD_NOW);
     printf("bad = %p, dlerror = %s\n", bad, dlerror());

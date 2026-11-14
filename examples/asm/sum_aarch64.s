@@ -23,7 +23,7 @@ _start:
     adrp x1, msg
     add  x1, x1, :lo12:msg
     mov x2, #3
-    svc #0               // patched to brk #0 by the loader
+    svc #0               // patched to brk #0x100 by the loader
     mov x8, #94          // SYS_exit_group
     mov x0, #42
     svc #0

@@ -7,17 +7,34 @@
 ; exactly as a `DT_NEEDED` one would be, except that it is placed after the guest
 ; has started, so its `svc` sites are patched and its pages sealed at that point.
 ;
+; The plugin is deliberately not trivial: it has a `R_AARCH64_RELATIVE` pointer,
+; two `svc` sites and a `DT_INIT_ARRAY` entry, so `load_group` cannot skip
+; relocation, patching or initialisers and still pass.
+;
 ; The plugin lives in `%t.d`, which is not a sysroot subdirectory, so `-L` is
 ; what makes it findable — the same search the loader uses for `DT_NEEDED`.
 ; RUN: mkdir -p %t.d
 ; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o %t.d/libdlopenplug.so %examples/dlopenplug.c
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o %t.d/libdlopenchainlib.so %examples/dlopenchainlib.c
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o %t.d/libdlopenchain.so %examples/dlopenchain.c -L%t.d -ldlopenchainlib
 ; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -pie -nostartfiles -nodefaultlibs -isystem %examples/sysroot/usr/include -isystem %examples/sysroot/usr/include/aarch64-linux-gnu -o %t.d/dlopenmain %examples/dlopenmain.c %examples/asm/glibcstart_aarch64.s -L%examples/sysroot/lib -lc
 ; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run -L %t.d %t.d/dlopenmain | %FileCheck %s
+
+; The plugin's own writes go straight to fd 1, so they land before the guest's
+; buffered `printf` output. `plug init` exactly once is the point: an initialiser
+; that ran twice would print it twice, and one that never ran would not print it
+; at all. `plug ran` twice is the two calls to `plug_answer`.
+; CHECK-DAG: {{^}}plug init{{$}}
+; CHECK-DAG: {{^}}plug ran{{$}}
+; CHECK-DAG: {{^}}plug ran{{$}}
+; CHECK-NOT: {{^}}plug init{{$}}
 
 ; The handle is non-NULL, so the library was placed and relocated.
 ; CHECK: {{^}}dlopen ok{{$}}
 ; The symbol resolved to the plugin's code and the call worked.
 ; CHECK: {{^}}plug_answer() = 42{{$}}
+; A `R_AARCH64_RELATIVE` in the plugin's `.data.rel.ro` got the load bias.
+; CHECK: {{^}}plug_name = plug{{$}}
 ; A miss returns NULL and sets the error; reading the error clears it.
 ; CHECK: {{^}}missing = (nil), dlerror = dlsym: symbol 'no_such_symbol' not found{{$}}
 ; CHECK: {{^}}dlerror again = (null){{$}}
@@ -29,7 +46,16 @@
 ; `dlclose` succeeds but never unloads: cold has no unmap, so the library stays
 ; mapped and its handle stays valid.
 ; CHECK: {{^}}dlclose = 0{{$}}
+; CHECK: {{^}}after dlclose, dlsym = found{{$}}
+; CHECK: {{^}}after dlclose, call = 42{{$}}
+; A second `dlopen` of the same library is the same handle, not a second copy.
+; CHECK: {{^}}same handle = yes{{$}}
+; A second, different library, whose own `DT_NEEDED` has to be loaded too. This
+; is also what makes `link_into_namespace` walk a non-empty list.
+; CHECK: {{^}}chain_answer() = 42{{$}}
+; The dependency is in the plugin's scope, not the global one.
+; CHECK: {{^}}dlsym(RTLD_DEFAULT, chain_value) = missing{{$}}
 ; A library that is not there is an error the guest can report, not a crash, and
 ; the message lists every directory that was tried.
-; CHECK: {{^}}bad = (nil), dlerror = libnosuchplugin.so: not found (tried
-; CHECK: guest exit code: 0
+; CHECK: {{^}}bad = (nil), dlerror = libnosuchplugin.so: not found (tried {{.*}}/libnosuchplugin.so, {{.*}}){{$}}
+; CHECK: {{^}}guest exit code: 0{{$}}

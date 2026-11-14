@@ -18,11 +18,26 @@
 ; RUN: %not %cold link --arch aarch64 -o %t.d/x.elf %t.d/bad_reloff.o 2>&1 | %FileCheck %s --check-prefix=RELOFF
 ; RELOFF: overflows
 
+; A SHT_NOBITS section has no file bytes to bound its sh_size, so a hostile
+; object can ask for more image than 64 bits can address.
+; RUN: %python %S/malformed.py nobits %t.d/sum.o %t.d/bad_nobits.o
+; RUN: %not %cold link --arch aarch64 -o %t.d/x.elf %t.d/bad_nobits.o 2>&1 | %FileCheck %s --check-prefix=NOBITS
+; NOBITS: image layout overflows
+
 ; A PT_LOAD whose filesz exceeds its memsz would copy past the mapping.
 ; RUN: %cold link --arch aarch64 -o %t.d/sum.elf %t.d/sum.o
 ; RUN: %python %S/malformed.py filesz %t.d/sum.elf %t.d/bad_filesz.elf
 ; RUN: %not %cold load --arch aarch64 %t.d/bad_filesz.elf 2>&1 | %FileCheck %s --check-prefix=FILESZ
 ; FILESZ: filesz
+
+; A PT_LOAD whose p_offset is near the top of the address space. Mapping a vaddr
+; back to a file offset (`DT_STRTAB`) used to overflow and panic; `inspect` is
+; what you point at a file you do not trust, so it has to degrade instead.
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -pie -nostartfiles -nodefaultlibs -isystem %examples/sysroot/usr/include -isystem %examples/sysroot/usr/include/aarch64-linux-gnu -o %t.d/hello_glibc %examples/hello_glibc.c %examples/asm/glibcstart_aarch64.s -L%examples/sysroot/lib -lc
+; RUN: %python %S/malformed.py poffset %t.d/hello_glibc %t.d/bad_poffset.elf
+; RUN: %cold inspect %t.d/bad_poffset.elf | %FileCheck %s --check-prefix=POFFSET
+; POFFSET: phdr LOAD      off 0xfffffffffffffff0
+; POFFSET: dynamic:
 
 ; An ET_EXEC guest cannot run here: XNU rejects MAP_JIT|MAP_FIXED.
 ; RUN: %ldlld -m aarch64elf -e _start -o %t.d/exec.elf %t.d/sum.o

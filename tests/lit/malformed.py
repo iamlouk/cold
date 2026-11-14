@@ -4,7 +4,7 @@ loader reject it cleanly instead of panicking.
 
     malformed.py <what> <src> <dst>
 
-`what` is one of: shinfo, addralign, reloff, filesz, machine.
+`what` is one of: shinfo, addralign, reloff, filesz, nobits, poffset, machine.
 """
 import struct
 import sys
@@ -13,21 +13,29 @@ import sys
 E_MACHINE = 0x12
 E_PHOFF = 0x20
 E_SHOFF = 0x28
+E_PHENTSIZE = 0x36
+E_PHNUM = 0x38
 E_SHENTSIZE = 0x3A
 E_SHNUM = 0x3C
 
 # ELF64 section header field offsets.
 SH_TYPE = 0x04
 SH_OFFSET = 0x18
+SH_SIZE = 0x20
 SH_INFO = 0x2C
 SH_ADDRALIGN = 0x30
 
 # ELF64 program header field offsets.
+P_TYPE = 0x00
+P_OFFSET = 0x08
 P_FILESZ = 0x20
 P_MEMSZ = 0x28
 
+PT_LOAD = 1
+
 SHT_PROGBITS = 1
 SHT_RELA = 4
+SHT_NOBITS = 8
 
 
 def shdr(buf, i):
@@ -46,6 +54,17 @@ def find_shdr(buf, sh_type):
         if struct.unpack_from("<I", buf, off + SH_TYPE)[0] == sh_type:
             return off
     raise SystemExit(f"no section of type {sh_type}")
+
+
+def find_phdr(buf, p_type):
+    phoff = struct.unpack_from("<Q", buf, E_PHOFF)[0]
+    phentsize = struct.unpack_from("<H", buf, E_PHENTSIZE)[0]
+    phnum = struct.unpack_from("<H", buf, E_PHNUM)[0]
+    for i in range(phnum):
+        off = phoff + i * phentsize
+        if struct.unpack_from("<I", buf, off + P_TYPE)[0] == p_type:
+            return off
+    raise SystemExit(f"no program header of type {p_type}")
 
 
 def main():
@@ -67,6 +86,18 @@ def main():
         phoff = struct.unpack_from("<Q", buf, E_PHOFF)[0]
         struct.pack_into("<Q", buf, phoff + P_FILESZ, 0x2000)
         struct.pack_into("<Q", buf, phoff + P_MEMSZ, 0x10)
+    elif what == "nobits":
+        # A SHT_NOBITS section has no file bytes to bound its sh_size, so a
+        # hostile object can ask for more image than 64 bits can address.
+        off = find_shdr(buf, SHT_PROGBITS)
+        struct.pack_into("<I", buf, off + SH_TYPE, SHT_NOBITS)
+        struct.pack_into("<Q", buf, off + SH_SIZE, 0xFFFFFFFFFFFFFFF0)
+    elif what == "poffset":
+        # A PT_LOAD whose p_offset is near the top of the address space, so
+        # `p_offset + (vaddr - p_vaddr)` overflows when a vaddr is mapped back
+        # to a file offset. It has to be a PT_LOAD: that is the only kind the
+        # vaddr-to-offset walk looks at.
+        struct.pack_into("<Q", buf, find_phdr(buf, PT_LOAD) + P_OFFSET, 0xFFFFFFFFFFFFFFF0)
     elif what == "machine":
         # An e_machine cold has no backend for: x86-64, which this project
         # deliberately does not support.

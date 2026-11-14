@@ -59,7 +59,13 @@ pub trait Arch {
     /// padding that makes `TP + gap` congruent to `p_vaddr` modulo `p_align`,
     /// which is what lets a linker bake a TP-relative offset into an
     /// instruction before the runtime address is known.
-    fn tls_tp_gap(&self, tls_vaddr: u64, tls_align: u64) -> u64;
+    ///
+    /// The formula is the same on both arches — only `tls_tcb_size` differs —
+    /// so it is written once here rather than in each backend.
+    fn tls_tp_gap(&self, tls_vaddr: u64, tls_align: u64) -> u64 {
+        let tcb = self.tls_tcb_size();
+        tcb + (tls_vaddr.wrapping_sub(tcb) & (tls_align - 1))
+    }
     /// Patch one relocation into `image`.
     fn apply(&self, r: &Reloc, image: &mut [u8]) -> Result<(), String>;
 }
@@ -129,26 +135,32 @@ impl ArchKind {
 pub(crate) use helpers::{read_u32, write_u32, write_u64};
 
 mod helpers {
+    /// `off..off+len` as a range, or an error. `off` comes from the file, so
+    /// `off + len` has to be checked: a hostile `r_offset` near `u64::MAX`
+    /// overflows `usize` and panics instead of reporting a bad relocation.
+    fn place(off: u64, len: u64) -> Result<std::ops::Range<usize>, String> {
+        let bad = || format!("relocation place {off:#x} out of bounds");
+        let start = usize::try_from(off).map_err(|_| bad())?;
+        let end = usize::try_from(off.checked_add(len).ok_or_else(bad)?).map_err(|_| bad())?;
+        Ok(start..end)
+    }
     pub fn read_u32(image: &[u8], off: u64) -> Result<u32, String> {
-        let o = off as usize;
-        image
-            .get(o..o + 4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-            .ok_or_else(|| format!("relocation place {off:#x} out of bounds"))
+        let b = image.get(place(off, 4)?).ok_or_else(|| {
+            format!("relocation place {off:#x} out of bounds")
+        })?;
+        Ok(u32::from_le_bytes(b.try_into().unwrap()))
     }
     pub fn write_u32(image: &mut [u8], off: u64, v: u32) -> Result<(), String> {
-        let o = off as usize;
-        let slot = image
-            .get_mut(o..o + 4)
-            .ok_or_else(|| format!("relocation place {off:#x} out of bounds"))?;
+        let slot = image.get_mut(place(off, 4)?).ok_or_else(|| {
+            format!("relocation place {off:#x} out of bounds")
+        })?;
         slot.copy_from_slice(&v.to_le_bytes());
         Ok(())
     }
     pub fn write_u64(image: &mut [u8], off: u64, v: u64) -> Result<(), String> {
-        let o = off as usize;
-        let slot = image
-            .get_mut(o..o + 8)
-            .ok_or_else(|| format!("relocation place {off:#x} out of bounds"))?;
+        let slot = image.get_mut(place(off, 8)?).ok_or_else(|| {
+            format!("relocation place {off:#x} out of bounds")
+        })?;
         slot.copy_from_slice(&v.to_le_bytes());
         Ok(())
     }
@@ -157,7 +169,7 @@ mod helpers {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aarch64::R_AARCH64_CALL26;
+    use crate::aarch64::{R_AARCH64_ADR_PREL_PG_HI21, R_AARCH64_CALL26};
     use crate::riscv64::{
         R_RISCV_CALL, R_RISCV_PCREL_HI20, R_RISCV_PCREL_LO12_I, R_RISCV_PCREL_LO12_S,
     };
@@ -173,6 +185,24 @@ mod tests {
         // target 0x100 from place 0 -> delta>>2 = 0x40
         a.apply(&reloc(R_AARCH64_CALL26, 0x100, 0, 0), &mut img).unwrap();
         assert_eq!(u32::from_le_bytes(img[0..4].try_into().unwrap()), 0x9400_0040);
+    }
+
+    /// `adrp`'s immlo is bits 30:29 and immhi is 23:5, so a mask that keeps
+    /// bits 7:5 leaves three bits of the old immediate behind. Assembler output
+    /// has immhi == 0, which is why only a folded offset shows it.
+    #[test]
+    fn aarch64_adrp_clears_the_whole_immediate() {
+        let a = crate::aarch64::AArch64;
+        // `adrp x0, #0x8000`: immhi = 2, so bits 7:5 of the old word are 010.
+        let mut img = 0x9000_0040u32.to_le_bytes().to_vec();
+        // Four pages of delta, so the new immhi is 1 and must replace them.
+        a.apply(&reloc(R_AARCH64_ADR_PREL_PG_HI21, 0x4000, 0, 0), &mut img)
+            .unwrap();
+        let got = u32::from_le_bytes(img[0..4].try_into().unwrap());
+        assert_eq!(got & 0x1f, 0, "Rd must survive");
+        assert_eq!(got & 0x9f00_0000, 0x9000_0000, "op and discriminator");
+        assert_eq!((got >> 5) & 0x7_ffff, 1, "immhi");
+        assert_eq!((got >> 29) & 0x3, 0, "immlo");
     }
 
     #[test]

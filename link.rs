@@ -61,11 +61,16 @@ struct Region {
 
 impl Region {
     /// Reserve `size` bytes at `cursor`, aligned up to `align`.
-    fn at(cursor: &mut u64, size: u64, align: u64) -> Region {
-        *cursor = align_up(*cursor, align);
-        let r = Region { offset: *cursor, size };
-        *cursor += size;
-        r
+    ///
+    /// Checked: `size` can come from a `SHT_NOBITS` section's `sh_size`, which
+    /// has no file bytes to bound it, so a hostile object can ask for more than
+    /// 64 bits of image.
+    fn at(cursor: &mut u64, size: u64, align: u64) -> Result<Region, String> {
+        let offset = align_up(*cursor, align);
+        *cursor = offset
+            .checked_add(size)
+            .ok_or("image layout overflows 64 bits")?;
+        Ok(Region { offset, size })
     }
     fn end(&self) -> u64 {
         self.offset + self.size
@@ -106,7 +111,16 @@ struct Symtab {
     first_global: u32,
 }
 
-pub fn link(arch: ArchKind, inputs: &[&Path], entry: &str) -> Result<Vec<u8>, String> {
+/// What `link` produced: the image, and the runtime address of the entry symbol
+/// it resolved. The caller needs the entry to report it, and re-parsing the
+/// image to recover it would fail with "not an ELF file" about a file cold just
+/// wrote.
+pub struct Linked {
+    pub image: Vec<u8>,
+    pub entry: u64,
+}
+
+pub fn link(arch: ArchKind, inputs: &[&Path], entry: &str) -> Result<Linked, String> {
     if inputs.is_empty() {
         return Err("no input objects".into());
     }
@@ -132,7 +146,8 @@ pub fn link(arch: ArchKind, inputs: &[&Path], entry: &str) -> Result<Vec<u8>, St
         .map(|(v, _)| *v)
         .ok_or_else(|| format!("entry symbol '{entry}' not found"))?;
     let symtab = build_symtab(&objects, &placed, &globals)?;
-    emit(arch, &*a, image, &layout, &relative, entry_addr, &symtab)
+    let image = emit(arch, &*a, image, &layout, &relative, entry_addr, &symtab)?;
+    Ok(Linked { image, entry: entry_addr })
 }
 
 fn parse_objects(arch: ArchKind, inputs: &[&Path]) -> Result<Vec<Object>, String> {
@@ -181,16 +196,18 @@ fn layout(objects: &[Object], nrel: usize) -> Result<(Layout, Vec<Vec<u64>>), St
     let mut sizes = [0u64; BUCKET_COUNT];
     for sec in alloc() {
         let bi = bucket_of(sec);
-        sizes[bi] = align_up(sizes[bi], sec.addralign.max(1)) + sec.image_len();
+        sizes[bi] = align_up(sizes[bi], sec.addralign.max(1))
+            .checked_add(sec.image_len())
+            .ok_or_else(|| format!("section '{}' is too large to place", sec.name))?;
     }
 
     let mut cursor = align_up((EHDR_SIZE + PHDR_SIZE * PHDR_COUNT) as u64, SECTION_ALIGN);
-    let text = Region::at(&mut cursor, sizes[BUCKET_TEXT], base_align[BUCKET_TEXT]);
-    let rodata = Region::at(&mut cursor, sizes[BUCKET_RODATA], base_align[BUCKET_RODATA]);
-    let rela = Region::at(&mut cursor, (nrel * RELA_SIZE) as u64, 8);
-    let dynamic = Region::at(&mut cursor, (DYN_COUNT * DYN_SIZE) as u64, 8);
-    let data = Region::at(&mut cursor, sizes[BUCKET_DATA], base_align[BUCKET_DATA]);
-    let bss = Region::at(&mut cursor, sizes[BUCKET_BSS], base_align[BUCKET_BSS]);
+    let text = Region::at(&mut cursor, sizes[BUCKET_TEXT], base_align[BUCKET_TEXT])?;
+    let rodata = Region::at(&mut cursor, sizes[BUCKET_RODATA], base_align[BUCKET_RODATA])?;
+    let rela = Region::at(&mut cursor, (nrel * RELA_SIZE) as u64, 8)?;
+    let dynamic = Region::at(&mut cursor, (DYN_COUNT * DYN_SIZE) as u64, 8)?;
+    let data = Region::at(&mut cursor, sizes[BUCKET_DATA], base_align[BUCKET_DATA])?;
+    let bss = Region::at(&mut cursor, sizes[BUCKET_BSS], base_align[BUCKET_BSS])?;
     let layout = Layout { text, rodata, data, bss, rela, dynamic };
 
     let mut fill = [text.offset, rodata.offset, data.offset, bss.offset];
@@ -209,7 +226,11 @@ fn layout(objects: &[Object], nrel: usize) -> Result<(Layout, Vec<Vec<u64>>), St
             fill[bi] += sec.image_len();
         }
     }
-    debug_assert!(fill[BUCKET_TEXT] <= text.end() && fill[BUCKET_BSS] <= bss.end());
+    // Every bucket, not just the two that were wrong once: the sizing pass and
+    // the placing pass have to agree for all four.
+    for (bi, region) in [text, rodata, data, bss].iter().enumerate() {
+        debug_assert!(fill[bi] <= region.end(), "bucket {bi} overran its region");
+    }
     Ok((layout, placed))
 }
 
@@ -254,7 +275,12 @@ fn local_sym_value(placed: &[u64], sym: &Symbol) -> Result<u64, String> {
     let base = placed
         .get(sym.shndx as usize)
         .copied()
-        .ok_or("symbol section index out of range")?;
+        .ok_or_else(|| {
+            format!(
+                "symbol '{}': section index {} is out of range",
+                sym.name, sym.shndx
+            )
+        })?;
     if base == u64::MAX {
         return Err(format!("symbol '{}' in non-allocatable section", sym.name));
     }
@@ -396,7 +422,15 @@ fn apply_relocations(
                     None => None,
                 };
                 let reloc = Reloc { rtype, s, addend, p: place, paired };
-                a.apply(&reloc, image)?;
+                // Name the site: the arch only knows the encoding, so without
+                // this a "branch out of range" gives no way to find it.
+                a.apply(&reloc, image).map_err(|e| {
+                    format!(
+                        "section '{}' +{:#x} (type {rtype}): {e}",
+                        obj.sections[*target_si].name,
+                        place - base
+                    )
+                })?;
                 if rtype == a.abs64() {
                     relative.push((place, s.wrapping_add(addend as u64) as i64));
                 }

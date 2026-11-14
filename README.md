@@ -18,7 +18,7 @@ last one for real:
 | apply `R_*_RELATIVE` | | ✓ | | ✓ `relocate` |
 | resolve `DT_NEEDED` libraries | | ✓ | | ✓ `load_needed` |
 | resolve GOT/PLT symbols | | ✓ | | ✓ `Scope` |
-| run `DT_INIT` / ifuncs | | ✓ | | ✓ (IRELATIVE only) |
+| run `DT_INIT` / ifuncs | | ✓ | | ✓ (native path; only when nothing else will) |
 | build the stack: argc/argv/envp/auxv | ✓ | | | ✓ `build_initial_stack` |
 | jump to `e_entry` | ✓ | | | ✓ `run_guest` |
 | `printf`, `malloc`, `_start` | | | ✓ | (the guest's own libc) |
@@ -80,6 +80,13 @@ dependencies first — the order ld.so uses. They run from the entry stub rather
 than from the loader because they are guest code: they may execute `svc`, so the
 `svc` -> `brk` rewrite and the SIGTRAP handler must already be in place, and the
 guest must already have a stack.
+
+Only when nothing else will, though (`loader_runs_initialisers`). ld.so runs them
+for a dynamic guest, and cold plays ld.so whenever there is a `PT_INTERP` to
+stand in for; a static guest's own libc runs them from `__libc_start_main`. Only
+a guest with neither — a freestanding image, like the ones cold's own linker
+produces — depends on the loader. Running them for anyone else would run them
+twice, so the rest are counted and left alone.
 
 **Thread-local storage** (`setup_tls_region`): every module's `PT_TLS` segment
 is copied into one region, and the thread pointer is set to its base. The region
@@ -180,6 +187,13 @@ The loader's state therefore cannot stay a local in `load()`: it lives in a
 `static Mutex<Option<Runtime>>` that the trap handler reaches. The lock is never
 held while guest code runs.
 
+That deferred guest code runs *from inside* the SIGTRAP handler, which only works
+because the handler is installed with `SA_NODEFER`. Without it the signal stays
+blocked for the duration of its own handler, so the nested `brk` a `dlopen`ed
+initialiser executes is never delivered and the thread spins on the faulting
+instruction forever — no crash, no output, just a hang. The crash handlers
+deliberately do not set it: a fault inside a fault handler should not re-enter.
+
 What cold does not do, and says so rather than pretending:
 
 - `RTLD_GLOBAL` and `RTLD_NOLOAD` are refused. The first would change the global
@@ -219,9 +233,10 @@ Apple Silicon's VM page size is 16 KiB, not the 4 KiB the ELF format assumes,
 and `mprotect` rounds every range up to it. So sealing the R-X segment to RX
 also seals the first 16 KiB after it — if `.data` started only one 4 KiB ELF
 page later, the guest's first store would fault with SIGBUS. The linker
-therefore leaves a full `SEGMENT_ALIGN` (16 KiB) between the two `PT_LOAD`s, and
-the loader refuses an image whose writable segment falls inside an RX seal
-(`check_seal_ranges`) rather than failing mysteriously later.
+therefore starts the RW segment on a `SEGMENT_ALIGN` (16 KiB) boundary, so the
+seal can never reach into it, and the loader refuses an image whose writable
+segment falls inside an RX seal (`check_seal_ranges`) rather than failing
+mysteriously later.
 
 **arm64 macOS JIT note**: `pthread_jit_write_protect_np(0)` before
 `mmap(RW|MAP_JIT)`, write, then `mprotect(RX)`. The entry stub gets its own JIT
@@ -309,13 +324,25 @@ mem.rs        the Mem trait: the process's address space vs the interpreter's
 sys.rs        Darwin FFI: mmap/MAP_JIT/mprotect/signals/fork
 tests/lit/    lit + FileCheck suite (run via `cargo test`)
 examples/asm/ guest programs: aarch64 in .s, rv64 in .rs (sum, args, brk,
-              badsys, badptr, bss, weak, libfoo, dynmain, init, dtinit,
-              initlib, initmain, align, tp, trap, tls, glibcstart)
+              badsys, badptr, bss, weak, weaklib, lib, libfoo, main, dynmain,
+              init, dtinit, initlib, initmain, align, tp, trap, tls, glibcstart)
 examples/tls.c + tlslib.c + tlsuser.c   thread-local storage, both models
 examples/tlsclobber.c + tlsspin.c       the TPIDR_EL0 rewrite, two ways
 examples/tlshidden.c + tlshiddenuser.c  a hidden __thread var (TPREL64, sym 0)
+examples/tlsifunc.c + tlsifunclib.c + tlsifuncuser.c
+                                        an ifunc whose resolver reads TLS
 examples/ifunc.c + ifuncuser.c          an ifunc the linker cannot fold
+examples/ifuncnull.c                    a resolver that returns 0 (refused)
+examples/relr.c                         DT_RELR bitmap relocations
+examples/chainfoo.c + chainbar.c + chainmain.c
+                                        a DT_NEEDED chain, two libraries deep
+examples/verlib.c + verold.c + vermain.c
+                                        symbol versioning (DT_VERSYM/DT_VERNEED)
 examples/dlopenmain.c + dlopenplug.c    dlopen/dlsym/dlclose/dlerror at runtime
+examples/dlopenchain.c + dlopenchainlib.c
+                                        a dlopen'd library with its own DT_NEEDED
+examples/dlopenplugtls.c                a dlopen'd library with PT_TLS (refused)
+examples/dlopenrefuse.c                 every dlopen mode cold refuses
 examples/hello_musl.c + .elf  real static-PIE musl libc hello world (aarch64)
 examples/hello_glibc.c        the same through glibc's __libc_start_main
 examples/hello_musl_rv64.elf  the same source, static ET_EXEC, for the interpreter
@@ -341,12 +368,13 @@ end-to-end run — so a failure names the step that broke:
 | syscalls | `unknown-syscall`, `bad-pointer-aarch64`, `guest-trap`, `args-auxv-aarch64`, `big-env` |
 | syscalls (rv64) | `rv64-unknown-syscall`, `rv64-guest-trap`, `rv64-errno` |
 | dynamic | `dynamic-aarch64` (freestanding `.so` + PLT), `rv64-dynamic`, `relr` (`DT_RELR` bitmap relocations) |
+| shared libraries | `so-chain` (`DT_NEEDED` two deep), `so-versions` (`DT_VERSYM`/`DT_VERNEED`), `library-path` (`-L` before the sysroot) |
 | initialisers | `init-aarch64` (array), `init-dt-init` (single), `init-order` (across images) |
 | TLS | `tls-aarch64` (local-exec), `tls-dynamic` (library, TPREL64), `tls-hidden`, `tp-aarch64`, `tls-clobber`, `tls-preempt`, `rv64-tls`, `rv64-tls-dynamic`, `rv64-tp` |
 | combined | `tls-ifunc` (TLS in a library, an ifunc in the executable, and a resolver that reads the TLS variable) |
-| ifunc | `ifunc` (refused on the flat path, with an explanation), `rv64-ifunc`, `glibc-ifunc` (called, natively) |
+| ifunc | `ifunc` (refused on the flat path, with an explanation; called natively; a resolver returning 0 is refused), `rv64-ifunc`, `glibc-ifunc` |
 | libc | `musl-hello-aarch64`, `glibc-hello`, `musl-hello-rv64`, `glibc-hello-riscv64` |
-| dlopen | `dlopen` (load, `dlsym`, call, `dlerror`, `dlclose`, a missing library, and the `RTLD_LOCAL` scope) |
+| dlopen | `dlopen` (load, `dlsym`, call, `dlerror`, `dlclose`, a missing library, a library with its own `DT_NEEDED`, and the `RTLD_LOCAL` scope), `dlopen-refuse` (every mode and entry point cold refuses, and `dladdr`'s zero) |
 
 Unit tests cover the pure functions the loader and linker depend on: relocation
 encoding per arch, the `svc` -> `brk` rewrite, the entry stub's instruction and

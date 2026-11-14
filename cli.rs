@@ -130,15 +130,15 @@ fn cmd_link(arch: ArchKind, output: &Path, entry: &str, objects: &[PathBuf]) -> 
         return Err("no input objects".into());
     }
     let refs: Vec<&Path> = objects.iter().map(|p| p.as_path()).collect();
-    let out = cold::link::link(arch, &refs, entry)?;
-    std::fs::write(output, &out).map_err(|e| format!("{}: {e}", output.display()))?;
+    let linked = cold::link::link(arch, &refs, entry)?;
+    std::fs::write(output, &linked.image).map_err(|e| format!("{}: {e}", output.display()))?;
     println!(
         "linked {} object(s) -> {} ({} bytes, {} entry {:#x})",
         refs.len(),
         output.display(),
-        out.len(),
+        linked.image.len(),
         entry,
-        parse_ehdr(&out)?.entry
+        linked.entry
     );
     Ok(())
 }
@@ -258,6 +258,34 @@ fn bind_name(b: u8) -> &'static str {
     }
 }
 
+/// `off..off+len` as a slice of the file, or `None` if it overflows or runs past
+/// the end. Every offset here comes from the file, so `off + len` has to be
+/// checked: `cold inspect` is what you point at a file you do not trust.
+fn file_range(buf: &[u8], off: u64, len: u64) -> Option<&[u8]> {
+    let end = off.checked_add(len)?;
+    buf.get(usize::try_from(off).ok()?..usize::try_from(end).ok()?)
+}
+
+/// The file offset of a link-time vaddr, through the `PT_LOAD` that holds it.
+/// `DT_STRTAB` and section addresses are vaddrs, not offsets; they only look
+/// like offsets because every fixture in the tree has its first `PT_LOAD` at
+/// `vaddr == offset == 0`.
+///
+/// Both sums are checked: `p_vaddr`, `p_filesz` and `p_offset` all come from the
+/// file, and `cold inspect` is what you point at a file you do not trust.
+fn vaddr_to_offset(phdrs: &[Phdr], vaddr: u64) -> Option<u64> {
+    phdrs
+        .iter()
+        .find(|p| {
+            p.p_type == PT_LOAD
+                && vaddr >= p.vaddr
+                && p.vaddr
+                    .checked_add(p.filesz)
+                    .is_some_and(|end| vaddr < end)
+        })
+        .and_then(|p| p.offset.checked_add(vaddr - p.vaddr))
+}
+
 fn cmd_inspect(file: &Path) -> Result<(), String> {
     let buf = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let ehdr = parse_ehdr(&buf)?;
@@ -286,9 +314,7 @@ fn cmd_inspect(file: &Path) -> Result<(), String> {
                 phdr_name(p.p_type), p.offset, p.vaddr, p.filesz, p.memsz, p.flags, p.align
             );
             if p.p_type == PT_INTERP {
-                let raw = buf
-                    .get(p.offset as usize..(p.offset + p.filesz) as usize)
-                    .unwrap_or(&[]);
+                let raw = file_range(&buf, p.offset, p.filesz).unwrap_or(&[]);
                 let name = raw.split(|&b| b == 0).next().unwrap_or(&[]);
                 println!("    interpreter: {}", String::from_utf8_lossy(name));
             }
@@ -303,8 +329,8 @@ fn cmd_inspect(file: &Path) -> Result<(), String> {
     if !shdrs.is_empty() {
         let shstr = shdrs
             .get(ehdr.shstrndx as usize)
-            .and_then(|s| buf.get(s.offset as usize..(s.offset + s.size) as usize))
-            .ok_or("bad shstrtab")?;
+            .and_then(|s| file_range(&buf, s.offset, s.size))
+            .ok_or_else(|| format!("shstrtab: section {} is outside the file", ehdr.shstrndx))?;
         println!("sections:");
         for sh in &shdrs {
             let name = str_at(shstr, sh.name_off).unwrap_or_default();
@@ -315,7 +341,10 @@ fn cmd_inspect(file: &Path) -> Result<(), String> {
                     p.p_type == PT_LOAD
                         && sh.flags & SHF_ALLOC != 0
                         && sh.addr >= p.vaddr
-                        && sh.addr + sh.size <= p.vaddr + p.memsz
+                        && sh
+                            .addr
+                            .checked_add(sh.size)
+                            .is_some_and(|end| end <= p.vaddr.saturating_add(p.memsz))
                 })
                 .map(|i| format!("load {i}"))
                 .unwrap_or_else(|| "-".into());
@@ -345,12 +374,13 @@ fn cmd_inspect(file: &Path) -> Result<(), String> {
         let strtab = tags
             .iter()
             .find(|(t, _)| *t == DT_STRTAB)
-            .map(|(_, v)| *v);
+            .map(|(_, v)| *v)
+            .and_then(|v| vaddr_to_offset(&phdrs, v))
+            .and_then(|off| buf.get(usize::try_from(off).ok()?..));
         println!("dynamic:");
         for (tag, val) in tags {
             if tag == DT_NEEDED {
                 let name = strtab
-                    .and_then(|s| buf.get(s as usize..))
                     .and_then(|st| str_at(st, val as u32).ok())
                     .unwrap_or_default();
                 println!("  {:<12} {val:#x}  {name}", dyn_tag_name(tag));
@@ -440,11 +470,13 @@ mod tests {
     /// commit without anyone noticing, because nothing built it — the lit suite
     /// only ever exercises the default build. It cannot live in lit either: it
     /// needs a second cargo build, which would clobber `COLD_BIN` or fight the
-    /// cargo lock. So it lives here, with its own target dir.
+    /// cargo lock. So it lives here, with its own target dir — named after the
+    /// checkout, so two trees on one machine do not share a build.
     #[test]
     fn aarch64_only_build() {
         let manifest = env!("CARGO_MANIFEST_DIR");
-        let target = std::env::temp_dir().join("cold-aarch64-only");
+        let tag = manifest.trim_start_matches('/').replace('/', "-");
+        let target = std::env::temp_dir().join(format!("cold-aarch64-only-{tag}"));
         let status = Command::new(env!("CARGO"))
             .args(["build", "--no-default-features"])
             .current_dir(manifest)

@@ -17,8 +17,8 @@
 //!    pointer. A region is allocated even with no `PT_TLS`: libc reaches `errno`
 //!    through the thread pointer at a negative offset.
 //! 4. Build the guest stack (argc/argv/envp/auxv) and, on the native path,
-//!    rewrite every `svc #0` to `brk #0` and every `mrs tpidr_el0` to an `adrp`
-//!    before sealing the executable segments RX.
+//!    rewrite every `svc #0` to `brk #BRK_SYSCALL` and every `mrs tpidr_el0` to
+//!    an `adrp` before sealing the executable segments RX.
 //! 5. Jump to `e_entry` through a stub that installs `sp` and runs the
 //!    initialisers, or hand the interpreter a pc and a stack pointer.
 //!
@@ -192,6 +192,11 @@ struct Image {
     /// which is every static binary and most hand-built libraries.
     versions: Versions,
     tls: Option<TlsSeg>,
+    /// The `struct link_map` cold built for this image, or 0. `dlopen` returns
+    /// it as the handle and `dlsym`/`dlclose` take it back. It lives here
+    /// rather than in a parallel `Vec` because `load_needed` appends images
+    /// without appending handles, and two lists indexed by one index drift.
+    map: u64,
 }
 
 /// One image's `PT_TLS` segment, before it is placed in the shared TLS region.
@@ -261,6 +266,7 @@ impl Image {
             dynsyms: Vec::new(),
             versions: Versions::default(),
             tls: None,
+            map: 0,
         };
         img.dynsyms = img.parse_dynsyms()?;
         img.versions = img.parse_versions()?;
@@ -745,7 +751,7 @@ pub fn load(
     let ifuncs = if !run {
         0
     } else if arch == ArchKind::AArch64 {
-        sys::install_crash_handlers();
+        sys::install_crash_handlers()?;
         let n = apply_irelative(&pending_ifunc, mem)?;
         relocs_applied += n;
         n
@@ -833,7 +839,6 @@ pub fn load(
         let (code, rtld_slots) = match arch {
             ArchKind::AArch64 => {
                 let rt = Runtime {
-                    maps: vec![0; images.len()],
                     global_len: images.len(),
                     global: scope,
                     images,
@@ -921,7 +926,7 @@ fn load_needed(
         .flat_map(|d| d.needed.iter().cloned())
         .collect();
     while let Some(lib) = queue.pop_front() {
-        if images.iter().any(|i| i.name.ends_with(&lib)) {
+        if find_image(images, &lib).is_some() {
             continue;
         }
         let path = find_library(dirs, root, &lib)?;
@@ -929,7 +934,7 @@ fn load_needed(
         let img = Image::load(&lib, file, arch, mem)?;
         if let Some(d) = &img.dyninfo {
             for n in &d.needed {
-                if !images.iter().any(|i| i.name.ends_with(n)) && !queue.contains(n) {
+                if find_image(images, n).is_none() && !queue.contains(n) {
                     queue.push_back(n.clone());
                 }
             }
@@ -1107,7 +1112,7 @@ fn apply_irelative(pending: &[PendingIfunc], mem: &mut dyn Mem) -> Result<usize,
     }
     // A resolver is guest code: it may execute `svc`, so the trap handler has to
     // be live before the first call.
-    sys::install_trap_handler(trap_handler);
+    sys::install_trap_handler(trap_handler)?;
     for (target, resolver, _) in pending {
         let f: extern "C" fn() -> u64 = unsafe { std::mem::transmute(*resolver as usize) };
         let addr = f();
@@ -1493,7 +1498,7 @@ mod dlfcn {
 
 /// One entry of `struct dlfcn_hook`, in the order libc indexes it. The stub for
 /// entry `i` is `brk #(BRK_LOADER + i)`, so the trap immediate *is* the index.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u16)]
 enum DlCall {
     Open = 0,
@@ -1540,6 +1545,9 @@ const RTLD_NOLOAD: i32 = 0x4;
 /// A guest string is bounded: the guest owns the pointer, so a missing
 /// terminator has to be an error rather than a walk off the mapping.
 const MAX_GUEST_STRING: u64 = 4096;
+/// The one buffer `dlerror` copies into. A capacity choice, not a safety
+/// bound: a message longer than this is truncated.
+const DLERROR_BUF_LEN: u64 = 4096;
 
 /// What the loader needs while the guest runs.
 ///
@@ -1553,9 +1561,6 @@ const MAX_GUEST_STRING: u64 = 4096;
 /// it already holds.
 struct Runtime {
     images: Vec<Image>,
-    /// The `struct link_map` cold built for each image, or 0. `dlopen` returns
-    /// the new image's map as the handle, and `dlsym`/`dlclose` take it back.
-    maps: Vec<u64>,
     /// The global scope: the images the guest started with. `RTLD_LOCAL` means
     /// a `dlopen` never adds to it, so it is built once and never changes.
     global: Scope,
@@ -1674,9 +1679,10 @@ fn dl_open(file: u64, mode: i32, mem: &mut dyn Mem) -> u64 {
     // `dlopen(NULL, ...)` names no library: it asks for a handle on everything
     // already loaded, which is the main image's — its scope is the global one.
     if file == 0 {
-        let guard = runtime();
-        return match guard.as_ref() {
-            Some(rt) => rt.maps[0],
+        // The guard has to be gone before `fail`, which locks `RUNTIME` again.
+        let handle = runtime().as_ref().map(|rt| rt.images[0].map);
+        return match handle {
+            Some(h) => h,
             None => fail("dlopen: no guest is running".into(), 0),
         };
     }
@@ -1746,14 +1752,19 @@ fn dl_close(handle: u64) -> u64 {
 fn dl_error(mem: &mut dyn Mem) -> u64 {
     let mut guard = runtime();
     let Some(rt) = guard.as_mut() else { return 0 };
-    let Some(msg) = rt.error.take() else { return 0 };
+    if rt.error.is_none() {
+        return 0;
+    }
     if rt.error_buf == 0 {
-        match mem.alloc(MAX_GUEST_STRING as usize) {
+        match mem.alloc(DLERROR_BUF_LEN as usize) {
             Ok(at) => rt.error_buf = at,
+            // The message stays for the next call: losing it would leave the
+            // guest with a failure and no explanation.
             Err(_) => return 0,
         }
     }
-    let bytes = &msg.as_bytes()[..msg.len().min(MAX_GUEST_STRING as usize - 1)];
+    let Some(msg) = rt.error.take() else { return 0 };
+    let bytes = &msg.as_bytes()[..msg.len().min(DLERROR_BUF_LEN as usize - 1)];
     if mem.copy_to(rt.error_buf, bytes).is_err()
         || mem.write_u8(rt.error_buf + bytes.len() as u64, 0).is_err()
     {
@@ -1794,10 +1805,17 @@ fn initial_stack_args(
     Ok((argc, argv as *const *const u8, envp as *const *const u8))
 }
 
-/// The image whose name ends with `name`, which is how a `DT_NEEDED` string
+/// The image whose *basename* is `name`'s, which is how a `DT_NEEDED` string
 /// names a library cold loaded from a path.
+///
+/// Basename, not suffix: `ends_with` would make `dlopen("plug.so")` match
+/// `libdlopenplug.so`, and would load a second copy of a library that is
+/// already there under a different spelling of its path.
 fn find_image(images: &[Image], name: &str) -> Option<usize> {
-    images.iter().position(|i| i.name.ends_with(name))
+    let want = Path::new(name).file_name()?;
+    images
+        .iter()
+        .position(|i| Path::new(&i.name).file_name() == Some(want))
 }
 
 /// The images `idx` depends on, breadth-first and including itself: the order
@@ -1833,7 +1851,16 @@ impl Runtime {
         // Already loaded: `dlopen` is idempotent, and cold never unloads, so
         // there is nothing to do but hand back the same handle.
         if let Some(idx) = find_image(&self.images, name) {
-            return Ok((self.maps[idx], Pending::default()));
+            // A handle of 0 means the image is in the list but was never
+            // finished: `run_pending` failed after `load_group` had already
+            // linked it in. Reporting success would hand the guest a library
+            // whose initialisers never ran.
+            if self.images[idx].map == 0 {
+                return Err(format!(
+                    "dlopen({name}): a previous load of this library failed"
+                ));
+            }
+            return Ok((self.images[idx].map, Pending::default()));
         }
         let path = find_library(&self.dirs, &self.root, name)?;
         let file = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1844,7 +1871,6 @@ impl Runtime {
             // group must not stay in the list, or a later `dlopen` would find
             // images that were never relocated.
             self.images.truncate(mark);
-            self.maps.truncate(mark);
         }
         loaded
     }
@@ -1858,9 +1884,15 @@ impl Runtime {
     ) -> Result<(u64, Pending), String> {
         let start = self.images.len();
         self.images.push(Image::load(name, file, self.arch, mem)?);
-        self.maps.push(0);
         load_needed(&mut self.images, start..start + 1, &self.dirs, &self.root, self.arch, mem)?;
         let group = start..self.images.len();
+        let a = self.arch.make();
+        // `Image::load` leaves `tls` empty; only `describe_tls` fills it. Without
+        // this the refusal below never fires, and a `TPREL64` in the library
+        // resolves against a `tp_offset` of 0 — the thread control block.
+        for img in &mut self.images[group.clone()] {
+            img.describe_tls(&*a)?;
+        }
         // A thread-local block would have to be placed relative to a thread
         // pointer that is already fixed, and a library built for the
         // general-dynamic model reaches it through a DTV cold does not build.
@@ -1870,7 +1902,6 @@ impl Runtime {
                 "{name}: thread-local storage in a dlopen'd library is not supported"
             ));
         }
-        let a = self.arch.make();
         let scope = self.group_scope(start);
         let mut skipped = Vec::new();
         let (_, ifuncs) =
@@ -1881,7 +1912,7 @@ impl Runtime {
         patch_and_seal(&self.images, group.clone(), self.arch, self.tp, mem)?;
         let inits = init_functions(&self.images, group, mem)?.run;
         let (map, _) = build_link_map(&self.images[start], mem)?;
-        self.maps[start] = map;
+        self.images[start].map = map;
         self.link_into_namespace(map, mem)?;
         Ok((map, Pending { ifuncs, inits }))
     }
@@ -1921,9 +1952,9 @@ impl Runtime {
     }
 
     fn image_of_handle(&self, handle: u64) -> Result<usize, String> {
-        self.maps
+        self.images
             .iter()
-            .position(|&m| m != 0 && m == handle)
+            .position(|i| i.map != 0 && i.map == handle)
             .ok_or_else(|| format!("{handle:#x} is not a handle cold handed out"))
     }
 
@@ -2172,7 +2203,7 @@ fn run_guest(
     // glibc's startup reads the main image's link map out of ld.so's
     // `_rtld_global`, which only ld.so's own `_dl_start` would have built.
     let rtld = setup_rtld_global(&rt.images, &rt.global, stack_top, mem)?;
-    rt.maps[0] = rtld.main_map;
+    rt.images[0].map = rtld.main_map;
     rt.rtld_global = rtld.addr;
     rt.stack_top = stack_top;
     // libc's `dlopen` and friends call through `_rtld_global_ro`, which is also
@@ -2202,7 +2233,7 @@ fn run_guest(
         );
     }
     TRACE_SYSCALLS.store(sys::debug_enabled(), Ordering::Relaxed);
-    sys::install_trap_handler(trap_handler);
+    sys::install_trap_handler(trap_handler)?;
     *runtime() = Some(rt);
     let f: extern "C" fn() = unsafe { std::mem::transmute(stub_addr as usize) };
     Ok((sys::run_in_child(f)?, rtld.slots))
@@ -2307,6 +2338,15 @@ fn run_guest_interp(
 /// distinguishes our syscall traps from a guest's own `brk` (musl's `a_crash()`
 /// is literally `brk #0`), and the loader's own call stubs from both. A crash is
 /// reported as a crash rather than misread as a syscall.
+///
+/// The `dlfcn` branch is the one part of this handler that is *not*
+/// async-signal-safe: it allocates, opens files and takes a mutex. That is sound
+/// only because the guest is single-threaded and the loader never traps while it
+/// holds allocator state — guest code runs only from the entry stub,
+/// `apply_irelative` and `run_pending`, and none of those are inside `malloc`.
+/// It also depends on `TPIDR_EL0` holding the *host's* thread pointer, which is
+/// why the entry stub never writes it. Do not add allocation to the syscall path
+/// below.
 extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_void) {
     let pc = sys::uc_get(uc, sys::UC_PC);
     let imm = HostMem.read_u32(pc).ok().and_then(aarch64::brk_imm);
@@ -2483,6 +2523,8 @@ fn translate(nr: u64, a: [u64; 6], mem: &mut dyn Mem) -> SysResult {
         LINUX_SYS_MUNMAP | LINUX_SYS_MPROTECT => SysResult::Value(0),
         // Single-threaded: no contention, so futex ops succeed immediately.
         LINUX_SYS_FUTEX => SysResult::Value(0),
+        // HACK: no-ops. A guest that installs a signal handler gets no handler,
+        // so a fault it meant to catch takes the process down instead.
         LINUX_SYS_RT_SIGACTION | LINUX_SYS_RT_SIGPROCMASK | LINUX_SYS_SIGALTSTACK => {
             SysResult::Value(0)
         }
@@ -2548,7 +2590,17 @@ fn translate(nr: u64, a: [u64; 6], mem: &mut dyn Mem) -> SysResult {
             }
             SysResult::Value(0)
         }
-        LINUX_SYS_PRLIMIT64 => SysResult::Value(0),
+        // No resource limits here, so report "unlimited" rather than leaving
+        // the guest's `struct rlimit` untouched: glibc's `getrlimit` is
+        // `prlimit64(0, resource, NULL, rlim)`, and a guest that sizes a buffer
+        // from `rlim_cur` would read uninitialised stack.
+        LINUX_SYS_PRLIMIT64 => {
+            let unlimited = [u64::MAX.to_le_bytes(), u64::MAX.to_le_bytes()].concat();
+            if a[3] != 0 && mem.copy_to(a[3], &unlimited).is_err() {
+                return SysResult::Value(errno(LINUX_EFAULT));
+            }
+            SysResult::Value(0)
+        }
         _ => {
             sys::write_str(2, "error: unsupported linux syscall ");
             sys::write_dec(2, nr);
@@ -2792,6 +2844,27 @@ impl std::fmt::Display for LoadReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The trap immediate *is* the `dlfcn` table index, so the enum, `ALL` and
+    /// the decoder have to agree. An entry added to the enum but not to `ALL`
+    /// would make that hook call unreachable, and the guest would trap into the
+    /// "not a brk" path instead.
+    #[test]
+    fn every_dlcall_round_trips_through_its_trap_immediate() {
+        assert_eq!(DlCall::ALL.len(), dlfcn::ENTRIES);
+        for (i, call) in DlCall::ALL.iter().enumerate() {
+            assert_eq!(call.imm(), aarch64::BRK_LOADER + i as u16);
+            assert_eq!(DlCall::from_imm(call.imm()), Some(*call));
+        }
+        // The two immediates either side of the range are not hook calls.
+        assert_eq!(DlCall::from_imm(aarch64::BRK_LOADER - 1), None);
+        assert_eq!(
+            DlCall::from_imm(aarch64::BRK_LOADER + dlfcn::ENTRIES as u16),
+            None
+        );
+        // And the syscall trap is not one either.
+        assert_eq!(DlCall::from_imm(aarch64::BRK_SYSCALL), None);
+    }
 
     /// The offsets in `linkmap` are glibc 2.36 aarch64, read off the code that
     /// dereferences them. This pins the one fact the whole `_rtld_global` build

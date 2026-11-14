@@ -66,15 +66,28 @@ pub trait Mem {
 pub struct HostMem;
 
 /// Guest mappings, so syscall emulation can reject a bad pointer with EFAULT
-/// instead of faulting inside the signal handler. Append-only and lock-free:
-/// it is written from the SIGTRAP handler when the guest calls mmap/brk.
-const MAX_MAPPINGS: usize = 64;
+/// instead of faulting inside the signal handler. Append-only: it is written
+/// from the SIGTRAP handler when the guest calls mmap/brk.
+///
+/// Two slots per mapping, and the table is never reclaimed — `munmap` is a
+/// no-op — so this is a hard cap on how many times a guest can allocate. The
+/// loader's own allocations (image, TLS region, stack, entry stub, `dlfcn` hook
+/// page, guest heap, `dlerror` buffer, one per `dlopen`ed image) come out of the
+/// same budget, which is why it is not small.
+///
+/// TODO: give the guest's `mmap` a bump arena like `GUEST_HEAP` so the registry
+/// only tracks loader allocations and the cap stops mattering.
+const MAX_MAPPINGS: usize = 256;
 static MAPPINGS: [AtomicU64; MAX_MAPPINGS] = [const { AtomicU64::new(0) }; MAX_MAPPINGS];
 static MAPPING_SLOTS: AtomicUsize = AtomicUsize::new(0);
 
 /// Record a mapping so `contains` can answer for it. Returns false when the
 /// table is full: the caller must then fail the allocation rather than hand the
 /// guest memory that `contains` will deny.
+///
+/// Single writer: only the guest's own thread ever registers a mapping, because
+/// the loader runs on that thread too. `Release`/`Acquire` on the counter is
+/// what makes a reader that sees the new count also see both slots.
 fn register_mapping(start: usize, len: usize) -> bool {
     let n = MAPPING_SLOTS.load(Ordering::Relaxed);
     if n + 2 > MAX_MAPPINGS {
@@ -82,7 +95,7 @@ fn register_mapping(start: usize, len: usize) -> bool {
     }
     MAPPINGS[n].store(start as u64, Ordering::Relaxed);
     MAPPINGS[n + 1].store(start as u64 + len as u64, Ordering::Relaxed);
-    MAPPING_SLOTS.store(n + 2, Ordering::Relaxed);
+    MAPPING_SLOTS.store(n + 2, Ordering::Release);
     true
 }
 
@@ -90,7 +103,7 @@ fn mapped_range_ok(addr: u64, len: u64) -> bool {
     let Some(end) = addr.checked_add(len) else {
         return false;
     };
-    let n = MAPPING_SLOTS.load(Ordering::Relaxed);
+    let n = MAPPING_SLOTS.load(Ordering::Acquire);
     (0..n).step_by(2).any(|i| {
         let start = MAPPINGS[i].load(Ordering::Relaxed);
         let stop = MAPPINGS[i + 1].load(Ordering::Relaxed);
@@ -258,5 +271,44 @@ impl Mem for Memory {
 
     fn seal_exec(&mut self, _addr: u64, _len: u64) -> Result<(), String> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One test, not three: the registry is process-global and append-only, so
+    /// the cases have to run in order on one thread — the last one fills the
+    /// table and would starve the others if they ran in parallel.
+    #[test]
+    fn the_registry_answers_for_exactly_what_it_recorded() {
+        let base = 0x1000_0000u64;
+        assert!(register_mapping(base as usize, 0x1000));
+        assert!(mapped_range_ok(base, 0x1000), "the whole mapping");
+        assert!(mapped_range_ok(base + 0x800, 0x800), "the tail");
+        assert!(mapped_range_ok(base, 0), "an empty range at the start");
+        assert!(!mapped_range_ok(base - 1, 1), "one byte before");
+        assert!(!mapped_range_ok(base + 0x1000, 1), "one byte after");
+        assert!(!mapped_range_ok(base + 0x800, 0x801), "straddling the end");
+        assert!(!mapped_range_ok(u64::MAX, 2), "an overflowing range");
+
+        // A range spanning two adjacent mappings is inside neither of them, so
+        // `contains` must say no rather than adding the two together.
+        let seam = 0x2000_0000u64;
+        assert!(register_mapping(seam as usize, 0x1000));
+        assert!(register_mapping((seam + 0x1000) as usize, 0x1000));
+        assert!(!mapped_range_ok(seam + 0x800, 0x1000), "spans the seam");
+
+        // Filling the table must fail the registration, not overwrite a slot:
+        // the caller then fails the allocation instead of handing out memory
+        // that `contains` will deny.
+        let mut n = 0;
+        while register_mapping(0x3000_0000 + n * 0x1000, 0x1000) {
+            n += 1;
+            assert!(n <= MAX_MAPPINGS, "the table never filled");
+        }
+        assert_eq!(n, MAX_MAPPINGS / 2 - 3, "two slots per mapping, three used");
+        assert!(mapped_range_ok(base, 0x1000), "nothing was overwritten");
     }
 }

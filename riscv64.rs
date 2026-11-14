@@ -19,6 +19,16 @@ pub const R_RISCV_ALIGN: u32 = 43; // padding the linker may delete
 pub const R_RISCV_RELAX: u32 = 51; // "this sequence may be shortened"
 pub const R_RISCV_IRELATIVE: u32 = 58;
 
+/// `auipc`'s 20-bit page offset: the delta rounded to the nearest page, because
+/// the low half is signed and can reach 2047 bytes either way. Every PC-relative
+/// relocation on this arch goes through it, so it is written once.
+const HI20_ROUND: i64 = 0x800;
+const PAGE_SHIFT: i64 = 12;
+
+fn hi20(delta: i64) -> i64 {
+    (delta + HI20_ROUND) >> PAGE_SHIFT
+}
+
 pub(crate) struct Riscv64;
 
 impl Riscv64 {
@@ -32,8 +42,7 @@ impl Riscv64 {
                 r.rtype, r.p
             )
         })?;
-        let hi = (delta + 0x800) >> 12;
-        Ok(delta - (hi << 12))
+        Ok(delta - (hi20(delta) << 12))
     }
 }
 
@@ -56,13 +65,8 @@ impl Arch for Riscv64 {
             other => DynKind::Unsupported(other),
         }
     }
-    /// Variant 1 with no TCB gap: TP is followed directly by the padding that
-    /// makes `TP` congruent to `p_vaddr` modulo `p_align`.
-    fn tls_tp_gap(&self, tls_vaddr: u64, tls_align: u64) -> u64 {
-        tls_vaddr & (tls_align - 1)
-    }
     /// rv64's ABI puts no control block at TP; the thread pointer is the start
-    /// of the block itself.
+    /// of the block itself, so the gap is pure padding.
     fn tls_tcb_size(&self) -> u64 {
         0
     }
@@ -76,7 +80,7 @@ impl Arch for Riscv64 {
         match r.rtype {
             R_RISCV_64 => write_u64(image, r.p, sa),
             R_RISCV_PCREL_HI20 => {
-                let hi = (delta + 0x800) >> 12;
+                let hi = hi20(delta);
                 if !(-(1 << 19)..(1 << 19)).contains(&hi) {
                     return Err(format!("pcrel_hi20 out of range: {hi:#x}"));
                 }
@@ -99,7 +103,7 @@ impl Arch for Riscv64 {
             }
             R_RISCV_CALL | R_RISCV_CALL_PLT => {
                 // auipc at `place`, jalr at place+4.
-                let hi = (delta + 0x800) >> 12;
+                let hi = hi20(delta);
                 if !(-(1 << 19)..(1 << 19)).contains(&hi) {
                     return Err(format!("call out of range: {hi:#x}"));
                 }

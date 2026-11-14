@@ -5,6 +5,7 @@
 ; RUN: %cold link --arch aarch64 -o %t.d/badptr.elf %t.d/badptr.o
 ; RUN: %cold load --arch aarch64 --run %t.d/badptr.elf | %FileCheck %s
 
-; getrandom(0x1000, 16) returns -EFAULT and the guest carries on to exit 7.
-; A SIGSEGV inside the handler would show up as exit code 139 instead.
+; getrandom(0x1000, 16) returns exactly -EFAULT and the guest carries on to exit
+; 7. Any other errno, a positive return, or a SIGSEGV inside the handler would
+; show up as a different exit code.
 ; CHECK: guest exit code: 7

@@ -263,9 +263,6 @@ impl Arch for AArch64 {
     /// that makes `TP + gap` congruent to `p_vaddr` modulo `p_align`, then the
     /// static TLS block. This is the same formula lld uses, so a guest linked
     /// by lld and loaded by cold agrees with one linked and loaded by glibc.
-    fn tls_tp_gap(&self, tls_vaddr: u64, tls_align: u64) -> u64 {
-        AARCH64_TCB_SIZE + (tls_vaddr.wrapping_sub(AARCH64_TCB_SIZE) & (tls_align - 1))
-    }
     fn tls_tcb_size(&self) -> u64 {
         AARCH64_TCB_SIZE
     }
@@ -291,7 +288,9 @@ impl Arch for AArch64 {
                 let immlo = (imm21 & 0x3) << 29;
                 let immhi = (imm21 >> 2) << 5;
                 let old = read_u32(image, r.p)?;
-                write_u32(image, r.p, (old & 0x9f00_00ff) | immlo | immhi)
+                // Keep op, the 10000 discriminator and Rd; immlo is 30:29 and
+                // immhi is 23:5, so bits 7:5 are immhi and must be cleared too.
+                write_u32(image, r.p, (old & 0x9f00_001f) | immlo | immhi)
             }
             R_AARCH64_ADD_ABS_LO12_NC => {
                 let imm12 = ((sa & 0xfff) << 10) as u32;
@@ -325,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn entry_stub_installs_sp_tp_and_runs_inits_in_order() {
+    fn entry_stub_installs_sp_and_runs_inits_in_order() {
         let (entry, sp) = (0x1_0000, 0x2_0000);
         let inits = [0x4_0000u64, 0x5_0000];
         let stub = entry_stub(entry, sp, &inits);
@@ -429,4 +428,31 @@ mod tests {
         let err = patch_thread_pointer(&mut code, 0x1_0000_0000, 0x100_0000_0000).unwrap_err();
         assert!(err.contains("more than 4 GiB"), "{err}");
     }
+
+    /// The stub must not write `TPIDR_EL0`: while the guest runs, that register
+    /// is the host's, and the SIGTRAP handler allocates. Writing it hands the
+    /// guest's TLS block to the allocator.
+    #[test]
+    fn entry_stub_leaves_the_thread_pointer_alone() {
+        let stub = entry_stub(0x1_0000, 0x2_0000, &[0x3_0000]);
+        for i in 0..stub.len() / 4 {
+            assert_ne!(
+                word(&stub, i) & 0xffff_ffe0,
+                AARCH64_MSR_TPIDR_EL0,
+                "word {i} writes TPIDR_EL0"
+            );
+        }
+    }
+
+    /// The `dlfcn` hook derives its stub stride from `LOADER_STUB_WORDS` and
+    /// packs nine stubs plus a table into one page, so the shape matters.
+    #[test]
+    fn loader_stub_traps_with_its_immediate_then_returns() {
+        let stub = loader_stub(BRK_LOADER + 3);
+        assert_eq!(stub.len(), LOADER_STUB_WORDS);
+        assert_eq!(stub[0], brk(BRK_LOADER + 3));
+        assert_eq!(brk_imm(stub[0]), Some(BRK_LOADER + 3));
+        assert_eq!(stub[1], AARCH64_RET);
+    }
+
 }
