@@ -1,0 +1,12 @@
+; RUN: mkdir -p %t.d
+; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/sum_riscv64.rs -o %t.d/sum_rv.o
+; RUN: %cold link --arch riscv64 -o %t.d/sum_rv.elf %t.d/sum_rv.o
+; rv64 cannot execute on this arm64 host, so the loader verifies structurally.
+; RUN: %cold load --arch riscv64 %t.d/sum_rv.elf | %FileCheck %s
+
+; CHECK: arch:            riscv64
+; CHECK: load bias:       0x{{[0-9a-f]+}}
+; CHECK: PT_LOAD count:   1
+; CHECK: relocs applied:  1
+; CHECK: svc patched:     0
+; CHECK: entry instruction: 0x{{[0-9a-f]+}}

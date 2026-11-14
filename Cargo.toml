@@ -1,0 +1,18 @@
+[package]
+name = "cold"
+version = "0.1.0"
+edition = "2021"
+description = "Educational multi-arch (aarch64/rv64) ELF linker and loader"
+
+[lib]
+name = "cold"
+path = "lib.rs"
+
+[[bin]]
+name = "cold"
+path = "cli.rs"
+
+[dependencies]
+
+[profile.release]
+debug = true

@@ -1,0 +1,24 @@
+# lit configuration for the cold linker/loader test suite.
+# Uses the LLVM build in ~/dev/llvm-project/build/rel+deb (override with
+# COLD_LLVM_BIN / COLD_BIN env vars). `cargo test` runs this suite via
+# tests/lit.rs, which sets COLD_BIN to the freshly built binary.
+import os
+import shutil
+import lit.formats
+
+config.name = "cold"
+config.test_source_root = os.path.dirname(__file__)
+config.test_format = lit.formats.ShTest(force_execute_external=True)
+config.suffixes = [".test"]
+
+repo = os.path.abspath(os.path.join(config.test_source_root, "..", ".."))
+llvm_bin = os.environ.get("COLD_LLVM_BIN", "/Users/lou/dev/llvm-project/build/rel+deb/bin")
+
+config.substitutions += [
+    ("%cold", os.environ.get("COLD_BIN", os.path.join(repo, "build", "cargo", "debug", "cold"))),
+    ("%FileCheck", os.path.join(llvm_bin, "FileCheck")),
+    ("%clang", shutil.which("clang") or "/usr/bin/clang"),
+    ("%rustc", shutil.which("rustc") or "rustc"),
+    ("%ldlld", os.environ.get("COLD_LDLLD", "/opt/homebrew/bin/ld.lld")),
+    ("%examples", os.path.join(repo, "examples")),
+]

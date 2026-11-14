@@ -1,0 +1,10 @@
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/sum_aarch64.s -o %t.d/sum.o
+; RUN: %cold link --arch aarch64 -o %t.d/sum.elf %t.d/sum.o
+; The guest writes "ok\n" via the intercepted write syscall, then exit_group(42)
+; (the loader's trampoline turns that into process exit code 42).
+; RUN: %cold load --arch aarch64 --run %t.d/sum.elf > %t.d/out.txt 2>&1 || echo "exit=$?" >> %t.d/out.txt
+; RUN: %FileCheck %s < %t.d/out.txt
+
+; CHECK: ok
+; CHECK: exit=42
