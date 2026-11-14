@@ -23,7 +23,7 @@ last one for real:
 | jump to `e_entry` | ✓ | | | ✓ `run_guest` |
 | `printf`, `malloc`, `_start` | | | ✓ | (the guest's own libc) |
 | `svc #0` → the host | ✓ | | | ✓ `trap_handler` |
-| `open`/`read`/`write`/`fstat` on real files | ✓ | | | ✓ `FdTable` |
+| `open`/`read`/`write`/`fstat` on real files | ✓ | | | ✓ `Runtime`'s fd table |
 | `dlopen` after start | | ✓ | | ✓ `install_dlfcn_hook` |
 
 ## Where to start reading
@@ -39,8 +39,10 @@ above it:
    memory-layout diagram.
 4. `load.rs` — the same image, mapped and run. Read `load()` top to bottom, then
    each function it calls in turn.
-5. `runtime.rs` — what happens once the guest is running: the `dlopen` state,
-   the file descriptors, the heap, and the syscall table.
+5. `runtime.rs` — what happens once the guest is running: one `Runtime` holding
+   the `dlopen` state, the file descriptors and the heap, plus the syscall
+   table. The `impl Runtime` block is the whole of it; the free functions below
+   are the lock boundary and the number translation.
 6. `aarch64.rs` / `riscv64.rs` — the per-arch bits, now that you know who calls
    them.
 7. `mem.rs` — the one trait that separates "runs on the CPU" from "interpreted".
@@ -50,7 +52,7 @@ above it:
 borrows its section names, symbol names and section bodies from the file it was
 parsed out of, so `link` takes `&[Input]` — a name and a byte slice per object —
 and allocates nothing but the image it emits. The loader cannot do that: its
-state lives in a `static Mutex<Option<Runtime>>`, so `Image`'s borrows have to be
+state lives in a `static OnceLock<Mutex<Runtime>>`, so `Image`'s borrows have to be
 `'static`, and `read_leaked` hands it the file bytes for the rest of the process.
 That is not a workaround — the loader never unmaps anything either, so those
 bytes were going to stay resident anyway.
@@ -153,16 +155,17 @@ the instruction is what lets `dlopen` patch more code after the guest has
 started. The guest runs in a forked child so its exit status is reported like
 `waitpid`.
 
-**File descriptors**: a guest fd is not a host fd. `FdTable` maps the guest's
-numbers onto host ones, and 0/1/2 start as `dup`s of the host's own — so a guest
-that closes 1 and reopens it as a file cannot take the loader's diagnostics with
-it, and `close(1)` is harmless. `openat`, `read`, `write`, `writev`, `lseek`,
-`dup`, `dup3`, `close`, `fstat` and `newfstatat` all go through it. Two things
-need translating rather than forwarding: `O_*` bits (Darwin's share no value with
-Linux's) and `struct stat` (144 bytes on Darwin with `st_birthtimespec` in the
-middle, 128 on Linux with `st_dev` and `st_ino` first), so `write_stat` rebuilds
-it field by field. `errno` numbers differ too, but only for a handful of the ones
-a file syscall can return, and `guest_errno` names those.
+**File descriptors**: a guest fd is not a host fd. The runtime's fd table maps
+the guest's numbers onto host ones, and 0/1/2 start as `dup`s of the host's own —
+so a guest that closes 1 and reopens it as a file cannot take the loader's
+diagnostics with it, and `close(1)` is harmless. `openat`, `read`, `write`,
+`writev`, `lseek`, `dup`, `dup3`, `close`, `fstat` and `newfstatat` all go
+through it. Two things need translating rather than forwarding: `O_*` bits
+(Darwin's share no value with Linux's) and `struct stat` (144 bytes on Darwin
+with `st_birthtimespec` in the middle, 128 on Linux with `st_dev` and `st_ino`
+first), so `write_stat` rebuilds it field by field. `errno` numbers differ too,
+but only for a handful of the ones a file syscall can return, and `guest_errno`
+names those.
 
 **Guest mappings**: `mmap` honours `PROT_*`, `MAP_FIXED` and `MAP_ANONYMOUS`, and
 `munmap`/`mprotect` are real. The registry in `mem.rs` follows them, so `contains`
@@ -215,7 +218,7 @@ guest code (ifunc resolvers, initialisers) are deferred until after the loader's
 lock is released, because that code may itself call `dlopen`.
 
 The loader's state therefore cannot stay a local in `load()`: it lives in a
-`static Mutex<Option<Runtime>>` that the trap handler reaches. The lock is never
+`static OnceLock<Mutex<Runtime>>` that the trap handler reaches. The lock is never
 held while guest code runs.
 
 That deferred guest code runs *from inside* the SIGTRAP handler, which only works

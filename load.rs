@@ -784,7 +784,7 @@ pub fn load(
     if run {
         let (code, rtld_slots) = match arch {
             ArchKind::AArch64 => {
-                let rt = Runtime::new(images, scope, search.dirs.clone(), root, arch, tp);
+                let rt = Runtime::new(images, scope, search.dirs.clone(), root, tp);
                 runtime::run_guest(rt, entry, &inits.run, guest_args, env, mem)?
             }
             #[cfg(feature = "rv64")]
@@ -826,8 +826,8 @@ const SYSROOT_SUBDIRS: [&str; 3] = ["", "lib", "usr/lib"];
 /// Read `path` and hand the bytes to the loader for the rest of the process.
 ///
 /// An `Image` borrows its names and section bodies from the file it was parsed
-/// out of, and the loader's state lives in a `static Mutex<Option<Runtime>>`, so
-/// that borrow has to be `'static`. Leaking is the honest answer rather than a
+/// out of, and the loader's state lives in a `static Mutex<Runtime>`, so that
+/// borrow has to be `'static`. Leaking is the honest answer rather than a
 /// workaround: the loader never unmaps anything either, so a library's file
 /// bytes are already resident for the process's lifetime, and a `dlopen`ed
 /// library's are too.
@@ -923,6 +923,7 @@ pub(crate) fn load_needed(
 /// Precedence is ld.so's: a strong definition beats a weak one, and between two
 /// definitions of the same strength the first image wins (main, then libraries
 /// in load order).
+#[derive(Default)]
 pub(crate) struct Scope {
     syms: HashMap<&'static str, Vec<(usize, usize)>>,
 }
