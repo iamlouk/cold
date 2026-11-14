@@ -167,6 +167,12 @@ first), so `write_stat` rebuilds it field by field. `errno` numbers differ too,
 but only for a handful of the ones a file syscall can return, and `guest_errno`
 names those.
 
+**Identity**: `getuid`, `geteuid`, `getgid`, `getegid` and the auxv's
+`AT_UID`/`AT_EUID`/`AT_GID`/`AT_EGID` report the host process's own. A made-up
+number would make the guest disagree with the filesystem it is reading: `ls -l`
+prints a file's real owner, so a guest that compares it against its own `getuid`
+would see a mismatch that is not there.
+
 **Guest mappings**: `mmap` honours `PROT_*`, `MAP_FIXED` and `MAP_ANONYMOUS`, and
 `munmap`/`mprotect` are real. The registry in `mem.rs` follows them, so `contains`
 keeps answering for exactly what is mapped — including across a `munmap` that

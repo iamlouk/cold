@@ -55,9 +55,6 @@ const TCB_HEADROOM: u64 = PAGE_SIZE;
 const STACK_ALIGN: usize = 16;
 const AT_RANDOM_LEN: usize = 16;
 
-/// The identity we report to the guest (we are not really uid 1000).
-pub(crate) const GUEST_UID: u64 = 1000;
-
 /// The symbol a libc defines to run its own initialisers. musl and glibc both
 /// call `.init_array` from here, so a guest that defines it does not need the
 /// loader to do it — and would run them twice if the loader did.
@@ -1696,10 +1693,10 @@ pub(crate) fn build_initial_stack(
         (AT_PHNUM, phnum),
         (AT_PAGESZ, PAGE_SIZE),
         (AT_ENTRY, entry),
-        (AT_UID, GUEST_UID),
-        (AT_EUID, GUEST_UID),
-        (AT_GID, GUEST_UID),
-        (AT_EGID, GUEST_UID),
+        (AT_UID, sys::uid()),
+        (AT_EUID, sys::euid()),
+        (AT_GID, sys::gid()),
+        (AT_EGID, sys::egid()),
         (AT_SECURE, 0),
         (AT_RANDOM, random_ptr),
         (AT_EXECFN, argv.first().copied().unwrap_or(0)),
@@ -1957,5 +1954,35 @@ mod tests {
         assert_eq!(v.wanted(1), None);
         assert_eq!(v.defined_as(2), None);
         assert_eq!(v.wanted(2), Some(("libver.so", "V2")));
+    }
+
+    /// The auxv tells the guest who it is, and the answer has to be the host
+    /// process's. A made-up number makes the guest disagree with the filesystem
+    /// it is reading: `ls -l` prints the file's real owner, so a guest that
+    /// compares it against its own `getuid` sees a mismatch that is not there.
+    #[cfg(feature = "rv64")]
+    #[test]
+    fn the_auxv_reports_the_hosts_identity() {
+        let mut mem = simrv64i::Memory::with_size(1 << 18);
+        let base = Mem::alloc(&mut mem, STACK_SIZE).unwrap();
+        let args = ["cold".to_string()];
+        let sp = build_initial_stack(base, &args, &[], 0, 0, 0, &mut mem).unwrap();
+        // argc, argv[0], the argv NULL, the envp NULL, then the auxv pairs.
+        let mut at = sp + 8 * 4;
+        let mut seen = Vec::new();
+        loop {
+            let tag = mem.read_u64(at).unwrap();
+            let value = mem.read_u64(at + 8).unwrap();
+            if tag == AT_NULL {
+                break;
+            }
+            seen.push((tag, value));
+            at += 16;
+        }
+        let get = |tag: u64| seen.iter().find(|(t, _)| *t == tag).map(|(_, v)| *v);
+        assert_eq!(get(AT_UID), Some(sys::uid()));
+        assert_eq!(get(AT_EUID), Some(sys::euid()));
+        assert_eq!(get(AT_GID), Some(sys::gid()));
+        assert_eq!(get(AT_EGID), Some(sys::egid()));
     }
 }

@@ -81,6 +81,10 @@ extern "C" {
     fn dup(fd: i32) -> i32;
     fn fstat(fd: i32, buf: *mut c_void) -> i32;
     fn fstatat(dirfd: i32, path: *const u8, buf: *mut c_void, flag: i32) -> i32;
+    fn getuid() -> u32;
+    fn geteuid() -> u32;
+    fn getgid() -> u32;
+    fn getegid() -> u32;
 }
 
 /// The host's VM page size. On Apple Silicon this is 16 KiB, not the 4 KiB the
@@ -496,6 +500,28 @@ pub fn fstatat_path(dirfd: i32, path: &[u8]) -> Result<DarwinStat, i32> {
         return Err(last_errno());
     }
     Ok(st)
+}
+
+/// The host process's identity, which is what the guest is told it has.
+///
+/// A made-up number would make the guest disagree with the filesystem it is
+/// reading: `ls -l` prints the file's real owner, and a guest that compares it
+/// against its own `getuid` would see a mismatch that does not exist. All four
+/// are async-signal-safe, so `translate` can call them from the trap handler.
+pub fn uid() -> u64 {
+    unsafe { getuid() as u64 }
+}
+
+pub fn euid() -> u64 {
+    unsafe { geteuid() as u64 }
+}
+
+pub fn gid() -> u64 {
+    unsafe { getgid() as u64 }
+}
+
+pub fn egid() -> u64 {
+    unsafe { getegid() as u64 }
 }
 
 /// Darwin's `struct stat` on arm64: 144 bytes, with `st_birthtimespec` between

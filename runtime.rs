@@ -24,7 +24,7 @@ use crate::elf::PAGE_SIZE;
 use crate::load::{
     apply_irelative, build_initial_stack, build_link_map, find_image, find_library, init_functions,
     leak_str, linkmap, load_needed, patch_and_seal, read_leaked, relocate, rtld,
-    setup_rtld_global, sym_addr, EnvSpec, Image, PendingIfunc, Scope, GUEST_UID, STACK_SIZE,
+    setup_rtld_global, sym_addr, EnvSpec, Image, PendingIfunc, Scope, STACK_SIZE,
 };
 use crate::mem::{HostMem, Mem, MAP_ANONYMOUS, PROT_WRITE};
 use crate::sys;
@@ -245,6 +245,12 @@ struct HostFd {
 }
 
 /// What the loader needs while the guest runs.
+///
+/// There is exactly one of these: the one behind [`RUNTIME`]. `Runtime::new`
+/// builds a *value* that `run_guest` moves into it, which is not a second
+/// runtime — the loader's state is not known until relocation is done, but the
+/// runtime has to exist before the first ifunc resolver runs, so the two cannot
+/// be the same moment. [`Runtime::start`] is that handover.
 ///
 /// `dlopen` extends the image list and builds new symbol scopes after the guest
 /// has started, so none of this can stay a local in `load()`. It sits behind a
@@ -903,9 +909,10 @@ impl Runtime {
             LINUX_SYS_SET_TID_ADDRESS => SysResult::Value(1),
             LINUX_SYS_SET_ROBUST_LIST => SysResult::Value(0),
             LINUX_SYS_GETPID => SysResult::Value(1),
-            LINUX_SYS_GETUID | LINUX_SYS_GETEUID | LINUX_SYS_GETGID | LINUX_SYS_GETEGID => {
-                SysResult::Value(GUEST_UID)
-            }
+            LINUX_SYS_GETUID => SysResult::Value(sys::uid()),
+            LINUX_SYS_GETEUID => SysResult::Value(sys::euid()),
+            LINUX_SYS_GETGID => SysResult::Value(sys::gid()),
+            LINUX_SYS_GETEGID => SysResult::Value(sys::egid()),
             // brk(): hand out a lazily-allocated heap region and bump it. The
             // bound is measured from the heap base, not from the current break,
             // or repeated calls (which is what malloc does) would walk past the
