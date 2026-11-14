@@ -303,17 +303,12 @@ pub(crate) struct Runtime {
     /// file, and the loader's own diagnostics must keep working, so the two
     /// number spaces are kept apart. The standard three start as `dup`s of the
     /// host's own, which is what makes `close(1)` in the guest harmless.
-    fds: Vec<Option<HostFd>>,
-    /// False until the standard three have been `dup`ed.
     ///
-    /// Seeding cannot move into a constructor. The table belongs to the guest,
-    /// and `start` keeps the one the guest already has, so a table built by
-    /// `Runtime::new` would be dropped on the floor — three host descriptors
-    /// leaked per load. Nor can it move into `start`: an ifunc resolver reaches
-    /// the table before `run_guest` does, and the interpreter never publishes a
-    /// runtime at all. So it happens on first use, which is also the only point
-    /// that knows the guest actually wants a descriptor.
-    fds_seeded: bool,
+    /// Seeded once, by `Runtime::seeded`, which is the only constructor the
+    /// global ever uses. There is no "seeded yet" flag because there is no
+    /// second value to seed: `Runtime::new` builds an empty table, but `start`
+    /// keeps the one the guest already has, so that table is discarded.
+    fds: Vec<Option<HostFd>>,
     /// The guest's `brk` region, and how far it has been bumped.
     heap_base: u64,
     heap_brk: u64,
@@ -364,7 +359,7 @@ static RUNTIME: OnceLock<Mutex<Runtime>> = OnceLock::new();
 /// that calls `fail` would then lock a lock it already holds.
 fn runtime() -> MutexGuard<'static, Runtime> {
     RUNTIME
-        .get_or_init(|| Mutex::new(Runtime::empty()))
+        .get_or_init(|| Mutex::new(Runtime::seeded()))
         .lock()
         .unwrap_or_else(|e| e.into_inner())
 }
@@ -385,10 +380,29 @@ impl Runtime {
             error: None,
             error_buf: 0,
             fds: Vec::new(),
-            fds_seeded: false,
             heap_base: 0,
             heap_brk: 0,
         }
+    }
+
+    /// The one runtime the global ever holds: empty, with the guest's standard
+    /// descriptors already in place.
+    ///
+    /// Seeding here rather than on first use is what lets the table have no
+    /// "seeded yet" flag. Every `Runtime` behind `RUNTIME` comes from this
+    /// constructor, so the table is always seeded, and `start` keeps it.
+    fn seeded() -> Runtime {
+        let mut rt = Runtime::empty();
+        for fd in [0, 1, 2] {
+            // A `dup` that fails leaves the guest pointing at the host's own
+            // descriptor, unowned: better than a guest with no stdout.
+            let entry = match sys::dup_fd(fd) {
+                Ok(copy) => HostFd { fd: copy, owned: true },
+                Err(_) => HostFd { fd, owned: false },
+            };
+            rt.fds.push(Some(entry));
+        }
+        rt
     }
 
     /// The runtime for a guest that is about to start: the images and scope the
@@ -421,7 +435,6 @@ impl Runtime {
     fn start(&mut self, rt: Runtime) {
         let carried = std::mem::replace(self, rt);
         self.fds = carried.fds;
-        self.fds_seeded = carried.fds_seeded;
         self.heap_base = carried.heap_base;
         self.heap_brk = carried.heap_brk;
     }
@@ -626,33 +639,9 @@ impl Runtime {
         self.error_buf
     }
 
-    /// Point 0, 1 and 2 at copies of the host's own descriptors, once.
-    ///
-    /// Every accessor calls this rather than a constructor, because the table
-    /// has to be seeded before the *first* use and there is no single earlier
-    /// point: `insert_fd` in particular must seed before it looks for a free
-    /// slot, or the first `open` would hand the guest fd 0 and collide with its
-    /// stdin.
-    fn seed_fds(&mut self) {
-        if self.fds_seeded {
-            return;
-        }
-        for fd in [0, 1, 2] {
-            // A `dup` that fails leaves the guest pointing at the host's own
-            // descriptor, unowned: better than a guest with no stdout.
-            let entry = match sys::dup_fd(fd) {
-                Ok(copy) => HostFd { fd: copy, owned: true },
-                Err(_) => HostFd { fd, owned: false },
-            };
-            self.fds.push(Some(entry));
-        }
-        self.fds_seeded = true;
-    }
-
     /// The host descriptor behind a guest one, or `None` if the guest never
     /// opened it.
     fn host_fd(&mut self, guest: u64) -> Option<i32> {
-        self.seed_fds();
         let idx = usize::try_from(guest).ok()?;
         self.fds.get(idx)?.as_ref().map(|e| e.fd)
     }
@@ -671,7 +660,6 @@ impl Runtime {
     /// Put `host` at the lowest free guest number, which is what `dup` does.
     /// `None` when the table is full, which the caller reports as `EMFILE`.
     fn insert_fd(&mut self, host: i32, owned: bool) -> Option<u64> {
-        self.seed_fds();
         let entry = Some(HostFd { fd: host, owned });
         if let Some(i) = self.fds.iter().position(|s| s.is_none()) {
             self.fds[i] = entry;
@@ -687,7 +675,6 @@ impl Runtime {
     /// Put `host` at exactly `guest`, closing whatever was there. False when the
     /// number is out of range, which `dup3` reports as `EBADF`.
     fn insert_fd_at(&mut self, guest: u64, host: i32, owned: bool) -> bool {
-        self.seed_fds();
         let Ok(idx) = usize::try_from(guest) else {
             return false;
         };
@@ -707,7 +694,6 @@ impl Runtime {
     }
 
     fn remove_fd(&mut self, guest: u64) -> Option<HostFd> {
-        self.seed_fds();
         let idx = usize::try_from(guest).ok()?;
         self.fds.get_mut(idx)?.take()
     }
@@ -1355,8 +1341,8 @@ fn dependency_closure(images: &[Image], idx: usize) -> Vec<usize> {
 // ---------------------------------------------------------------------------
 
 /// Build the guest stack, install the entry stub on its own JIT page, publish
-/// the runtime `dlopen` needs, and run the guest in a forked child. Returns the
-/// guest's exit code and how many `l_info` slots were filled.
+/// the runtime `dlopen` needs, and run the guest. Returns the guest's exit code
+/// and how many `l_info` slots were filled.
 pub(crate) fn run_guest(
     mut rt: Runtime,
     entry: u64,
@@ -1412,7 +1398,7 @@ pub(crate) fn run_guest(
     sys::install_trap_handler(trap_handler)?;
     runtime().start(rt);
     let f: extern "C" fn() = unsafe { std::mem::transmute(stub_addr as usize) };
-    Ok((sys::run_in_child(f)?, rtld.slots))
+    Ok((sys::run_guest_body(f)?, rtld.slots))
 }
 
 /// The interpreted guest's syscall handler: the same `translate` table the
@@ -1545,7 +1531,7 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
             }
             None => sys::write_str(2, " (not a brk)\n"),
         }
-        unsafe { sys::_exit(EXIT_GUEST_TRAP) }
+        sys::jump_out(EXIT_GUEST_TRAP)
     }
     let nr = sys::uc_get(uc, sys::UC_X8);
     let a = guest_args(uc);
@@ -1558,7 +1544,7 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
             sys::uc_set(uc, sys::UC_X0, v);
             sys::uc_set(uc, sys::UC_PC, pc + 4);
         }
-        SysResult::Exit(code) => unsafe { sys::_exit(code) },
+        SysResult::Exit(code) => sys::jump_out(code),
     }
 }
 
@@ -1717,24 +1703,38 @@ mod tests {
         assert_eq!(DlCall::from_imm(aarch64::BRK_SYSCALL), None);
     }
 
-    /// The handover from the empty runtime to the real one keeps what the guest
+    /// The global's constructor seeds the standard three, which is what lets the
+    /// table have no "seeded yet" flag: every `Runtime` behind `RUNTIME` comes
+    /// from here, so the table is always seeded.
+    #[test]
+    fn the_runtime_is_seeded_when_it_is_built() {
+        let rt = Runtime::seeded();
+        assert_eq!(rt.fds.len(), 3);
+        for guest in 0..3 {
+            assert!(rt.fds[guest].is_some(), "guest fd {guest} is unset");
+        }
+    }
+
+    /// The handover from the seeded runtime to the real one keeps what the guest
     /// already had. An ifunc resolver runs before `run_guest` and may have
     /// opened a descriptor or bumped the heap; replacing the runtime wholesale
     /// would hand the guest a number that no longer resolves, and re-seed the
     /// standard three on top of the copies it already made.
     #[test]
     fn starting_the_runtime_keeps_the_state_the_guest_already_had() {
-        let mut live = Runtime::empty();
+        let mut live = Runtime::seeded();
+        // A descriptor the guest opened, past the standard three.
         live.fds.push(Some(HostFd { fd: 7, owned: false }));
-        live.fds_seeded = true;
         live.heap_base = 0x1000;
         live.heap_brk = 0x2000;
 
         let fresh = Runtime::new(Vec::new(), Scope::default(), Vec::new(), PathBuf::new(), 0x40);
         live.start(fresh);
 
-        assert_eq!(live.host_fd(0), Some(7));
-        assert!(live.fds_seeded);
+        // The standard three and the guest's own descriptor both survive, and
+        // nothing was seeded a second time.
+        assert_eq!(live.fds.len(), 4);
+        assert_eq!(live.host_fd(3), Some(7));
         assert_eq!(live.heap_base, 0x1000);
         assert_eq!(live.heap_brk, 0x2000);
         // And the loader's own state did come from `fresh`.

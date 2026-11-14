@@ -1,7 +1,9 @@
-//! Hand-rolled Darwin FFI: memory mapping, W^X, signals, fork/waitpid, and the
-//! async-signal-safe output helpers the SIGTRAP handler needs. No dependencies.
+//! Hand-rolled Darwin FFI: memory mapping, W^X, signals, the `sigsetjmp` the
+//! guest's exit path jumps through, and the async-signal-safe output helpers the
+//! SIGTRAP handler needs. No dependencies.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 // Darwin VM protection/flags (XNU <sys/mman.h>).
 pub const PROT_READ: i32 = 0x1;
@@ -48,7 +50,6 @@ const SA_SIGINFO: i32 = 0x0040;
 /// recurse until the stack ran out.
 const SA_NODEFER: i32 = 0x0010;
 const ALTSTACK_SIZE: usize = 64 * 1024;
-const EINTR: i32 = 4;
 
 extern "C" {
     fn mmap(
@@ -63,12 +64,12 @@ extern "C" {
     fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
     fn pthread_jit_write_protect_np(enabled: i32);
     fn getpagesize() -> i32;
-    fn fork() -> i32;
     #[cfg(target_os = "macos")]
     fn sigaction(sig: i32, sa: *const libc_sigaction, old: *mut libc_sigaction) -> i32;
     #[cfg(target_os = "macos")]
     fn sigaltstack(ss: *const stack_t, old: *mut stack_t) -> i32;
-    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    fn sigsetjmp(env: *mut c_void, savemask: i32) -> i32;
+    fn siglongjmp(env: *mut c_void, val: i32) -> !;
     pub fn _exit(code: i32) -> !;
     // The guest's file descriptors are host descriptors, so the guest's
     // open/read/write/lseek/close are these, one for one. `openat` rather than
@@ -100,7 +101,6 @@ pub fn host_page_size() -> usize {
 /// Environment variables that change the loader's own behaviour (they are not
 /// forwarded to the guest).
 pub const ENV_DEBUG: &str = "COLD_DEBUG";
-pub const ENV_NO_FORK: &str = "COLD_NO_FORK";
 
 /// `COLD_DEBUG=1` turns on syscall/relocation tracing and the crash dump.
 pub fn debug_enabled() -> bool {
@@ -214,6 +214,24 @@ pub fn install_trap_handler(
     install_handler(SIGTRAP, f, SA_ONSTACK | SA_SIGINFO | SA_NODEFER)
 }
 
+/// True when the crash dump should be printed. Cached at install time because
+/// `debug_enabled()` reads the environment, which is not async-signal-safe.
+static DEBUG_DUMP: AtomicBool = AtomicBool::new(false);
+
+/// Install the SIGSEGV/SIGBUS handlers that turn a guest crash into an exit
+/// code. Idempotent, and separate from `run_guest_body` because the loader runs
+/// guest code (ifunc resolvers) before the guest starts.
+///
+/// Installed unconditionally, not only under `COLD_DEBUG=1`: a crash has to
+/// report `128 + signal` either way, and the dump is the only part that is
+/// opt-in.
+pub fn install_crash_handlers() -> Result<(), String> {
+    DEBUG_DUMP.store(debug_enabled(), Ordering::Relaxed);
+    install_handler(SIGSEGV, segv_handler, SA_ONSTACK | SA_SIGINFO)?;
+    install_handler(SIGBUS, segv_handler, SA_ONSTACK | SA_SIGINFO)?;
+    Ok(())
+}
+
 /// Append `s` to `buf` at `n` (truncating at the end).
 unsafe fn put_str(buf: &mut [u8], n: &mut usize, s: &str) {
     for &b in s.as_bytes() {
@@ -241,50 +259,60 @@ unsafe fn put_hex(buf: &mut [u8], n: &mut usize, v: u64) {
     }
 }
 
-/// Debug-only crash dump. Signal handlers must not allocate (a fault inside
-/// the allocator would deadlock), so this formats into a static buffer.
+/// Crash handler: dump the registers under `COLD_DEBUG=1`, then leave the guest
+/// the same way its own `_exit` does.
+///
+/// Returning is not an option — that re-executes the faulting instruction and
+/// faults again — so the only way out is the jump. That is safe here because
+/// `HostMem` validates every guest pointer against the mapping registry before
+/// dereferencing it, so a fault arrives from the guest's own code, where the
+/// runtime lock is not held.
+///
+/// Signal handlers must not allocate (a fault inside the allocator would
+/// deadlock), so the dump formats into a static buffer.
 #[cfg(target_os = "macos")]
 extern "C" fn segv_handler(sig: i32, _info: *mut c_void, uc: *mut c_void) {
-    static mut BUF: [u8; 512] = [0; 512];
-    unsafe {
-        let buf = &mut *core::ptr::addr_of_mut!(BUF);
-        let mut n = 0usize;
-        let rd = |off: usize| *((uc as *const u8).add(off) as *const u64);
-        put_str(buf, &mut n, "[sig ");
-        put_hex(buf, &mut n, sig as u64);
-        put_str(buf, &mut n, "] pc=");
-        put_hex(buf, &mut n, rd(UC_PC));
-        put_str(buf, &mut n, " far=");
-        put_hex(buf, &mut n, rd(UC_FAR));
-        put_str(buf, &mut n, " sp=");
-        put_hex(buf, &mut n, rd(UC_SP));
-        put_str(buf, &mut n, " lr=");
-        put_hex(buf, &mut n, rd(UC_LR));
-        for i in 0..9 {
-            put_str(buf, &mut n, if i == 0 { "\n  x0=" } else { " x" });
-            if i > 0 {
+    if DEBUG_DUMP.load(Ordering::Relaxed) {
+        static mut BUF: [u8; 512] = [0; 512];
+        unsafe {
+            let buf = &mut *core::ptr::addr_of_mut!(BUF);
+            let mut n = 0usize;
+            let rd = |off: usize| *((uc as *const u8).add(off) as *const u64);
+            put_str(buf, &mut n, "[sig ");
+            put_hex(buf, &mut n, sig as u64);
+            put_str(buf, &mut n, "] pc=");
+            put_hex(buf, &mut n, rd(UC_PC));
+            put_str(buf, &mut n, " far=");
+            put_hex(buf, &mut n, rd(UC_FAR));
+            put_str(buf, &mut n, " sp=");
+            put_hex(buf, &mut n, rd(UC_SP));
+            put_str(buf, &mut n, " lr=");
+            put_hex(buf, &mut n, rd(UC_LR));
+            for i in 0..9 {
+                put_str(buf, &mut n, if i == 0 { "\n  x0=" } else { " x" });
+                if i > 0 {
+                    put_hex(buf, &mut n, i as u64);
+                    put_str(buf, &mut n, "=");
+                }
+                put_hex(buf, &mut n, rd(UC_X0 + 8 * i));
+            }
+            for i in [16usize, 17, 29] {
+                put_str(buf, &mut n, " x");
                 put_hex(buf, &mut n, i as u64);
                 put_str(buf, &mut n, "=");
+                put_hex(buf, &mut n, rd(UC_X0 + 8 * i));
             }
-            put_hex(buf, &mut n, rd(UC_X0 + 8 * i));
+            put_str(buf, &mut n, "\n");
+            write(2, buf.as_ptr(), n);
         }
-        for i in [16usize, 17, 29] {
-            put_str(buf, &mut n, " x");
-            put_hex(buf, &mut n, i as u64);
-            put_str(buf, &mut n, "=");
-            put_hex(buf, &mut n, rd(UC_X0 + 8 * i));
-        }
-        put_str(buf, &mut n, "\n");
-        write(2, buf.as_ptr(), n);
-        _exit(128 + sig);
     }
+    jump_out(SIGNAL_BASE + sig);
 }
 extern "C" {
     #[cfg(target_os = "macos")]
     pub fn write(fd: i32, buf: *const u8, n: usize) -> isize;
 }
 
-/// Run `f` in a forked child; returns the child's exit code (or 128+sig).
 /// Darwin's `struct sigaction`: 16 bytes, with `sa_flags` at 12. `sigset_t` is
 /// one `u32` here, not Linux's 128-byte array — getting that wrong puts
 /// `sa_flags` past the end of the struct the kernel reads, so every flag is
@@ -307,61 +335,84 @@ pub struct stack_t {
     pub ss_flags: i32,
 }
 
-/// The child's exit code when the guest function returned instead of exiting.
+/// The guest's exit code when the entry stub returned instead of exiting.
 ///
 /// This is a loader bug, not a guest exit, so it must not collide with the
 /// guest-visible codes `load.rs` uses (126 for a guest trap, 127 for an
 /// unsupported syscall) — otherwise the report cannot tell them apart.
-const EXIT_CHILD_RETURNED: i32 = 125;
-const WIFEXITED_MASK: i32 = 0x7f;
-const WEXITSTATUS_SHIFT: i32 = 8;
+const EXIT_GUEST_RETURNED: i32 = 125;
+
+/// What a shell reports for a process killed by a signal, which is what a guest
+/// crash becomes now that there is no child to `waitpid`.
 const SIGNAL_BASE: i32 = 128;
 
-/// Install the `COLD_DEBUG=1` crash dump. Idempotent, and separate from
-/// `run_in_child` because the loader runs guest code (ifunc resolvers) before
-/// it forks.
-pub fn install_crash_handlers() -> Result<(), String> {
-    if debug_enabled() {
-        install_handler(SIGSEGV, segv_handler, SA_ONSTACK | SA_SIGINFO)?;
-        install_handler(SIGBUS, segv_handler, SA_ONSTACK | SA_SIGINFO)?;
+/// Darwin's `sigjmp_buf`: 196 bytes, 4-byte aligned — `jmp_buf`'s 192 plus the
+/// saved-mask flag. Measured, and pinned by a test.
+pub type SigJmpBuf = [u32; 49];
+
+/// Where a signal handler goes when the guest is finished.
+///
+/// A handler cannot return to the loader: returning resumes the interrupted
+/// instruction, which is guest code, and the guest is running on the loader's
+/// own stack. So the handler jumps back to `run_guest_body` instead, which is
+/// the frame that called the guest.
+///
+/// `sigsetjmp`/`siglongjmp` rather than `setjmp`/`longjmp` because the mask has
+/// to be restored. SIGTRAP is blocked while its own handler runs, and a jump
+/// that left it blocked would stop the guest's next `brk` from ever trapping.
+static mut JUMP: SigJmpBuf = [0; 49];
+
+/// The code to hand back after the jump.
+///
+/// It travels through a static rather than through `siglongjmp`'s argument
+/// because that argument cannot be 0 — `sigsetjmp` returns 1 for it — and 0 is
+/// the most common guest exit code. Locals are no use either: `siglongjmp`
+/// makes everything modified since `sigsetjmp` indeterminate.
+static JUMP_CODE: AtomicI32 = AtomicI32::new(0);
+
+/// False until `run_guest_body` has a target to jump to. A fault during the
+/// ifunc window has none, so it still ends the process.
+static JUMP_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Jump back to `run_guest_body` with `code`. Never returns.
+///
+/// Called from a signal handler, so it must be async-signal-safe: `siglongjmp`
+/// is, and nothing here allocates.
+pub fn jump_out(code: i32) -> ! {
+    if !JUMP_ARMED.load(Ordering::Relaxed) {
+        // No target: the guest has not started yet, so there is nothing to
+        // return to and the code becomes the process's own exit status.
+        unsafe { _exit(code) }
     }
-    Ok(())
+    JUMP_CODE.store(code, Ordering::Relaxed);
+    unsafe { siglongjmp(core::ptr::addr_of_mut!(JUMP) as *mut c_void, 1) }
 }
 
-pub fn run_in_child(f: extern "C" fn()) -> Result<i32, String> {
+/// Run `f` — the guest's entry stub — and return the code the guest exited with.
+///
+/// The guest ends by calling `_exit`, which `translate` turns into
+/// `SysResult::Exit`; the trap handler cannot return to the loader from inside a
+/// signal handler, so it jumps back here instead. A guest crash does the same
+/// with `128 + signal`, which is the code a shell would report.
+///
+/// This is why the loader survives the guest at all: without the jump, the
+/// guest's `_exit` would take the process down and the report that follows it
+/// would never be printed.
+pub fn run_guest_body(f: extern "C" fn()) -> Result<i32, String> {
     install_crash_handlers()?;
-    if std::env::var_os(ENV_NO_FORK).is_some() {
-        // HACK: no fork, so the guest's exit status is lost — the guest's
-        // _exit() takes the whole process down with it.
+    let buf = core::ptr::addr_of_mut!(JUMP) as *mut c_void;
+    // SAFETY: `JUMP` is a static, so it outlives the jump, and `savemask` is 1
+    // so the mask is restored on the way back.
+    if unsafe { sigsetjmp(buf, 1) } == 0 {
+        JUMP_ARMED.store(true, Ordering::Relaxed);
         f();
-        return Ok(0);
-    }
-    let pid = unsafe { fork() };
-    if pid < 0 {
-        return Err("fork failed".into());
-    }
-    if pid == 0 {
-        f();
-        // The guest's own `_exit` normally ends the child; reaching here means
-        // it returned instead, which is a loader bug.
-        unsafe { _exit(EXIT_CHILD_RETURNED) }
-    }
-    let mut status = 0i32;
-    loop {
-        let r = unsafe { waitpid(pid, &mut status, 0) };
-        if r == pid {
-            break;
-        }
-        let e = unsafe { *__error() };
-        if e != EINTR {
-            return Err(format!("waitpid failed: errno {e}"));
-        }
-    }
-    Ok(if status & WIFEXITED_MASK == 0 {
-        (status >> WEXITSTATUS_SHIFT) & 0xff
+        // The guest returned instead of exiting, which is a loader bug.
+        JUMP_ARMED.store(false, Ordering::Relaxed);
+        Ok(EXIT_GUEST_RETURNED)
     } else {
-        SIGNAL_BASE + (status & WIFEXITED_MASK)
-    })
+        JUMP_ARMED.store(false, Ordering::Relaxed);
+        Ok(JUMP_CODE.load(Ordering::Relaxed))
+    }
 }
 
 /// Allocate `len` bytes of writable JIT memory. Returns the base address.
@@ -657,6 +708,14 @@ mod tests {
         assert_eq!(SA_ONSTACK, 0x1);
         assert_eq!(SA_SIGINFO, 0x40);
         assert_eq!(SA_NODEFER, 0x10);
+    }
+
+    /// `sigsetjmp` writes this struct, so a short buffer is memory corruption
+    /// rather than a wrong answer. Measured with a C harness: `jmp_buf` is 192
+    /// bytes and `sigjmp_buf` 196, the extra word being the saved-mask flag.
+    #[test]
+    fn darwin_sigjmp_buf_matches_the_platform() {
+        assert_eq!(size_of::<SigJmpBuf>(), 196);
     }
 
     /// The guest is told the host's identity, so `pid` has to be this process's

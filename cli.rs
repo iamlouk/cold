@@ -47,8 +47,8 @@ enum Cmd {
         /// ISA of the guest; default: read it from the ELF header
         #[arg(long, value_enum)]
         arch: Option<ArchKind>,
-        /// run the guest and report its exit code: aarch64 runs natively in a
-        /// forked child, rv64 runs on the interpreter, in-process
+        /// run the guest and report its exit code: aarch64 runs natively, rv64
+        /// runs on the interpreter
         #[arg(long)]
         run: bool,
         /// where to look for DT_NEEDED libraries; default: the sysroot for the

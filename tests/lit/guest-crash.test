@@ -1,0 +1,18 @@
+; A guest that faults must not take the loader down with it.
+;
+; The SIGSEGV handler cannot return — that re-executes the faulting instruction
+; and faults again — so it jumps back to the frame that started the guest, which
+; then reports 128 + the signal number, the code a shell would. Before the jump
+; existed this needed a forked child and `waitpid`; now the loader survives in
+; its own process.
+;
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -pie -nostartfiles -nodefaultlibs -isystem %examples/sysroot/usr/include -isystem %examples/sysroot/usr/include/aarch64-linux-gnu -o %t.d/crash %examples/crash.c %examples/asm/glibcstart_aarch64.s -L%examples/sysroot/lib -lc
+; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %t.d/crash | %FileCheck %s
+
+; The guest ran and got as far as the fault.
+; CHECK: {{^}}about to fault{{$}}
+
+; SIGSEGV is 11, so the code is 139 — and the loader is still alive to print it,
+; which is the whole point: the report comes after the guest, not instead of it.
+; CHECK: guest exit code: 139

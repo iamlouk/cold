@@ -688,9 +688,9 @@ pub fn load(
     // Only call the resolvers when we are actually going to run: they are guest
     // code, and `cold load` without --run must not execute anything.
     // An ifunc resolver is guest code, so only the native engine can call it.
-    // It runs here rather than in the child because the child is forked later,
-    // so under COLD_DEBUG=1 the crash dump is installed first: a faulting
-    // resolver is then reported instead of taking the loader down silently.
+    // It runs here, before `run_guest`, so under COLD_DEBUG=1 the crash dump is
+    // installed first: a faulting resolver is then reported instead of taking
+    // the loader down silently.
     let ifuncs = if !run {
         0
     } else if arch == ArchKind::AArch64 {

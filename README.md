@@ -152,13 +152,26 @@ sites: `brk #0x100` is a syscall, `brk #0x200 + i` is entry `i` of the `dlfcn`
 hook, and any other `brk` — musl's `a_crash()` is literally `brk #0` — is
 reported as a guest trap instead of being misread as a syscall. Encoding it in
 the instruction is what lets `dlopen` patch more code after the guest has
-started. The guest runs in a forked child so its exit status is reported like
-`waitpid`.
+started.
+
+**The guest's exit**: a signal handler cannot return to the loader — returning
+resumes the interrupted instruction, which is guest code, and the guest is
+running on the loader's own stack. So `exit_group` becomes `SysResult::Exit`, and
+the handler `siglongjmp`s back to the frame that started the guest, which then
+reports the code. A guest crash takes the same route with `128 + signal`, the
+code a shell would report. `sigsetjmp`/`siglongjmp` rather than
+`setjmp`/`longjmp` because the mask has to be restored: SIGTRAP is blocked while
+its own handler runs, and a jump that left it blocked would stop the guest's next
+`brk` from ever trapping. The exit code travels through a static, because
+`siglongjmp`'s argument cannot be 0 and 0 is the most common guest exit code.
 
 **File descriptors**: a guest fd is not a host fd. The runtime's fd table maps
 the guest's numbers onto host ones, and 0/1/2 start as `dup`s of the host's own —
 so a guest that closes 1 and reopens it as a file cannot take the loader's
-diagnostics with it, and `close(1)` is harmless. `openat`, `read`, `write`,
+diagnostics with it, and `close(1)` is harmless. The table is seeded once, by
+`Runtime::seeded`, which is the only constructor the global ever uses — so there
+is no "seeded yet" flag to check, and no accessor has to seed before it looks.
+`openat`, `read`, `write`,
 `writev`, `lseek`, `dup`, `dup3`, `close`, `fstat` and `newfstatat` all go
 through it. Two things need translating rather than forwarding: `O_*` bits
 (Darwin's share no value with Linux's) and `struct stat` (144 bytes on Darwin
@@ -326,8 +339,9 @@ executes `MAP_JIT` memory in a signed process (the lit driver signs it itself):
 codesign -s - -f target/debug/cold
 ```
 
-`COLD_DEBUG=1` traces the loader and installs a `SIGSEGV`/`SIGBUS` dump;
-`COLD_NO_FORK=1` runs the guest in-process instead of in a forked child.
+`COLD_DEBUG=1` traces the loader and adds a register dump to the `SIGSEGV`/`SIGBUS`
+handler. The handlers themselves are always installed, because a guest crash has
+to report `128 + signal` either way.
 
 ## Use
 
@@ -375,7 +389,7 @@ link.rs       the linker
 load.rs       the loader: ELF in, image mapped and relocated
 runtime.rs    what runs after: dlopen, the fd table, the heap, the syscall table
 mem.rs        the Mem trait: the process's address space vs the interpreter's
-sys.rs        Darwin FFI: mmap/MAP_JIT/mprotect/signals/fork/fd I/O
+sys.rs        Darwin FFI: mmap/MAP_JIT/mprotect/signals/sigsetjmp/fd I/O
 tests/lit/    lit + FileCheck suite (run via `cargo test`)
 examples/asm/ guest programs: aarch64 in .s, rv64 in .rs (sum, args, brk,
               badsys, badptr, bss, weak, weaklib, lib, libfoo, main, dynmain,
@@ -422,7 +436,7 @@ end-to-end run — so a failure names the step that broke:
 | linking | `link-aarch64`, `multi-object-aarch64`, `weak-symbol`, `bss-aarch64`, `align-aarch64`, `lld-crosscheck` |
 | linking (rv64) | `link-load-rv64`, `rv64-multi-object`, `rv64-weak-symbol`, `rv64-bss`, `rv64-reloc-encoding`, `rv64-relax` |
 | loading | `load-run-aarch64`, `run-aarch64`, `run-riscv64`, `inspect-object`, `rv64-inspect-object`, `inspect-linked`, `malformed`, `negative`, `seal-overlap` |
-| syscalls | `unknown-syscall`, `bad-pointer-aarch64`, `guest-trap`, `args-auxv-aarch64`, `big-env`, `identity` (the guest is told the host's pid and ids), `ioctl` (the forwarded requests, and `ENOTTY` for the rest) |
+| syscalls | `unknown-syscall`, `bad-pointer-aarch64`, `guest-trap`, `guest-crash` (a faulting guest is reported as `128 + signal`, not a dead loader), `args-auxv-aarch64`, `big-env`, `identity` (the guest is told the host's pid and ids), `ioctl` (the forwarded requests, and `ENOTTY` for the rest) |
 | syscalls (rv64) | `rv64-unknown-syscall`, `rv64-guest-trap`, `rv64-errno` |
 | dynamic | `dynamic-aarch64` (freestanding `.so` + PLT), `rv64-dynamic`, `relr` (`DT_RELR` bitmap relocations) |
 | shared libraries | `so-chain` (`DT_NEEDED` two deep), `so-versions` (`DT_VERSYM`/`DT_VERNEED`), `library-path` (`-L` before the sysroot) |
