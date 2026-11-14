@@ -366,6 +366,24 @@ pub fn write_u64(addr: usize, v: u64) {
     }
 }
 
+pub fn write_u32(addr: usize, v: u32) {
+    unsafe {
+        (addr as *mut u32).write_unaligned(v);
+    }
+}
+
+pub fn write_u16(addr: usize, v: u16) {
+    unsafe {
+        (addr as *mut u16).write_unaligned(v);
+    }
+}
+
+pub fn write_u8(addr: usize, v: u8) {
+    unsafe {
+        (addr as *mut u8).write_unaligned(v);
+    }
+}
+
 pub fn read_u64(addr: usize) -> u64 {
     unsafe { (addr as *const u64).read_unaligned() }
 }

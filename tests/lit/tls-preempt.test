@@ -1,0 +1,16 @@
+; Thread-local storage, part 5: surviving preemption.
+;
+; This is the case that motivated the rewrite in tls-clobber.test. The guest
+; spins long enough to be descheduled, and only then reads its thread-local
+; variable. A loader that leaves the guest's thread pointer in TPIDR_EL0 fails
+; here, because macOS puts its own value back on every context switch.
+;
+; The spin is deliberately long. If the scheduler happens not to preempt, the
+; test still passes, so it can only ever catch the bug, never invent one.
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -O1 -ftls-model=local-exec -fuse-ld=lld -nostdlib -pie -o %t.d/tlsspin %examples/tlsspin.c
+; RUN: %cold load --arch aarch64 --run %t.d/tlsspin | %FileCheck %s
+
+; CHECK: {{^}}5{{$}}
+; CHECK: tp patched: 1
+; CHECK: guest exit code: 0

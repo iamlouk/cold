@@ -248,11 +248,54 @@ impl Image {
         self.loads().filter(|p| p.flags & PF_X != 0)
     }
 
-    /// Every defined dynsym entry.
+    /// How many entries the dynsym table has.
     ///
-    /// TODO(dynamic): the dynsym table's length is inferred from "it ends where
-    /// DT_STRTAB starts", which holds for every real layout but is not
-    /// guaranteed. DT_HASH's nchain or DT_GNU_HASH would give the real count.
+    /// The table has no length field of its own, so it comes from a hash table:
+    /// `DT_HASH`'s `nchain` directly, or `DT_GNU_HASH` by walking the longest
+    /// bucket chain. Guessing "it ends where DT_STRTAB starts" is wrong whenever
+    /// something else sits between them — `.gnu.version` does, and reading it as
+    /// symbols yields garbage name offsets.
+    fn dynsym_count(&self, d: &DynInfo) -> Result<u64, String> {
+        if d.hash != 0 {
+            // SysV hash: nbucket, nchain, then the tables. nchain is the count.
+            let mut r = Reader::at(&self.file, d.hash as usize);
+            let _nbucket = r.u32()?;
+            return Ok(r.u32()? as u64);
+        }
+        if d.gnu_hash == 0 {
+            return Err(format!(
+                "{}: no DT_HASH or DT_GNU_HASH, so the dynsym count is unknown",
+                self.name
+            ));
+        }
+        let mut r = Reader::at(&self.file, d.gnu_hash as usize);
+        let nbuckets = r.u32()? as u64;
+        let symoffset = r.u32()? as u64;
+        let bloom_size = r.u32()? as u64;
+        let _bloom_shift = r.u32()?;
+        // Skip the bloom filter, then read the buckets.
+        let buckets_at = d.gnu_hash + 16 + bloom_size * 8;
+        let mut max_sym = 0u64;
+        for i in 0..nbuckets {
+            let mut b = Reader::at(&self.file, (buckets_at + i * 4) as usize);
+            max_sym = max_sym.max(b.u32()? as u64);
+        }
+        if max_sym < symoffset {
+            return Ok(symoffset);
+        }
+        // Walk the chain of the highest bucket until its terminator bit is set.
+        let chains_at = buckets_at + nbuckets * 4;
+        let mut i = max_sym - symoffset;
+        loop {
+            let mut c = Reader::at(&self.file, (chains_at + i * 4) as usize);
+            if c.u32()? & 1 != 0 {
+                return Ok(symoffset + i + 1);
+            }
+            i += 1;
+        }
+    }
+
+    /// Every defined dynsym entry.
     fn dynsyms(&self) -> Result<Vec<DynSym>, String> {
         let Some(d) = &self.dyninfo else {
             return Ok(Vec::new());
@@ -264,9 +307,10 @@ impl Image {
             .file
             .get(d.strtab as usize..)
             .ok_or_else(|| format!("{}: DT_STRTAB out of range", self.name))?;
+        let count = self.dynsym_count(d)?;
         let mut out = Vec::new();
         let mut i = 0u64;
-        while d.symtab + (i + 1) * SYM_SIZE as u64 <= d.strtab {
+        while i < count {
             let mut r = Reader::at(&self.file, (d.symtab + i * SYM_SIZE as u64) as usize);
             let name_off = r.u32()?;
             let info = r.u8()?;
@@ -329,6 +373,17 @@ impl Image {
             .map(|s| s.name)
             .collect())
     }
+}
+
+/// Every exported ifunc symbol across all images, sorted and deduplicated.
+fn ifunc_names(images: &[Image]) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    for img in images {
+        names.extend(img.ifuncs()?);
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
 }
 
 /// One defined dynamic symbol. `value` is an offset, not an address: for a TLS
@@ -414,8 +469,17 @@ pub fn load(
 
     let scope = Scope::build(&images)?;
     let mut relocs_skipped = Vec::new();
-    let relocs_applied = relocate(&images, &scope, &*a, &mut relocs_skipped)?;
-    let svc_patched = patch_and_seal(&images, arch)?;
+    let (mut relocs_applied, pending_ifunc) = relocate(&images, &scope, &*a, &mut relocs_skipped)?;
+    let (svc_patched, tp_patched) = patch_and_seal(&images, arch, tp)?;
+    // Only call the resolvers when we are actually going to run: they are guest
+    // code, and `cold load` without --run must not execute anything.
+    let ifuncs = if run {
+        let n = apply_irelative(&pending_ifunc)?;
+        relocs_applied += n;
+        n
+    } else {
+        0
+    };
     let entry = images[0].entry();
     let inits = init_functions(&images);
 
@@ -436,9 +500,19 @@ pub fn load(
             .filter_map(|i| i.tls.as_ref().map(|t| format!("{}+{:#x}", i.name, t.tp_offset)))
             .collect();
         verify.push(format!("TLS: tp={tp:#x} blocks {}", blocks.join(" ")));
+        verify.push(format!("tp patched: {tp_patched}"));
     }
     if !inits.is_empty() {
         verify.push(format!("initialisers: {}", inits.len()));
+    }
+    if !pending_ifunc.is_empty() {
+        let names = ifunc_names(&images)?;
+        verify.push(format!(
+            "ifunc: {} resolver(s) {}{}",
+            pending_ifunc.len(),
+            if ifuncs > 0 { "called" } else { "deferred (no --run)" },
+            if names.is_empty() { String::new() } else { format!(" [{}]", names.join(", ")) }
+        ));
     }
     for p in images[0].loads() {
         verify.push(format!(
@@ -448,7 +522,10 @@ pub fn load(
     }
 
     if run && arch == ArchKind::AArch64 {
-        let code = run_guest(&images, entry, tp, &inits, guest_args, env)?;
+        let (code, rtld_slots) = run_guest(&images, &scope, entry, tp, &inits, guest_args, env)?;
+        if rtld_slots > 0 {
+            verify.push(format!("rtld: {rtld_slots} l_info slot(s) filled"));
+        }
         verify.push(format!("guest exit code: {code}"));
     }
 
@@ -518,6 +595,12 @@ impl Scope {
         let mut syms = HashMap::new();
         for (idx, img) in images.iter().enumerate() {
             for sym in img.dynsyms()? {
+                // An unnamed symbol is a section symbol (`st_name` 0). It has no
+                // name to be looked up by, and inserting it under "" would make
+                // it answer for the null symbol index.
+                if sym.name.is_empty() {
+                    continue;
+                }
                 syms.entry(sym.name.clone()).or_insert((idx, sym));
             }
         }
@@ -528,55 +611,71 @@ impl Scope {
     }
 }
 
-/// Apply RELA + JMPREL for every image.
+/// Apply RELA + JMPREL for every image, returning the count and the IRELATIVE
+/// (ifunc) relocations that still need a resolver call.
 ///
-/// IRELATIVE (ifunc) relocations are collected and then refused: their addend
-/// is a *resolver* to call, and a resolver is ordinary libc code that expects
-/// libc to be initialised (TLS, the allocator, `__libc_early_init`). Calling one
-/// from the loader dereferences uninitialised state and dies with
-/// EXC_BAD_ACCESS. Reporting the affected symbols is more useful than a crash.
+/// IRELATIVE cannot be applied here: its addend is a *function to call*, and the
+/// call has to wait until every other relocation is done (a resolver may read
+/// relocated data) and until the `svc` rewrite is in place (a resolver is guest
+/// code and may syscall). `apply_irelative` does it afterwards.
 fn relocate(
     images: &[Image],
     scope: &Scope,
     a: &dyn Arch,
     skipped: &mut Vec<u32>,
-) -> Result<usize, String> {
+) -> Result<(usize, Vec<(u64, u64)>), String> {
     let mut irel = Vec::new();
     let mut applied = 0;
     // Libraries first, then main: both see the full scope.
-    for img in images.iter().rev() {
+    for (idx, img) in images.iter().enumerate().rev() {
         let Some(d) = &img.dyninfo else { continue };
         for (off, size) in [(d.rela, d.relasz), (d.jmprel, d.pltrelsz)] {
             if off != 0 && size != 0 {
-                applied += apply_rela_table(images, img, off, size, scope, a, &mut irel, skipped)?;
+                applied += apply_rela_table(images, idx, off, size, scope, a, &mut irel, skipped)?;
             }
         }
     }
-    if !irel.is_empty() {
-        let mut names = Vec::new();
-        for img in images {
-            names.extend(img.ifuncs()?);
-        }
-        names.sort();
-        names.dedup();
-        let resolvers: Vec<String> = irel.iter().map(|(_, r)| format!("{r:#x}")).collect();
-        return Err(format!(
-            "{} IRELATIVE (ifunc) relocation(s) cannot be resolved. Each one names a resolver \
-             function that must be *called* to learn the real implementation, and a resolver is \
-             ordinary libc code that expects libc to be initialised first (TLS, the allocator, \
-             __libc_early_init). cold does not run them.\n  resolvers: {}\n  ifunc symbols: {}",
-            irel.len(),
-            resolvers.join(", "),
-            if names.is_empty() { "<none exported>".to_string() } else { names.join(", ") }
-        ));
+    Ok((applied, irel))
+}
+
+/// Resolve the deferred IRELATIVE (ifunc) relocations by calling each resolver
+/// and storing what it returns.
+///
+/// This is the one place the loader runs guest code outside the guest's own
+/// entry path, and it is unavoidable: an ifunc's address *is* the return value
+/// of a function. ld.so does the same, in the same place — after relocation,
+/// before the initialisers, because an initialiser may call the resolved
+/// function.
+///
+/// glibc's resolvers read `_rtld_global_ro.dl_hwcap` out of ld.so's data. That
+/// struct is zero here, which means "no optional CPU features", so the resolvers
+/// return their generic implementations — correct for a loader that does no
+/// feature detection. A resolver that returns 0 is a bug in the guest, and we
+/// say so rather than storing a null function pointer.
+fn apply_irelative(pending: &[(u64, u64)]) -> Result<usize, String> {
+    if pending.is_empty() {
+        return Ok(0);
     }
-    Ok(applied)
+    // A resolver is guest code: it may execute `svc`, so the trap handler has to
+    // be live before the first call.
+    sys::install_trap_handler(trap_handler);
+    for (target, resolver) in pending {
+        let f: extern "C" fn() -> u64 = unsafe { std::mem::transmute(*resolver as usize) };
+        let addr = f();
+        if addr == 0 {
+            return Err(format!(
+                "ifunc resolver at {resolver:#x} returned 0; the guest's resolver is broken"
+            ));
+        }
+        sys::write_u64(*target as usize, addr);
+    }
+    Ok(pending.len())
 }
 
 #[allow(clippy::too_many_arguments)] // one call site, and every argument is distinct
 fn apply_rela_table(
     images: &[Image],
-    img: &Image,
+    img_idx: usize,
     rela_off: u64,
     rela_sz: u64,
     scope: &Scope,
@@ -584,6 +683,7 @@ fn apply_rela_table(
     irelative_out: &mut Vec<(u64, u64)>,
     skipped: &mut Vec<u32>,
 ) -> Result<usize, String> {
+    let img = &images[img_idx];
     let mut n = 0;
     let mut r = Reader::at(&img.file, rela_off as usize);
     while (r.pos() as u64) < rela_off + rela_sz {
@@ -606,6 +706,12 @@ fn apply_rela_table(
         // needs it, and the owner decides what its `st_value` means.
         let sym = if matches!(kind, DynKind::Relative | DynKind::Irelative) {
             None
+        } else if sym_idx == 0 {
+            // Symbol 0 is the null symbol, so there is nothing to look up: the
+            // addend alone carries the value. For a TLS relocation that value is
+            // an offset inside the relocating image's own block, which is how a
+            // shared library refers to its own thread-locals.
+            Some((img_idx, 0, 0))
         } else {
             let (name, bind) = sym_name_bind(img, sym_idx)?;
             match scope.lookup(&name) {
@@ -666,9 +772,6 @@ fn apply_rela_table(
 
 /// (name, bind) of a dynsym entry.
 fn sym_name_bind(img: &Image, sym_idx: u32) -> Result<(String, u8), String> {
-    if sym_idx == 0 {
-        return Ok((String::new(), STB_LOCAL));
-    }
     let d = img.dyninfo.as_ref().ok_or("no dynamic section")?;
     let mut r = Reader::at(&img.file, (d.symtab + sym_idx as u64 * SYM_SIZE as u64) as usize);
     let name_off = r.u32()?;
@@ -724,6 +827,118 @@ fn setup_tls_region(images: &mut [Image]) -> Result<u64, String> {
     Ok(base as u64)
 }
 
+/// The `struct link_map` fields the loader has to fill in.
+///
+/// glibc's `__libc_start_main` reaches the main image through
+/// `_rtld_global._dl_ns[0]._ns_loaded`, a `struct link_map` that ld.so's own
+/// `_dl_start` builds. cold never runs `_dl_start`, so it builds one itself.
+/// Only the fields glibc's startup path touches are filled in; everything else
+/// stays zero, which reads as "no such entry" for the `l_info` slots and
+/// "nothing loaded" for the lists.
+///
+/// The offsets are glibc 2.36 aarch64, confirmed against the code that reads
+/// them rather than guessed: `__libc_start_main` loads `l_info[DT_INIT]` from
+/// `+0xa0`, and `DT_INIT` is 12, so `l_info` starts at `0x40`.
+mod linkmap {
+    pub const L_ADDR: u64 = 0x00;
+    pub const L_NAME: u64 = 0x08;
+    pub const L_LD: u64 = 0x10;
+    pub const L_REAL: u64 = 0x28;
+    pub const L_NS: u64 = 0x30;
+    /// `l_info[]`: one `ElfW(Dyn) *` per `DT_*` tag, indexed by tag. The count is
+    /// `DT_NUM + DT_THISPROCNUM + DT_VERSIONTAGNUM + DT_EXTRANUM + DT_VALNUM +
+    /// DT_ADDRNUM` = 35 + 0 + 16 + 3 + 12 + 11.
+    pub const L_INFO: u64 = 0x40;
+    pub const L_INFO_COUNT: i64 = 77;
+    pub const L_PHDR: u64 = 0x2a8;
+    pub const L_ENTRY: u64 = 0x2b0;
+    pub const L_PHNUM: u64 = 0x2b8;
+    /// The name string, placed after the map in the same page.
+    pub const NAME: u64 = 0x300;
+    pub const SIZE: usize = 0x400;
+}
+
+/// A symbol's runtime address, if the scope defines it.
+fn sym_addr(images: &[Image], scope: &Scope, name: &str) -> Option<u64> {
+    scope
+        .lookup(name)
+        .map(|(owner, s)| images[*owner].bias + s.value)
+}
+
+/// Build the main image's `struct link_map` and install it in ld.so's
+/// `_rtld_global`, so glibc's `__libc_start_main` can find the image.
+///
+/// Returns the number of `l_info` slots filled, or 0 when the guest has no
+/// ld.so (a static binary has no `_rtld_global` to fill in).
+///
+/// `stack_top` is the initial `sp`: glibc reads it back through
+/// `__libc_stack_end`, and derives `_dl_argv` from it.
+fn setup_rtld_global(images: &[Image], scope: &Scope, stack_top: u64) -> Result<usize, String> {
+    let Some(rtld_global) = sym_addr(images, scope, "_rtld_global") else {
+        return Ok(0);
+    };
+    let main = &images[0];
+    let Some(dynamic) = main.phdrs.iter().find(|p| p.p_type == PT_DYNAMIC) else {
+        return Ok(0);
+    };
+
+    let page = sys::mmap_rw(linkmap::SIZE)?;
+    register_mapping(page, linkmap::SIZE);
+    let map = page as u64;
+    let w = |off: u64, v: u64| sys::write_u64((map + off) as usize, v);
+
+    w(linkmap::L_ADDR, main.bias);
+    w(linkmap::L_LD, main.bias + dynamic.vaddr);
+    w(linkmap::L_REAL, map);
+    w(linkmap::L_NS, 0);
+    w(linkmap::L_ENTRY, main.entry());
+    if let Some(phdr) = main.phdrs.iter().find(|p| p.p_type == PT_PHDR) {
+        w(linkmap::L_PHDR, main.bias + phdr.vaddr);
+    }
+    sys::write_u16((map + linkmap::L_PHNUM) as usize, main.phdrs.len() as u16);
+
+    let name_at = (map + linkmap::NAME) as usize;
+    sys::copy_to(name_at, main.name.as_bytes());
+    sys::write_u8(name_at + main.name.len(), 0);
+    w(linkmap::L_NAME, map + linkmap::NAME);
+
+    // `l_info[tag]` points at the `Elf64_Dyn` entry carrying that tag, which is
+    // how glibc reaches DT_INIT / DT_INIT_ARRAY without re-reading the file.
+    let dyn_at = (main.bias + dynamic.vaddr) as usize;
+    let mut slots = 0;
+    for i in 0..(dynamic.filesz / 16) {
+        let entry = dyn_at + (i * 16) as usize;
+        let tag = sys::read_u64(entry) as i64;
+        if tag == DT_NULL {
+            break;
+        }
+        if (0..linkmap::L_INFO_COUNT).contains(&tag) {
+            w(linkmap::L_INFO + tag as u64 * 8, entry as u64);
+            slots += 1;
+        }
+    }
+
+    // `_dl_ns[0]`: the base namespace, holding just the main image. `_dl_nns`
+    // stays zero, so `_dl_fini` walks nothing — cold runs the initialisers
+    // itself and registers no finaliser.
+    sys::write_u64(rtld_global as usize, map);
+    sys::write_u32((rtld_global + 8) as usize, 1);
+
+    // The rest of what libc imports from ld.so. `__libc_enable_secure` is 0
+    // because nothing here is setuid; the two guards stay 0, which is a valid
+    // (if uninteresting) canary.
+    if let Some(p) = sym_addr(images, scope, "__libc_stack_end") {
+        sys::write_u64(p as usize, stack_top);
+    }
+    if let Some(p) = sym_addr(images, scope, "_dl_argv") {
+        sys::write_u64(p as usize, stack_top + 8);
+    }
+    if let Some(p) = sym_addr(images, scope, "__libc_enable_secure") {
+        sys::write_u32(p as usize, 0);
+    }
+    Ok(slots)
+}
+
 /// The initialisers to run before `e_entry`, in the order ld.so would run them:
 /// dependencies first (so `images` is walked in reverse), and within one image
 /// `DT_INIT` before `DT_INIT_ARRAY` in ascending order.
@@ -754,12 +969,13 @@ fn init_functions(images: &[Image]) -> Vec<u64> {
 
 /// Rewrite every `svc #0` to `brk #0` in the executable segments, then seal
 /// those segments RX. Returns the number of patched sites.
-fn patch_and_seal(images: &[Image], arch: ArchKind) -> Result<usize, String> {
+fn patch_and_seal(images: &[Image], arch: ArchKind, tp: u64) -> Result<(usize, usize), String> {
     if arch != ArchKind::AArch64 {
-        return Ok(0);
+        return Ok((0, 0));
     }
     check_seal_ranges(images)?;
     let mut sites = Vec::new();
+    let mut tp_patched = 0;
     for img in images {
         for p in img.exec_loads() {
             let seg = img.addr(p.vaddr);
@@ -767,6 +983,9 @@ fn patch_and_seal(images: &[Image], arch: ArchKind) -> Result<usize, String> {
             let code = unsafe { std::slice::from_raw_parts_mut(seg as *mut u8, p.filesz as usize) };
             for off in aarch64::patch_syscalls(code) {
                 sites.push(seg as u64 + off);
+            }
+            if tp != 0 {
+                tp_patched += aarch64::patch_thread_pointer(code, seg as u64, tp)?;
             }
         }
     }
@@ -778,7 +997,7 @@ fn patch_and_seal(images: &[Image], arch: ArchKind) -> Result<usize, String> {
             sys::mprotect_exec_page(img.addr(p.vaddr), p.memsz)?;
         }
     }
-    Ok(patched)
+    Ok((patched, tp_patched))
 }
 
 /// `mprotect` rounds up to the host page size (16 KiB on Apple Silicon), so an
@@ -812,12 +1031,13 @@ fn check_seal_ranges(images: &[Image]) -> Result<(), String> {
 /// the guest in a forked child. Returns the guest's exit code.
 fn run_guest(
     images: &[Image],
+    scope: &Scope,
     entry: u64,
     tp: u64,
     inits: &[u64],
     guest_args: &[String],
     env: &EnvSpec,
-) -> Result<i32, String> {
+) -> Result<(i32, usize), String> {
     let main = &images[0];
     let stack_base = sys::mmap_rw(STACK_SIZE)?;
     register_mapping(stack_base, STACK_SIZE);
@@ -829,6 +1049,10 @@ fn run_guest(
         main.ehdr.phnum as u64,
         entry,
     )?;
+
+    // glibc's startup reads the main image's link map out of ld.so's
+    // `_rtld_global`, which only ld.so's own `_dl_start` would have built.
+    let rtld_slots = setup_rtld_global(images, scope, stack_top)?;
 
     // The stub gets its own JIT page: XNU allows only one non-contiguous RX
     // seal per JIT mapping, so it cannot share the image mapping.
@@ -847,7 +1071,7 @@ fn run_guest(
     TRACE_SYSCALLS.store(sys::debug_enabled(), Ordering::Relaxed);
     sys::install_trap_handler(trap_handler);
     let f: extern "C" fn() = unsafe { std::mem::transmute(stub_addr as usize) };
-    sys::run_in_child(f)
+    Ok((sys::run_in_child(f)?, rtld_slots))
 }
 
 // ---------------------------------------------------------------------------
@@ -1173,6 +1397,10 @@ struct DynInfo {
     /// `DT_INIT_ARRAY` / `DT_INIT_ARRAYSZ`: an array of them.
     init_array: u64,
     init_arraysz: u64,
+    /// `DT_HASH` (SysV) and `DT_GNU_HASH`, either of which gives the real
+    /// dynsym count.
+    hash: u64,
+    gnu_hash: u64,
 }
 
 fn parse_dynamic(file: &[u8], phdrs: &[Phdr]) -> Result<Option<DynInfo>, String> {
@@ -1190,6 +1418,8 @@ fn parse_dynamic(file: &[u8], phdrs: &[Phdr]) -> Result<Option<DynInfo>, String>
         init: 0,
         init_array: 0,
         init_arraysz: 0,
+        hash: 0,
+        gnu_hash: 0,
     };
     // DT_NEEDED holds a strtab offset, and DT_STRTAB may come later in the
     // table, so collect the offsets and resolve the names afterwards.
@@ -1210,6 +1440,8 @@ fn parse_dynamic(file: &[u8], phdrs: &[Phdr]) -> Result<Option<DynInfo>, String>
             DT_INIT => info.init = val,
             DT_INIT_ARRAY => info.init_array = val,
             DT_INIT_ARRAYSZ => info.init_arraysz = val,
+            DT_HASH => info.hash = val,
+            DT_GNU_HASH => info.gnu_hash = val,
             _ => {}
         }
     }

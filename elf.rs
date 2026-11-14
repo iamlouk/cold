@@ -60,6 +60,7 @@ pub const STT_GNU_IFUNC: u8 = 10;
 pub const DT_NULL: i64 = 0;
 pub const DT_NEEDED: i64 = 1;
 pub const DT_PLTRELSZ: i64 = 2;
+pub const DT_HASH: i64 = 4;
 pub const DT_STRTAB: i64 = 5;
 pub const DT_SYMTAB: i64 = 6;
 pub const DT_RELA: i64 = 7;
@@ -72,6 +73,7 @@ pub const DT_INIT_ARRAY: i64 = 25;
 pub const DT_FINI_ARRAY: i64 = 26;
 pub const DT_INIT_ARRAYSZ: i64 = 27;
 pub const DT_FINI_ARRAYSZ: i64 = 28;
+pub const DT_GNU_HASH: i64 = 0x6fff_fef5;
 
 pub const EHDR_SIZE: usize = 64;
 pub const PHDR_SIZE: usize = 56;

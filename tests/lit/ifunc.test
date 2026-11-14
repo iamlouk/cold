@@ -1,10 +1,23 @@
 ; An ifunc: `foo`'s address is only known after a resolver function has been
-; called. cold recognises R_AARCH64_IRELATIVE and refuses, naming the resolver,
-; instead of calling into uninitialised libc and dying with EXC_BAD_ACCESS.
+; called, so the R_AARCH64_IRELATIVE relocation cannot be applied while the
+; relocation tables are being walked — the resolver is guest code, and it may
+; read relocated data or execute `svc`. cold defers it, then calls the resolvers
+; once everything else is in place.
+;
+; The guest writes from the resolved implementation, so the output proves the
+; whole chain: resolver called, its return value stored in the IPLT slot, and
+; the call reaching that address.
 ; RUN: mkdir -p %t.d
 ; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -nostdlib -pie -o %t.d/ifunc %examples/ifunc.c %examples/ifuncuser.c
-; RUN: %not %cold load --arch aarch64 --run %t.d/ifunc 2>&1 | %FileCheck %s
+; RUN: %cold load --arch aarch64 %t.d/ifunc | %FileCheck %s --check-prefix=LOAD
+; RUN: %cold load --arch aarch64 --run %t.d/ifunc | %FileCheck %s --check-prefix=EXEC
 
-; CHECK: 1 IRELATIVE (ifunc) relocation(s) cannot be resolved
-; CHECK: resolvers: 0x{{[0-9a-f]+}}
-; CHECK: ifunc symbols:
+; Without --run the loader must not execute anything, so the resolver is only
+; counted, and the relocation it would fill in is not counted as applied.
+; LOAD: relocs applied:  1
+; LOAD: ifunc: 1 resolver(s) deferred (no --run)
+
+; EXEC: ifunc
+; EXEC: relocs applied:  2
+; EXEC: ifunc: 1 resolver(s) called
+; EXEC: guest exit code: 0

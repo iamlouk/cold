@@ -1,0 +1,36 @@
+; The glibc hello world: a real dynamically linked binary, started the way a
+; real one is. `_start` hands control to `__libc_start_main`, which runs the
+; initialisers, sets up stdio, and calls `main`.
+;
+; Three things have to be right for this to print anything, and each is a
+; separate mechanism with its own test:
+;   - the dynamic path (relocations, symbol scope, PLT)  -> dynamic-aarch64.test
+;   - TLS, including the loader owning the thread pointer -> tls-*.test
+;   - ifunc resolvers, called after relocation            -> ifunc.test
+; plus the one thing only glibc needs: `_rtld_global`, the runtime state ld.so's
+; own `_dl_start` would have built, which cold synthesises.
+;
+; The sysroot has no `Scrt1.o`, so the startup stub is hand-written.
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -pie -nostartfiles -nodefaultlibs -isystem %examples/sysroot/usr/include -isystem %examples/sysroot/usr/include/aarch64-linux-gnu -o %t.d/hello_glibc %examples/hello_glibc.c %examples/asm/glibcstart_aarch64.s -L%examples/sysroot/lib -lc
+; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %t.d/hello_glibc -- one two | %FileCheck %s
+
+; The program itself, with argv forwarded. The guest writes before the loader
+; prints its report, so these come first.
+; CHECK: {{^}}hello from glibc, argc=3{{$}}
+; CHECK: {{^}}argv[1]=one{{$}}
+; CHECK: {{^}}argv[2]=two{{$}}
+
+; Three images: the executable, libc, and the ld.so that libc needs.
+; CHECK: dynamic: 3 image(s), {{[0-9]+}} relocs, {{[0-9]+}} svc patched
+
+; The thread pointer is rewritten into the guest's code, because macOS resets
+; TPIDR_EL0 on every context switch.
+; CHECK: tp patched: {{[1-9][0-9]*}}
+
+; libc's two ifunc resolvers, called after relocation.
+; CHECK: ifunc: 2 resolver(s) called
+
+; The link map cold builds for glibc's startup.
+; CHECK: rtld: {{[1-9][0-9]*}} l_info slot(s) filled
+; CHECK: guest exit code: 0

@@ -1,0 +1,24 @@
+; Thread-local storage, part 4: the loader owns the thread pointer.
+;
+; macOS reserves TPIDR_EL0. EL0 can write it, but the kernel restores its own
+; value whenever the thread is rescheduled, so a loader that relies on the
+; register loses the guest's thread pointer the first time the guest is
+; preempted. cold therefore rewrites the guest's code instead: every
+; `mrs xN, tpidr_el0` becomes `adrp xN, <block page>` (the block is page-aligned,
+; so adrp reproduces the pointer exactly) and every `msr tpidr_el0, xN` becomes a
+; `nop`.
+;
+; This guest installs its own thread pointer, the way glibc's TLS_INIT_TP does,
+; and then reads a thread-local variable. Both halves of the rewrite have to work
+; for it to print the right digit.
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -O0 -ftls-model=local-exec -fuse-ld=lld -nostdlib -pie -o %t.d/tlsclobber %examples/tlsclobber.c
+; RUN: %cold load --arch aarch64 --run %t.d/tlsclobber | %FileCheck %s
+
+; `tvar` is 5. Without the rewrite the `msr` zeroes the thread pointer and the
+; guest faults reading through it.
+; CHECK: {{^}}5{{$}}
+
+; One `msr` and one `mrs` in the guest.
+; CHECK: tp patched: 2
+; CHECK: guest exit code: 0

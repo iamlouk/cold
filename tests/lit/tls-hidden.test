@@ -1,0 +1,18 @@
+; Thread-local storage, part 3: a library's *own* thread-local variable.
+;
+; When the variable is hidden the linker resolves it locally, so it emits
+; R_AARCH64_TLS_TPREL64 with symbol index 0 — the null symbol. There is nothing
+; to look up: the addend is the whole offset inside the module's block. A loader
+; that treats index 0 as a real symbol either fails with "unresolved symbol ''"
+; or, worse, finds an unnamed section symbol in the scope and writes a section
+; address into the GOT slot.
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -ftls-model=initial-exec -fuse-ld=lld -shared -nostdlib -o %t.d/libtlshidden.so %examples/tlshidden.c
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -nostdlib -pie -o %t.d/tlshiddenuser %examples/tlshiddenuser.c -L%t.d -ltlshidden
+; RUN: %cold load --arch aarch64 --run --sysroot %t.d %t.d/tlshiddenuser | %FileCheck %s
+
+; The library is the only module with TLS, so its block starts at offset 0.
+; CHECK: TLS: tp=0x{{[0-9a-f]+}} blocks libtlshidden.so+0x0
+
+; `hidden` is 13, read through the symbol-0 TPREL relocation.
+; CHECK: guest exit code: 13

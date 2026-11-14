@@ -27,6 +27,7 @@ pub const AARCH64_SVC0: u32 = 0xD400_0001; // svc #0
 pub const AARCH64_BRK0: u32 = 0xD420_0000;
 const AARCH64_MOV_SP_X17: u32 = 0x9100_023F; // mov sp, x17
 const AARCH64_MSR_TPIDR_EL0_X17: u32 = 0xD51B_D051; // msr tpidr_el0, x17
+const AARCH64_MOV_X0_ZERO: u32 = 0xD280_0000; // movz x0, #0
 const AARCH64_BLR_X9: u32 = 0xD63F_0120; // blr x9
 const AARCH64_BR_X9: u32 = 0xD61F_0120; // br x9
 const INSN_SIZE: usize = 4;
@@ -47,7 +48,7 @@ fn ldr_literal(rt: u32, byte_off: i64) -> u32 {
 /// stack. `blr` clobbers x30, which is fine — `_start` does not expect a return
 /// address.
 pub fn entry_stub(entry: u64, sp: u64, tp: u64, inits: &[u64]) -> Vec<u8> {
-    let code_words = 4 + 2 * inits.len() + 2;
+    let code_words = 5 + 2 * inits.len() + 2;
     let lit_base = code_words * INSN_SIZE;
     let mut code = Vec::with_capacity(code_words);
     let mut lits = Vec::with_capacity(inits.len() + 3);
@@ -57,6 +58,9 @@ pub fn entry_stub(entry: u64, sp: u64, tp: u64, inits: &[u64]) -> Vec<u8> {
         code.push(ldr_literal(rt, off));
     };
 
+    // x0 is `rtld_fini` at entry. cold registers no finaliser, and glibc's
+    // `_start` hands x0 straight to `__cxa_atexit`, so it must not be garbage.
+    code.push(AARCH64_MOV_X0_ZERO);
     ldr(&mut code, 17, 0);
     code.push(AARCH64_MOV_SP_X17);
     ldr(&mut code, 17, 1);
@@ -80,6 +84,66 @@ pub fn entry_stub(entry: u64, sp: u64, tp: u64, inits: &[u64]) -> Vec<u8> {
         out.extend_from_slice(&v.to_le_bytes());
     }
     out
+}
+
+/// `mrs x<rt>, tpidr_el0` and `msr tpidr_el0, x<rt>`, with the register in the
+/// low five bits.
+const AARCH64_MRS_TPIDR_EL0: u32 = 0xD53B_D040;
+const AARCH64_MSR_TPIDR_EL0: u32 = 0xD51B_D040;
+const AARCH64_NOP: u32 = 0xD503_201F;
+
+/// `adrp x<rd>, <page of target>`, or `None` if the page is more than 4 GiB away
+/// from the page containing `pc`.
+fn adrp(rd: u32, pc: u64, target: u64) -> Option<u32> {
+    let pages = ((target & !0xfff) as i64 - (pc & !0xfff) as i64) >> 12;
+    if !(-(1 << 20)..(1 << 20)).contains(&pages) {
+        return None;
+    }
+    let imm = pages as u32 & 0x1f_ffff;
+    Some(0x9000_0000 | ((imm & 3) << 29) | ((imm >> 2) << 5) | rd)
+}
+
+/// Rewrite every `mrs x<rt>, tpidr_el0` in `code` into `adrp x<rt>, <tp page>`,
+/// and every `msr tpidr_el0, x<rt>` into a `nop`. `pc_base` is the runtime
+/// address of `code[0]`.
+///
+/// macOS reserves `TPIDR_EL0`. EL0 can write it, but the kernel restores its own
+/// value whenever the thread is rescheduled — preemption included, not just
+/// blocking syscalls — so a guest that reads it after being descheduled gets a
+/// small integer instead of its thread pointer. `adrp` reproduces the thread
+/// pointer exactly, because the TLS block is page-aligned: same four bytes, same
+/// register clobbered, no flags touched.
+///
+/// `msr` becomes a `nop` because the loader owns the thread pointer; a guest that
+/// installs its own (glibc's `TLS_INIT_TP`) would otherwise point it at a block
+/// the loader never filled in.
+pub fn patch_thread_pointer(code: &mut [u8], pc_base: u64, tp: u64) -> Result<usize, String> {
+    if tp & 0xfff != 0 {
+        return Err(format!("TLS block {tp:#x} is not page-aligned"));
+    }
+    let mut patched = 0;
+    let mut off = 0usize;
+    while off + INSN_SIZE <= code.len() {
+        let word = u32::from_le_bytes(code[off..off + INSN_SIZE].try_into().unwrap());
+        let rt = word & 0x1f;
+        let new = if word & 0xffff_ffe0 == AARCH64_MRS_TPIDR_EL0 {
+            adrp(rt, pc_base + off as u64, tp).ok_or_else(|| {
+                format!(
+                    "TLS block {tp:#x} is more than 4 GiB from the code at {:#x}, so adrp cannot reach it",
+                    pc_base + off as u64
+                )
+            })?
+        } else if word & 0xffff_ffe0 == AARCH64_MSR_TPIDR_EL0 {
+            AARCH64_NOP
+        } else {
+            off += INSN_SIZE;
+            continue;
+        };
+        code[off..off + INSN_SIZE].copy_from_slice(&new.to_le_bytes());
+        patched += 1;
+        off += INSN_SIZE;
+    }
+    Ok(patched)
 }
 
 /// Rewrite every `svc #0` in `code` to `brk #0`, returning the patched offsets.
@@ -187,31 +251,32 @@ mod tests {
         let inits = [0x4_0000u64, 0x5_0000];
         let stub = entry_stub(entry, sp, tp, &inits);
 
-        // 4 setup words + 2 per init + 2 to branch to the entry, then 3 + n quads.
-        assert_eq!(stub.len(), (6 + 2 * inits.len()) * 4 + (3 + inits.len()) * 8);
+        // 5 setup words + 2 per init + 2 to branch to the entry, then 3 + n quads.
+        assert_eq!(stub.len(), (7 + 2 * inits.len()) * 4 + (3 + inits.len()) * 8);
 
-        assert_eq!(word(&stub, 1), AARCH64_MOV_SP_X17);
-        assert_eq!(word(&stub, 3), AARCH64_MSR_TPIDR_EL0_X17);
-        assert_eq!(word(&stub, 5), AARCH64_BLR_X9);
-        assert_eq!(word(&stub, 7), AARCH64_BLR_X9);
-        assert_eq!(word(&stub, 9), AARCH64_BR_X9);
+        assert_eq!(word(&stub, 0), AARCH64_MOV_X0_ZERO);
+        assert_eq!(word(&stub, 2), AARCH64_MOV_SP_X17);
+        assert_eq!(word(&stub, 4), AARCH64_MSR_TPIDR_EL0_X17);
+        assert_eq!(word(&stub, 6), AARCH64_BLR_X9);
+        assert_eq!(word(&stub, 8), AARCH64_BLR_X9);
+        assert_eq!(word(&stub, 10), AARCH64_BR_X9);
 
         // Every literal must be reachable from the instruction that reads it.
-        assert_eq!(quad(&stub, ldr_target(&stub, 0)), sp);
-        assert_eq!(quad(&stub, ldr_target(&stub, 2)), tp);
-        assert_eq!(quad(&stub, ldr_target(&stub, 4)), inits[0]);
-        assert_eq!(quad(&stub, ldr_target(&stub, 6)), inits[1]);
-        assert_eq!(quad(&stub, ldr_target(&stub, 8)), entry);
+        assert_eq!(quad(&stub, ldr_target(&stub, 1)), sp);
+        assert_eq!(quad(&stub, ldr_target(&stub, 3)), tp);
+        assert_eq!(quad(&stub, ldr_target(&stub, 5)), inits[0]);
+        assert_eq!(quad(&stub, ldr_target(&stub, 7)), inits[1]);
+        assert_eq!(quad(&stub, ldr_target(&stub, 9)), entry);
     }
 
     #[test]
     fn entry_stub_without_inits_still_branches_to_entry() {
         let stub = entry_stub(0x1_0000, 0x2_0000, 0, &[]);
-        assert_eq!(stub.len(), 6 * 4 + 3 * 8);
-        assert_eq!(word(&stub, 5), AARCH64_BR_X9);
-        assert_eq!(quad(&stub, ldr_target(&stub, 0)), 0x2_0000);
-        assert_eq!(quad(&stub, ldr_target(&stub, 2)), 0);
-        assert_eq!(quad(&stub, ldr_target(&stub, 4)), 0x1_0000);
+        assert_eq!(stub.len(), 7 * 4 + 3 * 8);
+        assert_eq!(word(&stub, 6), AARCH64_BR_X9);
+        assert_eq!(quad(&stub, ldr_target(&stub, 1)), 0x2_0000);
+        assert_eq!(quad(&stub, ldr_target(&stub, 3)), 0);
+        assert_eq!(quad(&stub, ldr_target(&stub, 5)), 0x1_0000);
     }
 
     #[test]
@@ -226,5 +291,46 @@ mod tests {
         assert_eq!(word(&code, 1), 0xd503_201f, "nop must survive");
         assert_eq!(word(&code, 2), AARCH64_BRK0);
         assert_eq!(word(&code, 3), 0xd65f_03c0, "ret must survive");
+    }
+
+    /// Where does the `adrp` at word `i` point, given the runtime address of
+    /// `code[0]`?
+    fn adrp_target(code: &[u8], i: usize, pc_base: u64) -> u64 {
+        let w = word(code, i);
+        assert_eq!(w & 0x9f00_0000, 0x9000_0000, "word {i} is not an adrp");
+        let imm = (((w >> 5) & 0x7_ffff) << 2) | ((w >> 29) & 3);
+        let imm = ((imm as i64) << 43) >> 43; // sign-extend from bit 20
+        ((pc_base + (i * 4) as u64) & !0xfff).wrapping_add((imm << 12) as u64)
+    }
+
+    #[test]
+    fn patch_thread_pointer_rewrites_mrs_into_adrp() {
+        let tp = 0x1_2345_6000u64;
+        let pc_base = 0x1_0000_0000u64;
+        let mut code = Vec::new();
+        for w in [AARCH64_MRS_TPIDR_EL0 | 8, AARCH64_MSR_TPIDR_EL0 | 31, 0xd65f_03c0] {
+            code.extend_from_slice(&w.to_le_bytes());
+        }
+        assert_eq!(patch_thread_pointer(&mut code, pc_base, tp).unwrap(), 2);
+        // The `mrs x8` became an `adrp x8` that lands on the block.
+        assert_eq!(word(&code, 0) & 0x1f, 8, "same register");
+        assert_eq!(adrp_target(&code, 0, pc_base), tp);
+        // The `msr` became a nop, and the `ret` survived.
+        assert_eq!(word(&code, 1), AARCH64_NOP);
+        assert_eq!(word(&code, 2), 0xd65f_03c0);
+    }
+
+    #[test]
+    fn patch_thread_pointer_rejects_an_unaligned_block() {
+        let mut code = (AARCH64_MRS_TPIDR_EL0 | 8).to_le_bytes().to_vec();
+        let err = patch_thread_pointer(&mut code, 0x1_0000_0000, 0x1_2345_6008).unwrap_err();
+        assert!(err.contains("not page-aligned"), "{err}");
+    }
+
+    #[test]
+    fn patch_thread_pointer_rejects_a_block_out_of_adrp_range() {
+        let mut code = (AARCH64_MRS_TPIDR_EL0 | 8).to_le_bytes().to_vec();
+        let err = patch_thread_pointer(&mut code, 0x1_0000_0000, 0x100_0000_0000).unwrap_err();
+        assert!(err.contains("more than 4 GiB"), "{err}");
     }
 }
