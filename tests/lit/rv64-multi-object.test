@@ -1,0 +1,13 @@
+; Cross-object symbol resolution on rv64: _start (main) calls answer (lib),
+; which is an R_RISCV_CALL pair resolved across two objects.
+;
+; The library half is a `lib` crate, not a `bin`: a `bin` crate emits its own
+; `rust_begin_unwind`, so two of them collide at link time.
+; RUN: mkdir -p %t.d
+; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/main_riscv64.rs -o %t.d/main.o
+; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type lib --emit=obj -O %examples/asm/lib_riscv64.rs -o %t.d/lib.o
+; RUN: %cold link --arch riscv64 -o %t.d/multi.elf %t.d/main.o %t.d/lib.o
+; RUN: %cold load --arch riscv64 --run %t.d/multi.elf | %FileCheck %s
+
+; answer() returns 42, which becomes the guest's exit code.
+; CHECK: guest exit code: 42

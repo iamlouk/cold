@@ -513,13 +513,24 @@ pub fn load(
     // It runs here rather than in the child because the child is forked later,
     // so under COLD_DEBUG=1 the crash dump is installed first: a faulting
     // resolver is then reported instead of taking the loader down silently.
-    let ifuncs = if run && arch == ArchKind::AArch64 {
+    let ifuncs = if !run {
+        0
+    } else if arch == ArchKind::AArch64 {
         sys::install_crash_handlers();
         let n = apply_irelative(&pending_ifunc, mem)?;
         relocs_applied += n;
         n
-    } else {
+    } else if pending_ifunc.is_empty() {
         0
+    } else {
+        // Dropping these silently would leave the resolver's own address in the
+        // GOT slot, so the guest would call the resolver as if it were the
+        // implementation. The flat path cannot call guest code from the loader.
+        return Err(format!(
+            "{}: {} ifunc relocation(s), but only the native engine can call a resolver",
+            images[0].name,
+            pending_ifunc.len()
+        ));
     };
     let entry = images[0].entry();
     let inits = init_functions(&images, mem)?;
@@ -535,14 +546,12 @@ pub fn load(
         }
     }
     verify.push(format!("entry instruction: {:#010x}", mem.read_u32(entry)?));
-    if tp != 0 {
-        let blocks: Vec<String> = images
-            .iter()
-            .filter_map(|i| i.tls.as_ref().map(|t| format!("{}+{:#x}", i.name, t.tp_offset)))
-            .collect();
-        verify.push(format!("TLS: tp={tp:#x} blocks {}", blocks.join(" ")));
-        verify.push(format!("tp patched: {tp_patched}"));
-    }
+    let blocks: Vec<String> = images
+        .iter()
+        .filter_map(|i| i.tls.as_ref().map(|t| format!("{}+{:#x}", i.name, t.tp_offset)))
+        .collect();
+    verify.push(format!("TLS: tp={tp:#x} blocks {}", blocks.join(" ")));
+    verify.push(format!("tp patched: {tp_patched}"));
     if !inits.is_empty() {
         verify.push(format!("initialisers: {}", inits.len()));
     }

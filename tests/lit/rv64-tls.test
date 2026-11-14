@@ -1,0 +1,22 @@
+; Thread-local storage on rv64: the local-exec model, where the linker bakes
+; TP-relative offsets into the guest's instructions. rv64 has no TCB gap, so the
+; block starts at TP itself and the gap is `p_vaddr & (p_align - 1)`.
+;
+; `cold link` refuses TLS sections, so lld links this one. That is the point: a
+; guest linked by lld and loaded by cold must agree with a guest linked and
+; loaded by glibc.
+; RUN: mkdir -p %t.d
+; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/tls_riscv64.rs -o %t.d/tls.o
+; RUN: %ldlld -static -o %t.d/tls.elf %t.d/tls.o
+; RUN: %cold inspect %t.d/tls.elf | %FileCheck %s --check-prefix=INSPECT
+; RUN: %cold load --arch riscv64 --run %t.d/tls.elf | %FileCheck %s --check-prefix=EXEC
+
+; .tdata is initialised (4 bytes in the file), .tbss is not (4 bytes of memory
+; only). Both carry SHF_TLS (0x400).
+; INSPECT: .tdata       PROGBITS  addr 0x{{[0-9a-f]+}} off 0x{{[0-9a-f]+}} size 0x0004 flags 0x403
+; INSPECT: .tbss        NOBITS    addr 0x{{[0-9a-f]+}} off 0x{{[0-9a-f]+}} size 0x0004 flags 0x403
+
+; tvar (in .tdata) must be 5 and tzero (in .tbss) must be 0, so the guest exits
+; 5. A wrong value means .tdata was not copied or .tbss was not zeroed.
+; EXEC: TLS: tp=0x{{[0-9a-f]+}} blocks <main>+0x0
+; EXEC: guest exit code: 5

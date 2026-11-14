@@ -1,0 +1,15 @@
+; .bss on rv64: it occupies memory but no file bytes, and both .data and .bss
+; must be writable at run time. The interpreter's flat address space has no
+; mprotect, so this is really a check that the loader sized the RW segment from
+; p_memsz and not p_filesz.
+; RUN: mkdir -p %t.d
+; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/bss_riscv64.rs -o %t.d/bss.o
+; RUN: %cold link --arch riscv64 -o %t.d/bss.elf %t.d/bss.o
+; RUN: %cold inspect %t.d/bss.elf | %FileCheck %s --check-prefix=INSPECT
+; RUN: %cold load --arch riscv64 --run %t.d/bss.elf | %FileCheck %s --check-prefix=EXEC
+
+; The RW segment must be bigger in memory than in the file: that gap is .bss.
+; INSPECT: .bss         NOBITS    addr 0x{{[0-9a-f]+}} off 0x{{[0-9a-f]+}} size 0x0004
+
+; The guest stores 5 into .data and 7 into .bss, reads both back, exits 12.
+; EXEC: guest exit code: 12

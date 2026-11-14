@@ -1,0 +1,12 @@
+; A strong definition beats a weak one on rv64, regardless of link order.
+; RUN: mkdir -p %t.d
+; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/weak_riscv64.rs -o %t.d/weak.o
+; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type lib --emit=obj -O %examples/asm/weaklib_riscv64.rs -o %t.d/weaklib.o
+
+; RUN: %cold link --arch riscv64 -o %t.d/a.elf %t.d/weak.o %t.d/weaklib.o
+; RUN: %cold load --arch riscv64 --run %t.d/a.elf | %FileCheck %s --check-prefix=STRONG
+; RUN: %cold link --arch riscv64 -o %t.d/b.elf %t.d/weaklib.o %t.d/weak.o
+; RUN: %cold load --arch riscv64 --run %t.d/b.elf | %FileCheck %s --check-prefix=STRONG
+
+; The strong definition returns 2; the weak one would return 1.
+; STRONG: guest exit code: 2
