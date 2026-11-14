@@ -43,6 +43,15 @@ above it:
 6. `mem.rs` — the one trait that separates "runs on the CPU" from "interpreted".
 7. `sys.rs` — the Darwin FFI, for when you want to know what `mmap` really did.
 
+**Ownership: the input side is borrowed, the output side is owned.** An `Object`
+borrows its section names, symbol names and section bodies from the file it was
+parsed out of, so `link` takes `&[Input]` — a name and a byte slice per object —
+and allocates nothing but the image it emits. The loader cannot do that: its
+state lives in a `static Mutex<Option<Runtime>>`, so `Image`'s borrows have to be
+`'static`, and `read_leaked` hands it the file bytes for the rest of the process.
+That is not a workaround — the loader never unmaps anything either, so those
+bytes were going to stay resident anyway.
+
 ## The 60-second tour
 
 **Linker** (`link.rs`): parse each `.o` (sections, symtab, rela) → sort every
@@ -317,7 +326,7 @@ cli.rs        the `cold` binary + the #[test] that drives the lit suite
 arch.rs       Arch trait + ArchKind (the per-arch seam)
 aarch64.rs    R_AARCH64_* relocations, svc/brk encodings, the entry stub
 riscv64.rs    R_RISCV_* relocations
-elf.rs        ELF64 types, parsing, serialization
+elf.rs        ELF64 types, parsing (borrowing), serialization
 link.rs       the linker
 load.rs       the loader (incl. Linux syscall interception)
 mem.rs        the Mem trait: the process's address space vs the interpreter's

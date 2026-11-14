@@ -15,6 +15,7 @@ use clap::{Parser, Subcommand};
 
 use cold::arch::ArchKind;
 use cold::elf::*;
+use cold::link::Input;
 use cold::load::{EnvSpec, SearchPath};
 
 /// Educational multi-arch (aarch64/rv64) ELF linker and loader
@@ -129,12 +130,23 @@ fn cmd_link(arch: ArchKind, output: &Path, entry: &str, objects: &[PathBuf]) -> 
     if objects.is_empty() {
         return Err("no input objects".into());
     }
-    let refs: Vec<&Path> = objects.iter().map(|p| p.as_path()).collect();
-    let linked = cold::link::link(arch, &refs, entry)?;
+    // Read every object up front: the linker borrows its names and section
+    // bodies from these buffers, so they have to outlive the call.
+    let files: Vec<Vec<u8>> = objects
+        .iter()
+        .map(|p| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display())))
+        .collect::<Result<_, _>>()?;
+    let names: Vec<String> = objects.iter().map(|p| p.display().to_string()).collect();
+    let inputs: Vec<Input<'_>> = names
+        .iter()
+        .zip(&files)
+        .map(|(name, data)| Input { name, data })
+        .collect();
+    let linked = cold::link::link(arch, &inputs, entry)?;
     std::fs::write(output, &linked.image).map_err(|e| format!("{}: {e}", output.display()))?;
     println!(
         "linked {} object(s) -> {} ({} bytes, {} entry {:#x})",
-        refs.len(),
+        inputs.len(),
         output.display(),
         linked.image.len(),
         entry,

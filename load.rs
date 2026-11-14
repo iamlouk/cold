@@ -178,8 +178,13 @@ impl EnvSpec {
 
 /// One ELF image mapped into the guest's address space.
 struct Image {
-    name: String,
-    file: Vec<u8>,
+    /// The name to report this image by, and the file it was parsed from.
+    ///
+    /// Both are `'static` because the loader's state lives in a `static` and
+    /// every name and section body below is borrowed from them. See
+    /// [`read_leaked`] for why that is a leak rather than a lifetime.
+    name: &'static str,
+    file: &'static [u8],
     ehdr: Ehdr,
     phdrs: Vec<Phdr>,
     bias: u64,
@@ -218,8 +223,13 @@ struct TlsSeg {
 impl Image {
     /// Parse, map and copy the `PT_LOAD`s. `bias = base - min_vaddr`, so the
     /// runtime address of link-time vaddr `v` is `bias + v`.
-    fn load(name: &str, file: Vec<u8>, arch: ArchKind, mem: &mut dyn Mem) -> Result<Image, String> {
-        let ehdr = parse_ehdr(&file).map_err(|e| format!("{name}: {e}"))?;
+    fn load(
+        name: &'static str,
+        file: &'static [u8],
+        arch: ArchKind,
+        mem: &mut dyn Mem,
+    ) -> Result<Image, String> {
+        let ehdr = parse_ehdr(file).map_err(|e| format!("{name}: {e}"))?;
         if ehdr.machine != arch.machine() {
             return Err(format!(
                 "{name}: e_machine {:#x} does not match --arch {}",
@@ -227,7 +237,7 @@ impl Image {
                 arch.name()
             ));
         }
-        let phdrs = parse_phdrs(&file, ehdr.phoff, ehdr.phnum).map_err(|e| format!("{name}: {e}"))?;
+        let phdrs = parse_phdrs(file, ehdr.phoff, ehdr.phnum).map_err(|e| format!("{name}: {e}"))?;
         let loads: Vec<&Phdr> = phdrs.iter().filter(|p| p.p_type == PT_LOAD).collect();
         if loads.is_empty() {
             return Err(format!("{name}: no PT_LOAD segments"));
@@ -255,9 +265,9 @@ impl Image {
             let src = &file[p.offset as usize..(p.offset + p.filesz) as usize];
             mem.copy_to(bias + p.vaddr, src)?;
         }
-        let dyninfo = parse_dynamic(&file, &phdrs).map_err(|e| format!("{name}: {e}"))?;
+        let dyninfo = parse_dynamic(file, &phdrs).map_err(|e| format!("{name}: {e}"))?;
         let mut img = Image {
-            name: name.to_string(),
+            name,
             file,
             ehdr,
             phdrs,
@@ -312,7 +322,7 @@ impl Image {
     fn dynsym_count(&self, d: &DynInfo) -> Result<u64, String> {
         if d.hash != 0 {
             // SysV hash: nbucket, nchain, then the tables. nchain is the count.
-            let mut r = Reader::at(&self.file, d.hash as usize);
+            let mut r = Reader::at(self.file, d.hash as usize);
             let _nbucket = r.u32()?;
             return Ok(r.u32()? as u64);
         }
@@ -322,7 +332,7 @@ impl Image {
                 self.name
             ));
         }
-        let mut r = Reader::at(&self.file, d.gnu_hash as usize);
+        let mut r = Reader::at(self.file, d.gnu_hash as usize);
         let nbuckets = r.u32()? as u64;
         let symoffset = r.u32()? as u64;
         let bloom_size = r.u32()? as u64;
@@ -331,7 +341,7 @@ impl Image {
         let buckets_at = d.gnu_hash + 16 + bloom_size * 8;
         let mut max_sym = 0u64;
         for i in 0..nbuckets {
-            let mut b = Reader::at(&self.file, (buckets_at + i * 4) as usize);
+            let mut b = Reader::at(self.file, (buckets_at + i * 4) as usize);
             max_sym = max_sym.max(b.u32()? as u64);
         }
         if max_sym < symoffset {
@@ -341,7 +351,7 @@ impl Image {
         let chains_at = buckets_at + nbuckets * 4;
         let mut i = max_sym - symoffset;
         loop {
-            let mut c = Reader::at(&self.file, (chains_at + i * 4) as usize);
+            let mut c = Reader::at(self.file, (chains_at + i * 4) as usize);
             if c.u32()? & 1 != 0 {
                 return Ok(symoffset + i + 1);
             }
@@ -364,8 +374,8 @@ impl Image {
         if self.dynsyms.iter().any(|s| s.defined && s.name == LIBC_START_MAIN) {
             return Ok(true);
         }
-        let shdrs = parse_shdrs(&self.file, self.ehdr.shoff, self.ehdr.shnum)?;
-        let syms = parse_symtab(&self.file, &shdrs)?;
+        let shdrs = parse_shdrs(self.file, self.ehdr.shoff, self.ehdr.shnum)?;
+        let syms = parse_symtab(self.file, &shdrs)?;
         Ok(syms.iter().any(|s| s.shndx != SHN_UNDEF && s.name == LIBC_START_MAIN))
     }
 
@@ -385,7 +395,7 @@ impl Image {
         let mut out = Vec::new();
         let mut i = 0u64;
         while i < count {
-            let mut r = Reader::at(&self.file, (d.symtab + i * SYM_SIZE as u64) as usize);
+            let mut r = Reader::at(self.file, (d.symtab + i * SYM_SIZE as u64) as usize);
             let name_off = r.u32()?;
             let info = r.u8()?;
             let _other = r.u8()?;
@@ -423,28 +433,28 @@ impl Image {
             .get(d.strtab as usize..)
             .ok_or_else(|| format!("{}: DT_STRTAB out of range", self.name))?;
         for i in 0..self.dynsyms.len() {
-            v.sym.push(Reader::at(&self.file, d.versym as usize + i * 2).u16()?);
+            v.sym.push(Reader::at(self.file, d.versym as usize + i * 2).u16()?);
         }
         // Elf64_Verneed names one library and carries a chain of Elf64_Vernaux,
         // one per version wanted from it.
         let mut off = d.verneed;
         for _ in 0..d.verneednum {
-            let mut r = Reader::at(&self.file, off as usize);
+            let mut r = Reader::at(self.file, off as usize);
             let _version = r.u16()?;
             let cnt = r.u16()?;
             let file_off = r.u32()?;
             let aux = r.u32()?;
             let next = r.u32()?;
-            let file = str_at(strtab, file_off)?.to_string();
+            let file = str_at(strtab, file_off)?;
             let mut aoff = off + aux as u64;
             for _ in 0..cnt {
-                let mut a = Reader::at(&self.file, aoff as usize);
+                let mut a = Reader::at(self.file, aoff as usize);
                 let _hash = a.u32()?;
                 let _flags = a.u16()?;
                 let other = a.u16()?;
                 let name_off = a.u32()?;
                 let anext = a.u32()?;
-                v.need.insert(other, (file.clone(), str_at(strtab, name_off)?.to_string()));
+                v.need.insert(other, (file, str_at(strtab, name_off)?));
                 if anext == 0 {
                     break;
                 }
@@ -460,7 +470,7 @@ impl Image {
         // reference names one version, not a lineage.
         let mut off = d.verdef;
         for _ in 0..d.verdefnum {
-            let mut r = Reader::at(&self.file, off as usize);
+            let mut r = Reader::at(self.file, off as usize);
             let _version = r.u16()?;
             let _flags = r.u16()?;
             let ndx = r.u16()?;
@@ -468,8 +478,8 @@ impl Image {
             let _hash = r.u32()?;
             let aux = r.u32()?;
             let next = r.u32()?;
-            let name_off = Reader::at(&self.file, (off + aux as u64) as usize).u32()?;
-            v.def.insert(ndx, str_at(strtab, name_off)?.to_string());
+            let name_off = Reader::at(self.file, (off + aux as u64) as usize).u32()?;
+            v.def.insert(ndx, str_at(strtab, name_off)?);
             if next == 0 {
                 break;
             }
@@ -483,11 +493,11 @@ impl Image {
     /// An `R_*_IRELATIVE` relocation carries no symbol index — the addend *is*
     /// the resolver's address — so the only way to name it is to find the
     /// `STT_GNU_IFUNC` symbol that points at the same place.
-    fn ifunc_at(&self, value: u64) -> Option<String> {
+    fn ifunc_at(&self, value: u64) -> Option<&'static str> {
         self.dynsyms()
             .iter()
             .find(|s| s.stype == STT_GNU_IFUNC && s.value == value)
-            .map(|s| s.name.clone())
+            .map(|s| s.name)
     }
 
     /// Record this image's `PT_TLS` segment. Placement happens later, in
@@ -529,7 +539,7 @@ impl Image {
 /// symbol it is the offset inside the module's TLS block, which is why the
 /// scope has to remember which image defined it.
 struct DynSym {
-    name: String,
+    name: &'static str,
     value: u64,
     size: u64,
     stype: u8,
@@ -556,9 +566,9 @@ struct Versions {
     /// `DT_VERSYM`: one `u16` per `.dynsym` entry.
     sym: Vec<u16>,
     /// `DT_VERNEED`: index -> (the image it is wanted from, the version name).
-    need: HashMap<u16, (String, String)>,
+    need: HashMap<u16, (&'static str, &'static str)>,
     /// `DT_VERDEF`: index -> the version name this image provides.
-    def: HashMap<u16, String>,
+    def: HashMap<u16, &'static str>,
 }
 
 /// A `DT_VERSYM` entry is 15 bits of index plus a hidden flag.
@@ -579,14 +589,14 @@ impl Versions {
     }
 
     /// The version name a defined symbol carries, if any.
-    fn defined_as(&self, si: usize) -> Option<&str> {
-        self.def.get(&self.index(si)).map(String::as_str)
+    fn defined_as(&self, si: usize) -> Option<&'static str> {
+        self.def.get(&self.index(si)).copied()
     }
 
     /// The version an undefined symbol needs: the image it comes from and the
     /// version name.
-    fn wanted(&self, si: usize) -> Option<(&str, &str)> {
-        self.need.get(&self.index(si)).map(|(f, v)| (f.as_str(), v.as_str()))
+    fn wanted(&self, si: usize) -> Option<(&'static str, &'static str)> {
+        self.need.get(&self.index(si)).copied()
     }
 }
 
@@ -678,8 +688,8 @@ pub fn load(
     search: &SearchPath,
     env: &EnvSpec,
 ) -> Result<LoadReport, String> {
-    let file = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let ehdr = parse_ehdr(&file)?;
+    let file = read_leaked(path)?;
+    let ehdr = parse_ehdr(file)?;
     let arch = match arch {
         Some(a) if a.machine() != ehdr.machine => {
             return Err(format!(
@@ -813,7 +823,7 @@ pub fn load(
         // are resolvers cold actually calls.
         let names: Vec<&str> = pending_ifunc
             .iter()
-            .map(|(_, _, n)| n.as_str())
+            .map(|(_, _, n)| *n)
             .filter(|n| !n.is_empty())
             .collect();
         verify.push(format!(
@@ -889,6 +899,25 @@ pub fn load(
 /// the root.
 const SYSROOT_SUBDIRS: [&str; 3] = ["", "lib", "usr/lib"];
 
+/// Read `path` and hand the bytes to the loader for the rest of the process.
+///
+/// An `Image` borrows its names and section bodies from the file it was parsed
+/// out of, and the loader's state lives in a `static Mutex<Option<Runtime>>`, so
+/// that borrow has to be `'static`. Leaking is the honest answer rather than a
+/// workaround: the loader never unmaps anything either, so a library's file
+/// bytes are already resident for the process's lifetime, and a `dlopen`ed
+/// library's are too.
+fn read_leaked(path: &Path) -> Result<&'static [u8], String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Box::leak(bytes.into_boxed_slice()))
+}
+
+/// The same for a name that came from the guest, which is a `String` built out
+/// of guest memory and so has no lifetime the loader could borrow.
+fn leak_str(s: &str) -> &'static str {
+    Box::leak(s.to_string().into_boxed_str())
+}
+
 fn find_library(dirs: &[PathBuf], root: &Path, name: &str) -> Result<PathBuf, String> {
     let mut tried = Vec::new();
     for dir in dirs {
@@ -920,22 +949,21 @@ fn load_needed(
 ) -> Result<(), String> {
     // Breadth-first, like ld.so: `Scope::build` keeps the first definition, so
     // the order libraries are loaded in decides which one wins a clash.
-    let mut queue: std::collections::VecDeque<String> = images[group]
+    let mut queue: std::collections::VecDeque<&'static str> = images[group]
         .iter()
         .filter_map(|i| i.dyninfo.as_ref())
-        .flat_map(|d| d.needed.iter().cloned())
+        .flat_map(|d| d.needed.iter().copied())
         .collect();
     while let Some(lib) = queue.pop_front() {
-        if find_image(images, &lib).is_some() {
+        if find_image(images, lib).is_some() {
             continue;
         }
-        let path = find_library(dirs, root, &lib)?;
-        let file = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let img = Image::load(&lib, file, arch, mem)?;
+        let path = find_library(dirs, root, lib)?;
+        let img = Image::load(lib, read_leaked(&path)?, arch, mem)?;
         if let Some(d) = &img.dyninfo {
             for n in &d.needed {
                 if find_image(images, n).is_none() && !queue.contains(n) {
-                    queue.push_back(n.clone());
+                    queue.push_back(n);
                 }
             }
         }
@@ -959,7 +987,7 @@ fn load_needed(
 /// definitions of the same strength the first image wins (main, then libraries
 /// in load order).
 struct Scope {
-    syms: HashMap<String, Vec<(usize, usize)>>,
+    syms: HashMap<&'static str, Vec<(usize, usize)>>,
 }
 
 impl Scope {
@@ -975,7 +1003,7 @@ impl Scope {
     /// Precedence is the order of `order`, so the caller decides which
     /// definition wins.
     fn build_over(images: &[Image], order: impl Iterator<Item = usize>) -> Scope {
-        let mut syms: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+        let mut syms: HashMap<&'static str, Vec<(usize, usize)>> = HashMap::new();
         for idx in order {
             let img = &images[idx];
             for (si, sym) in img.dynsyms().iter().enumerate() {
@@ -986,7 +1014,7 @@ impl Scope {
                 if !sym.defined || sym.bind == STB_LOCAL || sym.name.is_empty() {
                     continue;
                 }
-                let cands = syms.entry(sym.name.clone()).or_default();
+                let cands = syms.entry(sym.name).or_default();
                 if sym.bind == STB_WEAK {
                     cands.push((idx, si));
                 } else {
@@ -1053,7 +1081,7 @@ impl Scope {
 
 /// A deferred IRELATIVE relocation: where the result goes, the resolver to call,
 /// and the symbol name (only for the trace output).
-type PendingIfunc = (u64, u64, String);
+type PendingIfunc = (u64, u64, &'static str);
 
 /// Apply RELA + JMPREL for the images in `group`, returning the count and the
 /// IRELATIVE (ifunc) relocations that still need a resolver call.
@@ -1140,7 +1168,7 @@ fn apply_rela_table(
 ) -> Result<usize, String> {
     let img = &images[img_idx];
     let mut n = 0;
-    let mut r = Reader::at(&img.file, rela_off as usize);
+    let mut r = Reader::at(img.file, rela_off as usize);
     while (r.pos() as u64) < rela_off + rela_sz {
         let offset = r.u64()?;
         let info = r.u64()?;
@@ -1260,7 +1288,7 @@ fn sym_name_bind(img: &Image, sym_idx: u32) -> Result<(&str, u8), String> {
         .dynsyms()
         .get(sym_idx as usize)
         .ok_or_else(|| format!("{}: dynsym index {sym_idx} is out of range", img.name))?;
-    Ok((&sym.name, sym.bind))
+    Ok((sym.name, sym.bind))
 }
 
 /// Lay every module's TLS block out in one region and return the thread pointer.
@@ -1842,6 +1870,9 @@ impl Runtime {
     /// `dlopen`: load `name` and return its handle plus the guest code still to
     /// run.
     fn open(&mut self, name: &str, mode: i32, mem: &mut dyn Mem) -> Result<(u64, Pending), String> {
+        // The image keeps its name for the rest of the process, so it has to
+        // outlive this call. Leaked for the same reason the file bytes are.
+        let name: &'static str = leak_str(name);
         if mode & RTLD_GLOBAL != 0 {
             return Err(format!("dlopen({name}): RTLD_GLOBAL is not supported, only RTLD_LOCAL"));
         }
@@ -1863,7 +1894,7 @@ impl Runtime {
             return Ok((self.images[idx].map, Pending::default()));
         }
         let path = find_library(&self.dirs, &self.root, name)?;
-        let file = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let file = read_leaked(&path)?;
         let mark = self.images.len();
         let loaded = self.load_group(name, file, mem);
         if loaded.is_err() {
@@ -1878,8 +1909,8 @@ impl Runtime {
     /// The body of `open`, split out so a failure can roll the image list back.
     fn load_group(
         &mut self,
-        name: &str,
-        file: Vec<u8>,
+        name: &'static str,
+        file: &'static [u8],
         mem: &mut dyn Mem,
     ) -> Result<(u64, Pending), String> {
         let start = self.images.len();
@@ -2014,7 +2045,7 @@ fn apply_relr_table(
     let img = &images[img_idx];
     let mut n = 0;
     let mut next = 0u64;
-    let mut r = Reader::at(&img.file, off as usize);
+    let mut r = Reader::at(img.file, off as usize);
     while (r.pos() as u64) < off + size {
         let entry = r.u64()?;
         if entry & 1 == 0 {
@@ -2729,7 +2760,7 @@ fn build_initial_stack(
 // ---------------------------------------------------------------------------
 
 struct DynInfo {
-    needed: Vec<String>,
+    needed: Vec<&'static str>,
     symtab: u64,
     strtab: u64,
     rela: u64,
@@ -2756,7 +2787,9 @@ struct DynInfo {
     verdefnum: u64,
 }
 
-fn parse_dynamic(file: &[u8], phdrs: &[Phdr]) -> Result<Option<DynInfo>, String> {
+/// `file` is `'static` because `DynInfo` keeps the `DT_NEEDED` names, and those
+/// are borrowed from it. Every caller passes a buffer from [`read_leaked`].
+fn parse_dynamic(file: &'static [u8], phdrs: &[Phdr]) -> Result<Option<DynInfo>, String> {
     let Some(d) = phdrs.iter().find(|p| p.p_type == PT_DYNAMIC) else {
         return Ok(None);
     };
@@ -2961,8 +2994,8 @@ mod tests {
     #[test]
     fn definitions_and_needs_share_the_index_space() {
         let mut v = Versions { sym: vec![0, 2, 3], ..Default::default() };
-        v.def.insert(2, "V1".to_string());
-        v.need.insert(3, ("libver.so".to_string(), "V2".to_string()));
+        v.def.insert(2, "V1");
+        v.need.insert(3, ("libver.so", "V2"));
         assert_eq!(v.defined_as(1), Some("V1"));
         assert_eq!(v.wanted(1), None);
         assert_eq!(v.defined_as(2), None);

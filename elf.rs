@@ -330,7 +330,13 @@ pub const MAX_SECTION_ALIGN: u64 = 0x1_0000;
 /// the start of `.data` and the guest would fault on its first store.
 pub const SEGMENT_ALIGN: u64 = 0x4000;
 
-pub fn str_at(strtab: &[u8], off: u32) -> Result<String, String> {
+/// The NUL-terminated string at `off` in `strtab`, borrowed from it.
+///
+/// A name that is not UTF-8 is an error rather than a lossy replacement: every
+/// caller either prints the name or compares it, and a silently mangled name
+/// would make two different symbols look equal. `cold inspect` is what you point
+/// at a file you do not trust, so this must not panic.
+pub fn str_at(strtab: &[u8], off: u32) -> Result<&str, String> {
     if off as usize >= strtab.len() {
         return Err(format!("string offset {off:#x} out of range"));
     }
@@ -339,11 +345,12 @@ pub fn str_at(strtab: &[u8], off: u32) -> Result<String, String> {
         .position(|&b| b == 0)
         .map(|p| off as usize + p)
         .ok_or("unterminated string in strtab")?;
-    Ok(String::from_utf8_lossy(&strtab[off as usize..end]).into_owned())
+    std::str::from_utf8(&strtab[off as usize..end])
+        .map_err(|_| format!("string at {off:#x} is not UTF-8"))
 }
 
-pub struct Symbol {
-    pub name: String,
+pub struct Symbol<'a> {
+    pub name: &'a str,
     pub bind: u8,
     pub shndx: u16,
     pub value: u64,
@@ -356,8 +363,8 @@ pub struct Rela {
     pub addend: i64,
 }
 
-pub struct Section {
-    pub name: String,
+pub struct Section<'a> {
+    pub name: &'a str,
     pub sh_type: u32,
     pub flags: u64,
     pub addralign: u64,
@@ -365,10 +372,11 @@ pub struct Section {
     /// `data` is empty because `.bss` occupies no file bytes, but it still
     /// occupies `size` bytes of memory.
     pub size: u64,
-    pub data: Vec<u8>,
+    /// The section's bytes, borrowed from the file. Empty for SHT_NOBITS.
+    pub data: &'a [u8],
 }
 
-impl Section {
+impl Section<'_> {
     /// Bytes this section contributes to the image (file bytes, or `.bss` size).
     pub fn image_len(&self) -> u64 {
         if self.sh_type == SHT_NOBITS {
@@ -380,15 +388,18 @@ impl Section {
 }
 
 /// A parsed relocatable object file (ET_REL).
-pub struct Object {
+///
+/// Borrows its names and section bytes from the file it was parsed out of, so
+/// the caller has to keep that buffer alive for as long as the object.
+pub struct Object<'a> {
     pub machine: u16,
-    pub sections: Vec<Section>,
-    pub symbols: Vec<Symbol>,
+    pub sections: Vec<Section<'a>>,
+    pub symbols: Vec<Symbol<'a>>,
     /// (target section index, relocations into that section)
     pub relas: Vec<(usize, Vec<Rela>)>,
 }
 
-pub fn parse_object(buf: &[u8]) -> Result<Object, String> {
+pub fn parse_object(buf: &[u8]) -> Result<Object<'_>, String> {
     let ehdr = parse_ehdr(buf)?;
     if ehdr.e_type != ET_REL {
         return Err(format!("expected ET_REL object, got e_type={}", ehdr.e_type));
@@ -398,9 +409,9 @@ pub fn parse_object(buf: &[u8]) -> Result<Object, String> {
     let mut sections = Vec::with_capacity(shdrs.len());
     for (i, sh) in shdrs.iter().enumerate() {
         let name = if i == 0 {
-            String::new()
+            ""
         } else {
-            str_at(&shstr, sh.name_off)?
+            str_at(shstr, sh.name_off)?
         };
         // A bogus alignment would overflow the layout arithmetic downstream.
         if sh.addralign > MAX_SECTION_ALIGN
@@ -432,7 +443,7 @@ pub fn parse_object(buf: &[u8]) -> Result<Object, String> {
 
 /// Every SHT_SYMTAB in the file, concatenated. Works on any ELF, not just
 /// ET_REL, so `cold inspect` can show the symbols of a linked image too.
-pub fn parse_symtab(buf: &[u8], shdrs: &[Shdr]) -> Result<Vec<Symbol>, String> {
+pub fn parse_symtab<'a>(buf: &'a [u8], shdrs: &[Shdr]) -> Result<Vec<Symbol<'a>>, String> {
     let mut out = Vec::new();
     for (i, sh) in shdrs.iter().enumerate() {
         if sh.sh_type != SHT_SYMTAB {
@@ -440,7 +451,7 @@ pub fn parse_symtab(buf: &[u8], shdrs: &[Shdr]) -> Result<Vec<Symbol>, String> {
         }
         let strtab = section_data(buf, shdrs, sh.link as usize)?;
         let data = section_data(buf, shdrs, i)?;
-        let mut r = Reader::at(&data, 0);
+        let mut r = Reader::at(data, 0);
         while r.pos() < data.len() {
             let name_off = r.u32()?;
             let info = r.u8()?;
@@ -449,7 +460,7 @@ pub fn parse_symtab(buf: &[u8], shdrs: &[Shdr]) -> Result<Vec<Symbol>, String> {
             let value = r.u64()?;
             let _size = r.u64()?;
             out.push(Symbol {
-                name: str_at(&strtab, name_off)?,
+                name: str_at(strtab, name_off)?,
                 bind: info >> 4,
                 shndx,
                 value,
@@ -473,7 +484,7 @@ pub fn parse_relas(buf: &[u8], shdrs: &[Shdr]) -> Result<Vec<(usize, Vec<Rela>)>
             ));
         }
         let data = section_data(buf, shdrs, i)?;
-        let mut r = Reader::at(&data, 0);
+        let mut r = Reader::at(data, 0);
         let mut v = Vec::new();
         while r.pos() < data.len() {
             let offset = r.u64()?;
@@ -491,18 +502,18 @@ pub fn parse_relas(buf: &[u8], shdrs: &[Shdr]) -> Result<Vec<(usize, Vec<Rela>)>
     Ok(out)
 }
 
-fn section_data(buf: &[u8], shdrs: &[Shdr], idx: usize) -> Result<Vec<u8>, String> {
+fn section_data<'a>(buf: &'a [u8], shdrs: &[Shdr], idx: usize) -> Result<&'a [u8], String> {
     let sh = shdrs
         .get(idx)
         .ok_or_else(|| format!("section index {idx} out of range"))?;
     if sh.sh_type == SHT_NOBITS {
-        return Ok(Vec::new());
+        return Ok(&[]);
     }
     let off = sh.offset as usize;
     let end = off
         .checked_add(sh.size as usize)
         .ok_or("section size overflow")?;
-    Ok(buf.get(off..end).ok_or("section data out of bounds")?.to_vec())
+    buf.get(off..end).ok_or_else(|| "section data out of bounds".into())
 }
 
 pub fn serialize_ehdr(w: &mut Writer, e: &Ehdr) {
@@ -587,6 +598,14 @@ mod tests {
     fn str_at_out_of_range_errors() {
         assert!(str_at(b"\0abc", 99).is_err());
         assert_eq!(str_at(b"\0abc\0", 1).unwrap(), "abc");
+    }
+
+    /// A name that is not UTF-8 is a malformed file, not a name to mangle: two
+    /// different symbols must never compare equal because both were replaced
+    /// with the same lossy string.
+    #[test]
+    fn str_at_rejects_a_non_utf8_name() {
+        assert!(str_at(b"\0\xff\xfe\0", 1).is_err());
     }
 
     #[test]

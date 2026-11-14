@@ -24,7 +24,6 @@
 //! job is "mmap, copy, add the bias".
 
 use std::collections::HashMap;
-use std::path::Path;
 
 use crate::arch::{Arch, ArchKind, Reloc};
 use crate::elf::*;
@@ -120,7 +119,18 @@ pub struct Linked {
     pub entry: u64,
 }
 
-pub fn link(arch: ArchKind, inputs: &[&Path], entry: &str) -> Result<Linked, String> {
+/// One input object: the name to report it by, and its bytes.
+///
+/// The linker does no I/O. The caller reads the files and hands over slices, so
+/// every section name, symbol name and section body the linker works with is
+/// borrowed from a buffer it does not own — and the output image is the only
+/// thing it allocates.
+pub struct Input<'a> {
+    pub name: &'a str,
+    pub data: &'a [u8],
+}
+
+pub fn link(arch: ArchKind, inputs: &[Input<'_>], entry: &str) -> Result<Linked, String> {
     if inputs.is_empty() {
         return Err("no input objects".into());
     }
@@ -150,15 +160,14 @@ pub fn link(arch: ArchKind, inputs: &[&Path], entry: &str) -> Result<Linked, Str
     Ok(Linked { image, entry: entry_addr })
 }
 
-fn parse_objects(arch: ArchKind, inputs: &[&Path]) -> Result<Vec<Object>, String> {
+fn parse_objects<'a>(arch: ArchKind, inputs: &[Input<'a>]) -> Result<Vec<Object<'a>>, String> {
     let mut objects = Vec::with_capacity(inputs.len());
-    for p in inputs {
-        let buf = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
-        let obj = parse_object(&buf).map_err(|e| format!("{}: {e}", p.display()))?;
+    for input in inputs {
+        let obj = parse_object(input.data).map_err(|e| format!("{}: {e}", input.name))?;
         if obj.machine != arch.machine() {
             return Err(format!(
                 "{}: e_machine {:#x} does not match --arch {}",
-                p.display(),
+                input.name,
                 obj.machine,
                 arch.name()
             ));
@@ -172,7 +181,7 @@ fn parse_objects(arch: ArchKind, inputs: &[&Path]) -> Result<Vec<Object>, String
 /// place the sections inside their bucket. Grouping by bucket (rather than
 /// laying sections out in input order) is what makes the emitted `.text` /
 /// `.data` section headers describe contiguous, non-overlapping ranges.
-fn layout(objects: &[Object], nrel: usize) -> Result<(Layout, Vec<Vec<u64>>), String> {
+fn layout(objects: &[Object<'_>], nrel: usize) -> Result<(Layout, Vec<Vec<u64>>), String> {
     let alloc = || {
         objects
             .iter()
@@ -236,7 +245,7 @@ fn layout(objects: &[Object], nrel: usize) -> Result<(Layout, Vec<Vec<u64>>), St
 
 /// `cold link` has no TLS model: it would have to emit a `PT_TLS` segment and
 /// rewrite every local-exec offset, which is exactly what lld already does.
-fn reject_tls(objects: &[Object]) -> Result<(), String> {
+fn reject_tls(objects: &[Object<'_>]) -> Result<(), String> {
     for obj in objects {
         for sec in &obj.sections {
             if sec.flags & SHF_TLS != 0 {
@@ -251,7 +260,7 @@ fn reject_tls(objects: &[Object]) -> Result<(), String> {
     Ok(())
 }
 
-fn bucket_of(sec: &Section) -> usize {
+fn bucket_of(sec: &Section<'_>) -> usize {
     if sec.sh_type == SHT_NOBITS {
         BUCKET_BSS
     } else if sec.flags & SHF_EXECINSTR != 0 {
@@ -264,11 +273,11 @@ fn bucket_of(sec: &Section) -> usize {
 }
 
 /// `$d`/`$x` mapping symbols from the assembler carry no link meaning.
-fn is_mapping_symbol(sym: &Symbol) -> bool {
+fn is_mapping_symbol(sym: &Symbol<'_>) -> bool {
     sym.name.starts_with('$')
 }
 
-fn local_sym_value(placed: &[u64], sym: &Symbol) -> Result<u64, String> {
+fn local_sym_value(placed: &[u64], sym: &Symbol<'_>) -> Result<u64, String> {
     if sym.shndx == SHN_ABS {
         return Ok(sym.value);
     }
@@ -289,11 +298,11 @@ fn local_sym_value(placed: &[u64], sym: &Symbol) -> Result<u64, String> {
 
 /// Globals across all objects: strong beats weak, two strong definitions are an
 /// error, and an undefined weak symbol resolves to 0 (the ELF rule).
-fn resolve_globals(
-    objects: &[Object],
+fn resolve_globals<'a>(
+    objects: &[Object<'a>],
     placed: &[Vec<u64>],
-) -> Result<HashMap<String, (u64, bool)>, String> {
-    let mut globals: HashMap<String, (u64, bool)> = HashMap::new();
+) -> Result<HashMap<&'a str, (u64, bool)>, String> {
+    let mut globals: HashMap<&'a str, (u64, bool)> = HashMap::new();
     for (oi, obj) in objects.iter().enumerate() {
         for sym in &obj.symbols {
             if sym.bind == STB_LOCAL || sym.shndx == SHN_UNDEF || is_mapping_symbol(sym) {
@@ -301,14 +310,14 @@ fn resolve_globals(
             }
             let value = local_sym_value(&placed[oi], sym)?;
             let weak = sym.bind == STB_WEAK;
-            match globals.get(&sym.name) {
+            match globals.get(sym.name) {
                 Some((_, true)) if !weak => {
-                    globals.insert(sym.name.clone(), (value, weak));
+                    globals.insert(sym.name, (value, weak));
                 }
                 Some(_) if weak => {}
                 Some(_) => return Err(format!("duplicate symbol '{}'", sym.name)),
                 None => {
-                    globals.insert(sym.name.clone(), (value, weak));
+                    globals.insert(sym.name, (value, weak));
                 }
             }
         }
@@ -317,7 +326,7 @@ fn resolve_globals(
 }
 
 fn copy_sections(
-    objects: &[Object],
+    objects: &[Object<'_>],
     placed: &[Vec<u64>],
     image: &mut [u8],
 ) -> Result<(), String> {
@@ -334,16 +343,16 @@ fn copy_sections(
             let dst = image
                 .get_mut(start..end)
                 .ok_or_else(|| format!("section '{}' does not fit the image", sec.name))?;
-            dst.copy_from_slice(&sec.data);
+            dst.copy_from_slice(sec.data);
         }
     }
     Ok(())
 }
 
 fn resolve(
-    obj: &Object,
+    obj: &Object<'_>,
     placed: &[u64],
-    globals: &HashMap<String, (u64, bool)>,
+    globals: &HashMap<&str, (u64, bool)>,
     sym_idx: u32,
 ) -> Result<u64, String> {
     if sym_idx == 0 {
@@ -379,9 +388,9 @@ fn resolve(
 /// position-independent and the load bias is not known at link time).
 fn apply_relocations(
     a: &dyn Arch,
-    objects: &[Object],
+    objects: &[Object<'_>],
     placed: &[Vec<u64>],
-    globals: &HashMap<String, (u64, bool)>,
+    globals: &HashMap<&str, (u64, bool)>,
     image: &mut [u8],
 ) -> Result<Vec<(u64, i64)>, String> {
     let mut relative = Vec::new();
@@ -440,25 +449,25 @@ fn apply_relocations(
     Ok(relative)
 }
 
-fn intern(strtab: &mut Writer, name_off: &mut HashMap<String, u32>, name: &str) -> u32 {
+fn intern<'a>(strtab: &mut Writer, name_off: &mut HashMap<&'a str, u32>, name: &'a str) -> u32 {
     if let Some(&o) = name_off.get(name) {
         return o;
     }
     let o = strtab.len() as u32;
     strtab.bytes(name.as_bytes());
     strtab.u8(0);
-    name_off.insert(name.to_string(), o);
+    name_off.insert(name, o);
     o
 }
 
 fn build_symtab(
-    objects: &[Object],
+    objects: &[Object<'_>],
     placed: &[Vec<u64>],
-    globals: &HashMap<String, (u64, bool)>,
+    globals: &HashMap<&str, (u64, bool)>,
 ) -> Result<Symtab, String> {
     let mut strtab = Writer::new();
     strtab.u8(0);
-    let mut name_off: HashMap<String, u32> = HashMap::new();
+    let mut name_off: HashMap<&str, u32> = HashMap::new();
     let mut entries = vec![(0u32, STB_LOCAL, SHN_UNDEF, 0u64)];
     let mut first_global = 1u32;
     for want_local in [true, false] {
@@ -472,7 +481,7 @@ fn build_symtab(
                 } else {
                     local_sym_value(&placed[oi], sym)?
                 };
-                let off = intern(&mut strtab, &mut name_off, &sym.name);
+                let off = intern(&mut strtab, &mut name_off, sym.name);
                 entries.push((off, sym.bind, sym.shndx, value));
                 if want_local {
                     first_global += 1;
@@ -647,23 +656,29 @@ fn emit(
 mod tests {
     use super::*;
 
-    fn section(name: &str, sh_type: u32, flags: u64, addralign: u64, size: u64) -> Section {
-        Section {
-            name: name.into(),
-            sh_type,
-            flags,
-            addralign,
-            size,
-            data: vec![0; if sh_type == SHT_NOBITS { 0 } else { size as usize }],
-        }
+    fn section<'a>(
+        name: &'a str,
+        sh_type: u32,
+        flags: u64,
+        addralign: u64,
+        size: u64,
+    ) -> Section<'a> {
+        // Leaked on purpose: a fixture's bytes have to outlive the `Section`
+        // that borrows them, and a test process is short-lived.
+        let data: &'static [u8] = if sh_type == SHT_NOBITS {
+            &[]
+        } else {
+            Box::leak(vec![0u8; size as usize].into_boxed_slice())
+        };
+        Section { name, sh_type, flags, addralign, size, data }
     }
 
-    fn object(sections: Vec<Section>, symbols: Vec<Symbol>) -> Object {
+    fn object<'a>(sections: Vec<Section<'a>>, symbols: Vec<Symbol<'a>>) -> Object<'a> {
         Object { machine: EM_AARCH64, sections, symbols, relas: Vec::new() }
     }
 
-    fn sym(name: &str, bind: u8, shndx: u16, value: u64) -> Symbol {
-        Symbol { name: name.into(), bind, shndx, value }
+    fn sym<'a>(name: &'a str, bind: u8, shndx: u16, value: u64) -> Symbol<'a> {
+        Symbol { name, bind, shndx, value }
     }
 
     /// `.bss` is NOBITS *and* writable, so the NOBITS test has to come first or
