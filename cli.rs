@@ -366,7 +366,7 @@ mod tests {
         // CARGO_BIN_EXE_<name> is only set for integration tests, so this is a
         // runtime lookup with the cargo target dir as the fallback.
         let cold = std::env::var("CARGO_BIN_EXE_cold")
-            .unwrap_or_else(|_| format!("{manifest}/build/cargo/debug/cold"));
+            .unwrap_or_else(|_| format!("{manifest}/target/debug/cold"));
         // arm64 macOS only executes MAP_JIT memory in signed processes.
         let _ = Command::new("codesign").args(["-s", "-", &cold]).status();
         let lit = llvm_lit();

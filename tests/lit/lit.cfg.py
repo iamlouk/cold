@@ -16,7 +16,7 @@ repo = os.path.abspath(os.path.join(config.test_source_root, "..", ".."))
 llvm_bin = os.environ.get("COLD_LLVM_BIN", "/Users/lou/dev/llvm-project/build/rel+deb/bin")
 
 config.substitutions += [
-    ("%cold", os.environ.get("COLD_BIN", os.path.join(repo, "build", "cargo", "debug", "cold"))),
+    ("%cold", os.environ.get("COLD_BIN", os.path.join(repo, "target", "debug", "cold"))),
     ("%FileCheck", os.path.join(llvm_bin, "FileCheck")),
     ("%objdump", os.path.join(llvm_bin, "llvm-objdump")),
     ("%not", os.path.join(llvm_bin, "not")),

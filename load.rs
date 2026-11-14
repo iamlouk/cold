@@ -44,7 +44,7 @@ use crate::sys;
 #[cfg(feature = "rv64")]
 use simrv64i::cpu::{EcallOutcome, SyscallHandler, CPU};
 #[cfg(feature = "rv64")]
-use simrv64i::insts::{REG_SP, REG_TP};
+use simrv64i::insts::{Error as InterpError, REG_SP, REG_TP};
 #[cfg(feature = "rv64")]
 use simrv64i::{Memory, MEMORY_SIZE};
 
@@ -1294,7 +1294,17 @@ fn run_guest_interp(
         );
     }
     let mut host = InterpHost;
-    let code = cpu.run(&mut host).map_err(|e| format!("{e:?}"))?;
+    let code = match cpu.run(&mut host) {
+        Ok(code) => code,
+        // The same diagnostic and exit code the SIGTRAP handler produces for a
+        // native guest's `brk #0`: a trap is the guest's fault, not the
+        // loader's, so it is reported as a guest exit rather than an error.
+        Err(InterpError::Trap { pc }) => {
+            eprintln!("error: guest trapped at {pc:#x} (ebreak)");
+            EXIT_GUEST_TRAP
+        }
+        Err(e) => return Err(format!("{e:?}")),
+    };
     Ok((code, rtld_slots))
 }
 

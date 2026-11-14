@@ -1,4 +1,3 @@
-build/
 target/
 examples/*.o
 tests/lit/Output/
