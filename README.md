@@ -23,6 +23,7 @@ last one for real:
 | jump to `e_entry` | ✓ | | | ✓ `run_guest` |
 | `printf`, `malloc`, `_start` | | | ✓ | (the guest's own libc) |
 | `svc #0` → the host | ✓ | | | ✓ `trap_handler` |
+| `open`/`read`/`write`/`fstat` on real files | ✓ | | | ✓ `FdTable` |
 | `dlopen` after start | | ✓ | | ✓ `install_dlfcn_hook` |
 
 ## Where to start reading
@@ -38,10 +39,12 @@ above it:
    memory-layout diagram.
 4. `load.rs` — the same image, mapped and run. Read `load()` top to bottom, then
    each function it calls in turn.
-5. `aarch64.rs` / `riscv64.rs` — the per-arch bits, now that you know who calls
+5. `runtime.rs` — what happens once the guest is running: the `dlopen` state,
+   the file descriptors, the heap, and the syscall table.
+6. `aarch64.rs` / `riscv64.rs` — the per-arch bits, now that you know who calls
    them.
-6. `mem.rs` — the one trait that separates "runs on the CPU" from "interpreted".
-7. `sys.rs` — the Darwin FFI, for when you want to know what `mmap` really did.
+7. `mem.rs` — the one trait that separates "runs on the CPU" from "interpreted".
+8. `sys.rs` — the Darwin FFI, for when you want to know what `mmap` really did.
 
 **Ownership: the input side is borrowed, the output side is owned.** An `Object`
 borrows its section names, symbol names and section bodies from the file it was
@@ -149,6 +152,25 @@ reported as a guest trap instead of being misread as a syscall. Encoding it in
 the instruction is what lets `dlopen` patch more code after the guest has
 started. The guest runs in a forked child so its exit status is reported like
 `waitpid`.
+
+**File descriptors**: a guest fd is not a host fd. `FdTable` maps the guest's
+numbers onto host ones, and 0/1/2 start as `dup`s of the host's own — so a guest
+that closes 1 and reopens it as a file cannot take the loader's diagnostics with
+it, and `close(1)` is harmless. `openat`, `read`, `write`, `writev`, `lseek`,
+`dup`, `dup3`, `close`, `fstat` and `newfstatat` all go through it. Two things
+need translating rather than forwarding: `O_*` bits (Darwin's share no value with
+Linux's) and `struct stat` (144 bytes on Darwin with `st_birthtimespec` in the
+middle, 128 on Linux with `st_dev` and `st_ino` first), so `write_stat` rebuilds
+it field by field. `errno` numbers differ too, but only for a handful of the ones
+a file syscall can return, and `guest_errno` names those.
+
+**Guest mappings**: `mmap` honours `PROT_*`, `MAP_FIXED` and `MAP_ANONYMOUS`, and
+`munmap`/`mprotect` are real. The registry in `mem.rs` follows them, so `contains`
+keeps answering for exactly what is mapped — including across a `munmap` that
+leaves a head and a tail, and a later `mmap` that fills the hole back in. A
+file-backed mapping is mapped anonymous and filled from the descriptor, because a
+flat address space has no way to map a file; `MAP_SHARED` is therefore treated as
+`MAP_PRIVATE`, and a write to the mapping never reaches the file.
 
 ## How cold calls ifunc resolvers
 
@@ -328,9 +350,10 @@ aarch64.rs    R_AARCH64_* relocations, svc/brk encodings, the entry stub
 riscv64.rs    R_RISCV_* relocations
 elf.rs        ELF64 types, parsing (borrowing), serialization
 link.rs       the linker
-load.rs       the loader (incl. Linux syscall interception)
+load.rs       the loader: ELF in, image mapped and relocated
+runtime.rs    what runs after: dlopen, the fd table, the heap, the syscall table
 mem.rs        the Mem trait: the process's address space vs the interpreter's
-sys.rs        Darwin FFI: mmap/MAP_JIT/mprotect/signals/fork
+sys.rs        Darwin FFI: mmap/MAP_JIT/mprotect/signals/fork/fd I/O
 tests/lit/    lit + FileCheck suite (run via `cargo test`)
 examples/asm/ guest programs: aarch64 in .s, rv64 in .rs (sum, args, brk,
               badsys, badptr, bss, weak, weaklib, lib, libfoo, main, dynmain,
@@ -343,6 +366,9 @@ examples/tlsifunc.c + tlsifunclib.c + tlsifuncuser.c
 examples/ifunc.c + ifuncuser.c          an ifunc the linker cannot fold
 examples/ifuncnull.c                    a resolver that returns 0 (refused)
 examples/relr.c                         DT_RELR bitmap relocations
+examples/fileio.c                       open/read/write/lseek/fstat/dup/close
+examples/guestmmap.c                    mmap/mprotect/MAP_FIXED/munmap, and a
+                                        file-backed mapping
 examples/chainfoo.c + chainbar.c + chainmain.c
                                         a DT_NEEDED chain, two libraries deep
 examples/verlib.c + verold.c + vermain.c

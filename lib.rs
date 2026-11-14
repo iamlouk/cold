@@ -8,4 +8,5 @@ pub mod elf;
 pub mod link;
 pub mod load;
 pub mod mem;
+pub mod runtime;
 pub mod sys;

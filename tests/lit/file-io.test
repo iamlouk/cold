@@ -1,0 +1,45 @@
+; The guest's file descriptors: open, read, write, lseek, fstat, dup, close.
+;
+; Every one of these is a Linux syscall that cold translates to a Darwin one,
+; and the number the guest sees is an index into cold's own table, not a host
+; descriptor. That indirection is what lets the guest close 1 and reopen it as a
+; file without taking the loader's stdout with it.
+;
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -pie -nostartfiles -nodefaultlibs -isystem %examples/sysroot/usr/include -isystem %examples/sysroot/usr/include/aarch64-linux-gnu -o %t.d/fileio %examples/fileio.c %examples/asm/glibcstart_aarch64.s -L%examples/sysroot/lib -lc
+; RUN: printf 'hello from a file' > %t.d/input.txt
+; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %t.d/fileio -- %t.d/input.txt | %FileCheck %s
+
+; `fstat` is Darwin's 144-byte `struct stat` rebuilt as Linux's 128-byte one, so
+; the size and the file type have to survive the translation.
+; CHECK: {{^}}size=17{{$}}
+; CHECK: {{^}}regular=1{{$}}
+
+; `stat` by path is the other half of `newfstatat`: glibc's `fstat` is
+; `newfstatat(fd, "", &st, AT_EMPTY_PATH)`, and this one resolves a name. Both
+; have to agree on the inode, which is a field the two `struct stat`s put in
+; different places.
+; CHECK: {{^}}same=1{{$}}
+
+; `read` fills a guest buffer through `Mem`, not through a host pointer.
+; CHECK: {{^}}read=hello from a file{{$}}
+
+; `lseek` moves the offset and the next `read` sees it.
+; CHECK: {{^}}reread=1{{$}}
+
+; `dup` hands out a new guest number for the same host descriptor.
+; CHECK: {{^}}dup=1{{$}}
+
+; A closed descriptor is gone, and the guest's own stdout still works: the two
+; number spaces are separate.
+; CHECK: {{^}}closed=1{{$}}
+
+; The number `close` freed is the number the next `open` gets back, which is
+; what makes the table a table rather than a counter.
+; CHECK: {{^}}reused=1{{$}}
+; CHECK: guest exit code: 0
+
+; A path that does not exist is ENOENT, not a crash.
+; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %t.d/fileio -- %t.d/missing.txt 2>&1 | %FileCheck %s --check-prefix=MISSING
+; MISSING: {{^}}open failed{{$}}
+; MISSING: guest exit code: 1

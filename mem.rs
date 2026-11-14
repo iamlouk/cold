@@ -10,7 +10,7 @@
 //! Everything the loader does to guest memory goes through [`Mem`], so the
 //! relocation, TLS and stack code is written once.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 #[cfg(feature = "rv64")]
 use simrv64i::{Memory, MEMORY_BASE};
@@ -18,6 +18,19 @@ use simrv64i::{Memory, MEMORY_BASE};
 #[cfg(feature = "rv64")]
 use crate::elf::PAGE_SIZE;
 use crate::sys;
+
+// The guest's `PROT_*` and `MAP_*` bits (Linux aarch64, and the same on
+// riscv64). They live here because this is the module that has to honour them:
+// `translate` passes them straight through.
+pub const PROT_NONE: u64 = 0;
+pub const PROT_READ: u64 = 0x1;
+pub const PROT_WRITE: u64 = 0x2;
+pub const PROT_EXEC: u64 = 0x4;
+pub const MAP_SHARED: u64 = 0x01;
+pub const MAP_PRIVATE: u64 = 0x02;
+pub const MAP_FIXED: u64 = 0x10;
+pub const MAP_ANONYMOUS: u64 = 0x20;
+pub const MAP_NORESERVE: u64 = 0x4000;
 
 /// One address space the loader can place things in.
 ///
@@ -54,6 +67,17 @@ pub trait Mem {
     /// no-op; nothing above the seam may rely on a write to sealed memory
     /// failing.
     fn seal_exec(&mut self, addr: u64, len: u64) -> Result<(), String>;
+    /// The guest's `mmap`: map `len` bytes at `addr` (0 for "anywhere") with the
+    /// guest's `PROT_*` and `MAP_*` bits.
+    ///
+    /// Always anonymous. A file-backed mapping is mapped here and then filled by
+    /// the caller, because a flat address space has no way to map a file.
+    fn map_guest(&mut self, addr: u64, len: usize, prot: u64, flags: u64) -> Result<u64, String>;
+    /// The guest's `munmap`. Unmapping a range that was never mapped is not an
+    /// error, which is what Linux does.
+    fn unmap_guest(&mut self, addr: u64, len: usize) -> Result<(), String>;
+    /// The guest's `mprotect`.
+    fn protect_guest(&mut self, addr: u64, len: usize, prot: u64) -> Result<(), String>;
 }
 
 // ---------------------------------------------------------------------------
@@ -65,66 +89,119 @@ pub trait Mem {
 /// pointers and the loader can hand them to the CPU directly.
 pub struct HostMem;
 
-/// Guest mappings, so syscall emulation can reject a bad pointer with EFAULT
-/// instead of faulting inside the signal handler. Append-only: it is written
-/// from the SIGTRAP handler when the guest calls mmap/brk.
-///
-/// Two slots per mapping, and the table is never reclaimed — `munmap` is a
-/// no-op — so this is a hard cap on how many times a guest can allocate. The
-/// loader's own allocations (image, TLS region, stack, entry stub, `dlfcn` hook
-/// page, guest heap, `dlerror` buffer, one per `dlopen`ed image) come out of the
-/// same budget, which is why it is not small.
-///
-/// TODO: give the guest's `mmap` a bump arena like `GUEST_HEAP` so the registry
-/// only tracks loader allocations and the cap stops mattering.
-const MAX_MAPPINGS: usize = 256;
-static MAPPINGS: [AtomicU64; MAX_MAPPINGS] = [const { AtomicU64::new(0) }; MAX_MAPPINGS];
-static MAPPING_SLOTS: AtomicUsize = AtomicUsize::new(0);
+/// One guest mapping: what `contains` answers for, and what `munmap` takes back
+/// out.
+struct Mapping {
+    start: u64,
+    end: u64,
+}
 
-/// Record a mapping so `contains` can answer for it. Returns false when the
-/// table is full: the caller must then fail the allocation rather than hand the
-/// guest memory that `contains` will deny.
+/// The guest's mappings, so syscall emulation can reject a bad pointer with
+/// `EFAULT` instead of faulting inside the signal handler.
 ///
-/// Single writer: only the guest's own thread ever registers a mapping, because
-/// the loader runs on that thread too. `Release`/`Acquire` on the counter is
-/// what makes a reader that sees the new count also see both slots.
-fn register_mapping(start: usize, len: usize) -> bool {
-    let n = MAPPING_SLOTS.load(Ordering::Relaxed);
-    if n + 2 > MAX_MAPPINGS {
-        return false;
+/// A `Vec` rather than a fixed array: `munmap` has to be able to take an entry
+/// back out, and the loader's own allocations (image, TLS region, stack, entry
+/// stub, `dlfcn` hook page, guest heap, `dlerror` buffer, one per `dlopen`ed
+/// image) plus the guest's own `mmap` calls would otherwise share a hard cap.
+///
+/// The lock is never held across guest code and never nested inside another
+/// lock: `translate` copies the host descriptor out of the fd table before it
+/// touches guest memory, precisely so the two mutexes cannot interleave.
+static MAPPINGS: Mutex<Vec<Mapping>> = Mutex::new(Vec::new());
+
+/// The registry, or an empty one if a previous holder panicked. The loader
+/// returns errors rather than panicking, but recovering beats aborting inside a
+/// signal handler.
+fn mappings() -> std::sync::MutexGuard<'static, Vec<Mapping>> {
+    MAPPINGS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Punch `start..end` out of the registry, keeping the parts of any mapping that
+/// stick out on either side, then record `replacement` if there is one.
+///
+/// `MAP_FIXED` and `munmap` both replace what is already there. Dropping a whole
+/// entry on a partial overlap would make `contains` deny memory that is still
+/// mapped, which turns a working guest pointer into a spurious `EFAULT`.
+fn replace_range(start: u64, end: u64, replacement: Option<(u64, u64)>) {
+    let mut maps = mappings();
+    let old = std::mem::take(&mut *maps);
+    let mut kept = Vec::with_capacity(old.len() + 2);
+    for m in old {
+        if m.end <= start || m.start >= end {
+            kept.push(m);
+            continue;
+        }
+        if m.start < start {
+            kept.push(Mapping { start: m.start, end: start });
+        }
+        if m.end > end {
+            kept.push(Mapping { start: end, end: m.end });
+        }
     }
-    MAPPINGS[n].store(start as u64, Ordering::Relaxed);
-    MAPPINGS[n + 1].store(start as u64 + len as u64, Ordering::Relaxed);
-    MAPPING_SLOTS.store(n + 2, Ordering::Release);
-    true
+    if let Some((s, e)) = replacement {
+        kept.push(Mapping { start: s, end: e });
+    }
+    // Sorted and disjoint, which is what lets `mapped_range_ok` walk a run of
+    // adjacent entries instead of searching the whole list for each one.
+    kept.sort_unstable_by_key(|m| m.start);
+    *maps = kept;
+}
+
+/// Record a mapping so `contains` can answer for it.
+fn register_mapping(start: u64, len: u64) -> Result<(), String> {
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| format!("a mapping at {start:#x} of {len:#x} bytes wraps"))?;
+    replace_range(start, end, Some((start, end)));
+    Ok(())
 }
 
 fn mapped_range_ok(addr: u64, len: u64) -> bool {
     let Some(end) = addr.checked_add(len) else {
         return false;
     };
-    let n = MAPPING_SLOTS.load(Ordering::Acquire);
-    (0..n).step_by(2).any(|i| {
-        let start = MAPPINGS[i].load(Ordering::Relaxed);
-        let stop = MAPPINGS[i + 1].load(Ordering::Relaxed);
-        addr >= start && end <= stop
-    })
+    // A run of adjacent entries covers the range just as well as one entry
+    // does, and adjacent entries are normal: unmapping the middle of a mapping
+    // leaves a head and a tail, and a later `mmap` can fill the hole back in.
+    // The guest's memory is contiguous either way, so `contains` has to say so.
+    let mut covered = addr;
+    for m in mappings().iter().filter(|m| m.end > addr) {
+        if m.start > covered {
+            return false;
+        }
+        covered = covered.max(m.end);
+        if covered >= end {
+            return true;
+        }
+    }
+    covered >= end
+}
+
+/// The guest's `PROT_*` bits are the host's, so this is a cast with a name.
+fn host_prot(prot: u64) -> i32 {
+    let mut out = 0;
+    if prot & PROT_READ != 0 {
+        out |= sys::PROT_READ;
+    }
+    if prot & PROT_WRITE != 0 {
+        out |= sys::PROT_WRITE;
+    }
+    if prot & PROT_EXEC != 0 {
+        out |= sys::PROT_EXEC;
+    }
+    out
 }
 
 impl Mem for HostMem {
     fn alloc(&mut self, len: usize) -> Result<u64, String> {
         let base = sys::mmap_rw(len)?;
-        if !register_mapping(base, len) {
-            return Err(format!("out of mapping slots, cannot record {len:#x} bytes"));
-        }
+        register_mapping(base as u64, len as u64)?;
         Ok(base as u64)
     }
 
     fn alloc_code(&mut self, len: usize) -> Result<u64, String> {
         let base = sys::mmap_rw_jit(len)?;
-        if !register_mapping(base, len) {
-            return Err(format!("out of mapping slots, cannot record {len:#x} bytes"));
-        }
+        register_mapping(base as u64, len as u64)?;
         Ok(base as u64)
     }
 
@@ -194,6 +271,41 @@ impl Mem for HostMem {
 
     fn seal_exec(&mut self, addr: u64, len: u64) -> Result<(), String> {
         sys::mprotect_exec_page(addr as usize, len)
+    }
+
+    fn map_guest(&mut self, addr: u64, len: usize, prot: u64, flags: u64) -> Result<u64, String> {
+        let mut host_flags = sys::MAP_ANON;
+        if flags & MAP_PRIVATE != 0 {
+            host_flags |= sys::MAP_PRIVATE;
+        }
+        if flags & MAP_SHARED != 0 {
+            host_flags |= sys::MAP_SHARED;
+        }
+        if flags & MAP_FIXED != 0 {
+            host_flags |= sys::MAP_FIXED;
+        }
+        if flags & MAP_NORESERVE != 0 {
+            host_flags |= sys::MAP_NORESERVE;
+        }
+        let base = sys::mmap_at(addr, len, host_prot(prot), host_flags).map_err(|e| {
+            format!("mmap({addr:#x}, {len:#x}, prot {prot:#x}, flags {flags:#x}) failed: errno {e}")
+        })?;
+        register_mapping(base, len as u64)?;
+        Ok(base)
+    }
+
+    fn unmap_guest(&mut self, addr: u64, len: usize) -> Result<(), String> {
+        // A range that was never mapped is not an error, so the registry is
+        // updated even when the host refuses: `munmap` of a hole is a no-op on
+        // Linux, and the guest must not see a failure for it.
+        let _ = sys::munmap_range(addr, len);
+        replace_range(addr, addr + len as u64, None);
+        Ok(())
+    }
+
+    fn protect_guest(&mut self, addr: u64, len: usize, prot: u64) -> Result<(), String> {
+        sys::mprotect_range(addr, len, host_prot(prot))
+            .map_err(|e| format!("mprotect({addr:#x}, {len:#x}, {prot:#x}) failed: errno {e}"))
     }
 }
 
@@ -272,19 +384,36 @@ impl Mem for Memory {
     fn seal_exec(&mut self, _addr: u64, _len: u64) -> Result<(), String> {
         Ok(())
     }
+
+    fn map_guest(&mut self, _addr: u64, len: usize, _prot: u64, _flags: u64) -> Result<u64, String> {
+        // The flat space is a bump allocator: there is no address to honour and
+        // no protection to apply, so a guest `mmap` is an allocation.
+        Mem::alloc(self, len)
+    }
+
+    fn unmap_guest(&mut self, _addr: u64, _len: usize) -> Result<(), String> {
+        // Nothing to give back: the bump pointer only moves forward, and the
+        // flat space has no per-mapping registry to update.
+        Ok(())
+    }
+
+    fn protect_guest(&mut self, _addr: u64, _len: usize, _prot: u64) -> Result<(), String> {
+        // The interpreter never writes to memory except where the guest told it
+        // to, so there is no protection to enforce.
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// One test, not three: the registry is process-global and append-only, so
-    /// the cases have to run in order on one thread — the last one fills the
-    /// table and would starve the others if they ran in parallel.
+    /// The registry is process-global, so every case uses its own address range
+    /// and asserts only about that range: the tests run in parallel.
     #[test]
     fn the_registry_answers_for_exactly_what_it_recorded() {
         let base = 0x1000_0000u64;
-        assert!(register_mapping(base as usize, 0x1000));
+        register_mapping(base, 0x1000).unwrap();
         assert!(mapped_range_ok(base, 0x1000), "the whole mapping");
         assert!(mapped_range_ok(base + 0x800, 0x800), "the tail");
         assert!(mapped_range_ok(base, 0), "an empty range at the start");
@@ -293,22 +422,40 @@ mod tests {
         assert!(!mapped_range_ok(base + 0x800, 0x801), "straddling the end");
         assert!(!mapped_range_ok(u64::MAX, 2), "an overflowing range");
 
-        // A range spanning two adjacent mappings is inside neither of them, so
-        // `contains` must say no rather than adding the two together.
+        // Two adjacent mappings are contiguous memory, so a range spanning the
+        // seam between them is mapped: `contains` must walk the run rather than
+        // require one entry to hold the whole range.
         let seam = 0x2000_0000u64;
-        assert!(register_mapping(seam as usize, 0x1000));
-        assert!(register_mapping((seam + 0x1000) as usize, 0x1000));
-        assert!(!mapped_range_ok(seam + 0x800, 0x1000), "spans the seam");
+        register_mapping(seam, 0x1000).unwrap();
+        register_mapping(seam + 0x1000, 0x1000).unwrap();
+        assert!(mapped_range_ok(seam + 0x800, 0x1000), "spans the seam");
+        assert!(!mapped_range_ok(seam + 0x800, 0x1801), "runs past the seam");
+    }
 
-        // Filling the table must fail the registration, not overwrite a slot:
-        // the caller then fails the allocation instead of handing out memory
-        // that `contains` will deny.
-        let mut n = 0;
-        while register_mapping(0x3000_0000 + n * 0x1000, 0x1000) {
-            n += 1;
-            assert!(n <= MAX_MAPPINGS, "the table never filled");
-        }
-        assert_eq!(n, MAX_MAPPINGS / 2 - 3, "two slots per mapping, three used");
-        assert!(mapped_range_ok(base, 0x1000), "nothing was overwritten");
+    /// `munmap` and `MAP_FIXED` both punch a hole in what is already there. The
+    /// parts outside the hole are still mapped, and `contains` has to keep
+    /// answering for them — otherwise a guest pointer that was fine before the
+    /// call becomes a spurious `EFAULT` after it.
+    #[test]
+    fn a_hole_keeps_the_parts_of_a_mapping_that_stick_out() {
+        let base = 0x4000_0000u64;
+        register_mapping(base, 0x3000).unwrap();
+
+        // Unmap the middle page: the head and the tail survive.
+        replace_range(base + 0x1000, base + 0x2000, None);
+        assert!(mapped_range_ok(base, 0x1000), "the head");
+        assert!(!mapped_range_ok(base + 0x1000, 0x1000), "the hole");
+        assert!(mapped_range_ok(base + 0x2000, 0x1000), "the tail");
+        assert!(!mapped_range_ok(base, 0x3000), "the whole range is not one mapping");
+
+        // A MAP_FIXED mapping over the hole fills it back in without touching
+        // the neighbours.
+        replace_range(base + 0x1000, base + 0x2000, Some((base + 0x1000, base + 0x2000)));
+        assert!(mapped_range_ok(base, 0x3000), "the range is whole again");
+
+        // Unmapping everything leaves nothing behind.
+        replace_range(base, base + 0x3000, None);
+        assert!(!mapped_range_ok(base, 1), "the head is gone");
+        assert!(!mapped_range_ok(base + 0x2000, 1), "the tail is gone");
     }
 }

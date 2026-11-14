@@ -8,10 +8,29 @@ pub const PROT_READ: i32 = 0x1;
 pub const PROT_WRITE: i32 = 0x2;
 pub const PROT_EXEC: i32 = 0x4;
 pub const MAP_PRIVATE: i32 = 0x02;
+pub const MAP_SHARED: i32 = 0x01;
+pub const MAP_FIXED: i32 = 0x10;
 pub const MAP_ANON: i32 = 0x1000;
+pub const MAP_NORESERVE: i32 = 0x40;
 /// Required on arm64 macOS to obtain executable memory at all.
 pub const MAP_JIT: i32 = 0x0800;
 pub const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
+/// Darwin's `O_*` bits (XNU <sys/fcntl.h>). Not one of them matches Linux's, so
+/// `runtime.rs` translates by name.
+pub const O_RDONLY: i32 = 0x0;
+pub const O_WRONLY: i32 = 0x1;
+pub const O_RDWR: i32 = 0x2;
+pub const O_APPEND: i32 = 0x8;
+pub const O_NONBLOCK: i32 = 0x4;
+pub const O_NOFOLLOW: i32 = 0x100;
+pub const O_CREAT: i32 = 0x200;
+pub const O_TRUNC: i32 = 0x400;
+pub const O_EXCL: i32 = 0x800;
+pub const O_DIRECTORY: i32 = 0x100000;
+pub const O_CLOEXEC: i32 = 0x1000000;
+/// Darwin's `AT_FDCWD` is -2; Linux's is -100. XNU happens to accept both, but
+/// relying on that would be relying on an accident.
+pub const AT_FDCWD: i32 = -2;
 /// Darwin signal numbers we install handlers for.
 pub const SIGBUS: i32 = 10;
 pub const SIGSEGV: i32 = 11;
@@ -40,6 +59,7 @@ extern "C" {
         fd: i32,
         off: i64,
     ) -> *mut c_void;
+    fn munmap(addr: *mut c_void, len: usize) -> i32;
     fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
     fn pthread_jit_write_protect_np(enabled: i32);
     fn getpagesize() -> i32;
@@ -50,6 +70,17 @@ extern "C" {
     fn sigaltstack(ss: *const stack_t, old: *mut stack_t) -> i32;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
     pub fn _exit(code: i32) -> !;
+    // The guest's file descriptors are host descriptors, so the guest's
+    // open/read/write/lseek/close are these, one for one. `openat` rather than
+    // `open`: aarch64 Linux has no `open` syscall, so every guest path arrives
+    // with a directory descriptor, and `AT_FDCWD` is the common case.
+    fn openat(dirfd: i32, path: *const u8, flags: i32, mode: i32) -> i32;
+    fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
+    fn close(fd: i32) -> i32;
+    fn lseek(fd: i32, off: i64, whence: i32) -> i64;
+    fn dup(fd: i32) -> i32;
+    fn fstat(fd: i32, buf: *mut c_void) -> i32;
+    fn fstatat(dirfd: i32, path: *const u8, buf: *mut c_void, flag: i32) -> i32;
 }
 
 /// The host's VM page size. On Apple Silicon this is 16 KiB, not the 4 KiB the
@@ -85,6 +116,7 @@ pub const UC_FAR: usize = 0x38;
 /// `struct timespec` is `{ time_t tv_sec; long tv_nsec; }` on both Linux and
 /// Darwin, so the guest's buffer can be filled in place.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct Timespec {
     pub tv_sec: i64,
     pub tv_nsec: i64,
@@ -371,6 +403,138 @@ pub fn mmap_rw(len: usize) -> Result<usize, String> {
     Ok(p as usize)
 }
 
+// ---------------------------------------------------------------------------
+// The guest's view of the host: memory mappings and file descriptors.
+//
+// Every one of these returns the host's `errno` on failure rather than a
+// formatted message. The guest has to see a number, and `runtime.rs` is where
+// Darwin's numbers become Linux's.
+// ---------------------------------------------------------------------------
+
+/// `mmap` at `addr` (0 for "anywhere") with Darwin `prot`/`flags`.
+pub fn mmap_at(addr: u64, len: usize, prot: i32, flags: i32) -> Result<u64, i32> {
+    let p = unsafe { mmap(addr as *mut c_void, len, prot, flags, -1, 0) };
+    if p == MAP_FAILED {
+        return Err(last_errno());
+    }
+    Ok(p as u64)
+}
+
+pub fn munmap_range(addr: u64, len: usize) -> Result<(), i32> {
+    if unsafe { munmap(addr as *mut c_void, len) } != 0 {
+        return Err(last_errno());
+    }
+    Ok(())
+}
+
+pub fn mprotect_range(addr: u64, len: usize, prot: i32) -> Result<(), i32> {
+    if unsafe { mprotect(addr as *mut c_void, len, prot) } != 0 {
+        return Err(last_errno());
+    }
+    Ok(())
+}
+
+/// `openat` with a NUL-terminated `path` (the terminator is the caller's).
+pub fn open_at(dirfd: i32, path: &[u8], flags: i32, mode: i32) -> Result<i32, i32> {
+    let fd = unsafe { openat(dirfd, path.as_ptr(), flags, mode) };
+    if fd < 0 {
+        return Err(last_errno());
+    }
+    Ok(fd)
+}
+
+pub fn read_fd(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
+    let n = unsafe { read(fd, buf.as_mut_ptr(), buf.len()) };
+    if n < 0 {
+        return Err(last_errno());
+    }
+    Ok(n as usize)
+}
+
+pub fn write_fd(fd: i32, buf: &[u8]) -> Result<usize, i32> {
+    let n = unsafe { write(fd, buf.as_ptr(), buf.len()) };
+    if n < 0 {
+        return Err(last_errno());
+    }
+    Ok(n as usize)
+}
+
+pub fn close_fd(fd: i32) -> Result<(), i32> {
+    if unsafe { close(fd) } != 0 {
+        return Err(last_errno());
+    }
+    Ok(())
+}
+
+pub fn lseek_fd(fd: i32, off: i64, whence: i32) -> Result<i64, i32> {
+    let r = unsafe { lseek(fd, off, whence) };
+    if r < 0 {
+        return Err(last_errno());
+    }
+    Ok(r)
+}
+
+pub fn dup_fd(fd: i32) -> Result<i32, i32> {
+    let r = unsafe { dup(fd) };
+    if r < 0 {
+        return Err(last_errno());
+    }
+    Ok(r)
+}
+
+pub fn fstat_fd(fd: i32) -> Result<DarwinStat, i32> {
+    let mut st: DarwinStat = unsafe { std::mem::zeroed() };
+    if unsafe { fstat(fd, &mut st as *mut DarwinStat as *mut c_void) } != 0 {
+        return Err(last_errno());
+    }
+    Ok(st)
+}
+
+pub fn fstatat_path(dirfd: i32, path: &[u8]) -> Result<DarwinStat, i32> {
+    let mut st: DarwinStat = unsafe { std::mem::zeroed() };
+    if unsafe { fstatat(dirfd, path.as_ptr(), &mut st as *mut DarwinStat as *mut c_void, 0) } != 0 {
+        return Err(last_errno());
+    }
+    Ok(st)
+}
+
+/// Darwin's `struct stat` on arm64: 144 bytes, with `st_birthtimespec` between
+/// the change time and the size. The guest's is a different shape entirely
+/// (128 bytes, `st_dev` and `st_ino` first), so `runtime.rs` rebuilds it field
+/// by field rather than copying.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DarwinStat {
+    pub st_dev: i32,
+    pub st_mode: u16,
+    pub st_nlink: u16,
+    pub st_ino: u64,
+    pub st_uid: u32,
+    pub st_gid: u32,
+    pub st_rdev: i32,
+    pub st_atimespec: Timespec,
+    pub st_mtimespec: Timespec,
+    pub st_ctimespec: Timespec,
+    pub st_birthtimespec: Timespec,
+    pub st_size: i64,
+    pub st_blocks: i64,
+    pub st_blksize: i32,
+    pub st_flags: u32,
+    pub st_gen: u32,
+    pub st_lspare: i32,
+    pub st_qspare: [i64; 2],
+}
+
+/// Darwin's `S_IFMT` and the file types the guest's `st_mode` needs.
+pub const S_IFMT: u16 = 0o170000;
+pub const S_IFREG: u16 = 0o100000;
+pub const S_IFDIR: u16 = 0o040000;
+pub const S_IFCHR: u16 = 0o020000;
+pub const S_IFBLK: u16 = 0o060000;
+pub const S_IFIFO: u16 = 0o010000;
+pub const S_IFLNK: u16 = 0o120000;
+pub const S_IFSOCK: u16 = 0o140000;
+
 /// The range `mprotect` will actually touch for `addr..addr+len`: it rounds the
 /// start *down* and the end *up* to whole host pages. The host page size
 /// (16 KiB on Apple Silicon), not the ELF 4 KiB page, is what it rounds to.
@@ -430,5 +594,32 @@ mod tests {
         assert_eq!(SA_ONSTACK, 0x1);
         assert_eq!(SA_SIGINFO, 0x40);
         assert_eq!(SA_NODEFER, 0x10);
+    }
+
+    /// `fstat` writes into this struct, so a wrong layout is memory corruption,
+    /// not a wrong answer. The offsets come from a C harness that printed
+    /// `offsetof` for every field; `st_birthtimespec` is the one that is easy to
+    /// forget, and leaving it out puts `st_size` 16 bytes early.
+    #[test]
+    fn darwin_stat_matches_the_platform() {
+        assert_eq!(size_of::<DarwinStat>(), 144);
+        assert_eq!(offset_of!(DarwinStat, st_dev), 0);
+        assert_eq!(offset_of!(DarwinStat, st_mode), 4);
+        assert_eq!(offset_of!(DarwinStat, st_nlink), 6);
+        assert_eq!(offset_of!(DarwinStat, st_ino), 8);
+        assert_eq!(offset_of!(DarwinStat, st_uid), 16);
+        assert_eq!(offset_of!(DarwinStat, st_gid), 20);
+        assert_eq!(offset_of!(DarwinStat, st_rdev), 24);
+        assert_eq!(offset_of!(DarwinStat, st_atimespec), 32);
+        assert_eq!(offset_of!(DarwinStat, st_mtimespec), 48);
+        assert_eq!(offset_of!(DarwinStat, st_ctimespec), 64);
+        assert_eq!(offset_of!(DarwinStat, st_birthtimespec), 80);
+        assert_eq!(offset_of!(DarwinStat, st_size), 96);
+        assert_eq!(offset_of!(DarwinStat, st_blocks), 104);
+        assert_eq!(offset_of!(DarwinStat, st_blksize), 112);
+        assert_eq!(offset_of!(DarwinStat, st_flags), 116);
+        assert_eq!(offset_of!(DarwinStat, st_gen), 120);
+        assert_eq!(offset_of!(DarwinStat, st_lspare), 124);
+        assert_eq!(offset_of!(DarwinStat, st_qspare), 128);
     }
 }

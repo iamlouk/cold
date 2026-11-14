@@ -1,0 +1,44 @@
+; The guest's own memory mappings: mmap, mprotect, MAP_FIXED, munmap, and a
+; file-backed mapping.
+;
+; Before this, every guest `mmap` was an anonymous RW page and `munmap` and
+; `mprotect` were no-ops. Now the protection bits and the address hint reach the
+; host, and the mapping registry follows them so `contains` keeps answering for
+; exactly what is mapped.
+;
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -pie -nostartfiles -nodefaultlibs -isystem %examples/sysroot/usr/include -isystem %examples/sysroot/usr/include/aarch64-linux-gnu -o %t.d/guestmmap %examples/guestmmap.c %examples/asm/glibcstart_aarch64.s -L%examples/sysroot/lib -lc
+; RUN: printf 'hello from a file' > %t.d/input.txt
+; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %t.d/guestmmap -- %t.d/input.txt | %FileCheck %s
+
+; An anonymous RW mapping the guest can write to.
+; CHECK: {{^}}mapped=written by the guest{{$}}
+
+; `mprotect(PROT_READ)` succeeds and leaves the contents alone.
+; CHECK: {{^}}readonly=written by the guest{{$}}
+
+; `MAP_FIXED` over the same address returns that address, and the old contents
+; are gone: the mapping was replaced, not reused.
+; CHECK: {{^}}fixed=1{{$}}
+; CHECK: {{^}}fixed_zeroed=1{{$}}
+
+; CHECK: {{^}}unmapped{{$}}
+
+; `munmap` really unmapped it, so `mprotect` on the range now fails. This is the
+; check that tells a real `munmap`/`mprotect` from a pair of no-ops.
+; CHECK: {{^}}protect_after_unmap=1{{$}}
+
+; A file-backed mapping: cold maps anonymous memory and fills it from the
+; descriptor, because a flat address space has no way to map a file.
+; CHECK: {{^}}file=hello from a file{{$}}
+
+; Filling the mapping must not move the descriptor's offset.
+; CHECK: {{^}}offset=0{{$}}
+; CHECK: guest exit code: 0
+
+; Without a path the guest stops after the anonymous half, which is the part
+; that runs on both engines.
+; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %t.d/guestmmap 2>&1 | %FileCheck %s --check-prefix=NOFILE
+; NOFILE: {{^}}protect_after_unmap=1{{$}}
+; NOFILE-NOT: {{^}}file=
+; NOFILE: guest exit code: 0
