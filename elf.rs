@@ -153,11 +153,11 @@ pub struct Ehdr {
 }
 
 pub fn parse_ehdr(buf: &[u8]) -> Result<Ehdr, String> {
-    let mut r = Reader::at(buf, 0);
-    let ident = r.bytes(16)?;
-    if ident[0..4] != ELF_MAGIC {
+    if buf.len() < EI_NIDENT || buf[0..4] != ELF_MAGIC {
         return Err("not an ELF file".into());
     }
+    let mut r = Reader::at(buf, 0);
+    let ident = r.bytes(EI_NIDENT)?;
     if ident[4] != ELFCLASS64 || ident[5] != ELFDATA2LSB {
         return Err("only 64-bit little-endian ELF supported".into());
     }
@@ -463,4 +463,36 @@ pub fn serialize_rela(w: &mut Writer, offset: u64, sym: u32, rtype: u32, addend:
 pub fn serialize_dyn(w: &mut Writer, tag: i64, val: u64) {
     w.i64(tag);
     w.u64(val);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn align_up_basic() {
+        assert_eq!(align_up(0, 16), 0);
+        assert_eq!(align_up(1, 16), 16);
+        assert_eq!(align_up(16, 16), 16);
+        assert_eq!(align_up(17, 16), 32);
+        assert_eq!(align_up(123, 1), 123);
+    }
+
+    #[test]
+    fn str_at_out_of_range_errors() {
+        assert!(str_at(b"\0abc", 99).is_err());
+        assert_eq!(str_at(b"\0abc\0", 1).unwrap(), "abc");
+    }
+
+    #[test]
+    fn ehdr_roundtrip() {
+        let mut w = Writer::new();
+        serialize_ehdr(&mut w, &Ehdr {
+            e_type: ET_DYN, machine: EM_RISCV, entry: 0x1234, phoff: 64,
+            shoff: 0x200, phnum: 2, shnum: 3, shstrndx: 2,
+        });
+        let e = parse_ehdr(&w.buf).unwrap();
+        assert_eq!((e.e_type, e.machine, e.entry, e.phoff, e.shoff, e.phnum, e.shnum, e.shstrndx),
+                   (ET_DYN, EM_RISCV, 0x1234, 64, 0x200, 2, 3, 2));
+    }
 }

@@ -1,0 +1,8 @@
+; Unknown Linux syscall numbers must exit the loader with an error.
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/badsys_aarch64.s -o %t.d/bad.o
+; RUN: %cold link --arch aarch64 -o %t.d/bad.elf %t.d/bad.o
+; RUN: %cold load --arch aarch64 --run %t.d/bad.elf 2>&1 | %FileCheck %s
+
+; CHECK: unsupported linux syscall 9999
+; CHECK: guest exit code: 127

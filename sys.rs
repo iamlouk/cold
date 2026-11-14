@@ -70,6 +70,24 @@ pub fn mmap_rw_jit_at(addr: Option<usize>, len: usize) -> Result<usize, String> 
     Ok(p as usize)
 }
 
+/// Plain anonymous RW mapping (for the guest stack; no JIT needed).
+pub fn mmap_rw(len: usize) -> Result<usize, String> {
+    let p = unsafe {
+        mmap(
+            std::ptr::null_mut(),
+            len,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANON,
+            -1,
+            0,
+        )
+    };
+    if p == MAP_FAILED {
+        return Err("mmap(RW) failed".into());
+    }
+    Ok(p as usize)
+}
+
 /// Flip JIT memory from writable to executable (W^X on arm64).
 pub fn mprotect_exec(addr: usize, len: usize) -> Result<(), String> {
     if unsafe { mprotect(addr as *mut c_void, len, PROT_READ | PROT_EXEC) } != 0 {
@@ -89,6 +107,10 @@ pub fn write_u64(addr: usize, v: u64) {
     unsafe {
         (addr as *mut u64).write_unaligned(v);
     }
+}
+
+pub fn read_u64(addr: usize) -> u64 {
+    unsafe { (addr as *const u64).read_unaligned() }
 }
 
 pub fn read_u32(addr: usize) -> u32 {

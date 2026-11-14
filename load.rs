@@ -29,14 +29,20 @@ const LINUX_SYS_WRITE: u64 = 64;
 const LINUX_SYS_EXIT: u64 = 93;
 const LINUX_SYS_EXIT_GROUP: u64 = 94;
 const LINUX_EBADF: u64 = 9;
-const LINUX_ENOSYS: u64 = 38;
+const EXIT_UNSUPPORTED_SYSCALL: i32 = 127;
 
 /// aarch64 stub appended after the loaded image (16 bytes):
 ///   ldr x16, #8   ; x16 = host trampoline address (literal at stub+8)
 ///   b   entry     ; jump into the guest
 ///   .quad trampoline
-const STUB_SIZE: usize = 16;
-const STUB_LDR_X16: u32 = 0x5800_0050; // ldr x16, #8
+const STUB_SIZE: usize = 32;
+const STACK_SIZE: usize = 64 * 1024;
+const AARCH64_MOV_SP_X17: u32 = 0x9100_023F; // mov sp, x17
+
+/// LDR (literal) 64-bit: ldr x<rt>, <byte_off> (byte_off must be 4-aligned).
+fn ldr_literal(rt: u32, byte_off: u32) -> u32 {
+    0x5800_0000 | (((byte_off / 4) & 0x7_ffff) << 5) | rt
+}
 
 pub struct LoadReport {
     pub arch: ArchKind,
@@ -49,7 +55,7 @@ pub struct LoadReport {
     pub verify: Vec<String>,
 }
 
-pub fn load(path: &Path, arch: ArchKind, run: bool) -> Result<LoadReport, String> {
+pub fn load(path: &Path, arch: ArchKind, run: bool, guest_args: &[String]) -> Result<LoadReport, String> {
     let file = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let ehdr = parse_ehdr(&file)?;
     if ehdr.e_type != ET_DYN && ehdr.e_type != ET_EXEC {
@@ -72,6 +78,15 @@ pub fn load(path: &Path, arch: ArchKind, run: bool) -> Result<LoadReport, String
 
     // 2. Map and copy. The stub needs 16-byte alignment for its literal load.
     let map_len = (span as usize) + STUB_SIZE + 16;
+    // The guest gets its own stack (separate RW mapping, like a real kernel):
+    // [argc][argv..][NULL][envp..][NULL][auxv..] with strings above, sp 16-aligned.
+    let stack_top = if arch == ArchKind::AArch64 {
+        let sb = sys::mmap_rw(STACK_SIZE)?;
+        let sp = build_initial_stack(sb, guest_args);
+        Some(sp)
+    } else {
+        None
+    };
     // ET_DYN: map anywhere, bias = base - min_vaddr. ET_EXEC: map fixed at the
     // link-time address, bias = 0.
     let fixed = if ehdr.e_type == ET_EXEC {
@@ -146,15 +161,19 @@ pub fn load(path: &Path, arch: ArchKind, run: bool) -> Result<LoadReport, String
             }
         }
         let trampoline = linux_syscall_trampoline as extern "C" fn() -> u64;
-        let delta = entry_addr as i64 - (stub_addr + INSTR_SIZE) as i64;
+        let delta = entry_addr as i64 - (stub_addr + 3 * INSTR_SIZE) as i64;
         if delta % INSTR_SIZE as i64 != 0 || delta < -(1 << 27) || delta >= (1 << 27) {
             return Err(format!("entry stub branch out of range: {delta:#x}"));
         }
         let branch = AARCH64_B | ((delta >> 2) as u32 & 0x03ff_ffff);
-        sys::copy_to(stub_addr as usize, &STUB_LDR_X16.to_le_bytes());
-        sys::copy_to((stub_addr + INSTR_SIZE) as usize, &branch.to_le_bytes());
-        sys::write_u64((stub_addr + 8) as usize, trampoline as u64);
-        let _ = STUB_LITERAL.set(stub_addr + 8);
+        let sp = stack_top.expect("aarch64 run builds a stack");
+        sys::copy_to(stub_addr as usize, &ldr_literal(16, 16).to_le_bytes()); // ldr x16, trampoline
+        sys::copy_to((stub_addr + INSTR_SIZE) as usize, &ldr_literal(17, 20).to_le_bytes()); // ldr x17, sp
+        sys::copy_to((stub_addr + 2 * INSTR_SIZE) as usize, &AARCH64_MOV_SP_X17.to_le_bytes());
+        sys::copy_to((stub_addr + 3 * INSTR_SIZE) as usize, &branch.to_le_bytes());
+        sys::write_u64((stub_addr + 16) as usize, trampoline as u64);
+        sys::write_u64((stub_addr + 24) as usize, sp);
+        let _ = STUB_LITERAL.set(stub_addr + 16);
         sys::mprotect_exec(base, map_len)?;
         if run {
             // Run the guest in a forked child so its exit_group status is
@@ -256,11 +275,88 @@ fn translate(nr: u64, a: [u64; 6]) -> u64 {
         }
         LINUX_SYS_EXIT | LINUX_SYS_EXIT_GROUP => std::process::exit(a[0] as i32),
         // TODO(dynamic): brk/mmap/mprotect for a guest allocator; writev; etc.
-        _ => errno(LINUX_ENOSYS),
+        _ => {
+            eprintln!("error: unsupported linux syscall {nr}");
+            std::process::exit(EXIT_UNSUPPORTED_SYSCALL)
+        }
     }
 }
 
 /// Negative errno as the u64 the kernel would return in x0.
 fn errno(e: u64) -> u64 {
     (-(e as i64)) as u64
+}
+
+// Linux auxv tags we provide.
+const AT_NULL: u64 = 0;
+const AT_PHDR: u64 = 3;
+const AT_PHENT: u64 = 4;
+const AT_PHNUM: u64 = 5;
+const AT_PAGESZ: u64 = 6;
+const AT_ENTRY: u64 = 9;
+const AT_UID: u64 = 11;
+const AT_EUID: u64 = 12;
+const AT_GID: u64 = 13;
+const AT_EGID: u64 = 14;
+const AT_SECURE: u64 = 23;
+const AT_RANDOM: u64 = 25;
+
+/// Build the initial process stack at the top of `stack_base..+STACK_SIZE`
+/// and return the value SP should have at e_entry (16-byte aligned).
+fn build_initial_stack(stack_base: usize, guest_args: &[String]) -> u64 {
+    let top = stack_base as u64 + STACK_SIZE as u64;
+    let env: Vec<(String, String)> = std::env::vars().collect();
+    // auxv: fixed tags + AT_RANDOM pointer (16 bytes stored in the stack).
+    let mut auxv: Vec<(u64, u64)> = vec![
+        (AT_PHDR, 0), (AT_PHENT, crate::elf::PHDR_SIZE as u64), (AT_PHNUM, 0), // patched below
+        (AT_PAGESZ, crate::elf::PAGE_SIZE),
+        (AT_ENTRY, 0),
+        (AT_UID, 1000), (AT_EUID, 1000), (AT_GID, 1000), (AT_EGID, 1000),
+        (AT_SECURE, 0),
+        (AT_RANDOM, 0), // patched below
+        (AT_NULL, 0),
+    ];
+    // Place strings at the very top, then the pointer/auxv area below.
+    let mut str_area = top;
+    let place_str = |s: &str, str_area: &mut u64| -> u64 {
+        let bytes = s.as_bytes();
+        *str_area -= bytes.len() as u64 + 1;
+        unsafe {
+            sys::copy_to(*str_area as usize, bytes);
+            *((*str_area + bytes.len() as u64) as *mut u8) = 0;
+        }
+        *str_area
+    };
+    let argv: Vec<u64> = guest_args.iter().map(|a| place_str(a, &mut str_area)).collect();
+    let envp: Vec<u64> = env.iter().map(|(k, v)| place_str(&format!("{k}={v}"), &mut str_area)).collect();
+    let random_ptr = place_str("\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10", &mut str_area) as u64;
+    for e in auxv.iter_mut() {
+        if e.0 == AT_RANDOM {
+            e.1 = random_ptr;
+        }
+    }
+    // pointer area: argc, argv, NULL, envp, NULL, auxv
+    let n = 1 + argv.len() + 1 + envp.len() + 1 + auxv.len() * 2;
+    let mut sp = str_area & !0xf; // 16-byte align
+    sp -= (n as u64) * 8;
+    sp &= !0xf;
+    let mut w = sp;
+    let put = |v: u64, w: &mut u64| {
+        sys::write_u64(*w as usize, v);
+        *w += 8;
+    };
+    put(argv.len() as u64, &mut w);
+    for a in &argv {
+        put(*a, &mut w);
+    }
+    put(0, &mut w);
+    for e in &envp {
+        put(*e, &mut w);
+    }
+    put(0, &mut w);
+    for (k, v) in &auxv {
+        put(*k, &mut w);
+        put(*v, &mut w);
+    }
+    sp
 }

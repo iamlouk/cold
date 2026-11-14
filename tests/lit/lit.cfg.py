@@ -17,6 +17,7 @@ llvm_bin = os.environ.get("COLD_LLVM_BIN", "/Users/lou/dev/llvm-project/build/re
 config.substitutions += [
     ("%cold", os.environ.get("COLD_BIN", os.path.join(repo, "build", "cargo", "debug", "cold"))),
     ("%FileCheck", os.path.join(llvm_bin, "FileCheck")),
+    ("%not", os.path.join(llvm_bin, "not")),
     ("%clang", shutil.which("clang") or "/usr/bin/clang"),
     ("%rustc", shutil.which("rustc") or "rustc"),
     ("%ldlld", os.environ.get("COLD_LDLLD", "/opt/homebrew/bin/ld.lld")),

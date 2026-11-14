@@ -98,7 +98,12 @@ fn cmd_link(args: &[String]) -> Result<(), String> {
 fn cmd_load(args: &[String]) -> Result<(), String> {
     let o = parse_opts(args, false)?;
     let file = o.positional.first().ok_or("missing FILE.elf")?;
-    let report = cold::load::load(file, o.arch, o.run)?;
+    let guest_args: Vec<String> = o
+        .positional
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let report = cold::load::load(file, o.arch, o.run, &guest_args)?;
     print!("{report}");
     Ok(())
 }

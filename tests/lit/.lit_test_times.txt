@@ -1,5 +1,9 @@
-2.656913e-01 inspect-object.test
-2.723651e-01 link-aarch64.test
-2.761292e-01 link-load-rv64.test
-2.687171e-01 lld-crosscheck.test
-2.854359e-01 load-run-aarch64.test
+1.611218e-01 inspect-object.test
+1.722000e-01 link-aarch64.test
+1.831281e-01 link-load-rv64.test
+1.671250e-01 lld-crosscheck.test
+1.719878e-01 load-run-aarch64.test
+1.807380e-01 multi-object-aarch64.test
+2.442808e-01 negative.test
+1.768291e-01 args-auxv-aarch64.test
+1.597393e-01 unknown-syscall.test

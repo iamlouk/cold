@@ -1,0 +1,8 @@
+; Cross-object symbol resolution: _start (main.o) calls answer (lib.o).
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/main_aarch64.s -o %t.d/main.o
+; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/lib_aarch64.s -o %t.d/lib.o
+; RUN: %cold link --arch aarch64 -o %t.d/multi.elf %t.d/main.o %t.d/lib.o
+; RUN: %cold load --arch aarch64 --run %t.d/multi.elf 2>&1 | %FileCheck %s
+
+; CHECK: guest exit code: 42
