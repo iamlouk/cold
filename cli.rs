@@ -2,8 +2,8 @@
 //!
 //! Usage:
 //!   cold link    --arch ARCH -o OUT.elf [--entry SYM] OBJ...
-//!   cold load    [--arch ARCH] [--run] [--sysroot DIR] [--clear-env] [--env K=V]... FILE.elf [ARGS...]
-//!   cold run     [--sysroot DIR] [--clear-env] [--env K=V]... FILE.elf [ARGS...]
+//!   cold load    [--arch ARCH] [--run] [--sysroot DIR] [-L DIR]... [--clear-env] [--env K=V]... FILE.elf [ARGS...]
+//!   cold run     [--sysroot DIR] [-L DIR]... [--clear-env] [--env K=V]... FILE.elf [ARGS...]
 //!   cold inspect FILE.elf
 //!
 //! `cold <cmd> --help` explains each flag.
@@ -15,7 +15,7 @@ use clap::{Parser, Subcommand};
 
 use cold::arch::ArchKind;
 use cold::elf::*;
-use cold::load::EnvSpec;
+use cold::load::{EnvSpec, SearchPath};
 
 /// Educational multi-arch (aarch64/rv64) ELF linker and loader
 #[derive(Parser)]
@@ -54,6 +54,10 @@ enum Cmd {
         /// guest's arch under examples/
         #[arg(long)]
         sysroot: Option<PathBuf>,
+        /// extra directory to search for libraries, before the sysroot
+        /// (repeatable)
+        #[arg(short = 'L', long = "library-path", value_name = "DIR")]
+        library_path: Vec<PathBuf>,
         /// drop all host environment variables before applying --env
         #[arg(long)]
         clear_env: bool,
@@ -72,6 +76,10 @@ enum Cmd {
         /// guest's arch under examples/
         #[arg(long)]
         sysroot: Option<PathBuf>,
+        /// extra directory to search for libraries, before the sysroot
+        /// (repeatable)
+        #[arg(short = 'L', long = "library-path", value_name = "DIR")]
+        library_path: Vec<PathBuf>,
         /// drop all host environment variables before applying --env
         #[arg(long)]
         clear_env: bool,
@@ -105,11 +113,13 @@ fn main() -> ExitCode {
 fn run(cli: &Cli) -> Result<(), String> {
     match &cli.cmd {
         Cmd::Link { arch, output, entry, objects } => cmd_link(*arch, output, entry, objects),
-        Cmd::Load { arch, run, sysroot, clear_env, env, file, args } => {
-            cmd_load(*arch, *run, sysroot.as_deref(), *clear_env, env, file, args)
+        Cmd::Load { arch, run, sysroot, library_path, clear_env, env, file, args } => {
+            let search = SearchPath::new(sysroot.clone(), library_path.clone());
+            cmd_load(*arch, *run, &search, *clear_env, env, file, args)
         }
-        Cmd::Run { sysroot, clear_env, env, file, args } => {
-            cmd_load(None, true, sysroot.as_deref(), *clear_env, env, file, args)
+        Cmd::Run { sysroot, library_path, clear_env, env, file, args } => {
+            let search = SearchPath::new(sysroot.clone(), library_path.clone());
+            cmd_load(None, true, &search, *clear_env, env, file, args)
         }
         Cmd::Inspect { file } => cmd_inspect(file),
     }
@@ -136,7 +146,7 @@ fn cmd_link(arch: ArchKind, output: &Path, entry: &str, objects: &[PathBuf]) -> 
 fn cmd_load(
     arch: Option<ArchKind>,
     run: bool,
-    sysroot: Option<&Path>,
+    search: &SearchPath,
     clear_env: bool,
     env: &[String],
     file: &Path,
@@ -151,7 +161,7 @@ fn cmd_load(
     let mut guest_args = vec![file.to_string_lossy().into_owned()];
     guest_args.extend(args.iter().cloned());
     let env_spec = EnvSpec { clear: clear_env, vars };
-    let report = cold::load::load(file, arch, run, &guest_args, sysroot, &env_spec)?;
+    let report = cold::load::load(file, arch, run, &guest_args, search, &env_spec)?;
     print!("{report}");
     // The guest's exit code is in the report, not in cold's exit status: cold
     // succeeded at loading and running it, and a guest that exits 42 is not a

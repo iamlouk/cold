@@ -248,7 +248,7 @@ mod tests {
 
     #[test]
     fn an_unknown_relocation_type_is_an_error() {
-        let e = Riscv64.apply(&reloc(999, 0, 0, 0, None), &mut vec![0u8; 4]).unwrap_err();
+        let e = Riscv64.apply(&reloc(999, 0, 0, 0, None), &mut [0u8; 4]).unwrap_err();
         assert!(e.contains("unsupported relocation type 999"), "{e}");
     }
 
@@ -256,7 +256,7 @@ mod tests {
     /// write into whatever follows.
     #[test]
     fn a_place_past_the_image_is_an_error() {
-        let e = Riscv64.apply(&reloc(R_RISCV_64, 0, 0, 0x100, None), &mut vec![0u8; 8]).unwrap_err();
+        let e = Riscv64.apply(&reloc(R_RISCV_64, 0, 0, 0x100, None), &mut [0u8; 8]).unwrap_err();
         assert!(e.contains("out of bounds"), "{e}");
     }
 }

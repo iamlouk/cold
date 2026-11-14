@@ -641,6 +641,27 @@ pub fn default_sysroot(arch: ArchKind) -> PathBuf {
         .join("lib")
 }
 
+/// Where libraries are looked for.
+///
+/// ld.so has the same two concepts: `LD_LIBRARY_PATH` entries are searched as
+/// given, while a sysroot is a prefix the standard subdirectories hang off.
+/// cold has no `ld.so.cache`, so these are the only two sources, and the
+/// explicit directories win — the caller named them for this run.
+#[derive(Default)]
+pub struct SearchPath {
+    /// Searched as given, in order, before the root.
+    pub dirs: Vec<PathBuf>,
+    /// The sysroot prefix. `None` means the fixture default for whichever arch
+    /// the guest turns out to be, which is only known after the header is read.
+    pub root: Option<PathBuf>,
+}
+
+impl SearchPath {
+    pub fn new(root: Option<PathBuf>, dirs: Vec<PathBuf>) -> SearchPath {
+        SearchPath { dirs, root }
+    }
+}
+
 /// Load `path`, and with `run` execute it.
 ///
 /// `arch` may be `None`, in which case the ELF header decides — that is what
@@ -652,7 +673,7 @@ pub fn load(
     arch: Option<ArchKind>,
     run: bool,
     guest_args: &[String],
-    sysroot: Option<&Path>,
+    search: &SearchPath,
     env: &EnvSpec,
 ) -> Result<LoadReport, String> {
     let file = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -674,9 +695,7 @@ pub fn load(
             )
         })?,
     };
-    let sysroot = sysroot
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| default_sysroot(arch));
+    let root = search.root.clone().unwrap_or_else(|| default_sysroot(arch));
     // A natively executed guest must be position-independent: XNU rejects
     // MAP_JIT|MAP_FIXED, so the kernel has to choose the base address. The
     // interpreter has no such constraint — it places the image itself.
@@ -707,7 +726,7 @@ pub fn load(
     let mut images = vec![Image::load("<main>", file, arch, mem)?];
     let needed = images[0].dyninfo.as_ref().map(|d| d.needed.clone()).unwrap_or_default();
     if !needed.is_empty() {
-        load_needed(&mut images, &sysroot, arch, mem)?;
+        load_needed(&mut images, &search.dirs, &root, arch, mem)?;
     }
 
     // TLS blocks come before relocation: a TP-relative relocation needs to know
@@ -852,22 +871,30 @@ pub fn load(
 /// the root.
 const SYSROOT_SUBDIRS: [&str; 3] = ["", "lib", "usr/lib"];
 
-fn find_library(sysroot: &Path, name: &str) -> Result<std::path::PathBuf, String> {
+fn find_library(dirs: &[PathBuf], root: &Path, name: &str) -> Result<PathBuf, String> {
     let mut tried = Vec::new();
-    for sub in SYSROOT_SUBDIRS {
-        let path = sysroot.join(sub).join(name);
+    for dir in dirs {
+        let path = dir.join(name);
         if path.is_file() {
             return Ok(path);
         }
         tried.push(path.display().to_string());
     }
-    Err(format!("{name}: not found in sysroot (tried {})", tried.join(", ")))
+    for sub in SYSROOT_SUBDIRS {
+        let path = root.join(sub).join(name);
+        if path.is_file() {
+            return Ok(path);
+        }
+        tried.push(path.display().to_string());
+    }
+    Err(format!("{name}: not found (tried {})", tried.join(", ")))
 }
 
 /// Load each `DT_NEEDED` library from the sysroot, depth-first.
 fn load_needed(
     images: &mut Vec<Image>,
-    sysroot: &Path,
+    dirs: &[PathBuf],
+    root: &Path,
     arch: ArchKind,
     mem: &mut dyn Mem,
 ) -> Result<(), String> {
@@ -879,7 +906,7 @@ fn load_needed(
         if images.iter().any(|i| i.name.ends_with(&lib)) {
             continue;
         }
-        let path = find_library(sysroot, &lib)?;
+        let path = find_library(dirs, root, &lib)?;
         let file = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let img = Image::load(&lib, file, arch, mem)?;
         if let Some(d) = &img.dyninfo {

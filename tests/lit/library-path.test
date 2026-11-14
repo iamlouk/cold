@@ -1,0 +1,27 @@
+; `-L` / `--library-path` adds a directory searched as given, before the
+; sysroot. ld.so has the same two concepts: `LD_LIBRARY_PATH` entries are used
+; verbatim, while a sysroot is a prefix the standard subdirectories hang off.
+;
+; The library here lives in `plugins/`, which is neither the sysroot root nor
+; `lib/` nor `usr/lib/`, so the default sysroot cannot find it and only the
+; explicit directory can.
+; RUN: mkdir -p %t.d/plugins %t.d/old
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -Wl,--version-script=%examples/verlib.map -o %t.d/plugins/libver.so %examples/verlib.c
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -Wl,--version-script=%examples/verold.map -o %t.d/old/libver.so %examples/verold.c
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -nostdlib -pie -o %t.d/vermain %examples/vermain.c -L%t.d/plugins -lver
+
+; Found through -L, and the guest runs: 217 is the versioned answer.
+; RUN: %cold load --arch aarch64 --run -L %t.d/plugins %t.d/vermain | %FileCheck %s --check-prefix=FOUND
+; FOUND: dynamic: 2 image(s), 3 relocs, 1 svc patched
+; FOUND: guest exit code: 217
+
+; Without it, the default sysroot has no libver.so and the error lists every
+; directory that was tried, so a wrong -L is diagnosable.
+; RUN: %not %cold load --arch aarch64 --run %t.d/vermain 2>&1 | %FileCheck %s --check-prefix=MISSING
+; MISSING: libver.so: not found (tried
+
+; The explicit directory wins over the sysroot. Both hold a libver.so; the one
+; in -L is the old library, which has no foo@V2, so taking it is what makes this
+; fail. If the sysroot won, the guest would exit 217 instead.
+; RUN: %not %cold load --arch aarch64 --run -L %t.d/old --sysroot %t.d/plugins %t.d/vermain 2>&1 | %FileCheck %s --check-prefix=ORDER
+; ORDER: unresolved symbol 'foo@V2'
