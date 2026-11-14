@@ -1,0 +1,10 @@
+; A syscall with a pointer outside every guest mapping must return -EFAULT, not
+; fault inside the loader's SIGTRAP handler.
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/badptr_aarch64.s -o %t.d/badptr.o
+; RUN: %cold link --arch aarch64 -o %t.d/badptr.elf %t.d/badptr.o
+; RUN: %cold load --arch aarch64 --run %t.d/badptr.elf | %FileCheck %s
+
+; getrandom(0x1000, 16) returns -EFAULT and the guest carries on to exit 7.
+; A SIGSEGV inside the handler would show up as exit code 139 instead.
+; CHECK: guest exit code: 7

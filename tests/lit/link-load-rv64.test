@@ -6,7 +6,7 @@
 
 ; CHECK: arch:            riscv64
 ; CHECK: load bias:       0x{{[0-9a-f]+}}
-; CHECK: PT_LOAD count:   1
+; CHECK: PT_LOAD count:   2
 ; CHECK: relocs applied:  1
 ; CHECK: svc patched:     0
 ; CHECK: entry instruction: 0x{{[0-9a-f]+}}

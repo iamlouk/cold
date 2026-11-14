@@ -4,7 +4,9 @@
 ; RUN: %cold inspect %t.d/sum.elf | %FileCheck %s
 
 ; CHECK: type:          DYN (pie/shared)  e_machine: 183  entry: 0x{{[0-9a-f]+}}
-; CHECK: phdr LOAD    off 0x{{[0-9a-f]+}} vaddr 0x{{[0-9a-f]+}} filesz 0x{{[0-9a-f]+}} memsz 0x{{[0-9a-f]+}} flags 0x7 align 0x1000
+; Two PT_LOADs, not one RWX segment: R-X for code+metadata, RW- for .data/.bss.
+; CHECK: phdr LOAD    off 0x{{[0-9a-f]+}} vaddr 0x{{[0-9a-f]+}} filesz 0x{{[0-9a-f]+}} memsz 0x{{[0-9a-f]+}} flags 0x5 align 0x4000
+; CHECK: phdr LOAD    off 0x{{[0-9a-f]+}} vaddr 0x{{[0-9a-f]+}} filesz 0x{{[0-9a-f]+}} memsz 0x{{[0-9a-f]+}} flags 0x6 align 0x4000
 ; CHECK: phdr DYNAMIC
 ; CHECK: .text
 ; CHECK: .data

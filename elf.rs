@@ -16,6 +16,12 @@ pub const EM_RISCV: u16 = 243;
 
 pub const PT_LOAD: u32 = 1;
 pub const PT_DYNAMIC: u32 = 2;
+pub const PT_INTERP: u32 = 3;
+pub const PT_NOTE: u32 = 4;
+pub const PT_PHDR: u32 = 6;
+pub const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
+pub const PT_GNU_STACK: u32 = 0x6474_e551;
+pub const PT_GNU_RELRO: u32 = 0x6474_e552;
 
 pub const PF_X: u32 = 1;
 pub const PF_W: u32 = 2;
@@ -27,7 +33,12 @@ pub const SHT_SYMTAB: u32 = 2;
 pub const SHT_STRTAB: u32 = 3;
 pub const SHT_RELA: u32 = 4;
 pub const SHT_DYNAMIC: u32 = 6;
+pub const SHT_NOTE: u32 = 7;
 pub const SHT_NOBITS: u32 = 8;
+pub const SHT_DYNSYM: u32 = 11;
+pub const SHT_INIT_ARRAY: u32 = 14;
+pub const SHT_FINI_ARRAY: u32 = 15;
+pub const SHT_GNU_HASH: u32 = 0x6fff_fff6;
 
 pub const SHF_WRITE: u64 = 0x1;
 pub const SHF_ALLOC: u64 = 0x2;
@@ -43,19 +54,12 @@ pub const STB_WEAK: u8 = 2;
 pub const DT_NULL: i64 = 0;
 pub const DT_NEEDED: i64 = 1;
 pub const DT_PLTRELSZ: i64 = 2;
-pub const DT_PLTGOT: i64 = 3;
-pub const DT_HASH: i64 = 4;
 pub const DT_STRTAB: i64 = 5;
 pub const DT_SYMTAB: i64 = 6;
-pub const DT_STRSZ: i64 = 10;
-pub const DT_SYMENT: i64 = 11;
-pub const DT_PLTREL: i64 = 20;
-pub const DT_JMPREL: i64 = 23;
-pub const DT_REL: i64 = 17;
 pub const DT_RELA: i64 = 7;
 pub const DT_RELASZ: i64 = 8;
 pub const DT_RELAENT: i64 = 9;
-// TODO(dynamic): DT_SYMTAB, DT_STRTAB, DT_JMPREL, DT_PLTGOT, DT_RELACOUNT ...
+pub const DT_JMPREL: i64 = 23;
 
 pub const EHDR_SIZE: usize = 64;
 pub const PHDR_SIZE: usize = 56;
@@ -81,7 +85,7 @@ impl<'a> Reader<'a> {
         Self { buf, pos }
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        if self.pos.checked_add(n).map_or(true, |e| e > self.buf.len()) {
+        if self.pos.checked_add(n).is_none_or(|e| e > self.buf.len()) {
             return Err(format!("read out of bounds at {:#x} (+{n})", self.pos));
         }
         let s = &self.buf[self.pos..self.pos + n];
@@ -115,6 +119,12 @@ pub struct Writer {
     pub buf: Vec<u8>,
 }
 
+impl Default for Writer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Writer {
     pub fn new() -> Self {
         Self { buf: Vec::new() }
@@ -144,6 +154,9 @@ impl Writer {
     }
     pub fn len(&self) -> usize {
         self.buf.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
     }
     /// Overwrite bytes at an existing offset (used to stamp ehdr/phdrs into
     /// the image region, which the single PT_LOAD maps from file offset 0).
@@ -265,7 +278,17 @@ pub fn parse_shdrs(buf: &[u8], shoff: u64, shnum: u16) -> Result<Vec<Shdr>, Stri
     Ok(out)
 }
 
+/// The smallest page the ELF format allows (`p_align`).
 pub const PAGE_SIZE: u64 = 0x1000;
+/// The largest section alignment we accept: 64 KiB, the biggest page size any
+/// supported target uses. Anything larger is a malformed object, and would
+/// overflow the layout arithmetic.
+pub const MAX_SECTION_ALIGN: u64 = 0x1_0000;
+/// Alignment between the R-X and RW segments. Must be at least the host's VM
+/// page size: the loader seals the R-X segment with `mprotect`, and on Apple
+/// Silicon that rounds up to 16 KiB, so a 4 KiB gap would let the seal swallow
+/// the start of `.data` and the guest would fault on its first store.
+pub const SEGMENT_ALIGN: u64 = 0x4000;
 
 pub fn str_at(strtab: &[u8], off: u32) -> Result<String, String> {
     if off as usize >= strtab.len() {
@@ -298,7 +321,22 @@ pub struct Section {
     pub sh_type: u32,
     pub flags: u64,
     pub addralign: u64,
+    /// `sh_size`. For SHT_NOBITS this is the only size information there is:
+    /// `data` is empty because `.bss` occupies no file bytes, but it still
+    /// occupies `size` bytes of memory.
+    pub size: u64,
     pub data: Vec<u8>,
+}
+
+impl Section {
+    /// Bytes this section contributes to the image (file bytes, or `.bss` size).
+    pub fn image_len(&self) -> u64 {
+        if self.sh_type == SHT_NOBITS {
+            self.size
+        } else {
+            self.data.len() as u64
+        }
+    }
 }
 
 /// A parsed relocatable object file (ET_REL).
@@ -324,6 +362,16 @@ pub fn parse_object(buf: &[u8]) -> Result<Object, String> {
         } else {
             str_at(&shstr, sh.name_off)?
         };
+        // A bogus alignment would overflow the layout arithmetic downstream.
+        if sh.addralign > MAX_SECTION_ALIGN
+            || (sh.addralign > 1 && !sh.addralign.is_power_of_two())
+        {
+            return Err(format!(
+                "section {i} ({name}): sh_addralign {:#x} is not a usable alignment \
+                 (power of two, at most {MAX_SECTION_ALIGN:#x})",
+                sh.addralign
+            ));
+        }
         let data = if sh.sh_type == SHT_NOBITS {
             Vec::new()
         } else {
@@ -334,58 +382,77 @@ pub fn parse_object(buf: &[u8]) -> Result<Object, String> {
             sh_type: sh.sh_type,
             flags: sh.flags,
             addralign: sh.addralign,
+            size: sh.size,
             data,
         });
-    }
-    let mut symbols = Vec::new();
-    let mut relas = Vec::new();
-    for (i, sh) in shdrs.iter().enumerate() {
-        match sh.sh_type {
-            SHT_SYMTAB => {
-                let strtab = section_data(buf, &shdrs, sh.link as usize)?;
-                let data = section_data(buf, &shdrs, i)?;
-                let mut r = Reader::at(&data, 0);
-                while r.pos() < data.len() {
-                    let name_off = r.u32()?;
-                    let info = r.u8()?;
-                    let _other = r.u8()?;
-                    let shndx = r.u16()?;
-                    let value = r.u64()?;
-                    let _size = r.u64()?;
-                    symbols.push(Symbol {
-                        name: str_at(&strtab, name_off)?,
-                        bind: info >> 4,
-                        shndx,
-                        value,
-                    });
-                }
-            }
-            SHT_RELA => {
-                let data = section_data(buf, &shdrs, i)?;
-                let mut r = Reader::at(&data, 0);
-                let mut v = Vec::new();
-                while r.pos() < data.len() {
-                    let offset = r.u64()?;
-                    let info = r.u64()?;
-                    let addend = r.i64()?;
-                    v.push(Rela {
-                        offset,
-                        sym: (info >> 32) as u32,
-                        rtype: (info & 0xffff_ffff) as u32,
-                        addend,
-                    });
-                }
-                relas.push((sh.info as usize, v));
-            }
-            _ => {}
-        }
     }
     Ok(Object {
         machine: ehdr.machine,
         sections,
-        symbols,
-        relas,
+        symbols: parse_symtab(buf, &shdrs)?,
+        relas: parse_relas(buf, &shdrs)?,
     })
+}
+
+/// Every SHT_SYMTAB in the file, concatenated. Works on any ELF, not just
+/// ET_REL, so `cold inspect` can show the symbols of a linked image too.
+pub fn parse_symtab(buf: &[u8], shdrs: &[Shdr]) -> Result<Vec<Symbol>, String> {
+    let mut out = Vec::new();
+    for (i, sh) in shdrs.iter().enumerate() {
+        if sh.sh_type != SHT_SYMTAB {
+            continue;
+        }
+        let strtab = section_data(buf, shdrs, sh.link as usize)?;
+        let data = section_data(buf, shdrs, i)?;
+        let mut r = Reader::at(&data, 0);
+        while r.pos() < data.len() {
+            let name_off = r.u32()?;
+            let info = r.u8()?;
+            let _other = r.u8()?;
+            let shndx = r.u16()?;
+            let value = r.u64()?;
+            let _size = r.u64()?;
+            out.push(Symbol {
+                name: str_at(&strtab, name_off)?,
+                bind: info >> 4,
+                shndx,
+                value,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Every SHT_RELA in the file, as (target section index, relocations).
+pub fn parse_relas(buf: &[u8], shdrs: &[Shdr]) -> Result<Vec<(usize, Vec<Rela>)>, String> {
+    let mut out = Vec::new();
+    for (i, sh) in shdrs.iter().enumerate() {
+        if sh.sh_type != SHT_RELA {
+            continue;
+        }
+        let target = sh.info as usize;
+        if target >= shdrs.len() {
+            return Err(format!(
+                "rela section {i}: sh_info {target} is not a section index"
+            ));
+        }
+        let data = section_data(buf, shdrs, i)?;
+        let mut r = Reader::at(&data, 0);
+        let mut v = Vec::new();
+        while r.pos() < data.len() {
+            let offset = r.u64()?;
+            let info = r.u64()?;
+            let addend = r.i64()?;
+            v.push(Rela {
+                offset,
+                sym: (info >> 32) as u32,
+                rtype: (info & 0xffff_ffff) as u32,
+                addend,
+            });
+        }
+        out.push((target, v));
+    }
+    Ok(out)
 }
 
 fn section_data(buf: &[u8], shdrs: &[Shdr], idx: usize) -> Result<Vec<u8>, String> {
@@ -423,24 +490,15 @@ pub fn serialize_ehdr(w: &mut Writer, e: &Ehdr) {
     w.u16(e.shstrndx);
 }
 
-pub fn serialize_phdr(
-    w: &mut Writer,
-    p_type: u32,
-    flags: u32,
-    offset: u64,
-    vaddr: u64,
-    filesz: u64,
-    memsz: u64,
-    align: u64,
-) {
-    w.u32(p_type);
-    w.u32(flags);
-    w.u64(offset);
-    w.u64(vaddr);
-    w.u64(vaddr); // p_paddr
-    w.u64(filesz);
-    w.u64(memsz);
-    w.u64(align);
+pub fn serialize_phdr(w: &mut Writer, p: &Phdr) {
+    w.u32(p.p_type);
+    w.u32(p.flags);
+    w.u64(p.offset);
+    w.u64(p.vaddr);
+    w.u64(p.vaddr); // p_paddr
+    w.u64(p.filesz);
+    w.u64(p.memsz);
+    w.u64(p.align);
 }
 
 pub fn serialize_shdr(w: &mut Writer, sh: &Shdr) {

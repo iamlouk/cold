@@ -1,4 +1,5 @@
-//! Hand-rolled Darwin FFI — three functions, zero dependencies.
+//! Hand-rolled Darwin FFI: memory mapping, W^X, signals, fork/waitpid, and the
+//! async-signal-safe output helpers the SIGTRAP handler needs. No dependencies.
 
 use std::ffi::c_void;
 
@@ -12,8 +13,15 @@ pub const MAP_ANON: i32 = 0x1000;
 pub const MAP_JIT: i32 = 0x0800;
 pub const MAP_FIXED: i32 = 0x10;
 pub const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
-/// Darwin signal number for `brk` traps (our patched syscall sites).
+/// Darwin signal numbers we install handlers for.
+pub const SIGBUS: i32 = 10;
+pub const SIGSEGV: i32 = 11;
+/// `brk` traps: our patched syscall sites.
 pub const SIGTRAP: i32 = 5;
+const SA_ONSTACK: i32 = 0x4000_0000;
+const SA_SIGINFO: i32 = 0x0400_0000;
+const ALTSTACK_SIZE: usize = 64 * 1024;
+const EINTR: i32 = 4;
 
 extern "C" {
     fn mmap(
@@ -26,6 +34,7 @@ extern "C" {
     ) -> *mut c_void;
     fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
     fn pthread_jit_write_protect_np(enabled: i32);
+    fn getpagesize() -> i32;
     fn fork() -> i32;
     #[cfg(target_os = "macos")]
     fn sigaction(sig: i32, sa: *const libc_sigaction, old: *mut libc_sigaction) -> i32;
@@ -35,15 +44,54 @@ extern "C" {
     pub fn _exit(code: i32) -> !;
 }
 
+/// The host's VM page size. On Apple Silicon this is 16 KiB, not the 4 KiB the
+/// ELF format assumes, and `mprotect` rounds every range up to it. That is why
+/// the linker leaves a whole host page between the R-X and RW segments: a 4 KiB
+/// gap would let the RX seal swallow the start of `.data`.
+pub fn host_page_size() -> usize {
+    unsafe { getpagesize() as usize }
+}
+
+/// Environment variables that change the loader's own behaviour (they are not
+/// forwarded to the guest).
+pub const ENV_DEBUG: &str = "COLD_DEBUG";
+pub const ENV_NO_FORK: &str = "COLD_NO_FORK";
+
+/// `COLD_DEBUG=1` turns on syscall/relocation tracing and the crash dump.
+pub fn debug_enabled() -> bool {
+    std::env::var_os(ENV_DEBUG).is_some()
+}
+
 // arm64 Darwin ucontext_t -> mcontext offsets, verified with a C harness that
 // dumps the raw ucontext of a deliberate `brk #0`: exception state far at
 // 0x38 / esr at 0x40, then x0..x28 at 0x48, fp 0x130, lr 0x138, sp 0x140,
 // pc 0x148.
 pub const UC_X0: usize = 0x48;
+/// x8 holds the Linux syscall number.
+pub const UC_X8: usize = UC_X0 + 8 * 8;
 pub const UC_LR: usize = 0x138;
 pub const UC_SP: usize = 0x140;
 pub const UC_PC: usize = 0x148;
 pub const UC_FAR: usize = 0x38;
+
+/// `struct timespec` is `{ time_t tv_sec; long tv_nsec; }` on both Linux and
+/// Darwin, so the guest's buffer can be filled in place.
+#[repr(C)]
+pub struct Timespec {
+    pub tv_sec: i64,
+    pub tv_nsec: i64,
+}
+
+pub const CLOCK_REALTIME: i32 = 0;
+
+extern "C" {
+    pub fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
+}
+
+/// The calling thread's `errno`.
+pub fn last_errno() -> i32 {
+    unsafe { *__error() }
+}
 
 /// Read one 64-bit slot of the interrupted thread's register context.
 pub fn uc_get(uc: *mut c_void, off: usize) -> u64 {
@@ -94,21 +142,26 @@ pub fn write_hex(fd: i32, v: u64) {
     unsafe { write(fd, buf.as_ptr(), n) };
 }
 
-/// Install `f` as the SIGTRAP handler (the guest's patched `brk #0` sites)
-/// on an alternate stack, so a guest with a broken sp still gets emulated.
-pub fn install_trap_handler(f: extern "C" fn(i32, *mut c_void, *mut c_void)) {
+/// Install `f` for `sig` on an alternate stack, so a guest with a broken sp
+/// still gets its handler run.
+fn install_handler(sig: i32, f: extern "C" fn(i32, *mut c_void, *mut c_void)) {
     unsafe {
-        static mut ALTSTACK: [u8; 64 * 1024] = [0; 64 * 1024];
+        static mut ALTSTACK: [u8; ALTSTACK_SIZE] = [0; ALTSTACK_SIZE];
         let mut ss: stack_t = std::mem::zeroed();
         ss.ss_sp = core::ptr::addr_of_mut!(ALTSTACK) as *mut c_void;
-        ss.ss_size = core::mem::size_of::<[u8; 64 * 1024]>();
+        ss.ss_size = ALTSTACK_SIZE;
         ss.ss_flags = 0;
         sigaltstack(&ss, std::ptr::null_mut());
         let mut sa: libc_sigaction = std::mem::zeroed();
         sa.sa_sigaction = f as usize;
-        sa.sa_flags = 0x40000000 | 0x04000000; // SA_ONSTACK | SA_SIGINFO
-        sigaction(SIGTRAP, &sa, std::ptr::null_mut());
+        sa.sa_flags = SA_ONSTACK | SA_SIGINFO;
+        sigaction(sig, &sa, std::ptr::null_mut());
     }
+}
+
+/// Install `f` as the SIGTRAP handler (the guest's patched `brk #0` sites).
+pub fn install_trap_handler(f: extern "C" fn(i32, *mut c_void, *mut c_void)) {
+    install_handler(SIGTRAP, f);
 }
 
 /// Append `s` to `buf` at `n` (truncating at the end).
@@ -203,24 +256,13 @@ const WEXITSTATUS_SHIFT: i32 = 8;
 const SIGNAL_BASE: i32 = 128;
 
 pub fn run_in_child(f: extern "C" fn()) -> Result<i32, String> {
-    if std::env::var_os("COLD_DEBUG").is_some() {
-        unsafe {
-            // Alternate stack so the handler still runs if the guest trashed sp.
-            static mut ALTSTACK: [u8; 64 * 1024] = [0; 64 * 1024];
-            let mut ss: stack_t = std::mem::zeroed();
-            ss.ss_sp = core::ptr::addr_of_mut!(ALTSTACK) as *mut c_void;
-            ss.ss_size = core::mem::size_of::<[u8; 64 * 1024]>();
-            ss.ss_flags = 0;
-            sigaltstack(&ss, std::ptr::null_mut());
-            let mut sa: libc_sigaction = std::mem::zeroed();
-            let handler: extern "C" fn(i32, *mut c_void, *mut c_void) = segv_handler;
-            sa.sa_sigaction = handler as usize;
-            sa.sa_flags = 0x40000000 | 0x04000000; // SA_ONSTACK | SA_SIGINFO
-            sigaction(11, &sa, std::ptr::null_mut()); // SIGSEGV
-            sigaction(10, &sa, std::ptr::null_mut()); // SIGBUS
-        }
+    if debug_enabled() {
+        install_handler(SIGSEGV, segv_handler);
+        install_handler(SIGBUS, segv_handler);
     }
-    if std::env::var_os("COLD_NO_FORK").is_some() {
+    if std::env::var_os(ENV_NO_FORK).is_some() {
+        // HACK: no fork, so the guest's exit status is lost — the guest's
+        // _exit() takes the whole process down with it.
         f();
         return Ok(0);
     }
@@ -233,7 +275,16 @@ pub fn run_in_child(f: extern "C" fn()) -> Result<i32, String> {
         unsafe { _exit(127) }
     }
     let mut status = 0i32;
-    unsafe { waitpid(pid, &mut status, 0) };
+    loop {
+        let r = unsafe { waitpid(pid, &mut status, 0) };
+        if r == pid {
+            break;
+        }
+        let e = unsafe { *__error() };
+        if e != EINTR {
+            return Err(format!("waitpid failed: errno {e}"));
+        }
+    }
     Ok(if status & WIFEXITED_MASK == 0 {
         (status >> WEXITSTATUS_SHIFT) & 0xff
     } else {
@@ -277,9 +328,11 @@ pub fn mmap_rw(len: usize) -> Result<usize, String> {
     Ok(p as usize)
 }
 
-/// Page-align and flip a range to RX.
+/// Page-align a range to the host page size and flip it to RX. The host page
+/// size (16 KiB on Apple Silicon), not the ELF 4 KiB page, is what `mprotect`
+/// actually rounds to.
 pub fn mprotect_exec_page(addr: usize, len: u64) -> Result<(), String> {
-    let page = crate::elf::PAGE_SIZE as usize;
+    let page = host_page_size();
     let start = addr & !(page - 1);
     let end = (addr + len as usize + page - 1) & !(page - 1);
     mprotect_exec(start, end - start)

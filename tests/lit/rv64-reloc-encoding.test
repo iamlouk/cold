@@ -1,0 +1,14 @@
+; rv64 splits a PC-relative address across `auipc` + `addi`, and the `addi`
+; half's relocation names the `auipc` instruction rather than the target. Get
+; that wrong and the destination register is clobbered, so check the actual
+; patched instructions rather than just the relocation count.
+; RUN: mkdir -p %t.d
+; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/sum_riscv64.rs -o %t.d/sum_rv.o
+; RUN: %cold link --arch riscv64 -o %t.d/sum_rv.elf %t.d/sum_rv.o
+; RUN: %objdump -d --no-show-raw-insn %t.d/sum_rv.elf | %FileCheck %s
+
+; `lla t3, ptr` and `lla a1, msg`: rd must stay t3 / a1, not become a0.
+; CHECK: addi t3, t3,
+; CHECK: addi a1, a1,
+; CHECK-NOT: addi a0, t3,
+; CHECK-NOT: addi a0, a1,

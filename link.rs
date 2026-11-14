@@ -1,47 +1,109 @@
 //! The linker: relocatable objects (ET_REL) in, one static-PIE executable
 //! (ET_DYN, linked at base 0) out.
 //!
-//! Pipeline: parse objects -> lay out allocatable sections into a single
-//! image (vaddr == file offset, base 0) -> resolve symbols -> apply
-//! relocations -> emit ELF header, program headers, dynamic table, sections.
+//! Pipeline: parse objects -> lay out allocatable sections into one image
+//! (vaddr == file offset, base 0) -> resolve symbols -> apply relocations ->
+//! emit ELF header, program headers, dynamic table, sections.
+//!
+//! The image we build, in file order:
+//!
+//! ```text
+//!   0x0000  ehdr (64) + 3 phdrs (168)            \
+//!   0x00f0  .text      code                       |  PT_LOAD #1  R-X
+//!           .rodata    constants                  |  (the loader seals it RX)
+//!           .rela.dyn  R_*_RELATIVE table         |
+//!           .dynamic   DT_RELA / DT_RELASZ / ...  /
+//!   page    .data      initialised data          \  PT_LOAD #2  RW-
+//!           .bss       zeroed data, no file bytes /  (stays writable)
+//!           .symtab .strtab .shstrtab shdrs         not loaded at all
+//! ```
+//!
+//! Two segments rather than one RWX segment because the loader seals every
+//! `PF_X` segment to RX: a single RWX segment would make the guest's own
+//! `.data` read-only. `vaddr == file offset` everywhere, so the loader's whole
+//! job is "mmap, copy, add the bias".
 
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::arch::{Arch, ArchKind};
+use crate::arch::{Arch, ArchKind, Reloc};
 use crate::elf::*;
 
-/// Single RWX segment covering the whole file. HACK: real linkers split
-/// R-X / R-- / RW- (W^X); splitting here is a TODO.
-const SEGMENT_FLAGS: u32 = PF_R | PF_W | PF_X;
-const SEGMENT_ALIGN: u64 = 0x1000;
-const PHDR_COUNT: usize = 2; // PT_LOAD + PT_DYNAMIC
+/// PT_LOAD (R-X), PT_LOAD (RW-), PT_DYNAMIC.
+const PHDR_COUNT: usize = 3;
 const SECTION_ALIGN: u64 = 16;
-// Section header indices used in sh_link, derived from OUT_NAMES order.
-const SH_SYMTAB: usize = 7;
-const SH_STRTAB: usize = 8;
 const DYN_COUNT: usize = 4; // DT_RELA, DT_RELASZ, DT_RELAENT, DT_NULL
 pub const ENTRY_DEFAULT: &str = "_start";
 
+/// Output section names, in the order their headers are emitted.
 const OUT_NAMES: [&str; 9] = [
     ".text", ".rodata", ".data", ".bss", ".rela.dyn", ".dynamic", ".symtab", ".strtab", ".shstrtab",
 ];
+// Section header indices: 0 is SHT_NULL, then OUT_NAMES in order.
+const SH_RELA_DYN: usize = 5;
+const SH_DYNAMIC: usize = 6;
+const SH_SYMTAB: usize = 7;
+const SH_STRTAB: usize = 8;
 
-/// Output bucket: .text / .rodata / .data / .bss.
-struct Bucket {
-    sh_type: u32,
-    flags: u64,
+/// The four output buckets every allocatable input section is sorted into.
+const BUCKET_TEXT: usize = 0;
+const BUCKET_RODATA: usize = 1;
+const BUCKET_DATA: usize = 2;
+const BUCKET_BSS: usize = 3;
+const BUCKET_COUNT: usize = 4;
+
+/// One contiguous range of the output image.
+#[derive(Clone, Copy)]
+struct Region {
     offset: u64,
-    end: u64,
+    size: u64,
 }
 
-impl Bucket {
-    fn new(sh_type: u32, flags: u64) -> Self {
-        Self { sh_type, flags, offset: 0, end: 0 }
+impl Region {
+    /// Reserve `size` bytes at `cursor`, aligned up to `align`.
+    fn at(cursor: &mut u64, size: u64, align: u64) -> Region {
+        *cursor = align_up(*cursor, align);
+        let r = Region { offset: *cursor, size };
+        *cursor += size;
+        r
     }
-    fn size(&self) -> u64 {
-        self.end - self.offset
+    fn end(&self) -> u64 {
+        self.offset + self.size
     }
+}
+
+/// Where every region ended up. `vaddr == file offset` throughout.
+struct Layout {
+    text: Region,
+    rodata: Region,
+    data: Region,
+    bss: Region,
+    rela: Region,
+    dynamic: Region,
+}
+
+impl Layout {
+    /// End of the read-only/executable part: everything up to here is PT_LOAD #1.
+    fn rx_end(&self) -> u64 {
+        self.dynamic.end()
+    }
+    /// Bytes backed by the file (`.bss` occupies no file space).
+    fn filesz(&self) -> u64 {
+        self.bss.offset
+    }
+    /// Bytes occupied in memory.
+    fn memsz(&self) -> u64 {
+        self.bss.end()
+    }
+}
+
+/// The output symbol table, built so that locals come first: ELF requires
+/// `sh_info` to be the index of the first non-local symbol.
+struct Symtab {
+    /// (name offset, bind, shndx, value) per entry; index 0 is the null symbol.
+    entries: Vec<(u32, u8, u16, u64)>,
+    strtab: Vec<u8>,
+    first_global: u32,
 }
 
 pub fn link(arch: ArchKind, inputs: &[&Path], entry: &str) -> Result<Vec<u8>, String> {
@@ -49,151 +111,106 @@ pub fn link(arch: ArchKind, inputs: &[&Path], entry: &str) -> Result<Vec<u8>, St
         return Err("no input objects".into());
     }
     let a = arch.make();
-    let objects: Vec<Object> = inputs
+    let objects = parse_objects(arch, inputs)?;
+    // The R_*_RELATIVE table's size is part of the layout, so count the
+    // absolute-pointer relocations before placing anything.
+    let nrel = objects
         .iter()
-        .map(|p| {
-            let buf = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
-            parse_object(&buf).map_err(|e| format!("{}: {e}", p.display()))
-        })
-        .collect::<Result<_, _>>()?;
-    for o in &objects {
-        if o.machine != arch.machine() {
+        .flat_map(|o| o.relas.iter())
+        .flat_map(|(_, relas)| relas.iter())
+        .filter(|r| r.rtype == a.abs64())
+        .count();
+    let (layout, placed) = layout(&objects, nrel)?;
+    let globals = resolve_globals(&objects, &placed)?;
+    let mut image = vec![0u8; layout.filesz() as usize];
+    copy_sections(&objects, &placed, &mut image)?;
+    let relative = apply_relocations(&*a, &objects, &placed, &globals, &mut image)?;
+    debug_assert_eq!(relative.len(), nrel, "RELATIVE count changed during layout");
+    let entry_addr = globals
+        .get(entry)
+        .map(|(v, _)| *v)
+        .ok_or_else(|| format!("entry symbol '{entry}' not found"))?;
+    let symtab = build_symtab(&objects, &placed, &globals)?;
+    emit(arch, &*a, image, &layout, &relative, entry_addr, &symtab)
+}
+
+fn parse_objects(arch: ArchKind, inputs: &[&Path]) -> Result<Vec<Object>, String> {
+    let mut objects = Vec::with_capacity(inputs.len());
+    for p in inputs {
+        let buf = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        let obj = parse_object(&buf).map_err(|e| format!("{}: {e}", p.display()))?;
+        if obj.machine != arch.machine() {
             return Err(format!(
-                "object e_machine {:#x} does not match --arch {}",
-                o.machine,
+                "{}: e_machine {:#x} does not match --arch {}",
+                p.display(),
+                obj.machine,
                 arch.name()
             ));
         }
+        objects.push(obj);
+    }
+    Ok(objects)
+}
+
+/// Three passes: size each bucket, give each bucket one contiguous range, then
+/// place the sections inside their bucket. Grouping by bucket (rather than
+/// laying sections out in input order) is what makes the emitted `.text` /
+/// `.data` section headers describe contiguous, non-overlapping ranges.
+fn layout(objects: &[Object], nrel: usize) -> Result<(Layout, Vec<Vec<u64>>), String> {
+    let mut sizes = [0u64; BUCKET_COUNT];
+    for obj in objects {
+        for sec in obj.sections.iter().filter(|s| s.flags & SHF_ALLOC != 0) {
+            let bi = bucket_of(sec);
+            sizes[bi] = align_up(sizes[bi], sec.addralign.max(1)) + sec.image_len();
+        }
     }
 
-    // --- Layout: every allocatable input section gets an image offset.
-    // vaddr == file offset because the single PT_LOAD starts at 0/0.
-    let mut buckets = [
-        Bucket::new(SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR), // .text
-        Bucket::new(SHT_PROGBITS, SHF_ALLOC),                 // .rodata
-        Bucket::new(SHT_PROGBITS, SHF_ALLOC | SHF_WRITE),     // .data
-        Bucket::new(SHT_NOBITS, SHF_ALLOC | SHF_WRITE),       // .bss
-    ];
+    let mut cursor = align_up((EHDR_SIZE + PHDR_SIZE * PHDR_COUNT) as u64, SECTION_ALIGN);
+    let text = Region::at(&mut cursor, sizes[BUCKET_TEXT], SECTION_ALIGN);
+    let rodata = Region::at(&mut cursor, sizes[BUCKET_RODATA], SECTION_ALIGN);
+    let rela = Region::at(&mut cursor, (nrel * RELA_SIZE) as u64, 8);
+    let dynamic = Region::at(&mut cursor, (DYN_COUNT * DYN_SIZE) as u64, 8);
+    // .data starts on a fresh segment boundary so PT_LOAD #2 can be mapped RW-
+    // on its own without the loader's RX seal reaching into it.
+    let data = Region::at(&mut cursor, sizes[BUCKET_DATA], SEGMENT_ALIGN);
+    let bss = Region::at(&mut cursor, sizes[BUCKET_BSS], SECTION_ALIGN);
+    let layout = Layout { text, rodata, data, bss, rela, dynamic };
+
+    let mut fill = [text.offset, rodata.offset, data.offset, bss.offset];
     let mut placed: Vec<Vec<u64>> = objects
         .iter()
         .map(|o| vec![u64::MAX; o.sections.len()])
         .collect();
-    let mut cursor = align_up((EHDR_SIZE + PHDR_SIZE * PHDR_COUNT) as u64, SECTION_ALIGN);
     for (oi, obj) in objects.iter().enumerate() {
         for (si, sec) in obj.sections.iter().enumerate() {
             if sec.flags & SHF_ALLOC == 0 {
                 continue;
             }
             let bi = bucket_of(sec);
-            cursor = align_up(cursor, sec.addralign.max(1));
-            placed[oi][si] = cursor;
-            if buckets[bi].end == 0 {
-                buckets[bi].offset = cursor;
-            }
-            cursor += sec.data.len() as u64;
-            buckets[bi].end = cursor;
+            fill[bi] = align_up(fill[bi], sec.addralign.max(1));
+            placed[oi][si] = fill[bi];
+            fill[bi] += sec.image_len();
         }
     }
-    let filesz = cursor; // .bss takes no file space
-    let memsz = buckets[3].end.max(filesz);
-
-    // --- Symbol resolution: locals per object, globals across objects.
-    let mut globals: HashMap<String, (u64, bool)> = HashMap::new(); // name -> (value, weak)
-    for (oi, obj) in objects.iter().enumerate() {
-        for sym in &obj.symbols {
-            if sym.bind == STB_LOCAL || sym.shndx == SHN_UNDEF || is_mapping_symbol(sym) {
-                continue; // $d/$x mapping symbols carry no link meaning
-            }
-            let value = local_sym_value(&placed[oi], sym)?;
-            let weak = sym.bind == STB_WEAK;
-            match globals.get(&sym.name) {
-                Some((_, true)) if !weak => {
-                    globals.insert(sym.name.clone(), (value, weak));
-                }
-                Some(_) if weak => {}
-                Some(_) => return Err(format!("duplicate symbol '{}'", sym.name)),
-                None => {
-                    globals.insert(sym.name.clone(), (value, weak));
-                }
-            }
-        }
-    }
-    let resolve = |obj: &Object, placed: &[u64], sym_idx: u32| -> Result<u64, String> {
-        if sym_idx == 0 {
-            return Ok(0);
-        }
-        let sym = obj
-            .symbols
-            .get(sym_idx as usize)
-            .ok_or_else(|| format!("symbol index {sym_idx} out of range"))?;
-        if is_mapping_symbol(sym) {
-            return Ok(0); // mapping symbol
-        }
-        if sym.shndx == SHN_UNDEF {
-            match globals.get(&sym.name) {
-                Some((v, _)) => Ok(*v),
-                None if sym.bind == STB_WEAK => Ok(0),
-                None => Err(format!("undefined symbol '{}'", sym.name)),
-            }
-        } else {
-            local_sym_value(placed, sym)
-        }
-    };
-
-    // --- Image + relocations.
-    let mut image = vec![0u8; filesz as usize];
-    for (oi, obj) in objects.iter().enumerate() {
-        for (si, sec) in obj.sections.iter().enumerate() {
-            let off = placed[oi][si];
-            if off != u64::MAX && !sec.data.is_empty() {
-                let o = off as usize;
-                image[o..o + sec.data.len()].copy_from_slice(&sec.data);
-            }
-        }
-    }
-    let mut relative: Vec<(u64, i64)> = Vec::new(); // (offset, addend) -> R_*_RELATIVE
-    for (oi, obj) in objects.iter().enumerate() {
-        for (target_si, relas) in &obj.relas {
-            let base = placed[oi][*target_si];
-            if base == u64::MAX {
-                return Err(format!(
-                    "relocations into non-allocatable section '{}'",
-                    obj.sections[*target_si].name
-                ));
-            }
-            for r in relas {
-                let place = base + r.offset;
-                let s = resolve(obj, &placed[oi], r.sym)?;
-                a.apply(r.rtype, &mut image, place, s, r.addend, place)?;
-                if r.rtype == a.abs64() {
-                    relative.push((place, s.wrapping_add(r.addend as u64) as i64));
-                }
-            }
-        }
-    }
-    let entry_addr = globals
-        .get(entry)
-        .map(|(v, _)| *v)
-        .ok_or_else(|| format!("entry symbol '{entry}' not found"))?;
-
-    emit(arch, &*a, image, filesz, memsz, &buckets, &relative, entry_addr, &objects, &placed, &globals)
-}
-
-fn is_mapping_symbol(sym: &Symbol) -> bool {
-    // $d/$x mapping symbols from the assembler carry no link meaning.
-    sym.name.starts_with('$')
+    debug_assert!(fill[BUCKET_TEXT] <= text.end() && fill[BUCKET_BSS] <= bss.end());
+    Ok((layout, placed))
 }
 
 fn bucket_of(sec: &Section) -> usize {
     if sec.sh_type == SHT_NOBITS {
-        3
+        BUCKET_BSS
     } else if sec.flags & SHF_EXECINSTR != 0 {
-        0
+        BUCKET_TEXT
     } else if sec.flags & SHF_WRITE != 0 {
-        2
+        BUCKET_DATA
     } else {
-        1
+        BUCKET_RODATA
     }
+}
+
+/// `$d`/`$x` mapping symbols from the assembler carry no link meaning.
+fn is_mapping_symbol(sym: &Symbol) -> bool {
+    sym.name.starts_with('$')
 }
 
 fn local_sym_value(placed: &[u64], sym: &Symbol) -> Result<u64, String> {
@@ -210,74 +227,243 @@ fn local_sym_value(placed: &[u64], sym: &Symbol) -> Result<u64, String> {
     Ok(base + sym.value)
 }
 
-/// Assemble the final file: ehdr, phdrs, image, .rela.dyn, .dynamic,
-/// .symtab, .strtab, .shstrtab, shdr table.
-#[allow(clippy::too_many_arguments)]
-fn emit(
-    arch: ArchKind,
+/// Globals across all objects: strong beats weak, two strong definitions are an
+/// error, and an undefined weak symbol resolves to 0 (the ELF rule).
+fn resolve_globals(
+    objects: &[Object],
+    placed: &[Vec<u64>],
+) -> Result<HashMap<String, (u64, bool)>, String> {
+    let mut globals: HashMap<String, (u64, bool)> = HashMap::new();
+    for (oi, obj) in objects.iter().enumerate() {
+        for sym in &obj.symbols {
+            if sym.bind == STB_LOCAL || sym.shndx == SHN_UNDEF || is_mapping_symbol(sym) {
+                continue;
+            }
+            let value = local_sym_value(&placed[oi], sym)?;
+            let weak = sym.bind == STB_WEAK;
+            match globals.get(&sym.name) {
+                Some((_, true)) if !weak => {
+                    globals.insert(sym.name.clone(), (value, weak));
+                }
+                Some(_) if weak => {}
+                Some(_) => return Err(format!("duplicate symbol '{}'", sym.name)),
+                None => {
+                    globals.insert(sym.name.clone(), (value, weak));
+                }
+            }
+        }
+    }
+    Ok(globals)
+}
+
+fn copy_sections(
+    objects: &[Object],
+    placed: &[Vec<u64>],
+    image: &mut [u8],
+) -> Result<(), String> {
+    for (oi, obj) in objects.iter().enumerate() {
+        for (si, sec) in obj.sections.iter().enumerate() {
+            let off = placed[oi][si];
+            if off == u64::MAX || sec.data.is_empty() {
+                continue;
+            }
+            let start = off as usize;
+            let end = start
+                .checked_add(sec.data.len())
+                .ok_or_else(|| format!("section '{}' offset overflows", sec.name))?;
+            let dst = image
+                .get_mut(start..end)
+                .ok_or_else(|| format!("section '{}' does not fit the image", sec.name))?;
+            dst.copy_from_slice(&sec.data);
+        }
+    }
+    Ok(())
+}
+
+fn resolve(
+    obj: &Object,
+    placed: &[u64],
+    globals: &HashMap<String, (u64, bool)>,
+    sym_idx: u32,
+) -> Result<u64, String> {
+    if sym_idx == 0 {
+        return Ok(0);
+    }
+    let sym = obj
+        .symbols
+        .get(sym_idx as usize)
+        .ok_or_else(|| format!("symbol index {sym_idx} out of range"))?;
+    if is_mapping_symbol(sym) {
+        return Ok(0);
+    }
+    // A global or weak symbol resolves through the global table even when it is
+    // defined in this very object: a strong definition elsewhere overrides a
+    // weak one here, and the table already applied that rule.
+    if sym.bind != STB_LOCAL {
+        if let Some((v, _)) = globals.get(&sym.name) {
+            return Ok(*v);
+        }
+        if sym.shndx == SHN_UNDEF {
+            return if sym.bind == STB_WEAK {
+                Ok(0)
+            } else {
+                Err(format!("undefined symbol '{}'", sym.name))
+            };
+        }
+    }
+    local_sym_value(placed, sym)
+}
+
+/// Apply every relocation, returning the `R_*_RELATIVE` entries the loader has
+/// to re-apply at run time (one per absolute pointer, since the image is
+/// position-independent and the load bias is not known at link time).
+fn apply_relocations(
     a: &dyn Arch,
-    mut image: Vec<u8>,
-    filesz: u64,
-    memsz: u64,
-    buckets: &[Bucket; 4],
-    relative: &[(u64, i64)],
-    entry: u64,
     objects: &[Object],
     placed: &[Vec<u64>],
     globals: &HashMap<String, (u64, bool)>,
-) -> Result<Vec<u8>, String> {
-    let mut cursor = align_up(filesz, 8);
-    let rela_off = cursor;
-    cursor += (relative.len() * RELA_SIZE) as u64;
-    let dyn_off = cursor;
-    cursor += (DYN_COUNT * DYN_SIZE) as u64;
-    cursor = align_up(cursor, 8);
-    let symtab_off = cursor;
-    let symtab_count = 1 + objects.iter().map(|o| o.symbols.len()).sum::<usize>();
-    cursor += (symtab_count * SYM_SIZE) as u64;
-    let strtab_off = cursor;
+    image: &mut [u8],
+) -> Result<Vec<(u64, i64)>, String> {
+    let mut relative = Vec::new();
+    for (oi, obj) in objects.iter().enumerate() {
+        for (target_si, relas) in &obj.relas {
+            let base = placed[oi][*target_si];
+            if base == u64::MAX {
+                return Err(format!(
+                    "relocations into non-allocatable section '{}'",
+                    obj.sections[*target_si].name
+                ));
+            }
+            // Resolve the whole section first: rv64 pairs an `auipc` with an
+            // `addi`/`ld`/`sd`, and the low half needs the high half's delta.
+            let mut resolved = Vec::with_capacity(relas.len());
+            for r in relas {
+                let place = base
+                    .checked_add(r.offset)
+                    .ok_or_else(|| format!("relocation offset {:#x} overflows", r.offset))?;
+                let s = resolve(obj, &placed[oi], globals, r.sym)?;
+                resolved.push((place, r.rtype, s, r.addend));
+            }
+            for &(place, rtype, s, addend) in &resolved {
+                let paired = match a.paired_high(rtype) {
+                    Some(high) => {
+                        // The low half's symbol value is the address of the
+                        // high half's instruction, not of the target.
+                        let hi = resolved
+                            .iter()
+                            .find(|(p, t, _, _)| *p == s && *t == high)
+                            .ok_or_else(|| {
+                                format!(
+                                    "no {high} relocation at {s:#x} to pair with the low half at {place:#x}"
+                                )
+                            })?;
+                        Some(hi.2.wrapping_add(hi.3 as u64) as i64 - hi.0 as i64)
+                    }
+                    None => None,
+                };
+                let reloc = Reloc { rtype, s, addend, p: place, paired };
+                a.apply(&reloc, image)?;
+                if rtype == a.abs64() {
+                    relative.push((place, s.wrapping_add(addend as u64) as i64));
+                }
+            }
+        }
+    }
+    Ok(relative)
+}
 
+fn intern(strtab: &mut Writer, name_off: &mut HashMap<String, u32>, name: &str) -> u32 {
+    if let Some(&o) = name_off.get(name) {
+        return o;
+    }
+    let o = strtab.len() as u32;
+    strtab.bytes(name.as_bytes());
+    strtab.u8(0);
+    name_off.insert(name.to_string(), o);
+    o
+}
+
+fn build_symtab(
+    objects: &[Object],
+    placed: &[Vec<u64>],
+    globals: &HashMap<String, (u64, bool)>,
+) -> Result<Symtab, String> {
     let mut strtab = Writer::new();
     strtab.u8(0);
     let mut name_off: HashMap<String, u32> = HashMap::new();
-    let intern = |name: &str, strtab: &mut Writer, name_off: &mut HashMap<String, u32>| -> u32 {
-        if let Some(&o) = name_off.get(name) {
-            return o;
-        }
-        let o = strtab.len() as u32;
-        strtab.bytes(name.as_bytes());
-        strtab.u8(0);
-        name_off.insert(name.to_string(), o);
-        o
-    };
-    for obj in objects {
-        for sym in &obj.symbols {
-            intern(&sym.name, &mut strtab, &mut name_off);
+    let mut entries = vec![(0u32, STB_LOCAL, SHN_UNDEF, 0u64)];
+    let mut first_global = 1u32;
+    for want_local in [true, false] {
+        for (oi, obj) in objects.iter().enumerate() {
+            for sym in &obj.symbols {
+                if (sym.bind == STB_LOCAL) != want_local {
+                    continue;
+                }
+                let value = if sym.shndx == SHN_UNDEF || is_mapping_symbol(sym) {
+                    globals.get(&sym.name).map(|(v, _)| *v).unwrap_or(0)
+                } else {
+                    local_sym_value(&placed[oi], sym)?
+                };
+                let off = intern(&mut strtab, &mut name_off, &sym.name);
+                entries.push((off, sym.bind, sym.shndx, value));
+                if want_local {
+                    first_global += 1;
+                }
+            }
         }
     }
-    for name in globals.keys() {
-        intern(name, &mut strtab, &mut name_off);
+    Ok(Symtab { entries, strtab: strtab.buf, first_global })
+}
+
+fn null_shdr() -> Shdr {
+    Shdr {
+        name_off: 0,
+        sh_type: SHT_NULL,
+        flags: 0,
+        addr: 0,
+        offset: 0,
+        size: 0,
+        link: 0,
+        info: 0,
+        addralign: 0,
+        entsize: 0,
     }
-    cursor += strtab.len() as u64;
+}
+
+/// Assemble the final file: ehdr, phdrs, image, .rela.dyn, .dynamic,
+/// .symtab, .strtab, .shstrtab, shdr table.
+fn emit(
+    arch: ArchKind,
+    a: &dyn Arch,
+    image: Vec<u8>,
+    layout: &Layout,
+    relative: &[(u64, i64)],
+    entry: u64,
+    symtab: &Symtab,
+) -> Result<Vec<u8>, String> {
+    // Non-allocatable tail: .symtab, .strtab, .shstrtab, then the shdr table.
+    let mut cursor = layout.filesz();
+    let symtab_off = cursor;
+    cursor += (symtab.entries.len() * SYM_SIZE) as u64;
+    let strtab_off = cursor;
+    cursor += symtab.strtab.len() as u64;
     let shstrtab_off = cursor;
     let mut shstrtab = Writer::new();
     shstrtab.u8(0);
-    let mut shnames = Vec::new();
+    let mut shnames = Vec::with_capacity(OUT_NAMES.len());
     for n in OUT_NAMES {
-        let o = shstrtab.len() as u32;
+        shnames.push(shstrtab.len() as u32);
         shstrtab.bytes(n.as_bytes());
         shstrtab.u8(0);
-        shnames.push(o);
     }
     cursor += shstrtab.len() as u64;
     let shoff = align_up(cursor, 8);
-    let shnum = 1 + shnames.len();
+    let shnum = 1 + OUT_NAMES.len();
 
-    image.resize(filesz as usize, 0);
     let mut w = Writer::with_capacity(shoff as usize + shnum * SHDR_SIZE);
     w.bytes(&image);
-    debug_assert_eq!(w.len() as u64, filesz);
-    // Stamp ehdr + phdrs into the image's header area (PT_LOAD maps offset 0).
+    w.buf.resize(shoff as usize + shnum * SHDR_SIZE, 0);
+
     let mut hdr = Writer::new();
     serialize_ehdr(
         &mut hdr,
@@ -292,87 +478,99 @@ fn emit(
             shstrndx: (shnum - 1) as u16,
         },
     );
-    serialize_phdr(&mut hdr, PT_LOAD, SEGMENT_FLAGS, 0, 0, filesz, memsz, SEGMENT_ALIGN);
+    let phdr = |p_type: u32, flags: u32, offset: u64, filesz: u64, memsz: u64, align: u64| Phdr {
+        p_type,
+        flags,
+        offset,
+        vaddr: offset,
+        filesz,
+        memsz,
+        align,
+    };
+    // PT_LOAD #1: everything read-only or executable, sealed RX by the loader.
+    serialize_phdr(&mut hdr, &phdr(PT_LOAD, PF_R | PF_X, 0, layout.rx_end(), layout.rx_end(), SEGMENT_ALIGN));
+    // PT_LOAD #2: .data + .bss, stays writable.
     serialize_phdr(
         &mut hdr,
-        PT_DYNAMIC,
-        PF_R | PF_W,
-        dyn_off,
-        dyn_off,
-        (DYN_COUNT * DYN_SIZE) as u64,
-        (DYN_COUNT * DYN_SIZE) as u64,
-        8,
+        &phdr(
+            PT_LOAD,
+            PF_R | PF_W,
+            layout.data.offset,
+            layout.filesz() - layout.data.offset,
+            layout.memsz() - layout.data.offset,
+            SEGMENT_ALIGN,
+        ),
+    );
+    serialize_phdr(
+        &mut hdr,
+        &phdr(PT_DYNAMIC, PF_R, layout.dynamic.offset, layout.dynamic.size, layout.dynamic.size, 8),
     );
     w.write_at(0, &hdr.buf);
-    pad_to(&mut w, rela_off);
-    for (off, addend) in relative {
-        serialize_rela(&mut w, *off, 0, a.relative(), *addend);
-    }
-    serialize_dyn(&mut w, DT_RELA, rela_off);
-    serialize_dyn(&mut w, DT_RELASZ, (relative.len() * RELA_SIZE) as u64);
-    serialize_dyn(&mut w, DT_RELAENT, RELA_SIZE as u64);
-    serialize_dyn(&mut w, DT_NULL, 0);
-    pad_to(&mut w, symtab_off);
-    serialize_sym(&mut w, 0, STB_LOCAL, SHN_UNDEF, 0);
-    for (oi, obj) in objects.iter().enumerate() {
-        for sym in &obj.symbols {
-            let value = if sym.shndx == SHN_UNDEF || is_mapping_symbol(sym) {
-                globals.get(&sym.name).map(|(v, _)| *v).unwrap_or(0)
-            } else {
-                local_sym_value(&placed[oi], sym)?
-            };
-            serialize_sym(&mut w, name_off[&sym.name], sym.bind, sym.shndx, value);
-        }
-    }
-    w.bytes(&strtab.buf);
-    w.bytes(&shstrtab.buf);
-    pad_to(&mut w, shoff);
 
-    serialize_shdr(&mut w, &Shdr { name_off: 0, sh_type: SHT_NULL, flags: 0, addr: 0, offset: 0, size: 0, link: 0, info: 0, addralign: 0, entsize: 0 });
-    let bucket_shdr = |b: &Bucket, name: u32| Shdr {
+    let mut rela = Writer::new();
+    for (off, addend) in relative {
+        serialize_rela(&mut rela, *off, 0, a.relative(), *addend);
+    }
+    w.write_at(layout.rela.offset as usize, &rela.buf);
+
+    let mut dynamic = Writer::new();
+    serialize_dyn(&mut dynamic, DT_RELA, layout.rela.offset);
+    serialize_dyn(&mut dynamic, DT_RELASZ, layout.rela.size);
+    serialize_dyn(&mut dynamic, DT_RELAENT, RELA_SIZE as u64);
+    serialize_dyn(&mut dynamic, DT_NULL, 0);
+    w.write_at(layout.dynamic.offset as usize, &dynamic.buf);
+
+    let mut syms = Writer::new();
+    for (name_off, bind, shndx, value) in &symtab.entries {
+        serialize_sym(&mut syms, *name_off, *bind, *shndx, *value);
+    }
+    w.write_at(symtab_off as usize, &syms.buf);
+    w.write_at(strtab_off as usize, &symtab.strtab);
+    w.write_at(shstrtab_off as usize, &shstrtab.buf);
+
+    let alloc_shdr = |name: u32, sh_type: u32, flags: u64, r: Region| Shdr {
         name_off: name,
-        sh_type: b.sh_type,
-        flags: b.flags,
-        addr: b.offset,
-        offset: b.offset,
-        size: b.size(),
+        sh_type,
+        flags,
+        addr: r.offset,
+        offset: r.offset,
+        size: r.size,
         link: 0,
         info: 0,
         addralign: SECTION_ALIGN,
         entsize: 0,
     };
-    serialize_shdr(&mut w, &bucket_shdr(&buckets[0], shnames[0]));
-    serialize_shdr(&mut w, &bucket_shdr(&buckets[1], shnames[1]));
-    serialize_shdr(&mut w, &bucket_shdr(&buckets[2], shnames[2]));
-    serialize_shdr(&mut w, &bucket_shdr(&buckets[3], shnames[3]));
-    serialize_shdr(&mut w, &Shdr {
-        name_off: shnames[4], sh_type: SHT_RELA, flags: SHF_ALLOC, addr: rela_off,
-        offset: rela_off, size: (relative.len() * RELA_SIZE) as u64, link: SH_SYMTAB as u32, info: 0,
-        addralign: 8, entsize: RELA_SIZE as u64,
+    let mut shdrs = Writer::new();
+    serialize_shdr(&mut shdrs, &null_shdr());
+    serialize_shdr(&mut shdrs, &alloc_shdr(shnames[0], SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, layout.text));
+    serialize_shdr(&mut shdrs, &alloc_shdr(shnames[1], SHT_PROGBITS, SHF_ALLOC, layout.rodata));
+    serialize_shdr(&mut shdrs, &alloc_shdr(shnames[2], SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, layout.data));
+    serialize_shdr(&mut shdrs, &alloc_shdr(shnames[3], SHT_NOBITS, SHF_ALLOC | SHF_WRITE, layout.bss));
+    serialize_shdr(&mut shdrs, &Shdr {
+        name_off: shnames[SH_RELA_DYN - 1], sh_type: SHT_RELA, flags: SHF_ALLOC,
+        addr: layout.rela.offset, offset: layout.rela.offset, size: layout.rela.size,
+        link: SH_SYMTAB as u32, info: 0, addralign: 8, entsize: RELA_SIZE as u64,
     });
-    serialize_shdr(&mut w, &Shdr {
-        name_off: shnames[5], sh_type: SHT_DYNAMIC, flags: SHF_ALLOC | SHF_WRITE, addr: dyn_off,
-        offset: dyn_off, size: (DYN_COUNT * DYN_SIZE) as u64, link: SH_STRTAB as u32, info: 0,
-        addralign: 8, entsize: DYN_SIZE as u64,
+    serialize_shdr(&mut shdrs, &Shdr {
+        name_off: shnames[SH_DYNAMIC - 1], sh_type: SHT_DYNAMIC, flags: SHF_ALLOC,
+        addr: layout.dynamic.offset, offset: layout.dynamic.offset, size: layout.dynamic.size,
+        link: SH_STRTAB as u32, info: 0, addralign: 8, entsize: DYN_SIZE as u64,
     });
-    serialize_shdr(&mut w, &Shdr {
-        name_off: shnames[6], sh_type: SHT_SYMTAB, flags: 0, addr: 0,
-        offset: symtab_off, size: (symtab_count * SYM_SIZE) as u64, link: SH_STRTAB as u32, info: 1,
-        addralign: 8, entsize: SYM_SIZE as u64,
+    serialize_shdr(&mut shdrs, &Shdr {
+        name_off: shnames[SH_SYMTAB - 1], sh_type: SHT_SYMTAB, flags: 0, addr: 0,
+        offset: symtab_off, size: (symtab.entries.len() * SYM_SIZE) as u64,
+        link: SH_STRTAB as u32, info: symtab.first_global, addralign: 8, entsize: SYM_SIZE as u64,
     });
-    serialize_shdr(&mut w, &Shdr {
-        name_off: shnames[7], sh_type: SHT_STRTAB, flags: 0, addr: 0,
-        offset: strtab_off, size: strtab.len() as u64, link: 0, info: 0, addralign: 1, entsize: 0,
+    serialize_shdr(&mut shdrs, &Shdr {
+        name_off: shnames[SH_STRTAB - 1], sh_type: SHT_STRTAB, flags: 0, addr: 0,
+        offset: strtab_off, size: symtab.strtab.len() as u64, link: 0, info: 0,
+        addralign: 1, entsize: 0,
     });
-    serialize_shdr(&mut w, &Shdr {
-        name_off: shnames[8], sh_type: SHT_STRTAB, flags: 0, addr: 0,
-        offset: shstrtab_off, size: shstrtab.len() as u64, link: 0, info: 0, addralign: 1, entsize: 0,
+    serialize_shdr(&mut shdrs, &Shdr {
+        name_off: shnames[OUT_NAMES.len() - 1], sh_type: SHT_STRTAB, flags: 0, addr: 0,
+        offset: shstrtab_off, size: shstrtab.len() as u64, link: 0, info: 0,
+        addralign: 1, entsize: 0,
     });
+    w.write_at(shoff as usize, &shdrs.buf);
     Ok(w.buf)
-}
-
-fn pad_to(w: &mut Writer, off: u64) {
-    while (w.len() as u64) < off {
-        w.u8(0);
-    }
 }

@@ -56,7 +56,7 @@ enum Cmd {
         #[arg(trailing_var_arg = true)]
         args: Vec<String>,
     },
-    /// Dump ELF headers, sections, symbols, relocations
+    /// Dump headers, program headers, sections, dynamic tags, symbols, relocations
     Inspect {
         /// ELF file
         file: PathBuf,
@@ -125,6 +125,61 @@ fn cmd_load(
     Ok(())
 }
 
+fn phdr_name(t: u32) -> &'static str {
+    match t {
+        PT_LOAD => "LOAD",
+        PT_DYNAMIC => "DYNAMIC",
+        PT_INTERP => "INTERP",
+        PT_NOTE => "NOTE",
+        PT_PHDR => "PHDR",
+        PT_GNU_EH_FRAME => "GNU_EH_FRAME",
+        PT_GNU_STACK => "GNU_STACK",
+        PT_GNU_RELRO => "GNU_RELRO",
+        _ => "?",
+    }
+}
+
+fn sh_type_name(t: u32) -> &'static str {
+    match t {
+        SHT_NULL => "NULL",
+        SHT_PROGBITS => "PROGBITS",
+        SHT_SYMTAB => "SYMTAB",
+        SHT_STRTAB => "STRTAB",
+        SHT_RELA => "RELA",
+        SHT_DYNAMIC => "DYNAMIC",
+        SHT_NOBITS => "NOBITS",
+        SHT_NOTE => "NOTE",
+        SHT_DYNSYM => "DYNSYM",
+        SHT_INIT_ARRAY => "INIT_ARRAY",
+        SHT_FINI_ARRAY => "FINI_ARRAY",
+        SHT_GNU_HASH => "GNU_HASH",
+        _ => "?",
+    }
+}
+
+fn dyn_tag_name(t: i64) -> String {
+    match t {
+        DT_NEEDED => "DT_NEEDED".into(),
+        DT_PLTRELSZ => "DT_PLTRELSZ".into(),
+        DT_STRTAB => "DT_STRTAB".into(),
+        DT_SYMTAB => "DT_SYMTAB".into(),
+        DT_RELA => "DT_RELA".into(),
+        DT_RELASZ => "DT_RELASZ".into(),
+        DT_RELAENT => "DT_RELAENT".into(),
+        DT_JMPREL => "DT_JMPREL".into(),
+        other => format!("DT_{other}"),
+    }
+}
+
+fn bind_name(b: u8) -> &'static str {
+    match b {
+        STB_LOCAL => "LOCAL",
+        STB_GLOBAL => "GLOBAL",
+        STB_WEAK => "WEAK",
+        _ => "?",
+    }
+}
+
 fn cmd_inspect(file: &Path) -> Result<(), String> {
     let buf = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let ehdr = parse_ehdr(&buf)?;
@@ -135,50 +190,124 @@ fn cmd_inspect(file: &Path) -> Result<(), String> {
         _ => "?",
     };
     println!("file:          {}", file.display());
-    println!("type:          {type_name}  e_machine: {}  entry: {:#x}", ehdr.machine, ehdr.entry);
-    let phdrs = parse_phdrs(&buf, ehdr.phoff, ehdr.phnum)?;
-    for p in &phdrs {
-        let name = match p.p_type {
-            PT_LOAD => "LOAD",
-            PT_DYNAMIC => "DYNAMIC",
-            _ => "?",
-        };
+    if ehdr.e_type == ET_REL {
+        println!("type:          {type_name}  e_machine: {}", ehdr.machine);
+    } else {
         println!(
-            "  phdr {name:<8} off {:#08x} vaddr {:#08x} filesz {:#x} memsz {:#x} flags {:#x} align {:#x}",
-            p.offset, p.vaddr, p.filesz, p.memsz, p.flags, p.align
+            "type:          {type_name}  e_machine: {}  entry: {:#x}",
+            ehdr.machine, ehdr.entry
         );
     }
-    if ehdr.shnum > 0 {
-        let shdrs = parse_shdrs(&buf, ehdr.shoff, ehdr.shnum)?;
+
+    let phdrs = parse_phdrs(&buf, ehdr.phoff, ehdr.phnum)?;
+    if !phdrs.is_empty() {
+        println!("program headers:");
+        for p in &phdrs {
+            println!(
+                "  phdr {:<9} off {:#08x} vaddr {:#08x} filesz {:#x} memsz {:#x} flags {:#x} align {:#x}",
+                phdr_name(p.p_type), p.offset, p.vaddr, p.filesz, p.memsz, p.flags, p.align
+            );
+            if p.p_type == PT_INTERP {
+                let raw = buf
+                    .get(p.offset as usize..(p.offset + p.filesz) as usize)
+                    .unwrap_or(&[]);
+                let name = raw.split(|&b| b == 0).next().unwrap_or(&[]);
+                println!("    interpreter: {}", String::from_utf8_lossy(name));
+            }
+        }
+    }
+
+    let shdrs = if ehdr.shnum > 0 {
+        parse_shdrs(&buf, ehdr.shoff, ehdr.shnum)?
+    } else {
+        Vec::new()
+    };
+    if !shdrs.is_empty() {
         let shstr = shdrs
             .get(ehdr.shstrndx as usize)
             .and_then(|s| buf.get(s.offset as usize..(s.offset + s.size) as usize))
             .ok_or("bad shstrtab")?;
-        println!("  sections:");
+        println!("sections:");
         for sh in &shdrs {
             let name = str_at(shstr, sh.name_off).unwrap_or_default();
+            // Which PT_LOAD would a loader put this section in?
+            let seg = phdrs
+                .iter()
+                .position(|p| {
+                    p.p_type == PT_LOAD
+                        && sh.flags & SHF_ALLOC != 0
+                        && sh.addr >= p.vaddr
+                        && sh.addr + sh.size <= p.vaddr + p.memsz
+                })
+                .map(|i| format!("load {i}"))
+                .unwrap_or_else(|| "-".into());
             println!(
-                "    {:<12} type {:#x} flags {:#x} addr {:#x} off {:#x} size {:#x}",
-                name, sh.sh_type, sh.flags, sh.addr, sh.offset, sh.size
+                "  {:<12} {:<9} addr {:#08x} off {:#08x} size {:#06x} flags {:#x} {seg}",
+                name,
+                sh_type_name(sh.sh_type),
+                sh.addr,
+                sh.offset,
+                sh.size,
+                sh.flags
             );
         }
-        if let Some(obj) = parse_object(&buf).ok() {
-            println!("  symbols:");
-            for s in &obj.symbols {
-                if !s.name.is_empty() {
-                    let bind = match s.bind {
-                        STB_LOCAL => "LOCAL",
-                        STB_GLOBAL => "GLOBAL",
-                        STB_WEAK => "WEAK",
-                        _ => "?",
-                    };
-                    println!("    {bind:<6} {:<24} shndx {} value {:#x}", s.name, s.shndx, s.value);
-                }
+    }
+
+    if let Some(d) = phdrs.iter().find(|p| p.p_type == PT_DYNAMIC) {
+        let mut tags = Vec::new();
+        let mut r = Reader::at(&buf, d.offset as usize);
+        loop {
+            let tag = r.i64()?;
+            let val = r.u64()?;
+            if tag == DT_NULL {
+                break;
             }
-            for (target, relas) in &obj.relas {
-                for r in relas {
-                    println!("    rela sec {target} off {:#x} type {} sym {} addend {:#x}", r.offset, r.rtype, r.sym, r.addend);
-                }
+            tags.push((tag, val));
+        }
+        let strtab = tags
+            .iter()
+            .find(|(t, _)| *t == DT_STRTAB)
+            .map(|(_, v)| *v);
+        println!("dynamic:");
+        for (tag, val) in tags {
+            if tag == DT_NEEDED {
+                let name = strtab
+                    .and_then(|s| buf.get(s as usize..))
+                    .and_then(|st| str_at(st, val as u32).ok())
+                    .unwrap_or_default();
+                println!("  {:<12} {val:#x}  {name}", dyn_tag_name(tag));
+            } else {
+                println!("  {:<12} {val:#x}", dyn_tag_name(tag));
+            }
+        }
+    }
+
+    let symbols = parse_symtab(&buf, &shdrs)?;
+    if !symbols.is_empty() {
+        println!("symbols:");
+        for s in &symbols {
+            if s.name.is_empty() {
+                continue;
+            }
+            println!(
+                "    {:<6} {:<24} shndx {} value {:#x}",
+                bind_name(s.bind),
+                s.name,
+                s.shndx,
+                s.value
+            );
+        }
+    }
+
+    let relas = parse_relas(&buf, &shdrs)?;
+    if !relas.is_empty() {
+        println!("relocations:");
+        for (target, rs) in &relas {
+            for r in rs {
+                println!(
+                    "    rela sec {target} off {:#x} type {} sym {} addend {:#x}",
+                    r.offset, r.rtype, r.sym, r.addend
+                );
             }
         }
     }
@@ -190,28 +319,32 @@ mod tests {
     //! Drives the LLVM lit + FileCheck suite in tests/lit under `cargo test`.
     use std::process::Command;
 
+    /// The owner's LLVM build; override with COLD_LLVM_BIN.
+    const DEFAULT_LLVM_BIN: &str = "/Users/lou/dev/llvm-project/build/rel+deb/bin";
+
     fn llvm_lit() -> String {
-    std::env::var("COLD_LLVM_BIN")
-        .map(|d| format!("{d}/llvm-lit"))
-        .unwrap_or_else(|_| "/Users/lou/dev/llvm-project/build/rel+deb/bin/llvm-lit".to_string())
-}
+        let dir = std::env::var("COLD_LLVM_BIN").unwrap_or_else(|_| DEFAULT_LLVM_BIN.to_string());
+        format!("{dir}/llvm-lit")
+    }
 
     #[test]
     fn lit_suite() {
         let manifest = env!("CARGO_MANIFEST_DIR");
-        let cold = option_env!("CARGO_BIN_EXE_cold")
-            .map(|p| p.to_string())
-            .unwrap_or_else(|| format!("{manifest}/build/cargo/debug/cold"));
+        // CARGO_BIN_EXE_<name> is only set for integration tests, so this is a
+        // runtime lookup with the cargo target dir as the fallback.
+        let cold = std::env::var("CARGO_BIN_EXE_cold")
+            .unwrap_or_else(|_| format!("{manifest}/build/cargo/debug/cold"));
         // arm64 macOS only executes MAP_JIT memory in signed processes.
         let _ = Command::new("codesign").args(["-s", "-", &cold]).status();
+        let lit = llvm_lit();
         let status = Command::new("python3")
-            .arg(llvm_lit())
+            .arg(&lit)
             .arg("-v")
             .arg("tests/lit")
             .current_dir(manifest)
             .env("COLD_BIN", cold)
             .status()
-            .expect("failed to run llvm-lit");
+            .unwrap_or_else(|e| panic!("failed to run {lit}: {e}"));
         assert!(status.success(), "lit suite failed");
     }
 }
