@@ -1,0 +1,31 @@
+; The guest's ioctl: the requests whose argument means the same thing on both
+; systems are forwarded to the host, and the rest are refused with ENOTTY.
+;
+; A blanket refusal would be simpler, but it is wrong: FIONBIO, FIOCLEX and
+; FIONCLEX all succeed on a regular file, so a guest that sets O_NONBLOCK or
+; close-on-exec through ioctl would be told its descriptor is not a device.
+;
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -pie -nostartfiles -nodefaultlibs -isystem %examples/sysroot/usr/include -isystem %examples/sysroot/usr/include/aarch64-linux-gnu -o %t.d/ioctl %examples/ioctl.c %examples/asm/glibcstart_aarch64.s -L%examples/sysroot/lib -lc
+; RUN: printf 'hello' > %t.d/input.txt
+; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %t.d/ioctl -- %t.d/input.txt | %FileCheck %s
+
+; The three requests that take an int or nothing at all are forwarded, and the
+; host accepts them on a regular file.
+; CHECK: {{^}}fionbio=0{{$}}
+; CHECK: {{^}}fioclex=0{{$}}
+; CHECK: {{^}}fionclex=0{{$}}
+
+; FIONREAD writes an int back through the guest's pointer, so the value has to
+; cross Mem. A host write into the guest address would corrupt the interpreter's
+; address space instead.
+; CHECK: {{^}}fionread=0 avail=1{{$}}
+
+; A request cold does not implement is ENOTTY, the same answer Linux gives for a
+; request the device does not support.
+; CHECK: {{^}}unknown=-1 enotty=1{{$}}
+
+; TIOCGWINSZ is forwarded, and the host's refusal on a regular file comes back
+; as the guest's errno rather than as a made-up one.
+; CHECK: {{^}}winsize=-1 enotty=1{{$}}
+; CHECK: guest exit code: 0

@@ -1,0 +1,20 @@
+; The guest is told the host process's identity, not a made-up one.
+;
+; The reason is the filesystem: `ls -l` prints a file's real owner, so a guest
+; that compares that against its own `getuid` must not see a mismatch that does
+; not exist. That comparison is what this test makes, which is why it is worth
+; more than printing the numbers and eyeballing them.
+;
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -pie -nostartfiles -nodefaultlibs -isystem %examples/sysroot/usr/include -isystem %examples/sysroot/usr/include/aarch64-linux-gnu -o %t.d/identity %examples/identity.c %examples/asm/glibcstart_aarch64.s -L%examples/sysroot/lib -lc
+; RUN: printf 'x' > %t.d/input.txt
+; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %t.d/identity -- %t.d/input.txt | %FileCheck %s
+
+; A real pid, not the stand-in 1 the loader used to report.
+; CHECK: {{^}}realpid=1{{$}}
+
+; The ids agree with the owner of a file the host created. A made-up number
+; would make the guest disagree with the filesystem it is reading.
+; CHECK: {{^}}owner=1{{$}}
+; CHECK: {{^}}group=1{{$}}
+; CHECK: guest exit code: 0

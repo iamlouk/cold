@@ -167,11 +167,24 @@ first), so `write_stat` rebuilds it field by field. `errno` numbers differ too,
 but only for a handful of the ones a file syscall can return, and `guest_errno`
 names those.
 
-**Identity**: `getuid`, `geteuid`, `getgid`, `getegid` and the auxv's
+**Identity**: `getpid`, `getuid`, `geteuid`, `getgid`, `getegid` and the auxv's
 `AT_UID`/`AT_EUID`/`AT_GID`/`AT_EGID` report the host process's own. A made-up
 number would make the guest disagree with the filesystem it is reading: `ls -l`
 prints a file's real owner, so a guest that compares it against its own `getuid`
 would see a mismatch that is not there.
+
+**`ioctl`**: only the requests whose argument means the same thing on both
+systems are forwarded — `TIOCGWINSZ` (a `struct winsize`, four `unsigned short`s
+either way), `FIONREAD` and `FIONBIO` (a plain `int`), and `FIOCLEX`/`FIONCLEX`
+(no argument at all). For those the request number is the only thing that needs
+translating. `TCGETS`/`TCSETS` are deliberately refused: `struct termios` is 60
+bytes on Linux and 72 on Darwin, the flag bits disagree (`ONLCR` 0x4 vs 0x2,
+`IXON` 0x400 vs 0x200, `CS8` 0x30 vs 0x300), the baud rates are indices on one
+side and rates on the other, and `c_cc`'s indices are in a different order. A
+half-translated termios is worse than a refusal, because a guest that
+round-trips it would silently change the terminal — so `isatty()` reports "not a
+tty" even on one. Everything else is `ENOTTY`, which is what Linux returns for a
+request the device does not support: a real answer, not a placeholder.
 
 **Guest mappings**: `mmap` honours `PROT_*`, `MAP_FIXED` and `MAP_ANONYMOUS`, and
 `munmap`/`mprotect` are real. The registry in `mem.rs` follows them, so `contains`
@@ -409,7 +422,7 @@ end-to-end run — so a failure names the step that broke:
 | linking | `link-aarch64`, `multi-object-aarch64`, `weak-symbol`, `bss-aarch64`, `align-aarch64`, `lld-crosscheck` |
 | linking (rv64) | `link-load-rv64`, `rv64-multi-object`, `rv64-weak-symbol`, `rv64-bss`, `rv64-reloc-encoding`, `rv64-relax` |
 | loading | `load-run-aarch64`, `run-aarch64`, `run-riscv64`, `inspect-object`, `rv64-inspect-object`, `inspect-linked`, `malformed`, `negative`, `seal-overlap` |
-| syscalls | `unknown-syscall`, `bad-pointer-aarch64`, `guest-trap`, `args-auxv-aarch64`, `big-env` |
+| syscalls | `unknown-syscall`, `bad-pointer-aarch64`, `guest-trap`, `args-auxv-aarch64`, `big-env`, `identity` (the guest is told the host's pid and ids), `ioctl` (the forwarded requests, and `ENOTTY` for the rest) |
 | syscalls (rv64) | `rv64-unknown-syscall`, `rv64-guest-trap`, `rv64-errno` |
 | dynamic | `dynamic-aarch64` (freestanding `.so` + PLT), `rv64-dynamic`, `relr` (`DT_RELR` bitmap relocations) |
 | shared libraries | `so-chain` (`DT_NEEDED` two deep), `so-versions` (`DT_VERSYM`/`DT_VERNEED`), `library-path` (`-L` before the sysroot) |

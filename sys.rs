@@ -81,6 +81,8 @@ extern "C" {
     fn dup(fd: i32) -> i32;
     fn fstat(fd: i32, buf: *mut c_void) -> i32;
     fn fstatat(dirfd: i32, path: *const u8, buf: *mut c_void, flag: i32) -> i32;
+    fn ioctl(fd: i32, request: u64, ...) -> i32;
+    fn getpid() -> i32;
     fn getuid() -> u32;
     fn geteuid() -> u32;
     fn getgid() -> u32;
@@ -502,12 +504,47 @@ pub fn fstatat_path(dirfd: i32, path: &[u8]) -> Result<DarwinStat, i32> {
     Ok(st)
 }
 
+/// Darwin's request numbers for the `ioctl`s cold forwards.
+///
+/// Measured, not guessed. Linux and Darwin share no value here, and neither
+/// side `_IOC`-encodes these particular requests, so there is no formula to
+/// derive one from the other. `TIOCGWINSZ` and `FIONREAD` carry a direction and
+/// a size in their top bits, which makes them look like `_IOC` output; they are
+/// not, and the sizes they encode are Darwin's, not Linux's.
+pub const TIOCGWINSZ: u64 = 0x40087468;
+pub const FIONREAD: u64 = 0x4004667f;
+pub const FIONBIO: u64 = 0x8004667e;
+pub const FIOCLEX: u64 = 0x20006601;
+pub const FIONCLEX: u64 = 0x20006602;
+
+/// `ioctl` with an argument buffer, or `None` for a request that takes none.
+///
+/// The buffer *is* the argument, not a pointer to it: `FIONBIO` and `FIONREAD`
+/// take an `int` and `TIOCGWINSZ` a `struct winsize`, so the caller passes the
+/// bytes and this hands the host their address. That keeps the raw pointer out
+/// of the signature, the same way `read_fd` and `write_fd` do.
+pub fn ioctl_fd(fd: i32, request: u64, arg: Option<&mut [u8]>) -> Result<i32, i32> {
+    let ptr = match arg {
+        Some(buf) => buf.as_mut_ptr() as *mut c_void,
+        None => std::ptr::null_mut(),
+    };
+    let r = unsafe { ioctl(fd, request, ptr) };
+    if r < 0 {
+        return Err(last_errno());
+    }
+    Ok(r)
+}
+
 /// The host process's identity, which is what the guest is told it has.
 ///
 /// A made-up number would make the guest disagree with the filesystem it is
 /// reading: `ls -l` prints the file's real owner, and a guest that compares it
-/// against its own `getuid` would see a mismatch that does not exist. All four
+/// against its own `getuid` would see a mismatch that does not exist. All five
 /// are async-signal-safe, so `translate` can call them from the trap handler.
+pub fn pid() -> u64 {
+    unsafe { getpid() as u64 }
+}
+
 pub fn uid() -> u64 {
     unsafe { getuid() as u64 }
 }
@@ -620,6 +657,15 @@ mod tests {
         assert_eq!(SA_ONSTACK, 0x1);
         assert_eq!(SA_SIGINFO, 0x40);
         assert_eq!(SA_NODEFER, 0x10);
+    }
+
+    /// The guest is told the host's identity, so `pid` has to be this process's
+    /// pid and not a stand-in. `std::process::id` reaches the same number by a
+    /// different route, which is what makes this a check rather than a
+    /// restatement of the `getpid` call above it.
+    #[test]
+    fn the_identity_is_the_hosts() {
+        assert_eq!(pid(), std::process::id() as u64);
     }
 
     /// `fstat` writes into this struct, so a wrong layout is memory corruption,

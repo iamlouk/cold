@@ -116,6 +116,16 @@ const LINUX_O_NONBLOCK: u64 = 0o4000;
 const LINUX_O_DIRECTORY: u64 = 0o40000;
 const LINUX_O_CLOEXEC: u64 = 0o2000000;
 
+// Linux aarch64 `ioctl` requests. asm-generic spells these as literals rather
+// than `_IOC`-encoded values, so every arch that uses asm-generic — aarch64 and
+// riscv64 included — has the same numbers. They could not be measured from the
+// sysroot: neither one ships `asm-generic/ioctls.h`.
+const LINUX_TIOCGWINSZ: u64 = 0x5413;
+const LINUX_FIONREAD: u64 = 0x541B;
+const LINUX_FIONBIO: u64 = 0x5421;
+const LINUX_FIONCLEX: u64 = 0x5450;
+const LINUX_FIOCLEX: u64 = 0x5451;
+
 /// Linux's `AT_FDCWD`. Darwin's is -2, so `host_dirfd` translates it.
 const AT_FDCWD: i64 = -100;
 /// `AT_EMPTY_PATH`: "the path is empty, stat the descriptor itself".
@@ -126,6 +136,11 @@ const SEEK_CUR: i32 = 1;
 
 /// `struct iovec` is `{ void *base; size_t len; }`.
 const IOVEC_SIZE: u64 = 16;
+/// `struct winsize` is four `unsigned short`s on both systems, so the only
+/// thing an `ioctl` has to translate for it is the request number.
+const WINSIZE_SIZE: usize = 8;
+/// `FIONREAD` and `FIONBIO` take a plain `int`.
+const INT_SIZE: usize = 4;
 /// A guest cannot make us walk an unbounded iovec array.
 const MAX_IOV_COUNT: u64 = 1024;
 /// `struct utsname` is six 65-byte fields.
@@ -318,6 +333,16 @@ pub(crate) enum SysResult {
     Value(u64),
     /// The guest asked to exit.
     Exit(i32),
+}
+
+/// What an `ioctl` does with its argument, which decides how it crosses `Mem`.
+enum IoctlArg {
+    /// The request takes no argument.
+    None,
+    /// The host reads this many bytes from the guest.
+    In(usize),
+    /// The host writes this many bytes into the guest.
+    Out(usize),
 }
 
 /// The loader's state while the guest runs, created empty on first use.
@@ -726,6 +751,65 @@ impl Runtime {
         result
     }
 
+    /// `ioctl`: forward the requests whose argument means the same thing on
+    /// both systems, and refuse the rest.
+    ///
+    /// The five below are the ones whose argument is a plain `int`, a
+    /// `struct winsize` (four `unsigned short`s on both), or nothing at all, so
+    /// the request number is the only thing that has to be translated.
+    ///
+    /// `TCGETS`/`TCSETS` are deliberately not among them. `struct termios` is 60
+    /// bytes on Linux and 72 on Darwin, the flag bits disagree (`ONLCR` 0x4 vs
+    /// 0x2, `IXON` 0x400 vs 0x200, `CS8` 0x30 vs 0x300), the baud rates are
+    /// indices on one side and rates on the other, and `c_cc`'s indices are in a
+    /// different order. A half-translated termios is worse than a refusal: a
+    /// guest that round-trips it would silently change the terminal. So
+    /// `isatty()` reports "not a tty" even on one — a known gap, not an
+    /// accident.
+    ///
+    /// `ENOTTY` is the fallback because that is what Linux returns for a request
+    /// the device does not support. It is a real answer, not a placeholder.
+    fn ioctl(&mut self, fd: u64, request: u64, arg: u64, mem: &mut dyn Mem) -> SysResult {
+        let Some(host) = self.host_fd(fd) else {
+            return SysResult::Value(errno(LINUX_EBADF));
+        };
+        let (host_request, kind) = match request {
+            LINUX_TIOCGWINSZ => (sys::TIOCGWINSZ, IoctlArg::Out(WINSIZE_SIZE)),
+            LINUX_FIONREAD => (sys::FIONREAD, IoctlArg::Out(INT_SIZE)),
+            LINUX_FIONBIO => (sys::FIONBIO, IoctlArg::In(INT_SIZE)),
+            LINUX_FIOCLEX => (sys::FIOCLEX, IoctlArg::None),
+            LINUX_FIONCLEX => (sys::FIONCLEX, IoctlArg::None),
+            _ => return SysResult::Value(errno(LINUX_ENOTTY)),
+        };
+        // The argument is a guest address, so it cannot be handed to the host
+        // as-is: on the interpreter path it is not even in this address space.
+        // Copy through a local buffer instead. `WINSIZE_SIZE` is the largest of
+        // the three, so one buffer covers all of them.
+        let mut buf = [0u8; WINSIZE_SIZE];
+        let arg_buf = match kind {
+            IoctlArg::None => None,
+            IoctlArg::In(n) => {
+                let Ok(src) = mem.bytes(arg, n) else {
+                    return SysResult::Value(errno(LINUX_EFAULT));
+                };
+                buf[..n].copy_from_slice(src);
+                Some(&mut buf[..n])
+            }
+            IoctlArg::Out(n) => Some(&mut buf[..n]),
+        };
+        match sys::ioctl_fd(host, host_request, arg_buf) {
+            Ok(_) => {
+                if let IoctlArg::Out(n) = kind {
+                    if mem.copy_to(arg, &buf[..n]).is_err() {
+                        return SysResult::Value(errno(LINUX_EFAULT));
+                    }
+                }
+                SysResult::Value(0)
+            }
+            Err(e) => SysResult::Value(guest_errno(e)),
+        }
+    }
+
     /// Linux -> Darwin syscall translation, shared by both execution engines:
     /// the SIGTRAP handler calls it for a native guest, the interpreter's
     /// `SyscallHandler` calls it for an interpreted one.
@@ -908,7 +992,7 @@ impl Runtime {
             // Thread bookkeeping: we are single-threaded, so report a fixed tid.
             LINUX_SYS_SET_TID_ADDRESS => SysResult::Value(1),
             LINUX_SYS_SET_ROBUST_LIST => SysResult::Value(0),
-            LINUX_SYS_GETPID => SysResult::Value(1),
+            LINUX_SYS_GETPID => SysResult::Value(sys::pid()),
             LINUX_SYS_GETUID => SysResult::Value(sys::uid()),
             LINUX_SYS_GETEUID => SysResult::Value(sys::euid()),
             LINUX_SYS_GETGID => SysResult::Value(sys::gid()),
@@ -1028,8 +1112,10 @@ impl Runtime {
                 }
                 SysResult::Value(len)
             }
-            // printf probes the tty with ioctl(TCGETS); report "not a tty".
-            LINUX_SYS_IOCTL => SysResult::Value(errno(LINUX_ENOTTY)),
+            LINUX_SYS_IOCTL => {
+                let (fd, request, arg) = (a[0], a[1], a[2]);
+                self.ioctl(fd, request, arg, mem)
+            }
             // No filesystem: report "not found" for path lookups.
             LINUX_SYS_READLINKAT => SysResult::Value(errno(LINUX_ENOENT)),
             LINUX_SYS_GETCWD => {
