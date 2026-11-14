@@ -17,3 +17,13 @@
 ; RUN: env FOO=host %cold load --arch aarch64 --run --env FOO=override %examples/hello_musl.elf 2>&1 | %FileCheck %s --check-prefix=OVERRIDE
 ; OVERRIDE: env: FOO=override
 ; OVERRIDE-NOT: env: FOO=host
+
+; This guest is a static-PIE: it has a `.dynamic` with DT_INIT_ARRAY, but no
+; PT_INTERP, and it carries musl. musl's `__libc_start_main` runs `.init_array`
+; itself, so the loader must leave it alone — running it here as well would run
+; it twice. The guest still prints, which is the proof that nothing was lost.
+; RUN: %cold load --arch aarch64 --run %examples/hello_musl.elf 2>&1 | %FileCheck %s --check-prefix=DEFER
+; DEFER: hello from musl printf, argc=1
+; DEFER: initialisers: {{[1-9][0-9]*}} left to the guest's libc
+; DEFER-NOT: initialisers: {{[0-9]+}}{{$}}
+; DEFER: guest exit code: 0

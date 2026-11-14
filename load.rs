@@ -117,6 +117,11 @@ const EXIT_UNSUPPORTED_SYSCALL: i32 = 127;
 /// The guest executed a `brk` that is not one of our patched syscall sites.
 const EXIT_GUEST_TRAP: i32 = 126;
 
+/// The symbol a libc defines to run its own initialisers. musl and glibc both
+/// call `.init_array` from here, so a guest that defines it does not need the
+/// loader to do it — and would run them twice if the loader did.
+const LIBC_START_MAIN: &str = "__libc_start_main";
+
 /// Runtime addresses of the instructions we rewrote from `svc #0` to `brk #0`,
 /// sorted. The SIGTRAP handler uses it to tell our syscall traps apart from a
 /// guest's own `brk` — musl's `a_crash()` is literally `brk #0`, so without
@@ -333,6 +338,21 @@ impl Image {
     /// The `.dynsym` table, in file order.
     fn dynsyms(&self) -> &[DynSym] {
         &self.dynsyms
+    }
+
+    /// Whether this image carries a libc that runs its own initialisers.
+    ///
+    /// `.dynsym` first, because a static-PIE keeps its symbols there; then
+    /// `.symtab`, which is the only table a plain static executable has. This
+    /// is the one place the loader reads `.symtab` — it needs no other symbol
+    /// information, since relocation goes through `.dynsym`.
+    fn defines_libc_start_main(&self) -> Result<bool, String> {
+        if self.dynsyms.iter().any(|s| s.defined && s.name == LIBC_START_MAIN) {
+            return Ok(true);
+        }
+        let shdrs = parse_shdrs(&self.file, self.ehdr.shoff, self.ehdr.shnum)?;
+        let syms = parse_symtab(&self.file, &shdrs)?;
+        Ok(syms.iter().any(|s| s.shndx != SHN_UNDEF && s.name == LIBC_START_MAIN))
     }
 
     /// Parse `.dynsym` once, at load time.
@@ -611,17 +631,25 @@ pub fn load(
         .collect();
     verify.push(format!("TLS: tp={tp:#x} blocks {}", blocks.join(" ")));
     verify.push(format!("tp patched: {tp_patched}"));
-    if !inits.is_empty() {
+    if !inits.run.is_empty() {
         // The flat path never runs them: a static guest's own libc runs its
         // DT_INIT_ARRAY, and a dynamic one would need the loader to play ld.so,
         // which cannot call guest code there. Say which, rather than reporting
         // initialisers that were not called.
         verify.push(match arch {
-            ArchKind::AArch64 => format!("initialisers: {}", inits.len()),
+            ArchKind::AArch64 => format!("initialisers: {}", inits.run.len()),
             ArchKind::Riscv64 => {
-                format!("initialisers: {} (not run on the flat path)", inits.len())
+                format!("initialisers: {} (not run on the flat path)", inits.run.len())
             }
         });
+    }
+    if inits.deferred > 0 {
+        // Not a gap: the guest's own libc runs these from `__libc_start_main`,
+        // and running them here as well would run them twice.
+        verify.push(format!(
+            "initialisers: {} left to the guest's libc",
+            inits.deferred
+        ));
     }
     if !pending_ifunc.is_empty() {
         // The names come from the IRELATIVE relocations, not from every
@@ -649,7 +677,7 @@ pub fn load(
     if run {
         let (code, rtld_slots) = match arch {
             ArchKind::AArch64 => {
-                run_guest(&images, &scope, entry, tp, &inits, guest_args, env, mem)?
+                run_guest(&images, &scope, entry, tp, &inits.run, guest_args, env, mem)?
             }
             #[cfg(feature = "rv64")]
             ArchKind::Riscv64 => run_guest_interp(
@@ -1141,37 +1169,66 @@ fn setup_rtld_global(
     Ok(slots)
 }
 
+/// The initialisers cold will run, and how many it found but left alone.
+///
+/// The split is the whole point: a guest whose own libc runs `.init_array` must
+/// not have it run twice, and saying so in the report is more useful than
+/// silently reporting zero.
+struct Initialisers {
+    run: Vec<u64>,
+    deferred: usize,
+}
+
 /// The initialisers to run before `e_entry`, in the order ld.so would run them:
 /// dependencies first (so `images` is walked in reverse), and within one image
 /// `DT_INIT` before `DT_INIT_ARRAY` in ascending order.
 ///
 /// An array entry of 0 or -1 means "skip" — glibc uses those to let a
 /// preloaded object disable an initialiser.
-fn init_functions(images: &[Image], mem: &dyn Mem) -> Result<Vec<u64>, String> {
-    let mut out = Vec::new();
+fn init_functions(images: &[Image], mem: &dyn Mem) -> Result<Initialisers, String> {
+    let mut out = Initialisers { run: Vec::new(), deferred: 0 };
     for img in images.iter().rev() {
         let Some(d) = &img.dyninfo else { continue };
+        let mut found = Vec::new();
         if d.init != 0 {
-            out.push(img.bias + d.init);
+            found.push(img.bias + d.init);
         }
-        if d.init_array == 0 || d.init_arraysz == 0 {
-            continue;
-        }
-        if d.init_array + d.init_arraysz > img.min_vaddr() + img.span() {
-            return Err(format!(
-                "{}: DT_INIT_ARRAY {:#x}+{:#x} is outside the image",
-                img.name, d.init_array, d.init_arraysz
-            ));
-        }
-        let count = d.init_arraysz / 8;
-        for i in 0..count {
-            let f = mem.read_u64(img.addr(d.init_array + i * 8))?;
-            if f != 0 && f != u64::MAX {
-                out.push(f);
+        if d.init_array != 0 && d.init_arraysz != 0 {
+            if d.init_array + d.init_arraysz > img.min_vaddr() + img.span() {
+                return Err(format!(
+                    "{}: DT_INIT_ARRAY {:#x}+{:#x} is outside the image",
+                    img.name, d.init_array, d.init_arraysz
+                ));
             }
+            let count = d.init_arraysz / 8;
+            for i in 0..count {
+                let f = mem.read_u64(img.addr(d.init_array + i * 8))?;
+                if f != 0 && f != u64::MAX {
+                    found.push(f);
+                }
+            }
+        }
+        if loader_runs_initialisers(img)? {
+            out.run.extend(found);
+        } else {
+            out.deferred += found.len();
         }
     }
     Ok(out)
+}
+
+/// Whether cold is the only thing that can run this image's initialisers.
+///
+/// ld.so runs them for a dynamic guest, and cold plays ld.so whenever there is
+/// a `PT_INTERP` to stand in for. A static guest's own libc runs them from
+/// `__libc_start_main`. Only a guest with neither — a freestanding image, like
+/// the ones cold's own linker produces — depends on the loader, and running
+/// them for anyone else means running them twice.
+fn loader_runs_initialisers(img: &Image) -> Result<bool, String> {
+    if img.phdrs.iter().any(|p| p.p_type == PT_INTERP) {
+        return Ok(true);
+    }
+    Ok(!img.defines_libc_start_main()?)
 }
 
 /// Rewrite every `svc #0` to `brk #0` in the executable segments, then seal
