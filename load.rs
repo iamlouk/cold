@@ -833,6 +833,9 @@ fn relocate(
                     apply_rela_table(images, idx, off, size, scope, a, mem, &mut irel, skipped)?;
             }
         }
+        if d.relr != 0 && d.relrsz != 0 {
+            applied += apply_relr_table(images, idx, d.relr, d.relrsz, mem)?;
+        }
     }
     Ok((applied, irel))
 }
@@ -1175,6 +1178,67 @@ fn setup_rtld_global(
         mem.write_u32(p, 0)?;
     }
     Ok(slots)
+}
+
+/// How many 8-byte words one `DT_RELR` bitmap entry covers. The bitmap is the
+/// entry's upper 63 bits, one per word.
+const RELR_BITMAP_WORDS: u64 = 63;
+
+/// `DT_RELR`: `R_*_RELATIVE` relocations in a bitmap form.
+///
+/// A PIE with many relative relocations would otherwise spend 24 bytes each on
+/// `Elf64_Rela` entries that all say the same thing. RELR packs them: an even
+/// word is an address to relocate, and an odd word is a bitmap of the 63 words
+/// that follow the previous address, so a run of adjacent pointers costs one
+/// word plus one bit each. Every entry means `*place += bias`, which is why the
+/// table needs no symbol and no type.
+fn apply_relr_table(
+    images: &[Image],
+    img_idx: usize,
+    off: u64,
+    size: u64,
+    mem: &mut dyn Mem,
+) -> Result<usize, String> {
+    let img = &images[img_idx];
+    let mut n = 0;
+    let mut next = 0u64;
+    let mut r = Reader::at(&img.file, off as usize);
+    while (r.pos() as u64) < off + size {
+        let entry = r.u64()?;
+        if entry & 1 == 0 {
+            n += apply_relr_one(img, entry, mem)?;
+            next = entry.wrapping_add(8);
+            continue;
+        }
+        let mut bitmap = entry >> 1;
+        let mut bit = 0;
+        while bitmap != 0 {
+            if bitmap & 1 != 0 {
+                n += apply_relr_one(img, next + bit * 8, mem)?;
+            }
+            bitmap >>= 1;
+            bit += 1;
+        }
+        next = next.wrapping_add(RELR_BITMAP_WORDS * 8);
+    }
+    Ok(n)
+}
+
+/// One `DT_RELR` target: `*place += bias`. The stored value is the link-time
+/// address, so it is the addend.
+fn apply_relr_one(img: &Image, offset: u64, mem: &mut dyn Mem) -> Result<usize, String> {
+    if offset < img.min_vaddr() || offset >= img.min_vaddr() + img.span() {
+        return Err(format!(
+            "{}: DT_RELR target {offset:#x} is outside the image ({:#x}..{:#x})",
+            img.name,
+            img.min_vaddr(),
+            img.min_vaddr() + img.span()
+        ));
+    }
+    let target = img.bias + offset;
+    let addend = mem.read_u64(target)?;
+    mem.write_u64(target, img.bias.wrapping_add(addend))?;
+    Ok(1)
 }
 
 /// The initialisers cold will run, and how many it found but left alone.
@@ -1831,6 +1895,9 @@ struct DynInfo {
     /// dynsym count.
     hash: u64,
     gnu_hash: u64,
+    /// `DT_RELR` / `DT_RELRSZ`: `R_*_RELATIVE` relocations in a bitmap form.
+    relr: u64,
+    relrsz: u64,
 }
 
 fn parse_dynamic(file: &[u8], phdrs: &[Phdr]) -> Result<Option<DynInfo>, String> {
@@ -1850,6 +1917,8 @@ fn parse_dynamic(file: &[u8], phdrs: &[Phdr]) -> Result<Option<DynInfo>, String>
         init_arraysz: 0,
         hash: 0,
         gnu_hash: 0,
+        relr: 0,
+        relrsz: 0,
     };
     // DT_NEEDED holds a strtab offset, and DT_STRTAB may come later in the
     // table, so collect the offsets and resolve the names afterwards.
@@ -1872,6 +1941,8 @@ fn parse_dynamic(file: &[u8], phdrs: &[Phdr]) -> Result<Option<DynInfo>, String>
             DT_INIT_ARRAYSZ => info.init_arraysz = val,
             DT_HASH => info.hash = val,
             DT_GNU_HASH => info.gnu_hash = val,
+            DT_RELR => info.relr = val,
+            DT_RELRSZ => info.relrsz = val,
             _ => {}
         }
     }

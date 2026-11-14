@@ -39,6 +39,7 @@ pub const SHT_NOBITS: u32 = 8;
 pub const SHT_DYNSYM: u32 = 11;
 pub const SHT_INIT_ARRAY: u32 = 14;
 pub const SHT_FINI_ARRAY: u32 = 15;
+pub const SHT_RELR: u32 = 19;
 pub const SHT_GNU_HASH: u32 = 0x6fff_fff6;
 
 pub const SHF_WRITE: u64 = 0x1;

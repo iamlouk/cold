@@ -280,7 +280,7 @@ end-to-end run — so a failure names the step that broke:
 | loading | `load-run-aarch64`, `run-aarch64`, `run-riscv64`, `inspect-object`, `rv64-inspect-object`, `inspect-linked`, `malformed`, `negative`, `seal-overlap` |
 | syscalls | `unknown-syscall`, `bad-pointer-aarch64`, `guest-trap`, `args-auxv-aarch64`, `big-env` |
 | syscalls (rv64) | `rv64-unknown-syscall`, `rv64-guest-trap`, `rv64-errno` |
-| dynamic | `dynamic-aarch64` (freestanding `.so` + PLT), `rv64-dynamic` |
+| dynamic | `dynamic-aarch64` (freestanding `.so` + PLT), `rv64-dynamic`, `relr` (`DT_RELR` bitmap relocations) |
 | initialisers | `init-aarch64` (array), `init-dt-init` (single), `init-order` (across images) |
 | TLS | `tls-aarch64` (local-exec), `tls-dynamic` (library, TPREL64), `tls-hidden`, `tp-aarch64`, `tls-clobber`, `tls-preempt`, `rv64-tls`, `rv64-tls-dynamic`, `rv64-tp` |
 | combined | `tls-ifunc` (TLS in a library, an ifunc in the executable, and a resolver that reads the TLS variable) |

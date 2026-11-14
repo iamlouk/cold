@@ -187,6 +187,7 @@ fn sh_type_name(t: u32) -> &'static str {
         SHT_DYNSYM => "DYNSYM",
         SHT_INIT_ARRAY => "INIT_ARRAY",
         SHT_FINI_ARRAY => "FINI_ARRAY",
+        SHT_RELR => "RELR",
         SHT_GNU_HASH => "GNU_HASH",
         _ => "?",
     }
