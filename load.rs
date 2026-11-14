@@ -1303,7 +1303,9 @@ fn run_guest_interp(
             eprintln!("error: guest trapped at {pc:#x} (ebreak)");
             EXIT_GUEST_TRAP
         }
-        Err(e) => return Err(format!("{e:?}")),
+        // The pc is where the interpreter stopped, which is the only way to
+        // find the offending instruction in a guest with no symbols.
+        Err(e) => return Err(format!("{e:?} at pc={:#x}", cpu.pc())),
     };
     Ok((code, rtld_slots))
 }

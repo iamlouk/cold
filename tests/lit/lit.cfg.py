@@ -23,6 +23,8 @@ config.substitutions += [
     ("%clang", shutil.which("clang") or "/usr/bin/clang"),
     ("%rustc", shutil.which("rustc") or "rustc"),
     ("%ldlld", os.environ.get("COLD_LDLLD", "/opt/homebrew/bin/ld.lld")),
+    ("%llc", os.path.join(llvm_bin, "llc")),
+    ("%llvmmc", os.path.join(llvm_bin, "llvm-mc")),
     ("%examples", os.path.join(repo, "examples")),
     ("%python", sys.executable),
 ]

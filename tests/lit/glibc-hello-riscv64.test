@@ -1,0 +1,36 @@
+; The rv64 glibc hello world: the same C source as the aarch64 fixture, the same
+; loader, a different execution engine and a different libc.
+;
+; This is the rv64 counterpart of glibc-hello.test, and it exercises the same
+; three mechanisms on the flat address space: the dynamic path (relocations,
+; symbol scope, PLT), TLS, and `_rtld_global` — the runtime state ld.so's own
+; `_dl_start` would have built, which cold synthesises.
+;
+; Building it takes a detour. Apple clang has no riscv64 backend, so the C is
+; compiled to LLVM IR for aarch64-linux-gnu (LP64, the same data model) and
+; lowered to rv64 by `llc`. `-D__riscv_xlen=64` is what the riscv64 glibc
+; headers check in `bits/wordsize.h`; without it they refuse with
+; "unsupported ABI". `-fPIC` and `-relocation-model=pic` are both needed: the
+; first sets the IR's PIC level, the second is what llc actually acts on.
+;
+; The sysroot has no `Scrt1.o` that cold can use, so the startup stub is
+; hand-written (glibcstart_riscv64.s), exactly as on aarch64.
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -D__riscv_xlen=64 -fPIC -O1 -emit-llvm -S -isystem %examples/sysroot-riscv64/usr/include -isystem %examples/sysroot-riscv64/usr/include/riscv64-linux-gnu %examples/hello_glibc.c -o %t.d/hello.ll
+; RUN: %llc -mtriple=riscv64-unknown-linux-gnu -target-abi lp64d -relocation-model=pic -filetype=obj -O1 %t.d/hello.ll -o %t.d/hello.o
+; RUN: %llvmmc -triple=riscv64-unknown-linux-gnu -mattr=+d -filetype=obj %examples/asm/glibcstart_riscv64.s -o %t.d/start.o
+; RUN: %ldlld -pie -o %t.d/hello_glibc %t.d/hello.o %t.d/start.o -L%examples/sysroot-riscv64/lib -lc
+; RUN: %cold load --arch riscv64 --sysroot %examples/sysroot-riscv64 --run %t.d/hello_glibc -- one two | %FileCheck %s
+
+; The program itself, with argv forwarded. The guest writes before the loader
+; prints its report, so these come first.
+; CHECK: {{^}}hello from glibc, argc=3{{$}}
+; CHECK: {{^}}argv[1]=one{{$}}
+; CHECK: {{^}}argv[2]=two{{$}}
+
+; Three images: the executable, libc, and the ld.so that libc needs.
+; CHECK: dynamic: 3 image(s), {{[1-9][0-9]+}} relocs, 0 svc patched
+
+; The link map cold builds for glibc's startup.
+; CHECK: rtld: {{[1-9][0-9]*}} l_info slot(s) filled
+; CHECK: guest exit code: 0
