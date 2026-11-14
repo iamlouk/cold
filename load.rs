@@ -29,7 +29,6 @@
 //! vaddr `v` is `bias + v`. Every address computation goes through
 //! `Image::addr` / `Image::entry` for that reason.
 
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -193,6 +192,9 @@ struct Image {
     /// index, so the table has to keep its original order and its undefined
     /// entries.
     dynsyms: Vec<DynSym>,
+    /// `DT_VERSYM`/`DT_VERNEED`/`DT_VERDEF`. Empty for an image that has none,
+    /// which is every static binary and most hand-built libraries.
+    versions: Versions,
     tls: Option<TlsSeg>,
 }
 
@@ -253,9 +255,19 @@ impl Image {
             mem.copy_to(bias + p.vaddr, src)?;
         }
         let dyninfo = parse_dynamic(&file, &phdrs).map_err(|e| format!("{name}: {e}"))?;
-        let mut img =
-            Image { name: name.to_string(), file, ehdr, phdrs, bias, dyninfo, dynsyms: Vec::new(), tls: None };
+        let mut img = Image {
+            name: name.to_string(),
+            file,
+            ehdr,
+            phdrs,
+            bias,
+            dyninfo,
+            dynsyms: Vec::new(),
+            versions: Versions::default(),
+            tls: None,
+        };
         img.dynsyms = img.parse_dynsyms()?;
+        img.versions = img.parse_versions()?;
         Ok(img)
     }
 
@@ -391,6 +403,79 @@ impl Image {
         Ok(out)
     }
 
+    /// Parse `DT_VERSYM`, `DT_VERNEED` and `DT_VERDEF`.
+    ///
+    /// All three are chains of variable-length records linked by byte offsets
+    /// relative to the start of the chain, not to the start of the file, so each
+    /// step has to carry the running offset forward.
+    fn parse_versions(&self) -> Result<Versions, String> {
+        let mut v = Versions::default();
+        let Some(d) = &self.dyninfo else {
+            return Ok(v);
+        };
+        if d.versym == 0 {
+            return Ok(v);
+        }
+        let strtab = self
+            .file
+            .get(d.strtab as usize..)
+            .ok_or_else(|| format!("{}: DT_STRTAB out of range", self.name))?;
+        for i in 0..self.dynsyms.len() {
+            v.sym.push(Reader::at(&self.file, d.versym as usize + i * 2).u16()?);
+        }
+        // Elf64_Verneed names one library and carries a chain of Elf64_Vernaux,
+        // one per version wanted from it.
+        let mut off = d.verneed;
+        for _ in 0..d.verneednum {
+            let mut r = Reader::at(&self.file, off as usize);
+            let _version = r.u16()?;
+            let cnt = r.u16()?;
+            let file_off = r.u32()?;
+            let aux = r.u32()?;
+            let next = r.u32()?;
+            let file = str_at(strtab, file_off)?.to_string();
+            let mut aoff = off + aux as u64;
+            for _ in 0..cnt {
+                let mut a = Reader::at(&self.file, aoff as usize);
+                let _hash = a.u32()?;
+                let _flags = a.u16()?;
+                let other = a.u16()?;
+                let name_off = a.u32()?;
+                let anext = a.u32()?;
+                v.need.insert(other, (file.clone(), str_at(strtab, name_off)?.to_string()));
+                if anext == 0 {
+                    break;
+                }
+                aoff += anext as u64;
+            }
+            if next == 0 {
+                break;
+            }
+            off += next as u64;
+        }
+        // Elf64_Verdef. The first Elf64_Verdaux in each is the version's own
+        // name; any further ones are its parents, which cold does not need — a
+        // reference names one version, not a lineage.
+        let mut off = d.verdef;
+        for _ in 0..d.verdefnum {
+            let mut r = Reader::at(&self.file, off as usize);
+            let _version = r.u16()?;
+            let _flags = r.u16()?;
+            let ndx = r.u16()?;
+            let _cnt = r.u16()?;
+            let _hash = r.u32()?;
+            let aux = r.u32()?;
+            let next = r.u32()?;
+            let name_off = Reader::at(&self.file, (off + aux as u64) as usize).u32()?;
+            v.def.insert(ndx, str_at(strtab, name_off)?.to_string());
+            if next == 0 {
+                break;
+            }
+            off += next as u64;
+        }
+        Ok(v)
+    }
+
     /// The name of the ifunc whose resolver sits at `value`, if any.
     ///
     /// An `R_*_IRELATIVE` relocation carries no symbol index — the addend *is*
@@ -449,6 +534,58 @@ struct DynSym {
     bind: u8,
     /// `false` for `SHN_UNDEF`: the symbol is imported, not defined here.
     defined: bool,
+}
+
+/// One image's symbol version tables.
+///
+/// Versioning lets a library change a symbol's ABI without breaking binaries
+/// linked against the old one: `memcpy@GLIBC_2.2.5` and `memcpy@@GLIBC_2.14` are
+/// two entries in the same `.dynsym`, told apart only by the index in
+/// `DT_VERSYM`. A loader that matches on name alone picks whichever entry comes
+/// first in the table, which is right only by accident.
+///
+/// The index space is shared between the two tables: 0 is local, 1 is the base
+/// version, and everything from 2 up is either a definition (`DT_VERDEF`, what
+/// this image provides) or a need (`DT_VERNEED`, what it wants from another
+/// image). libc.so.6 uses 1..11 for its own definitions and 12..13 for what it
+/// needs from ld.so — the ranges do not overlap, but they share the counter.
+#[derive(Default)]
+struct Versions {
+    /// `DT_VERSYM`: one `u16` per `.dynsym` entry.
+    sym: Vec<u16>,
+    /// `DT_VERNEED`: index -> (the image it is wanted from, the version name).
+    need: HashMap<u16, (String, String)>,
+    /// `DT_VERDEF`: index -> the version name this image provides.
+    def: HashMap<u16, String>,
+}
+
+/// A `DT_VERSYM` entry is 15 bits of index plus a hidden flag.
+const VERSYM_INDEX_MASK: u16 = 0x7fff;
+/// Set on a definition that is not the default version — `foo@V1` rather than
+/// `foo@@V2`. It answers only a reference that names it.
+const VERSYM_HIDDEN: u16 = 0x8000;
+
+impl Versions {
+    /// The version index of `.dynsym` entry `si`. An image with no `DT_VERSYM`
+    /// reads as index 0, "local", which is what an unversioned symbol is.
+    fn index(&self, si: usize) -> u16 {
+        self.sym.get(si).copied().unwrap_or(0) & VERSYM_INDEX_MASK
+    }
+
+    fn hidden(&self, si: usize) -> bool {
+        self.sym.get(si).is_some_and(|v| v & VERSYM_HIDDEN != 0)
+    }
+
+    /// The version name a defined symbol carries, if any.
+    fn defined_as(&self, si: usize) -> Option<&str> {
+        self.def.get(&self.index(si)).map(String::as_str)
+    }
+
+    /// The version an undefined symbol needs: the image it comes from and the
+    /// version name.
+    fn wanted(&self, si: usize) -> Option<(&str, &str)> {
+        self.need.get(&self.index(si)).map(|(f, v)| (f.as_str(), v.as_str()))
+    }
 }
 
 /// A loader must never trust the guest: reject segment metadata that would make
@@ -764,16 +901,20 @@ fn load_needed(
 /// `st_value` is an offset inside that image's TLS block, so only the owner
 /// knows how to turn it into a number.
 ///
+/// A name can have several definitions — that is the whole point of symbol
+/// versioning — so each name keeps every candidate in precedence order and
+/// [`Scope::lookup`] picks between them by version.
+///
 /// Precedence is ld.so's: a strong definition beats a weak one, and between two
 /// definitions of the same strength the first image wins (main, then libraries
 /// in load order).
 struct Scope {
-    syms: HashMap<String, (usize, usize)>,
+    syms: HashMap<String, Vec<(usize, usize)>>,
 }
 
 impl Scope {
     fn build(images: &[Image]) -> Scope {
-        let mut syms: HashMap<String, (usize, usize)> = HashMap::new();
+        let mut syms: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
         for (idx, img) in images.iter().enumerate() {
             for (si, sym) in img.dynsyms().iter().enumerate() {
                 // An unnamed symbol is a section symbol (`st_name` 0). It has no
@@ -783,24 +924,68 @@ impl Scope {
                 if !sym.defined || sym.bind == STB_LOCAL || sym.name.is_empty() {
                     continue;
                 }
-                match syms.entry(sym.name.clone()) {
-                    Entry::Vacant(e) => {
-                        e.insert((idx, si));
-                    }
-                    Entry::Occupied(mut e) => {
-                        let (oi, osi) = *e.get();
-                        let cur = &images[oi].dynsyms()[osi];
-                        if cur.bind == STB_WEAK && sym.bind != STB_WEAK {
-                            e.insert((idx, si));
-                        }
-                    }
+                let cands = syms.entry(sym.name.clone()).or_default();
+                if sym.bind == STB_WEAK {
+                    cands.push((idx, si));
+                } else {
+                    // Ahead of the first weak definition, so strong ones keep
+                    // their relative order among themselves.
+                    let at = cands
+                        .iter()
+                        .position(|&(oi, osi)| images[oi].dynsyms()[osi].bind == STB_WEAK)
+                        .unwrap_or(cands.len());
+                    cands.insert(at, (idx, si));
                 }
             }
         }
         Scope { syms }
     }
-    fn lookup(&self, name: &str) -> Option<(usize, usize)> {
-        self.syms.get(name).copied()
+
+    /// Resolve `name` as seen from image `from`, which wants `version` if any.
+    ///
+    /// `from` is `None` when the reference is cold's own — the handful of
+    /// well-known symbols it looks up to build `_rtld_global` — and no image is
+    /// then entitled to the same-image exemption below.
+    ///
+    /// The rules are ld.so's, and the asymmetry between them is the point:
+    ///
+    /// - A versioned reference takes the definition that names that version, or
+    ///   else an unversioned one. That fallback is what lets a binary linked
+    ///   against a versioned library still run against an older unversioned one.
+    /// - An unversioned reference takes the first definition that is not
+    ///   hidden. The default version (`foo@@V2`) is not hidden, so it answers;
+    ///   a non-default one (`foo@V1`) is, so it does not.
+    /// - Hidden means "not offered to *other* images", not "invisible". libc
+    ///   exports `_res` only as the hidden `_res@GLIBC_2.17`, and still
+    ///   relocates against it from inside itself.
+    ///
+    /// A versioned definition is never a fallback for a versioned reference: it
+    /// means the library changed the ABI, and answering with it would be the
+    /// silent wrong answer versioning exists to prevent.
+    fn lookup(
+        &self,
+        images: &[Image],
+        from: Option<usize>,
+        name: &str,
+        version: Option<&str>,
+    ) -> Option<(usize, usize)> {
+        let cands = self.syms.get(name)?;
+        let offered = |&(oi, osi): &(usize, usize)| {
+            Some(oi) == from || !images[oi].versions.hidden(osi)
+        };
+        match version {
+            Some(want) => cands
+                .iter()
+                .copied()
+                .find(|&(oi, osi)| images[oi].versions.defined_as(osi) == Some(want))
+                .or_else(|| {
+                    cands
+                        .iter()
+                        .copied()
+                        .find(|&(oi, osi)| images[oi].versions.defined_as(osi).is_none())
+                }),
+            None => cands.iter().copied().find(offered),
+        }
     }
 }
 
@@ -920,14 +1105,27 @@ fn apply_rela_table(
             Some((img_idx, 0, 0))
         } else {
             let (name, bind) = sym_name_bind(img, sym_idx)?;
-            match scope.lookup(name) {
+            // The version this image asked for, if it asked for one. A
+            // reference to a versioned library names it in DT_VERNEED; a
+            // reference to an unversioned one has no entry and gets None.
+            let want = img.versions.wanted(sym_idx as usize).map(|(_, v)| v);
+            match scope.lookup(images, Some(img_idx), name, want) {
                 Some((owner, si)) => {
                     let s = &images[owner].dynsyms()[si];
                     Some((owner, s.value, s.size))
                 }
                 // Weak undefined symbols resolve to 0 (ELF rule).
                 None if bind == STB_WEAK => Some((usize::MAX, 0, 0)),
-                None => return Err(format!("{}: unresolved symbol '{name}'", img.name)),
+                // Name the version when there was one: "unresolved symbol
+                // 'foo'" is misleading when `foo` exists but not at the
+                // version this image was linked against.
+                None => {
+                    let what = match want {
+                        Some(v) => format!("{name}@{v}"),
+                        None => name.to_string(),
+                    };
+                    return Err(format!("{}: unresolved symbol '{what}'", img.name));
+                }
             }
         };
         match kind {
@@ -1076,7 +1274,9 @@ mod linkmap {
     /// 1879048176. cold only fills the low tags, which is enough for
     /// `__libc_start_main`; the remapped ones are read by
     /// `_dl_check_map_versions`, which cold never reaches. Filling them needs
-    /// the remap, and a consumer.
+    /// the remap, and a consumer — cold reads the version tables itself (see
+    /// [`Versions`]), so the only thing left that would want them is glibc's own
+    /// version check, which is exactly the code cold replaces.
     pub const L_INFO: u64 = 0x40;
     pub const L_INFO_COUNT: i64 = 77;
     pub const L_PHDR: u64 = 0x2a8;
@@ -1100,7 +1300,7 @@ mod rtld {
 /// A symbol's runtime address, if the scope defines it.
 fn sym_addr(images: &[Image], scope: &Scope, name: &str) -> Option<u64> {
     scope
-        .lookup(name)
+        .lookup(images, None, name, None)
         .map(|(owner, si)| images[owner].bias + images[owner].dynsyms()[si].value)
 }
 
@@ -1898,6 +2098,12 @@ struct DynInfo {
     /// `DT_RELR` / `DT_RELRSZ`: `R_*_RELATIVE` relocations in a bitmap form.
     relr: u64,
     relrsz: u64,
+    /// `DT_VERSYM` / `DT_VERNEED` / `DT_VERDEF` and their counts.
+    versym: u64,
+    verneed: u64,
+    verneednum: u64,
+    verdef: u64,
+    verdefnum: u64,
 }
 
 fn parse_dynamic(file: &[u8], phdrs: &[Phdr]) -> Result<Option<DynInfo>, String> {
@@ -1919,6 +2125,11 @@ fn parse_dynamic(file: &[u8], phdrs: &[Phdr]) -> Result<Option<DynInfo>, String>
         gnu_hash: 0,
         relr: 0,
         relrsz: 0,
+        versym: 0,
+        verneed: 0,
+        verneednum: 0,
+        verdef: 0,
+        verdefnum: 0,
     };
     // DT_NEEDED holds a strtab offset, and DT_STRTAB may come later in the
     // table, so collect the offsets and resolve the names afterwards.
@@ -1943,6 +2154,11 @@ fn parse_dynamic(file: &[u8], phdrs: &[Phdr]) -> Result<Option<DynInfo>, String>
             DT_GNU_HASH => info.gnu_hash = val,
             DT_RELR => info.relr = val,
             DT_RELRSZ => info.relrsz = val,
+            DT_VERSYM => info.versym = val,
+            DT_VERNEED => info.verneed = val,
+            DT_VERNEEDNUM => info.verneednum = val,
+            DT_VERDEF => info.verdef = val,
+            DT_VERDEFNUM => info.verdefnum = val,
             _ => {}
         }
     }
@@ -2042,5 +2258,43 @@ mod tests {
     fn rtld_namespace_fields_are_distinct() {
         assert_ne!(rtld::NS0_LOADED, rtld::NS0_NLOADED);
         assert_eq!(rtld::NS0_NLOADED - rtld::NS0_LOADED, 8);
+    }
+
+    /// A `DT_VERSYM` entry is 15 bits of index with the hidden flag on top, so
+    /// reading the index without masking turns `foo@V1` into version 32770 and
+    /// every lookup misses.
+    #[test]
+    fn versym_index_masks_the_hidden_bit() {
+        let v = Versions { sym: vec![0, 1, 2, VERSYM_HIDDEN | 2], ..Default::default() };
+        assert_eq!(v.index(2), 2);
+        assert_eq!(v.index(3), 2);
+        assert!(!v.hidden(2));
+        assert!(v.hidden(3));
+    }
+
+    /// An image with no `DT_VERSYM` at all — every static binary — has to read
+    /// as unversioned rather than panic on a short table.
+    #[test]
+    fn a_missing_versym_table_reads_as_unversioned() {
+        let v = Versions::default();
+        assert_eq!(v.index(0), 0);
+        assert!(!v.hidden(0));
+        assert_eq!(v.defined_as(0), None);
+        assert_eq!(v.wanted(0), None);
+    }
+
+    /// `DT_VERDEF` and `DT_VERNEED` share one index space, so the same index
+    /// means "what I provide" or "what I want" depending on which table it is
+    /// looked up in. libc.so.6 uses 1..11 for its own definitions and 12..13 for
+    /// what it needs from ld.so.
+    #[test]
+    fn definitions_and_needs_share_the_index_space() {
+        let mut v = Versions { sym: vec![0, 2, 3], ..Default::default() };
+        v.def.insert(2, "V1".to_string());
+        v.need.insert(3, ("libver.so".to_string(), "V2".to_string()));
+        assert_eq!(v.defined_as(1), Some("V1"));
+        assert_eq!(v.wanted(1), None);
+        assert_eq!(v.defined_as(2), None);
+        assert_eq!(v.wanted(2), Some(("libver.so", "V2")));
     }
 }

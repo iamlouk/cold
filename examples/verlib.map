@@ -1,0 +1,4 @@
+# The version definitions themselves. A version script is the only way to get
+# DT_VERDEF into a library; `.symver` alone names versions that do not exist.
+V1 { };
+V2 { } V1;
