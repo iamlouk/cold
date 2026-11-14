@@ -1,0 +1,35 @@
+; `dlopen` from a glibc guest.
+;
+; libc's `dlopen` is a thin wrapper: it reads a `struct dlfcn_hook *` out of
+; `_rtld_global_ro` and calls through it. That pointer is `_dl_start`'s to fill
+; in, and cold never runs `_dl_start`, so the loader installs its own hook table
+; and the guest's `dlopen` reaches cold through it. The library is then loaded
+; exactly as a `DT_NEEDED` one would be, except that it is placed after the guest
+; has started, so its `svc` sites are patched and its pages sealed at that point.
+;
+; The plugin lives in `%t.d`, which is not a sysroot subdirectory, so `-L` is
+; what makes it findable — the same search the loader uses for `DT_NEEDED`.
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o %t.d/libdlopenplug.so %examples/dlopenplug.c
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -pie -nostartfiles -nodefaultlibs -isystem %examples/sysroot/usr/include -isystem %examples/sysroot/usr/include/aarch64-linux-gnu -o %t.d/dlopenmain %examples/dlopenmain.c %examples/asm/glibcstart_aarch64.s -L%examples/sysroot/lib -lc
+; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run -L %t.d %t.d/dlopenmain | %FileCheck %s
+
+; The handle is non-NULL, so the library was placed and relocated.
+; CHECK: {{^}}dlopen ok{{$}}
+; The symbol resolved to the plugin's code and the call worked.
+; CHECK: {{^}}plug_answer() = 42{{$}}
+; A miss returns NULL and sets the error; reading the error clears it.
+; CHECK: {{^}}missing = (nil), dlerror = dlsym: symbol 'no_such_symbol' not found{{$}}
+; CHECK: {{^}}dlerror again = (null){{$}}
+; `dlopen(NULL)` is a handle on what is already loaded, and `RTLD_DEFAULT` is
+; the global scope: libc is in it, the RTLD_LOCAL plugin is not.
+; CHECK: {{^}}dlopen(NULL) = ok{{$}}
+; CHECK: {{^}}dlsym(RTLD_DEFAULT, printf) = found{{$}}
+; CHECK: {{^}}dlsym(RTLD_DEFAULT, plug_answer) = missing{{$}}
+; `dlclose` succeeds but never unloads: cold has no unmap, so the library stays
+; mapped and its handle stays valid.
+; CHECK: {{^}}dlclose = 0{{$}}
+; A library that is not there is an error the guest can report, not a crash, and
+; the message lists every directory that was tried.
+; CHECK: {{^}}bad = (nil), dlerror = libnosuchplugin.so: not found (tried
+; CHECK: guest exit code: 0

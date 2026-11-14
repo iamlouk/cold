@@ -23,6 +23,7 @@ last one for real:
 | jump to `e_entry` | ✓ | | | ✓ `run_guest` |
 | `printf`, `malloc`, `_start` | | | ✓ | (the guest's own libc) |
 | `svc #0` → the host | ✓ | | | ✓ `trap_handler` |
+| `dlopen` after start | | ✓ | | ✓ `install_dlfcn_hook` |
 
 ## Where to start reading
 
@@ -109,17 +110,29 @@ same register, no flags) and every `msr tpidr_el0, x<rt>` becomes a `nop` (the
 loader owns the thread pointer; glibc's `TLS_INIT_TP` would point it at a block
 cold never filled).
 
+Because the guest reads its thread pointer from that `adrp`, it never needs the
+register, and the entry stub deliberately leaves `TPIDR_EL0` alone. Writing it
+would hand the guest's TLS block to any host code that runs while the guest is
+stopped — and the SIGTRAP handler does run host code: `dlopen` allocates, and the
+allocator's thread-locals would come from the guest. That bug was nondeterministic
+and landed inside `_xzm_xzone_malloc_tiny`, because whether the guest's TLS block
+happened to hold a plausible pointer depended on the layout.
+
 **Syscalls**: guests are real Linux aarch64 code. The loader rewrites every
-`svc #0` to `brk #0` and installs a SIGTRAP handler; the handler reads the
+`svc #0` to `brk #0x100` and installs a SIGTRAP handler; the handler reads the
 number from `x8` and args from `x0`-`x5` out of the interrupted `ucontext`,
 translates Linux→Darwin (`write`→stdout, `brk`/`mmap`→a guest heap,
 `exit_group`→`_exit`, ...), writes the result back into `x0`, skips the 4-byte
 `brk`, and returns. No register convention is involved, so guest code is free
 to use `x16`/`x17` (musl does, for its own tail calls), which is why the syscall
-is emulated from a SIGTRAP handler rather than a register-based trampoline. The handler first checks the trap pc against the table of sites
-we actually patched, so a guest's own `brk` (musl's `a_crash()` is literally
-`brk #0`) is reported as a guest trap instead of being misread as a syscall.
-The guest runs in a forked child so its exit status is reported like `waitpid`.
+is emulated from a SIGTRAP handler rather than a register-based trampoline. The
+trap *immediate* says what the trap is, so the handler needs no table of patched
+sites: `brk #0x100` is a syscall, `brk #0x200 + i` is entry `i` of the `dlfcn`
+hook, and any other `brk` — musl's `a_crash()` is literally `brk #0` — is
+reported as a guest trap instead of being misread as a syscall. Encoding it in
+the instruction is what lets `dlopen` patch more code after the guest has
+started. The guest runs in a forked child so its exit status is reported like
+`waitpid`.
 
 ## How cold calls ifunc resolvers
 
@@ -140,6 +153,52 @@ function pointer.
 
 Resolvers only run under `--run`: `cold load` without it must not execute
 anything.
+
+## How cold implements dlopen
+
+A guest's `dlopen` is not a syscall, so there is nothing to translate. libc's
+`dlopen` is a thin wrapper: it loads `_rtld_global_ro._dlfcn_hook` and tail-calls
+one entry of that table, falling back to "dynamic loading not supported" when the
+field is NULL. ld.so's `_dl_start` fills the field in, and cold replaces
+`_dl_start`, so cold fills it in itself (`install_dlfcn_hook`). The table is nine
+pointers — `dlopen`, `dlclose`, `dlsym`, `dlvsym`, `dlerror`, `dladdr`,
+`dladdr1`, `dlinfo`, `dlmopen` — and each points at a two-word stub, `brk #0x200
++ i` then `ret`. The stub is guest code the loader writes, so it reaches the
+loader the same way a syscall does: by trapping. The trap immediate *is* the
+table index, which is why the hook needs no separate dispatch table.
+
+The work itself is the loader's, and it is the same work a `DT_NEEDED` library
+gets: `Image::load`, `load_needed` for its own dependencies, `relocate` against a
+scope, `patch_and_seal` for its `svc` sites, `init_functions`, `build_link_map`.
+Two things differ. The scope is new rather than the global one — `RTLD_LOCAL`
+means the library's symbols are visible to itself and its dependencies and to
+nobody else, so no already-resolved binding can change — and the parts that run
+guest code (ifunc resolvers, initialisers) are deferred until after the loader's
+lock is released, because that code may itself call `dlopen`.
+
+The loader's state therefore cannot stay a local in `load()`: it lives in a
+`static Mutex<Option<Runtime>>` that the trap handler reaches. The lock is never
+held while guest code runs.
+
+What cold does not do, and says so rather than pretending:
+
+- `RTLD_GLOBAL` and `RTLD_NOLOAD` are refused. The first would change the global
+  scope under already-relocated images; the second needs a load-in-progress
+  notion cold has no use for.
+- `dlclose` never unloads. Unloading means removing symbols other libraries may
+  have bound to, which is why real ld.so has `NODELETE` and per-object scope
+  lists. cold takes the `NODELETE` answer for every library: the handle stays
+  valid, the library stays mapped, and the guest sees success.
+- `dlvsym`, `dlinfo` and `dlmopen` refuse with a `dlerror` message. `dladdr`
+  returns 0, which is the honest answer for "no object contains this address".
+- A `dlopen`ed library with a `PT_TLS` is refused: its block would have to be
+  placed relative to a thread pointer that is already fixed, and a
+  general-dynamic library reaches it through a DTV cold does not build.
+- A failed `dlopen` leaks the memory it mapped, because `Mem` has no unmap. The
+  image list is rolled back, so a later `dlopen` cannot find a half-loaded group.
+
+The rv64 interpreter has no `dlopen`: it installs no hook, so a guest's `dlopen`
+takes libc's "not supported" path.
 
 ## Why a natively executed guest must be ET_DYN
 
@@ -256,6 +315,7 @@ examples/tls.c + tlslib.c + tlsuser.c   thread-local storage, both models
 examples/tlsclobber.c + tlsspin.c       the TPIDR_EL0 rewrite, two ways
 examples/tlshidden.c + tlshiddenuser.c  a hidden __thread var (TPREL64, sym 0)
 examples/ifunc.c + ifuncuser.c          an ifunc the linker cannot fold
+examples/dlopenmain.c + dlopenplug.c    dlopen/dlsym/dlclose/dlerror at runtime
 examples/hello_musl.c + .elf  real static-PIE musl libc hello world (aarch64)
 examples/hello_glibc.c        the same through glibc's __libc_start_main
 examples/hello_musl_rv64.elf  the same source, static ET_EXEC, for the interpreter
@@ -286,6 +346,7 @@ end-to-end run — so a failure names the step that broke:
 | combined | `tls-ifunc` (TLS in a library, an ifunc in the executable, and a resolver that reads the TLS variable) |
 | ifunc | `ifunc` (refused on the flat path, with an explanation), `rv64-ifunc`, `glibc-ifunc` (called, natively) |
 | libc | `musl-hello-aarch64`, `glibc-hello`, `musl-hello-rv64`, `glibc-hello-riscv64` |
+| dlopen | `dlopen` (load, `dlsym`, call, `dlerror`, `dlclose`, a missing library, and the `RTLD_LOCAL` scope) |
 
 Unit tests cover the pure functions the loader and linker depend on: relocation
 encoding per arch, the `svc` -> `brk` rewrite, the entry stub's instruction and

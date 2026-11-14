@@ -30,8 +30,12 @@ pub const AARCH64_SVC0: u32 = 0xD400_0001; // svc #0
 /// trap pc points at, so no table of patched sites is needed — which matters
 /// because `dlopen` patches more code after the guest has started.
 pub const BRK_SYSCALL: u16 = 0x100;
+/// The `brk` immediate range the loader's own call stubs use: `BRK_LOADER + i`
+/// is the `i`-th entry of the `dlfcn` hook table (see `load.rs`). A stub is
+/// guest code the loader writes, so it reaches the loader the same way a
+/// syscall does — by trapping.
+pub const BRK_LOADER: u16 = 0x200;
 const AARCH64_MOV_SP_X17: u32 = 0x9100_023F; // mov sp, x17
-const AARCH64_MSR_TPIDR_EL0_X17: u32 = 0xD51B_D051; // msr tpidr_el0, x17
 const AARCH64_MOV_X0_ZERO: u32 = 0xD280_0000; // movz x0, #0
 const AARCH64_BLR_X9: u32 = 0xD63F_0120; // blr x9
 const AARCH64_BR_X9: u32 = 0xD61F_0120; // br x9
@@ -44,18 +48,24 @@ fn ldr_literal(rt: u32, byte_off: i64) -> u32 {
     0x5800_0000 | (imm19 << 5) | rt
 }
 
-/// The entry stub: install the guest stack pointer and thread pointer, run the
-/// image's initialisers, then branch to `entry`.
+/// The entry stub: install the guest stack pointer, run the image's
+/// initialisers, then branch to `entry`.
 ///
 /// The initialisers have to run *here* rather than from the loader because they
 /// are guest code: they may execute `svc`, so the `svc` -> `brk` rewrite and the
 /// SIGTRAP handler must already be in place, and the guest must already have a
 /// stack. `blr` clobbers x30, which is fine — `_start` does not expect a return
 /// address.
-pub fn entry_stub(entry: u64, sp: u64, tp: u64, inits: &[u64]) -> Vec<u8> {
-    /// `ldr` + `mov` for sp, `ldr` + `msr` for tp, `ldr` + `blr` per
-    /// initialiser, then `mov x0, 0` and `ldr` + `br` for the entry.
-    const FIXED_WORDS: usize = 7;
+///
+/// The stub deliberately leaves `TPIDR_EL0` alone. The guest reads its thread
+/// pointer from the `adrp` that `patch_thread_pointer` substituted for `mrs`, so
+/// it never needs the register, and writing it would hand the guest's TLS block
+/// to any host code that runs while the guest is stopped — the SIGTRAP handler
+/// allocates, and the allocator's thread-locals would come from the guest.
+pub fn entry_stub(entry: u64, sp: u64, inits: &[u64]) -> Vec<u8> {
+    /// `ldr` + `mov` for sp, `ldr` + `blr` per initialiser, then `mov x0, 0`
+    /// and `ldr` + `br` for the entry.
+    const FIXED_WORDS: usize = 5;
     const WORDS_PER_INIT: usize = 2;
     /// `ldr x0, [sp]`, `add x1, sp, #8`, `add x2, x1, x0, lsl #3`,
     /// `add x2, x2, #8`: the `(argc, argv, envp)` an initialiser takes.
@@ -64,7 +74,7 @@ pub fn entry_stub(entry: u64, sp: u64, tp: u64, inits: &[u64]) -> Vec<u8> {
     let code_words = FIXED_WORDS + argv_words + WORDS_PER_INIT * inits.len();
     let lit_base = code_words * INSN_SIZE;
     let mut code = Vec::with_capacity(code_words);
-    let mut lits = Vec::with_capacity(inits.len() + 3);
+    let mut lits = Vec::with_capacity(inits.len() + 2);
     let ldr = |code: &mut Vec<u32>, rt: u32, lit_index: usize| {
         let word = code.len();
         let off = (lit_base + lit_index * 8) as i64 - (word * INSN_SIZE) as i64;
@@ -73,10 +83,7 @@ pub fn entry_stub(entry: u64, sp: u64, tp: u64, inits: &[u64]) -> Vec<u8> {
 
     ldr(&mut code, 17, 0);
     code.push(AARCH64_MOV_SP_X17);
-    ldr(&mut code, 17, 1);
-    code.push(AARCH64_MSR_TPIDR_EL0_X17);
     lits.push(sp);
-    lits.push(tp);
     if !inits.is_empty() {
         // The ABI calls `DT_INIT`/`DT_INIT_ARRAY` functions as
         // `(argc, argv, envp)`, exactly as `_dl_init` does. `envp` sits after
@@ -87,7 +94,7 @@ pub fn entry_stub(entry: u64, sp: u64, tp: u64, inits: &[u64]) -> Vec<u8> {
         code.push(AARCH64_ADD_X2_X2_8);
     }
     for (i, init) in inits.iter().enumerate() {
-        ldr(&mut code, 9, 2 + i);
+        ldr(&mut code, 9, 1 + i);
         code.push(AARCH64_BLR_X9);
         lits.push(*init);
     }
@@ -96,7 +103,7 @@ pub fn entry_stub(entry: u64, sp: u64, tp: u64, inits: &[u64]) -> Vec<u8> {
     // This has to come *after* the initialisers: they are arbitrary guest code
     // and clobber x0 like any other caller-saved register.
     code.push(AARCH64_MOV_X0_ZERO);
-    ldr(&mut code, 9, 2 + inits.len());
+    ldr(&mut code, 9, 1 + inits.len());
     code.push(AARCH64_BR_X9);
     lits.push(entry);
 
@@ -119,6 +126,7 @@ pub const AARCH64_TCB_SIZE: u64 = 2 * 8;
 const AARCH64_MRS_TPIDR_EL0: u32 = 0xD53B_D040;
 const AARCH64_MSR_TPIDR_EL0: u32 = 0xD51B_D040;
 const AARCH64_NOP: u32 = 0xD503_201F;
+const AARCH64_RET: u32 = 0xD65F_03C0;
 /// `ldr x0, [sp]` — argc.
 const AARCH64_LDR_X0_SP: u32 = 0xF940_03E0;
 /// `add x1, sp, #8` — argv.
@@ -198,6 +206,15 @@ pub fn brk(imm: u16) -> u32 {
 /// The immediate of a `brk`, or `None` if `word` is not one.
 pub fn brk_imm(word: u32) -> Option<u16> {
     (word & 0xFFE0_001F == 0xD420_0000).then_some(((word >> 5) & 0xffff) as u16)
+}
+
+/// A loader-call stub: trap into the loader, then return to the guest with
+/// whatever the loader left in x0. Two instructions, because the trap handler
+/// resumes at the instruction after the `brk`.
+pub const LOADER_STUB_WORDS: usize = 2;
+
+pub fn loader_stub(imm: u16) -> [u32; LOADER_STUB_WORDS] {
+    [brk(imm), AARCH64_RET]
 }
 
 /// Rewrite every `svc #0` in `code` to `brk #BRK_SYSCALL`, returning how many
@@ -309,43 +326,40 @@ mod tests {
 
     #[test]
     fn entry_stub_installs_sp_tp_and_runs_inits_in_order() {
-        let (entry, sp, tp) = (0x1_0000, 0x2_0000, 0x3_0000);
+        let (entry, sp) = (0x1_0000, 0x2_0000);
         let inits = [0x4_0000u64, 0x5_0000];
-        let stub = entry_stub(entry, sp, tp, &inits);
+        let stub = entry_stub(entry, sp, &inits);
 
-        // 7 setup words + 4 for (argc, argv, envp) + 2 per init, then 3 + n quads.
-        assert_eq!(stub.len(), (11 + 2 * inits.len()) * 4 + (3 + inits.len()) * 8);
+        // 5 setup words + 4 for (argc, argv, envp) + 2 per init, then 2 + n quads.
+        assert_eq!(stub.len(), (9 + 2 * inits.len()) * 4 + (2 + inits.len()) * 8);
 
         assert_eq!(word(&stub, 1), AARCH64_MOV_SP_X17);
-        assert_eq!(word(&stub, 3), AARCH64_MSR_TPIDR_EL0_X17);
         // Initialisers take (argc, argv, envp), read off the guest stack.
-        assert_eq!(word(&stub, 4), AARCH64_LDR_X0_SP);
-        assert_eq!(word(&stub, 5), AARCH64_ADD_X1_SP_8);
-        assert_eq!(word(&stub, 6), AARCH64_ADD_X2_X1_X0_LSL3);
-        assert_eq!(word(&stub, 7), AARCH64_ADD_X2_X2_8);
+        assert_eq!(word(&stub, 2), AARCH64_LDR_X0_SP);
+        assert_eq!(word(&stub, 3), AARCH64_ADD_X1_SP_8);
+        assert_eq!(word(&stub, 4), AARCH64_ADD_X2_X1_X0_LSL3);
+        assert_eq!(word(&stub, 5), AARCH64_ADD_X2_X2_8);
+        assert_eq!(word(&stub, 7), AARCH64_BLR_X9);
         assert_eq!(word(&stub, 9), AARCH64_BLR_X9);
-        assert_eq!(word(&stub, 11), AARCH64_BLR_X9);
         // x0 is zeroed *after* the initialisers, which clobber it.
-        assert_eq!(word(&stub, 12), AARCH64_MOV_X0_ZERO);
-        assert_eq!(word(&stub, 14), AARCH64_BR_X9);
+        assert_eq!(word(&stub, 10), AARCH64_MOV_X0_ZERO);
+        assert_eq!(word(&stub, 12), AARCH64_BR_X9);
 
         // Every literal must be reachable from the instruction that reads it.
         assert_eq!(quad(&stub, ldr_target(&stub, 0)), sp);
-        assert_eq!(quad(&stub, ldr_target(&stub, 2)), tp);
-        assert_eq!(quad(&stub, ldr_target(&stub, 8)), inits[0]);
-        assert_eq!(quad(&stub, ldr_target(&stub, 10)), inits[1]);
-        assert_eq!(quad(&stub, ldr_target(&stub, 13)), entry);
+        assert_eq!(quad(&stub, ldr_target(&stub, 6)), inits[0]);
+        assert_eq!(quad(&stub, ldr_target(&stub, 8)), inits[1]);
+        assert_eq!(quad(&stub, ldr_target(&stub, 11)), entry);
     }
 
     #[test]
     fn entry_stub_without_inits_still_branches_to_entry() {
-        let stub = entry_stub(0x1_0000, 0x2_0000, 0, &[]);
-        assert_eq!(stub.len(), 7 * 4 + 3 * 8);
-        assert_eq!(word(&stub, 4), AARCH64_MOV_X0_ZERO);
-        assert_eq!(word(&stub, 6), AARCH64_BR_X9);
+        let stub = entry_stub(0x1_0000, 0x2_0000, &[]);
+        assert_eq!(stub.len(), 5 * 4 + 2 * 8);
+        assert_eq!(word(&stub, 2), AARCH64_MOV_X0_ZERO);
+        assert_eq!(word(&stub, 4), AARCH64_BR_X9);
         assert_eq!(quad(&stub, ldr_target(&stub, 0)), 0x2_0000);
-        assert_eq!(quad(&stub, ldr_target(&stub, 2)), 0);
-        assert_eq!(quad(&stub, ldr_target(&stub, 5)), 0x1_0000);
+        assert_eq!(quad(&stub, ldr_target(&stub, 3)), 0x1_0000);
     }
 
     #[test]
