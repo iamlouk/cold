@@ -141,14 +141,17 @@ const LINUX_SIGSTOP: u64 = 19;
 /// `_NSIG`: one past the highest signal number.
 const LINUX_NSIG: u64 = 65;
 
-// `struct sigaction` on aarch64 Linux, measured: 152 bytes, with the 128-byte
-// `sigset_t` between the handler and the flags. Not Darwin's layout, and not
-// Linux's on any other arch.
+// The `struct sigaction` that `rt_sigaction` takes, which is the *kernel* one,
+// not the one glibc's headers declare. 152 bytes: handler, flags, restorer,
+// then the 128-byte `sigset_t`. glibc's own `struct sigaction` puts the mask
+// second and the flags at 136, and `__libc_sigaction` translates between the
+// two before trapping — so a guest that calls `sigaction` never sees this
+// layout, and reading the glibc one here silently ignores every `sa_flags` bit.
 const SIGACTION_SIZE: usize = 152;
 const SIGACTION_HANDLER: u64 = 0;
-const SIGACTION_MASK: u64 = 8;
-const SIGACTION_FLAGS: u64 = 136;
-const SIGACTION_RESTORER: u64 = 144;
+const SIGACTION_FLAGS: u64 = 8;
+const SIGACTION_RESTORER: u64 = 16;
+const SIGACTION_MASK: u64 = 24;
 
 /// `stack_t`, measured: 24 bytes, `ss_flags` between the pointer and the size.
 const STACK_T_SIZE: usize = 24;
@@ -182,9 +185,9 @@ const SIGFRAME_UCONTEXT: u64 = SIGFRAME_INFO + SIGINFO_SIZE as u64;
 const SIGFRAME_REGS: u64 = SIGFRAME_UCONTEXT + SIGINFO_SIZE as u64;
 const SIGFRAME_SP: u64 = SIGFRAME_REGS + 31 * 8;
 const SIGFRAME_PC: u64 = SIGFRAME_SP + 8;
+/// `cpsr`, so the guest's condition flags survive a handler.
 const SIGFRAME_PSTATE: u64 = SIGFRAME_PC + 8;
-const SIGFRAME_SIGNUM: u64 = SIGFRAME_PSTATE + 8;
-const SIGFRAME_MASK: u64 = SIGFRAME_SIGNUM + 8;
+const SIGFRAME_MASK: u64 = SIGFRAME_PSTATE + 8;
 const SIGFRAME_SIZE: u64 = SIGFRAME_MASK + 8;
 /// The guest's `sp` must be 16-byte aligned at a call, so the frame is too.
 const SIGFRAME_ALIGN: u64 = 16;
@@ -567,6 +570,25 @@ impl Runtime {
         self.fds = carried.fds;
         self.heap_base = carried.heap_base;
         self.heap_brk = carried.heap_brk;
+        // The previous guest's handlers are still installed on the host while
+        // `sigactions` is now empty, so the first one of those signals to arrive
+        // would reach `deliver` with no action to run. Put them back, and drop
+        // anything parked for the guest that is gone.
+        for (sig, action) in carried.sigactions.iter().enumerate() {
+            if action.is_some() {
+                if let Some(host) = sys::linux_to_darwin_signal(sig as u64) {
+                    let _ = sys::reset_signal(host);
+                }
+            }
+        }
+        HELD_SIGNALS.store(0, Ordering::Relaxed);
+    }
+
+    /// Whether the guest runs on the CPU rather than the interpreter. Only the
+    /// native engine has an interrupted context to rewrite, so only it can
+    /// enter a guest handler.
+    fn native(&self) -> bool {
+        self.arch() == Some(ArchKind::AArch64)
     }
 
     /// The guest's arch, which is the main image's. `None` before a guest is
@@ -945,6 +967,18 @@ impl Runtime {
         if setsize != 8 || sig == 0 || sig >= LINUX_NSIG {
             return SysResult::Value(errno(LINUX_EINVAL));
         }
+        // Refused before `oldact` is written, which is what Linux does: a guest
+        // that asks about a signal cold keeps for itself gets `EINVAL` and an
+        // untouched buffer, not a success and a stale action.
+        if matches!(
+            sig,
+            LINUX_SIGKILL | LINUX_SIGSTOP | LINUX_SIGTRAP | LINUX_SIGSEGV | LINUX_SIGBUS
+        ) {
+            return SysResult::Value(errno(LINUX_EINVAL));
+        }
+        let Some(host) = sys::linux_to_darwin_signal(sig) else {
+            return SysResult::Value(errno(LINUX_EINVAL));
+        };
         let idx = sig as usize;
         if oldact != 0 {
             let old = self.sigactions[idx].unwrap_or(GuestSigaction {
@@ -975,19 +1009,14 @@ impl Runtime {
             flags: word(SIGACTION_FLAGS),
             restorer: word(SIGACTION_RESTORER),
         };
-        if matches!(
-            sig,
-            LINUX_SIGKILL | LINUX_SIGSTOP | LINUX_SIGTRAP | LINUX_SIGSEGV | LINUX_SIGBUS
-        ) {
-            return SysResult::Value(errno(LINUX_EINVAL));
-        }
-        let Some(host) = sys::linux_to_darwin_signal(sig) else {
-            return SysResult::Value(errno(LINUX_EINVAL));
-        };
         let installed = match new.handler {
             // `SIG_DFL` and `SIG_IGN` are 0 and 1, not addresses.
             0 => sys::reset_signal(host),
             1 => sys::install_guest_signal(host, ignore_signal),
+            // Only the native engine has an interrupted context to rewrite, so
+            // only it can enter a handler. The interpreter says so rather than
+            // accepting the action and silently never delivering it.
+            _ if !self.native() => return SysResult::Value(errno(LINUX_ENOSYS)),
             _ => self
                 .ensure_restorer(mem)
                 .and_then(|()| sys::install_guest_signal(host, guest_signal_handler)),
@@ -1015,6 +1044,10 @@ impl Runtime {
         if setsize != 8 {
             return SysResult::Value(errno(LINUX_EINVAL));
         }
+        // Validated before `oldset` is written, as Linux does.
+        if !matches!(how, LINUX_SIG_BLOCK | LINUX_SIG_UNBLOCK | LINUX_SIG_SETMASK) {
+            return SysResult::Value(errno(LINUX_EINVAL));
+        }
         if oldset != 0 && mem.copy_to(oldset, &self.sig_blocked.to_le_bytes()).is_err() {
             return SysResult::Value(errno(LINUX_EFAULT));
         }
@@ -1025,11 +1058,12 @@ impl Runtime {
             return SysResult::Value(errno(LINUX_EFAULT));
         };
         let mask = u64::from_le_bytes(bytes.try_into().unwrap());
-        self.sig_blocked = match how {
-            LINUX_SIG_BLOCK => self.sig_blocked | mask,
-            LINUX_SIG_UNBLOCK => self.sig_blocked & !mask,
-            LINUX_SIG_SETMASK => mask,
-            _ => return SysResult::Value(errno(LINUX_EINVAL)),
+        self.sig_blocked = if how == LINUX_SIG_BLOCK {
+            self.sig_blocked | mask
+        } else if how == LINUX_SIG_UNBLOCK {
+            self.sig_blocked & !mask
+        } else {
+            mask
         };
         self.sig_blocked &= !(1 << LINUX_SIGTRAP);
         // Whatever the new mask unblocked stays pending: the engine delivers it
@@ -1099,6 +1133,16 @@ impl Runtime {
         Ok(())
     }
 
+    /// Whether the guest installed a real handler for `sig`, as opposed to
+    /// `SIG_DFL`, `SIG_IGN`, or never asking at all.
+    fn handles(&self, sig: u64) -> bool {
+        self.sigactions
+            .get(sig as usize)
+            .copied()
+            .flatten()
+            .is_some_and(|action| action.handler > 1)
+    }
+
     /// Take the lowest signal that is waiting to be delivered: one the guest
     /// raised itself, one it had blocked and has since unblocked, or one that
     /// arrived from outside while cold was emulating a syscall.
@@ -1120,46 +1164,60 @@ impl Runtime {
     /// as ordinary guest code. That is what makes `rt_sigreturn` a plain syscall
     /// rather than a second signal-handler trick.
     ///
-    /// Called from a signal handler, so it must not allocate: every write is a
-    /// fixed-size copy into guest memory.
+    /// Called from a signal handler, so it allocates nothing itself: every write
+    /// is a fixed-size copy into guest memory, and the failure is a `bool`
+    /// rather than a message. Its callers do take the runtime lock and the
+    /// mapping registry's, which `trap_handler` explains is sound.
     ///
     /// The frame goes just below the *interrupted* sp, which is only safe
     /// because every caller runs on cold's alternate stack: `trap_handler` is
     /// installed with `SA_ONSTACK`, and so is the shim for a guest handler. A
     /// caller running on the guest's own stack would have its live frame
     /// overwritten by the one built here.
-    fn deliver(&mut self, sig: u64, uc: *mut c_void, mem: &mut dyn Mem) -> Result<(), String> {
+    ///
+    /// `false` means there is nothing to run, and the caller's only recourse is
+    /// to die from the signal.
+    fn deliver(&mut self, sig: u64, uc: *mut c_void, mem: &mut dyn Mem) -> bool {
         // Checked here rather than at each caller: a signal the guest blocked is
         // held for `rt_sigprocmask` to hand back, whether it arrived from
         // outside or from the guest's own `tgkill`.
         if self.sig_blocked & (1 << sig) != 0 {
             self.sig_pending |= 1 << sig;
-            return Ok(());
+            return true;
         }
         let Some(action) = self.sigactions.get(sig as usize).copied().flatten() else {
-            return Err(format!("no handler for signal {sig}"));
+            return false;
         };
         if action.handler <= 1 {
-            return Err(format!("signal {sig} has no handler"));
+            return false;
         }
+        // Saturating: `sp` is the guest's own register, and a guest that sets it
+        // below the frame size must get a failed mapping check, not a panic in a
+        // signal handler.
         let sp = sys::uc_get(uc, sys::UC_SP);
-        let frame = (sp - SIGFRAME_SIZE) & !(SIGFRAME_ALIGN - 1);
+        let frame = sp.saturating_sub(SIGFRAME_SIZE) & !(SIGFRAME_ALIGN - 1);
         let mut info = [0u8; SIGINFO_SIZE];
         info[..4].copy_from_slice(&(sig as u32).to_le_bytes());
         info[4..8].copy_from_slice(&LINUX_SI_USER.to_le_bytes());
-        mem.copy_to(frame + SIGFRAME_INFO, &info)?;
-        // A placeholder, not Linux's `ucontext_t`: cold does not build one, and
-        // a handler that dereferences it gets zeroes rather than a fault.
-        mem.copy_to(frame + SIGFRAME_UCONTEXT, &[0u8; SIGINFO_SIZE])?;
-        for i in 0..31usize {
-            let v = sys::uc_get(uc, sys::UC_X0 + 8 * i);
-            mem.write_u64(frame + SIGFRAME_REGS + i as u64 * 8, v)?;
+        let written = mem
+            .copy_to(frame + SIGFRAME_INFO, &info)
+            // A placeholder, not Linux's `ucontext_t`: cold does not build one,
+            // and a handler that dereferences it gets zeroes rather than a fault.
+            .and_then(|()| mem.copy_to(frame + SIGFRAME_UCONTEXT, &[0u8; SIGINFO_SIZE]))
+            .and_then(|()| {
+                for i in 0..31usize {
+                    let v = sys::uc_get(uc, sys::UC_X0 + 8 * i);
+                    mem.write_u64(frame + SIGFRAME_REGS + i as u64 * 8, v)?;
+                }
+                Ok(())
+            })
+            .and_then(|()| mem.write_u64(frame + SIGFRAME_SP, sp))
+            .and_then(|()| mem.write_u64(frame + SIGFRAME_PC, sys::uc_get(uc, sys::UC_PC)))
+            .and_then(|()| mem.write_u64(frame + SIGFRAME_PSTATE, sys::uc_get(uc, sys::UC_CPSR)))
+            .and_then(|()| mem.write_u64(frame + SIGFRAME_MASK, self.sig_blocked));
+        if written.is_err() {
+            return false;
         }
-        mem.write_u64(frame + SIGFRAME_SP, sp)?;
-        mem.write_u64(frame + SIGFRAME_PC, sys::uc_get(uc, sys::UC_PC))?;
-        mem.write_u64(frame + SIGFRAME_PSTATE, 0)?;
-        mem.write_u64(frame + SIGFRAME_SIGNUM, sig)?;
-        mem.write_u64(frame + SIGFRAME_MASK, self.sig_blocked)?;
         self.sig_frame = frame;
         sys::uc_set(uc, sys::UC_PC, action.handler);
         sys::uc_set(uc, sys::UC_SP, frame);
@@ -1178,25 +1236,49 @@ impl Runtime {
         self.sig_blocked &= !(1 << LINUX_SIGTRAP);
         if action.flags & LINUX_SA_RESETHAND != 0 {
             self.sigactions[sig as usize] = None;
+            // The host handler has to go with it, or the next one of these
+            // reaches `guest_signal_handler` with no action to run. Nothing to
+            // do if that fails: the shim then reports it the same way.
+            if let Some(host) = sys::linux_to_darwin_signal(sig) {
+                let _ = sys::reset_signal(host);
+            }
         }
-        Ok(())
+        true
     }
 
     /// `rt_sigreturn`: put the machine back the way `deliver` found it.
-    fn sigreturn(&mut self, uc: *mut c_void, mem: &mut dyn Mem) -> Result<(), String> {
+    ///
+    /// `false` means the guest executed the restorer stub with no handler
+    /// running, which is a guest bug rather than a loader one.
+    fn sigreturn(&mut self, uc: *mut c_void, mem: &mut dyn Mem) -> bool {
         let frame = self.sig_frame;
         if frame == 0 {
-            return Err("rt_sigreturn with no handler running".into());
+            return false;
         }
-        for i in 0..31usize {
-            let v = mem.read_u64(frame + SIGFRAME_REGS + i as u64 * 8)?;
+        let mut regs = [0u64; 31];
+        for (i, slot) in regs.iter_mut().enumerate() {
+            let Ok(v) = mem.read_u64(frame + SIGFRAME_REGS + i as u64 * 8) else {
+                return false;
+            };
+            *slot = v;
+        }
+        let (Ok(sp), Ok(pc), Ok(pstate), Ok(mask)) = (
+            mem.read_u64(frame + SIGFRAME_SP),
+            mem.read_u64(frame + SIGFRAME_PC),
+            mem.read_u64(frame + SIGFRAME_PSTATE),
+            mem.read_u64(frame + SIGFRAME_MASK),
+        ) else {
+            return false;
+        };
+        for (i, v) in regs.into_iter().enumerate() {
             sys::uc_set(uc, sys::UC_X0 + 8 * i, v);
         }
-        sys::uc_set(uc, sys::UC_SP, mem.read_u64(frame + SIGFRAME_SP)?);
-        sys::uc_set(uc, sys::UC_PC, mem.read_u64(frame + SIGFRAME_PC)?);
-        self.sig_blocked = mem.read_u64(frame + SIGFRAME_MASK)?;
+        sys::uc_set(uc, sys::UC_SP, sp);
+        sys::uc_set(uc, sys::UC_PC, pc);
+        sys::uc_set(uc, sys::UC_CPSR, pstate);
+        self.sig_blocked = mask;
         self.sig_frame = 0;
-        Ok(())
+        true
     }
 
     /// Linux -> Darwin syscall translation, shared by both execution engines:
@@ -1488,6 +1570,22 @@ impl Runtime {
                 let sig = if nr == LINUX_SYS_KILL { a[1] } else { a[2] };
                 if sig == 0 {
                     // Signal 0 is an existence check, not a delivery.
+                    return SysResult::Value(0);
+                }
+                // Checked before the shift below, which would otherwise panic on
+                // 64 and alias 65.. onto a different signal.
+                if sig >= LINUX_NSIG {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                }
+                // A signal the guest has no handler for takes its default
+                // action, and the host already knows how to perform that:
+                // raising it here is what Linux does, and no handler runs, so
+                // there is no context to rewrite. `SIG_IGN` is discarded and
+                // `SIG_DFL` terminates, stops or is ignored, per signal.
+                if !self.handles(sig) {
+                    if let Some(host) = sys::linux_to_darwin_signal(sig) {
+                        sys::raise_signal(host);
+                    }
                     return SysResult::Value(0);
                 }
                 // Held rather than delivered here: entering a handler means
@@ -1979,7 +2077,7 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
             // The restorer stub trapped here. Resume at the restored pc, not
             // after the `brk`, because the pc came out of the frame.
             SysResult::Sigreturn => {
-                if runtime().sigreturn(uc, &mut HostMem).is_err() {
+                if !runtime().sigreturn(uc, &mut HostMem) {
                     sys::uc_set(uc, sys::UC_X0, errno(LINUX_ENOSYS));
                     sys::uc_set(uc, sys::UC_PC, pc + 4);
                 }
@@ -2004,7 +2102,7 @@ fn deliver_pending(uc: *mut c_void) {
     let Some(sig) = rt.take_pending() else {
         return;
     };
-    if rt.deliver(sig, uc, &mut HostMem).is_err() {
+    if !rt.deliver(sig, uc, &mut HostMem) {
         // No handler, so the default action for a signal the guest asked to
         // catch is to die from it. The guard is dropped first, or the jump would
         // leave the lock held.
@@ -2034,7 +2132,7 @@ extern "C" fn guest_signal_handler(sig: i32, _info: *mut c_void, uc: *mut c_void
     // stack to build a handler frame on.
     let guest_code = HostMem.read_u32(sys::uc_get(uc, sys::UC_PC)).is_ok();
     if let Some(mut rt) = try_runtime().filter(|_| guest_code) {
-        if rt.deliver(linux, uc, &mut HostMem).is_err() {
+        if !rt.deliver(linux, uc, &mut HostMem) {
             // Nothing to run: leave the way a crash does rather than returning
             // into whatever was interrupted. The guard is dropped first, or the
             // jump would leave the lock held.
@@ -2240,5 +2338,243 @@ mod tests {
         assert_eq!(live.heap_brk, 0x2000);
         // And the loader's own state did come from `fresh`.
         assert_eq!(live.tp, 0x40);
+    }
+
+    /// A zeroed buffer stands in for the interrupted context: `uc_get` and
+    /// `uc_set` are plain pointer arithmetic, so nothing here needs a real
+    /// signal to have arrived.
+    fn fake_context() -> [u8; sys::UC_CPSR + 8] {
+        [0u8; sys::UC_CPSR + 8]
+    }
+
+    /// A runtime with a handler installed for `sig`, and a restorer stub.
+    fn with_handler(sig: u64, flags: u64) -> Runtime {
+        let mut rt = Runtime::seeded();
+        rt.sig_restorer = 0x1234;
+        rt.sigactions[sig as usize] = Some(GuestSigaction {
+            handler: 0xbeef_0000,
+            flags,
+            restorer: 0,
+            mask: 0,
+        });
+        rt
+    }
+
+    /// The lowest waiting signal wins, and taking it clears only that bit.
+    #[test]
+    fn the_lowest_pending_signal_is_the_one_taken() {
+        // SIGUSR1 is 10 and SIGUSR2 is 12 on Linux aarch64.
+        let mut rt = Runtime::seeded();
+        rt.sig_pending = (1 << 10) | (1 << 12);
+        assert_eq!(rt.take_pending(), Some(10));
+        assert_eq!(rt.take_pending(), Some(12));
+        assert_eq!(rt.take_pending(), None);
+    }
+
+    /// A blocked signal stays pending rather than being taken or dropped: that
+    /// is what makes `rt_sigprocmask` able to hand it back later.
+    #[test]
+    fn a_blocked_signal_is_held_rather_than_taken() {
+        let mut rt = Runtime::seeded();
+        rt.sig_pending = (1 << 10) | (1 << 12);
+        rt.sig_blocked = 1 << 10;
+        assert_eq!(rt.take_pending(), Some(12));
+        assert_eq!(rt.take_pending(), None);
+        assert_eq!(rt.sig_pending, 1 << 10);
+    }
+
+    /// `SIG_BLOCK` adds, `SIG_UNBLOCK` removes, `SIG_SETMASK` replaces, and
+    /// `SIGTRAP` never survives any of them: it is cold's syscall trap, so a
+    /// guest that blocked it would hang on its own next `brk`.
+    #[test]
+    fn sigprocmask_arithmetic_keeps_the_trap_unblockable() {
+        let mut rt = Runtime::seeded();
+        let mut mem = HostMem;
+        let set = mem.alloc(8).unwrap();
+        let old = mem.alloc(8).unwrap();
+
+        mem.write_u64(set, 1 << 10).unwrap();
+        assert!(matches!(
+            rt.sigprocmask(LINUX_SIG_BLOCK, set, old, 8, &mut mem),
+            SysResult::Value(0)
+        ));
+        assert_eq!(rt.sig_blocked, 1 << 10);
+        // `oldset` is the mask from before the change.
+        assert_eq!(mem.read_u64(old).unwrap(), 0);
+
+        assert!(matches!(
+            rt.sigprocmask(LINUX_SIG_UNBLOCK, set, 0, 8, &mut mem),
+            SysResult::Value(0)
+        ));
+        assert_eq!(rt.sig_blocked, 0);
+
+        // `SIG_SETMASK` replaces, and the trap is dropped from what it asked for.
+        mem.write_u64(set, (1 << 12) | (1 << LINUX_SIGTRAP)).unwrap();
+        assert!(matches!(
+            rt.sigprocmask(LINUX_SIG_SETMASK, set, 0, 8, &mut mem),
+            SysResult::Value(0)
+        ));
+        assert_eq!(rt.sig_blocked, 1 << 12);
+
+        // An unknown `how` is `EINVAL` and leaves the mask alone.
+        assert!(matches!(
+            rt.sigprocmask(7, set, 0, 8, &mut mem),
+            SysResult::Value(v) if v == errno(LINUX_EINVAL)
+        ));
+        assert_eq!(rt.sig_blocked, 1 << 12);
+    }
+
+    /// The frame `deliver` builds is the frame `sigreturn` reads back, so the
+    /// two have to agree on every offset. This pins the layout: a field moved
+    /// without the other side moving fails here rather than in a guest.
+    #[test]
+    fn a_handler_frame_round_trips_through_sigreturn() {
+        let mut rt = with_handler(10, 0);
+        let mut mem = HostMem;
+        let stack = mem.alloc(4096).unwrap();
+        let sp = stack + 4096;
+        let mut uc = fake_context();
+        let ucp = uc.as_mut_ptr() as *mut c_void;
+        for i in 0..31 {
+            sys::uc_set(ucp, sys::UC_X0 + 8 * i, 0x1000 + i as u64);
+        }
+        sys::uc_set(ucp, sys::UC_SP, sp);
+        sys::uc_set(ucp, sys::UC_PC, 0xdead_0000);
+        sys::uc_set(ucp, sys::UC_CPSR, 0x4000_0000);
+
+        assert!(rt.deliver(10, ucp, &mut mem));
+
+        // The guest resumes *at* the handler, with the signal in x0 and the
+        // restorer in lr, on a frame below the interrupted sp.
+        assert_eq!(sys::uc_get(ucp, sys::UC_PC), 0xbeef_0000);
+        assert_eq!(sys::uc_get(ucp, sys::UC_X0), 10);
+        assert_eq!(sys::uc_get(ucp, sys::UC_LR), 0x1234);
+        let frame = sys::uc_get(ucp, sys::UC_SP);
+        assert_eq!(frame, (sp - SIGFRAME_SIZE) & !(SIGFRAME_ALIGN - 1));
+        // The signal is blocked for the handler's duration.
+        assert_eq!(rt.sig_blocked, 1 << 10);
+
+        // `rt_sigreturn` puts every register back, condition flags included.
+        assert!(rt.sigreturn(ucp, &mut mem));
+        for i in 0..31 {
+            assert_eq!(sys::uc_get(ucp, sys::UC_X0 + 8 * i), 0x1000 + i as u64);
+        }
+        assert_eq!(sys::uc_get(ucp, sys::UC_SP), sp);
+        assert_eq!(sys::uc_get(ucp, sys::UC_PC), 0xdead_0000);
+        assert_eq!(sys::uc_get(ucp, sys::UC_CPSR), 0x4000_0000);
+        assert_eq!(rt.sig_blocked, 0);
+        assert_eq!(rt.sig_frame, 0);
+    }
+
+    /// `SA_SIGINFO` puts the `siginfo_t` and the `ucontext` in x1 and x2, and
+    /// the `siginfo_t` names the signal that arrived.
+    #[test]
+    fn a_siginfo_handler_gets_the_signal_in_x1() {
+        let mut rt = with_handler(12, LINUX_SA_SIGINFO);
+        let mut mem = HostMem;
+        let stack = mem.alloc(4096).unwrap();
+        let mut uc = fake_context();
+        let ucp = uc.as_mut_ptr() as *mut c_void;
+        sys::uc_set(ucp, sys::UC_SP, stack + 4096);
+
+        assert!(rt.deliver(12, ucp, &mut mem));
+
+        let info = sys::uc_get(ucp, sys::UC_X0 + 8);
+        let ucontext = sys::uc_get(ucp, sys::UC_X0 + 16);
+        assert_eq!(info, sys::uc_get(ucp, sys::UC_SP) + SIGFRAME_INFO);
+        assert_eq!(ucontext, sys::uc_get(ucp, sys::UC_SP) + SIGFRAME_UCONTEXT);
+        assert_eq!(mem.read_u32(info).unwrap(), 12);
+        assert_eq!(mem.read_u32(info + 4).unwrap(), LINUX_SI_USER);
+    }
+
+    /// `SA_NODEFER` leaves the signal unblocked inside its own handler, so a
+    /// handler that re-raises itself recurses instead of being held.
+    #[test]
+    fn sa_nodefer_leaves_the_signal_unblocked_inside_the_handler() {
+        let mut rt = with_handler(10, LINUX_SA_NODEFER);
+        let mut mem = HostMem;
+        let stack = mem.alloc(4096).unwrap();
+        let mut uc = fake_context();
+        let ucp = uc.as_mut_ptr() as *mut c_void;
+        sys::uc_set(ucp, sys::UC_SP, stack + 4096);
+
+        assert!(rt.deliver(10, ucp, &mut mem));
+        assert_eq!(rt.sig_blocked, 0);
+    }
+
+    /// A guest that sets sp below the frame size gets a failed mapping check,
+    /// not a panic on the subtraction: `deliver` runs inside a signal handler.
+    #[test]
+    fn a_frame_below_a_low_stack_pointer_fails_rather_than_panicking() {
+        let mut rt = with_handler(10, 0);
+        let mut mem = HostMem;
+        let mut uc = fake_context();
+        let ucp = uc.as_mut_ptr() as *mut c_void;
+        sys::uc_set(ucp, sys::UC_SP, 0x100);
+
+        assert!(!rt.deliver(10, ucp, &mut mem));
+    }
+
+    /// `rt_sigaction` takes the *kernel* `struct sigaction` — handler, flags,
+    /// restorer, then the mask — not the one glibc's headers declare, which puts
+    /// the mask second and the flags at 136. Reading the glibc layout here
+    /// silently ignores every `sa_flags` bit, so the offsets are pinned with
+    /// literals: a test that used the constants would move with them.
+    #[test]
+    fn sigaction_reads_the_kernel_layout_and_writes_it_back() {
+        // Measured from glibc's own `__libc_sigaction`, which builds this struct
+        // on its stack before trapping: handler at 0, flags at 8, restorer at
+        // 16, mask at 24.
+        const HANDLER: u64 = 0;
+        const FLAGS: u64 = 8;
+        const RESTORER: u64 = 16;
+        const MASK: u64 = 24;
+
+        let mut rt = Runtime::seeded();
+        let mut mem = HostMem;
+        let act = mem.alloc(SIGACTION_SIZE).unwrap();
+        let oldact = mem.alloc(SIGACTION_SIZE).unwrap();
+        let mut bytes = [0u8; SIGACTION_SIZE];
+        // `SIG_IGN`, because a real handler needs a native engine to enter it and
+        // this runtime has no image.
+        bytes[HANDLER as usize..][..8].copy_from_slice(&1u64.to_le_bytes());
+        bytes[FLAGS as usize..][..8].copy_from_slice(&LINUX_SA_SIGINFO.to_le_bytes());
+        bytes[RESTORER as usize..][..8].copy_from_slice(&0x1234u64.to_le_bytes());
+        bytes[MASK as usize..][..8].copy_from_slice(&(1u64 << 10).to_le_bytes());
+        mem.copy_to(act, &bytes).unwrap();
+
+        assert!(matches!(
+            rt.sigaction(12, act, oldact, 8, &mut mem),
+            SysResult::Value(0)
+        ));
+        let stored = rt.sigactions[12].unwrap();
+        assert_eq!(stored.handler, 1);
+        assert_eq!(stored.flags, LINUX_SA_SIGINFO);
+        assert_eq!(stored.restorer, 0x1234);
+        assert_eq!(stored.mask, 1 << 10);
+
+        // `oldact` comes back in the same layout, so a guest can save and
+        // restore an action.
+        assert_eq!(mem.read_u64(oldact + HANDLER).unwrap(), 0);
+        assert_eq!(mem.read_u64(oldact + FLAGS).unwrap(), 0);
+        assert!(matches!(
+            rt.sigaction(12, 0, oldact, 8, &mut mem),
+            SysResult::Value(0)
+        ));
+        assert_eq!(mem.read_u64(oldact + HANDLER).unwrap(), 1);
+        assert_eq!(mem.read_u64(oldact + FLAGS).unwrap(), LINUX_SA_SIGINFO);
+        assert_eq!(mem.read_u64(oldact + RESTORER).unwrap(), 0x1234);
+        assert_eq!(mem.read_u64(oldact + MASK).unwrap(), 1 << 10);
+    }
+
+    /// The restorer stub with no handler running is a guest bug, and the caller
+    /// is told so rather than restoring from address 0.
+    #[test]
+    fn sigreturn_without_a_frame_is_refused() {
+        let mut rt = Runtime::seeded();
+        let mut mem = HostMem;
+        let mut uc = fake_context();
+        let ucp = uc.as_mut_ptr() as *mut c_void;
+        assert!(!rt.sigreturn(ucp, &mut mem));
     }
 }

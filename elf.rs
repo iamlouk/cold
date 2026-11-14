@@ -114,6 +114,14 @@ pub fn align_up(x: u64, a: u64) -> u64 {
     (x + a - 1) & !(a - 1)
 }
 
+/// [`align_up`] for a value that came out of a file, where `x + a - 1` can wrap.
+pub fn checked_align_up(x: u64, a: u64) -> Option<u64> {
+    if a <= 1 {
+        return Some(x);
+    }
+    x.checked_add(a - 1).map(|v| v & !(a - 1))
+}
+
 pub struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,

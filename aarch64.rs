@@ -36,7 +36,7 @@ pub const BRK_SYSCALL: u16 = 0x100;
 /// syscall does — by trapping.
 pub const BRK_LOADER: u16 = 0x200;
 const AARCH64_MOV_SP_X17: u32 = 0x9100_023F; // mov sp, x17
-const AARCH64_MOV_X0_ZERO: u32 = 0xD280_0000; // movz x0, #0
+const AARCH64_MOV_X0_ZERO: u32 = movz_x(0, 0); // movz x0, #0
 const AARCH64_BLR_X9: u32 = 0xD63F_0120; // blr x9
 const AARCH64_BR_X9: u32 = 0xD61F_0120; // br x9
 const INSN_SIZE: usize = 4;
@@ -144,10 +144,20 @@ fn page(x: u64) -> u64 {
     x & !(ADRP_PAGE - 1)
 }
 
+/// `target`'s page minus `pc`'s page, in pages.
+///
+/// Checked: both come from the file, and a symbol value with the top bit set
+/// makes the subtraction overflow `i64`.
+fn page_delta(pc: u64, target: u64) -> Option<i64> {
+    (page(target) as i64)
+        .checked_sub(page(pc) as i64)
+        .map(|d| d / ADRP_PAGE as i64)
+}
+
 /// `adrp x<rd>, <page of target>`, or `None` if the page is more than 4 GiB away
 /// from the page containing `pc`.
 fn adrp(rd: u32, pc: u64, target: u64) -> Option<u32> {
-    let pages = (page(target) as i64 - page(pc) as i64) / ADRP_PAGE as i64;
+    let pages = page_delta(pc, target)?;
     if !(-(1 << 20)..(1 << 20)).contains(&pages) {
         return None;
     }
@@ -205,8 +215,10 @@ pub fn brk(imm: u16) -> u32 {
 
 /// `movz x<rd>, #<imm16>` — a small constant into a register with no literal
 /// pool, which is what a stub needs.
-pub fn movz_x(rd: u32, imm: u16) -> u32 {
-    0xD280_0000 | ((imm as u32) << 5) | rd
+pub const fn movz_x(rd: u32, imm: u16) -> u32 {
+    // `rd` is bits 4:0; an unmasked 32 would set bit 5, which is `imm16[0]`.
+    debug_assert!(rd < 32, "movz rd is not a register");
+    0xD280_0000 | ((imm as u32) << 5) | (rd & 0x1f)
 }
 
 /// The immediate of a `brk`, or `None` if `word` is not one.
@@ -286,7 +298,8 @@ impl Arch for AArch64 {
                 write_u32(image, r.p, (old & 0xfc00_0000) | imm26)
             }
             R_AARCH64_ADR_PREL_PG_HI21 => {
-                let delta_pages = (page(sa) as i64 - page(r.p) as i64) >> 12;
+                let delta_pages = page_delta(r.p, sa)
+                    .ok_or_else(|| format!("adrp out of range: {sa:#x} from {:#x}", r.p))?;
                 if !(-(1 << 20)..(1 << 20)).contains(&delta_pages) {
                     return Err(format!("adrp out of range: {delta_pages:#x} pages"));
                 }
@@ -365,6 +378,31 @@ mod tests {
         assert_eq!(word(&stub, 4), AARCH64_BR_X9);
         assert_eq!(quad(&stub, ldr_target(&stub, 0)), 0x2_0000);
         assert_eq!(quad(&stub, ldr_target(&stub, 3)), 0x1_0000);
+    }
+
+    /// `page_delta` subtracts two page numbers as `i64`, and a symbol value with
+    /// the top bit set makes that overflow. It has to answer `None` rather than
+    /// panic: the value comes from the file.
+    #[test]
+    fn page_delta_refuses_a_delta_that_does_not_fit() {
+        // A page near the top of the address space is a large negative `i64`,
+        // so subtracting a positive page from it underflows.
+        assert_eq!(page_delta(0x1000, 0x8000_0000_0000_0000), None);
+        // The ordinary case still works, in both directions.
+        assert_eq!(page_delta(0x2000, 0x5000), Some(3));
+        assert_eq!(page_delta(0x5000, 0x2000), Some(-3));
+    }
+
+    /// `movz_x` is how the loader builds every stub it emits, so its encoding is
+    /// worth pinning against a hand-assembled word.
+    #[test]
+    fn movz_x_encodes_the_register_and_the_immediate() {
+        // `movz x8, #139`, which is `rt_sigreturn`'s syscall number.
+        assert_eq!(movz_x(8, 139), 0xD280_1168);
+        assert_eq!(movz_x(0, 0), AARCH64_MOV_X0_ZERO);
+        // The immediate starts at bit 5, so the register field has to stay below
+        // it: `movz_x(31, 0)` must not touch the immediate.
+        assert_eq!(movz_x(31, 0), 0xD280_001F);
     }
 
     #[test]

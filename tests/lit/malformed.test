@@ -24,6 +24,12 @@
 ; RUN: %not %cold link --arch aarch64 -o %t.d/x.elf %t.d/bad_nobits.o 2>&1 | %FileCheck %s --check-prefix=NOBITS
 ; NOBITS: image layout overflows
 
+; A defined symbol whose st_value is near the top of the address space, so
+; adding it to its section base overflows.
+; RUN: %python %S/malformed.py symvalue %t.d/sum.o %t.d/bad_symvalue.o
+; RUN: %not %cold link --arch aarch64 -o %t.d/x.elf %t.d/bad_symvalue.o 2>&1 | %FileCheck %s --check-prefix=SYMVALUE
+; SYMVALUE: overflows its section base
+
 ; A PT_LOAD whose filesz exceeds its memsz would copy past the mapping.
 ; RUN: %cold link --arch aarch64 -o %t.d/sum.elf %t.d/sum.o
 ; RUN: %python %S/malformed.py filesz %t.d/sum.elf %t.d/bad_filesz.elf

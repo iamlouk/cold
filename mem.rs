@@ -295,11 +295,16 @@ impl Mem for HostMem {
     }
 
     fn unmap_guest(&mut self, addr: u64, len: usize) -> Result<(), String> {
+        // Checked: both come from the guest, and `addr + len` wrapping would
+        // panic here rather than fail the call.
+        let end = addr
+            .checked_add(len as u64)
+            .ok_or_else(|| format!("munmap({addr:#x}, {len:#x}) wraps"))?;
         // A range that was never mapped is not an error, so the registry is
         // updated even when the host refuses: `munmap` of a hole is a no-op on
         // Linux, and the guest must not see a failure for it.
         let _ = sys::munmap_range(addr, len);
-        replace_range(addr, addr + len as u64, None);
+        replace_range(addr, end, None);
         Ok(())
     }
 

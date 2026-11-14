@@ -4,7 +4,8 @@ loader reject it cleanly instead of panicking.
 
     malformed.py <what> <src> <dst>
 
-`what` is one of: shinfo, addralign, reloff, filesz, nobits, poffset, machine.
+`what` is one of: shinfo, addralign, reloff, filesz, nobits, poffset, machine,
+symvalue.
 """
 import struct
 import sys
@@ -24,6 +25,12 @@ SH_OFFSET = 0x18
 SH_SIZE = 0x20
 SH_INFO = 0x2C
 SH_ADDRALIGN = 0x30
+SH_ENTSIZE = 0x38
+
+# ELF64 symbol table entry field offsets.
+ST_NAME = 0x00
+ST_SHNDX = 0x06
+ST_VALUE = 0x08
 
 # ELF64 program header field offsets.
 P_TYPE = 0x00
@@ -34,8 +41,13 @@ P_MEMSZ = 0x28
 PT_LOAD = 1
 
 SHT_PROGBITS = 1
+SHT_SYMTAB = 2
+SHT_STRTAB = 3
 SHT_RELA = 4
 SHT_NOBITS = 8
+
+SHN_UNDEF = 0
+SHN_ABS = 0xFFF1
 
 
 def shdr(buf, i):
@@ -98,6 +110,26 @@ def main():
         # to a file offset. It has to be a PT_LOAD: that is the only kind the
         # vaddr-to-offset walk looks at.
         struct.pack_into("<Q", buf, find_phdr(buf, PT_LOAD) + P_OFFSET, 0xFFFFFFFFFFFFFFF0)
+    elif what == "symvalue":
+        # A defined symbol whose st_value is near the top of the address space,
+        # so adding it to its section base overflows. Mapping symbols (`$x`,
+        # `$d`) are skipped: the linker treats those as absolute and never adds
+        # a section base to them.
+        symtab = find_shdr(buf, SHT_SYMTAB)
+        off = struct.unpack_from("<Q", buf, symtab + SH_OFFSET)[0]
+        size = struct.unpack_from("<Q", buf, symtab + SH_SIZE)[0]
+        entsize = struct.unpack_from("<Q", buf, symtab + SH_ENTSIZE)[0]
+        strtab = struct.unpack_from("<Q", buf, find_shdr(buf, SHT_STRTAB) + SH_OFFSET)[0]
+        for i in range(size // entsize):
+            sym = off + i * entsize
+            shndx = struct.unpack_from("<H", buf, sym + ST_SHNDX)[0]
+            name = struct.unpack_from("<I", buf, sym + ST_NAME)[0]
+            if shndx in (SHN_UNDEF, SHN_ABS) or buf[strtab + name] == ord("$"):
+                continue
+            struct.pack_into("<Q", buf, sym + ST_VALUE, 0xFFFFFFFFFFFFFFF0)
+            break
+        else:
+            raise SystemExit("no defined symbol to corrupt")
     elif what == "machine":
         # An e_machine cold has no backend for: x86-64, which this project
         # deliberately does not support.

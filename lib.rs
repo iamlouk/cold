@@ -1,5 +1,5 @@
 //! cold — educational multi-arch (aarch64/rv64) ELF linker and loader.
-//! Flat moos-style layout: lib.rs (this crate) + cli.rs (the `cold` binary).
+//! Flat layout: lib.rs (this crate) + cli.rs (the `cold` binary), no `src/`.
 
 pub mod arch;
 pub mod aarch64;

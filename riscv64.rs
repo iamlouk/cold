@@ -25,8 +25,10 @@ pub const R_RISCV_IRELATIVE: u32 = 58;
 const HI20_ROUND: i64 = 0x800;
 const PAGE_SHIFT: i64 = 12;
 
-fn hi20(delta: i64) -> i64 {
-    (delta + HI20_ROUND) >> PAGE_SHIFT
+/// `None` when the rounding would overflow, which a symbol value with the top
+/// bit set can do.
+fn hi20(delta: i64) -> Option<i64> {
+    delta.checked_add(HI20_ROUND).map(|d| d >> PAGE_SHIFT)
 }
 
 pub(crate) struct Riscv64;
@@ -42,7 +44,9 @@ impl Riscv64 {
                 r.rtype, r.p
             )
         })?;
-        Ok(delta - (hi20(delta) << 12))
+        let hi = hi20(delta)
+            .ok_or_else(|| format!("rv64: pcrel delta {delta:#x} overflows"))?;
+        Ok(delta - (hi << 12))
     }
 }
 
@@ -80,7 +84,8 @@ impl Arch for Riscv64 {
         match r.rtype {
             R_RISCV_64 => write_u64(image, r.p, sa),
             R_RISCV_PCREL_HI20 => {
-                let hi = hi20(delta);
+                let hi = hi20(delta)
+                    .ok_or_else(|| format!("pcrel_hi20 out of range: {delta:#x}"))?;
                 if !(-(1 << 19)..(1 << 19)).contains(&hi) {
                     return Err(format!("pcrel_hi20 out of range: {hi:#x}"));
                 }
@@ -103,7 +108,8 @@ impl Arch for Riscv64 {
             }
             R_RISCV_CALL | R_RISCV_CALL_PLT => {
                 // auipc at `place`, jalr at place+4.
-                let hi = hi20(delta);
+                let hi = hi20(delta)
+                    .ok_or_else(|| format!("call out of range: {delta:#x}"))?;
                 if !(-(1 << 19)..(1 << 19)).contains(&hi) {
                     return Err(format!("call out of range: {hi:#x}"));
                 }
@@ -130,6 +136,17 @@ impl Arch for Riscv64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `hi20` rounds the delta up by half a page before shifting, and a delta
+    /// near `i64::MAX` makes that addition overflow. It has to answer `None`
+    /// rather than panic: the delta comes from a symbol value in the file.
+    #[test]
+    fn hi20_refuses_a_delta_that_does_not_fit() {
+        assert_eq!(hi20(i64::MAX), None);
+        // The ordinary case still rounds to the nearest page.
+        assert_eq!(hi20(0x1000), Some(1));
+        assert_eq!(hi20(-0x1000), Some(-1));
+    }
 
     /// The 12-bit I-type immediate, sign-extended.
     fn i_imm(insn: u32) -> i64 {

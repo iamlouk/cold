@@ -38,7 +38,10 @@ pub const ENTRY_DEFAULT: &str = "_start";
 const OUT_NAMES: [&str; 9] = [
     ".text", ".rodata", ".data", ".bss", ".rela.dyn", ".dynamic", ".symtab", ".strtab", ".shstrtab",
 ];
-// Section header indices: 0 is SHT_NULL, then OUT_NAMES in order.
+// Section header indices: 0 is SHT_NULL, then OUT_NAMES in order. These are
+// header indices, which is what `sh_link` wants; `shnames` is indexed by the
+// name array, which has no null entry, so `emit` maps one to the other with
+// `name_of`.
 const SH_RELA_DYN: usize = 5;
 const SH_DYNAMIC: usize = 6;
 const SH_SYMTAB: usize = 7;
@@ -139,6 +142,12 @@ pub fn link(arch: ArchKind, inputs: &[Input<'_>], entry: &str) -> Result<Linked,
     reject_tls(&objects)?;
     // The R_*_RELATIVE table's size is part of the layout, so count the
     // absolute-pointer relocations before placing anything.
+    //
+    // An upper bound, not the exact count: `apply_relocations` skips the ones
+    // whose symbol resolves to an absolute number, and which those are is only
+    // known once the globals are resolved — which needs the section addresses
+    // the layout produces. The slack is a few unused bytes in `.rela.dyn`, and
+    // `emit` reports the real size in `DT_RELASZ`.
     let nrel = objects
         .iter()
         .flat_map(|o| o.relas.iter())
@@ -150,7 +159,10 @@ pub fn link(arch: ArchKind, inputs: &[Input<'_>], entry: &str) -> Result<Linked,
     let mut image = vec![0u8; layout.filesz() as usize];
     copy_sections(&objects, &placed, &mut image)?;
     let relative = apply_relocations(&*a, &objects, &placed, &globals, &mut image)?;
-    debug_assert_eq!(relative.len(), nrel, "RELATIVE count changed during layout");
+    debug_assert!(
+        relative.len() <= nrel,
+        "more RELATIVE entries than the layout reserved"
+    );
     let entry_addr = globals
         .get(entry)
         .map(|(v, _)| *v)
@@ -205,8 +217,8 @@ fn layout(objects: &[Object<'_>], nrel: usize) -> Result<(Layout, Vec<Vec<u64>>)
     let mut sizes = [0u64; BUCKET_COUNT];
     for sec in alloc() {
         let bi = bucket_of(sec);
-        sizes[bi] = align_up(sizes[bi], sec.addralign.max(1))
-            .checked_add(sec.image_len())
+        sizes[bi] = checked_align_up(sizes[bi], sec.addralign.max(1))
+            .and_then(|v| v.checked_add(sec.image_len()))
             .ok_or_else(|| format!("section '{}' is too large to place", sec.name))?;
     }
 
@@ -272,6 +284,14 @@ fn bucket_of(sec: &Section<'_>) -> usize {
     }
 }
 
+/// Whether a symbol's value is an absolute number rather than an address in the
+/// image. An undefined weak symbol resolves to 0 and a mapping symbol names a
+/// section, so neither may become an `R_*_RELATIVE`: the loader would add the
+/// load bias to it.
+fn is_absolute(sym: &Symbol<'_>) -> bool {
+    sym.shndx == SHN_UNDEF || is_mapping_symbol(sym)
+}
+
 /// `$d`/`$x` mapping symbols from the assembler carry no link meaning.
 fn is_mapping_symbol(sym: &Symbol<'_>) -> bool {
     sym.name.starts_with('$')
@@ -293,7 +313,12 @@ fn local_sym_value(placed: &[u64], sym: &Symbol<'_>) -> Result<u64, String> {
     if base == u64::MAX {
         return Err(format!("symbol '{}' in non-allocatable section", sym.name));
     }
-    Ok(base + sym.value)
+    base.checked_add(sym.value).ok_or_else(|| {
+        format!(
+            "symbol '{}': value {:#x} overflows its section base {base:#x}",
+            sym.name, sym.value
+        )
+    })
 }
 
 /// Globals across all objects: strong beats weak, two strong definitions are an
@@ -411,16 +436,20 @@ fn apply_relocations(
                     .checked_add(r.offset)
                     .ok_or_else(|| format!("relocation offset {:#x} overflows", r.offset))?;
                 let s = resolve(obj, &placed[oi], globals, r.sym)?;
-                resolved.push((place, r.rtype, s, r.addend));
+                let absolute = obj
+                    .symbols
+                    .get(r.sym as usize)
+                    .is_none_or(|sym| is_absolute(sym));
+                resolved.push((place, r.rtype, s, r.addend, absolute));
             }
-            for &(place, rtype, s, addend) in &resolved {
+            for &(place, rtype, s, addend, absolute) in &resolved {
                 let paired = match a.paired_high(rtype) {
                     Some(high) => {
                         // The low half's symbol value is the address of the
                         // high half's instruction, not of the target.
                         let hi = resolved
                             .iter()
-                            .find(|(p, t, _, _)| *p == s && *t == high)
+                            .find(|(p, t, _, _, _)| *p == s && *t == high)
                             .ok_or_else(|| {
                                 format!(
                                     "no {high} relocation at {s:#x} to pair with the low half at {place:#x}"
@@ -440,7 +469,10 @@ fn apply_relocations(
                         place - base
                     )
                 })?;
-                if rtype == a.abs64() {
+                // Only a real address gets a RELATIVE entry. An absolute value
+                // would come back as `bias + 0`, which is the load base, not the
+                // NULL the ABI promises.
+                if rtype == a.abs64() && !absolute {
                     relative.push((place, s.wrapping_add(addend as u64) as i64));
                 }
             }
@@ -476,7 +508,7 @@ fn build_symtab(
                 if (sym.bind == STB_LOCAL) != want_local {
                     continue;
                 }
-                let value = if sym.shndx == SHN_UNDEF || is_mapping_symbol(sym) {
+                let value = if is_absolute(sym) {
                     globals.get(&sym.name).map(|(v, _)| *v).unwrap_or(0)
                 } else {
                     local_sym_value(&placed[oi], sym)?
@@ -533,6 +565,9 @@ fn emit(
         shstrtab.bytes(n.as_bytes());
         shstrtab.u8(0);
     }
+    // A section header index to its name offset. The two differ by the null
+    // header, which has no name.
+    let name_of = |sh: usize| shnames[sh - 1];
     cursor += shstrtab.len() as u64;
     let shoff = align_up(cursor, 8);
     let shnum = 1 + OUT_NAMES.len();
@@ -590,9 +625,13 @@ fn emit(
     }
     w.write_at(layout.rela.offset as usize, &rela.buf);
 
+    // The real table size, not the region's: the layout reserves room for every
+    // absolute-pointer relocation and `apply_relocations` skips the ones that
+    // resolve to an absolute number.
+    let relasz = (relative.len() * RELA_SIZE) as u64;
     let mut dynamic = Writer::new();
     serialize_dyn(&mut dynamic, DT_RELA, layout.rela.offset);
-    serialize_dyn(&mut dynamic, DT_RELASZ, layout.rela.size);
+    serialize_dyn(&mut dynamic, DT_RELASZ, relasz);
     serialize_dyn(&mut dynamic, DT_RELAENT, RELA_SIZE as u64);
     serialize_dyn(&mut dynamic, DT_NULL, 0);
     w.write_at(layout.dynamic.offset as usize, &dynamic.buf);
@@ -624,27 +663,27 @@ fn emit(
     serialize_shdr(&mut shdrs, &alloc_shdr(shnames[2], SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, layout.data));
     serialize_shdr(&mut shdrs, &alloc_shdr(shnames[3], SHT_NOBITS, SHF_ALLOC | SHF_WRITE, layout.bss));
     serialize_shdr(&mut shdrs, &Shdr {
-        name_off: shnames[SH_RELA_DYN - 1], sh_type: SHT_RELA, flags: SHF_ALLOC,
-        addr: layout.rela.offset, offset: layout.rela.offset, size: layout.rela.size,
+        name_off: name_of(SH_RELA_DYN), sh_type: SHT_RELA, flags: SHF_ALLOC,
+        addr: layout.rela.offset, offset: layout.rela.offset, size: relasz,
         link: SH_SYMTAB as u32, info: 0, addralign: 8, entsize: RELA_SIZE as u64,
     });
     serialize_shdr(&mut shdrs, &Shdr {
-        name_off: shnames[SH_DYNAMIC - 1], sh_type: SHT_DYNAMIC, flags: SHF_ALLOC,
+        name_off: name_of(SH_DYNAMIC), sh_type: SHT_DYNAMIC, flags: SHF_ALLOC,
         addr: layout.dynamic.offset, offset: layout.dynamic.offset, size: layout.dynamic.size,
         link: SH_STRTAB as u32, info: 0, addralign: 8, entsize: DYN_SIZE as u64,
     });
     serialize_shdr(&mut shdrs, &Shdr {
-        name_off: shnames[SH_SYMTAB - 1], sh_type: SHT_SYMTAB, flags: 0, addr: 0,
+        name_off: name_of(SH_SYMTAB), sh_type: SHT_SYMTAB, flags: 0, addr: 0,
         offset: symtab_off, size: (symtab.entries.len() * SYM_SIZE) as u64,
         link: SH_STRTAB as u32, info: symtab.first_global, addralign: 8, entsize: SYM_SIZE as u64,
     });
     serialize_shdr(&mut shdrs, &Shdr {
-        name_off: shnames[SH_STRTAB - 1], sh_type: SHT_STRTAB, flags: 0, addr: 0,
+        name_off: name_of(SH_STRTAB), sh_type: SHT_STRTAB, flags: 0, addr: 0,
         offset: strtab_off, size: symtab.strtab.len() as u64, link: 0, info: 0,
         addralign: 1, entsize: 0,
     });
     serialize_shdr(&mut shdrs, &Shdr {
-        name_off: shnames[OUT_NAMES.len() - 1], sh_type: SHT_STRTAB, flags: 0, addr: 0,
+        name_off: name_of(OUT_NAMES.len()), sh_type: SHT_STRTAB, flags: 0, addr: 0,
         offset: shstrtab_off, size: shstrtab.len() as u64, link: 0, info: 0,
         addralign: 1, entsize: 0,
     });

@@ -4,12 +4,12 @@
 ; The loader forwards argv and filters the environment (--clear-env/--env).
 ; RUN: %cold load --arch aarch64 --run --clear-env --env FOO=bar --env BAZ=qux %examples/hello_musl.elf one two 2>&1 | %FileCheck %s
 
-; CHECK: hello from musl printf, argc=3
-; CHECK-NEXT: argv[0]=
-; CHECK-NEXT: argv[1]=one
-; CHECK-NEXT: argv[2]=two
-; CHECK-NEXT: env: FOO=bar
-; CHECK-NEXT: env: BAZ=qux
+; CHECK: {{^}}hello from musl printf, argc=3{{$}}
+; CHECK-NEXT: {{^}}argv[0]=
+; CHECK-NEXT: {{^}}argv[1]=one{{$}}
+; CHECK-NEXT: {{^}}argv[2]=two{{$}}
+; CHECK-NEXT: {{^}}env: FOO=bar{{$}}
+; CHECK-NEXT: {{^}}env: BAZ=qux{{$}}
 ; CHECK: guest exit code: 0
 
 ; Host env vars are forwarded when --clear-env is absent, and --env overrides

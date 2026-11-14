@@ -28,8 +28,10 @@ last one for real:
 
 ## Where to start reading
 
-The files are roughly in dependency order, so each one only leans on the ones
-above it:
+The files are roughly in dependency order, so each one mostly leans on the ones
+above it. The exception is `load.rs` and `runtime.rs`, which import each other:
+the loader builds the runtime, and the runtime's `dlopen` calls back into the
+loader.
 
 1. `elf.rs` — the data structures. Everything else is a walk over these; skim
    the types and come back when a field name puzzles you.
@@ -40,9 +42,10 @@ above it:
 4. `load.rs` — the same image, mapped and run. Read `load()` top to bottom, then
    each function it calls in turn.
 5. `runtime.rs` — what happens once the guest is running: one `Runtime` holding
-   the `dlopen` state, the file descriptors and the heap, plus the syscall
-   table. The `impl Runtime` block is the whole of it; the free functions below
-   are the lock boundary and the number translation.
+   the `dlopen` state, the file descriptors, the heap and the guest's signal
+   state, plus the syscall table. The `impl Runtime` block is the whole of it;
+   the free functions below are the lock boundary, the two host signal handlers
+   and the number translation.
 6. `aarch64.rs` / `riscv64.rs` — the per-arch bits, now that you know who calls
    them.
 7. `mem.rs` — the one trait that separates "runs on the CPU" from "interpreted".
@@ -86,7 +89,7 @@ CPU. Everything above the trait — phdr walking, relocation, TLS, initialisers,
 the syscall table — is shared, so the two paths cannot drift apart. The one
 thing that does not abstract is the syscall *mechanism*: a native guest traps
 into a signal handler, an interpreted guest calls a Rust function. Both end up
-in the same `dispatch` with the same Linux numbers.
+in the same `translate` with the same Linux numbers.
 
 **Initialisers** (`init_functions`): before `e_entry`, the loader calls each
 image's `DT_INIT` and then its `DT_INIT_ARRAY` entries in ascending order, with
@@ -142,8 +145,9 @@ happened to hold a plausible pointer depended on the layout.
 **Syscalls**: guests are real Linux aarch64 code. The loader rewrites every
 `svc #0` to `brk #0x100` and installs a SIGTRAP handler; the handler reads the
 number from `x8` and args from `x0`-`x5` out of the interrupted `ucontext`,
-translates Linux→Darwin (`write`→stdout, `brk`/`mmap`→a guest heap,
-`exit_group`→`_exit`, ...), writes the result back into `x0`, skips the 4-byte
+translates Linux→Darwin (`write`→the host descriptor behind the guest's,
+`brk`→a guest heap, `mmap`→a real host mapping, `exit_group`→a `siglongjmp`
+back to the loader, ...), writes the result back into `x0`, skips the 4-byte
 `brk`, and returns. No register convention is involved, so guest code is free
 to use `x16`/`x17` (musl does, for its own tail calls), which is why the syscall
 is emulated from a SIGTRAP handler rather than a register-based trampoline. The
@@ -159,7 +163,10 @@ resumes the interrupted instruction, which is guest code, and the guest is
 running on the loader's own stack. So `exit_group` becomes `SysResult::Exit`, and
 the handler `siglongjmp`s back to the frame that started the guest, which then
 reports the code. A guest crash takes the same route with `128 + signal`, the
-code a shell would report. `sigsetjmp`/`siglongjmp` rather than
+code a shell would report — and the signal number is *Darwin's*, not Linux's,
+because cold is a host process reporting to a host shell: a guest that dies from
+`SIGUSR1` exits 158 (`128 + 30`), not 138 (`128 + 10`). `sigsetjmp`/`siglongjmp`
+rather than
 `setjmp`/`longjmp` because the mask has to be restored: SIGTRAP is blocked while
 its own handler runs, and a jump that left it blocked would stop the guest's next
 `brk` from ever trapping. The exit code travels through a static, because
@@ -232,8 +239,19 @@ the signal interrupted.
 and never delivered — cold owns all three — and so are `SIGKILL` and `SIGSTOP`,
 which no process can catch. `SIGTRAP` is never blockable, or the guest's next
 `brk` would hang. `sigaltstack` is recorded but not used: cold's own handlers
-already own the process's alternate stack. The rv64 interpreter has none of
-this — it installs no host handler, so `rt_sigreturn` is `ENOSYS` there.
+already own the process's alternate stack.
+
+The frame carries the interrupted `cpsr` as well as the registers, so a handler
+returns to code whose condition flags are what they were. `SIG_IGN` and `SIG_DFL`
+are not handlers: cold installs a discard for the first and the host's default
+action for the second, so `raise` of an ignored signal does nothing and `raise`
+of a defaulted one terminates, stops or is ignored exactly as the host would do
+it. `SA_RESETHAND` resets the host handler too, or the next delivery would reach
+cold's shim with no action to run.
+
+The rv64 interpreter has none of this — it installs no host handler, so
+`rt_sigaction` with a real handler is `ENOSYS` there rather than accepted and
+silently never delivered.
 
 ## How cold calls ifunc resolvers
 
@@ -241,8 +259,9 @@ this — it installs no host handler, so `rt_sigreturn` is `ENOSYS` there.
 called to learn the real implementation's address. `apply_irelative` does
 exactly that, in the same place ld.so does: after every other relocation (a
 resolver may read relocated data) and before the initialisers (an initialiser
-may call the resolved function). It is the one place the loader runs guest code
-outside the guest's own entry path, and it is unavoidable — an ifunc's address
+may call the resolved function). It is the first of the three places the loader
+runs guest code outside the guest's own entry path — the other two are the
+initialisers and a signal handler — and it is unavoidable: an ifunc's address
 *is* the return value of a function.
 
 glibc's resolvers read `_rtld_global_ro.dl_hwcap` out of ld.so's data to pick a
@@ -420,8 +439,9 @@ mem.rs        the Mem trait: the process's address space vs the interpreter's
 sys.rs        Darwin FFI: mmap/MAP_JIT/mprotect/signals/sigsetjmp/fd I/O
 tests/lit/    lit + FileCheck suite (run via `cargo test`)
 examples/asm/ guest programs: aarch64 in .s, rv64 in .rs (sum, args, brk,
-              badsys, badptr, bss, weak, weaklib, lib, libfoo, main, dynmain,
-              init, dtinit, initlib, initmain, align, tp, trap, tls, glibcstart)
+              badsys, badptr, bss, weak, weaklib, weakabs, lib, libfoo, main,
+              dynmain, init, dtinit, initlib, initmain, align, tp, trap, tls,
+              glibcstart)
 examples/tls.c + tlslib.c + tlsuser.c   thread-local storage, both models
 examples/tlsclobber.c + tlsspin.c       the TPIDR_EL0 rewrite, two ways
 examples/tlshidden.c + tlshiddenuser.c  a hidden __thread var (TPREL64, sym 0)
@@ -430,6 +450,12 @@ examples/tlsifunc.c + tlsifunclib.c + tlsifuncuser.c
 examples/ifunc.c + ifuncuser.c          an ifunc the linker cannot fold
 examples/ifuncnull.c                    a resolver that returns 0 (refused)
 examples/relr.c                         DT_RELR bitmap relocations
+examples/identity.c                     getpid/getuid/getgid report the host's
+examples/ioctl.c                        the forwarded requests, ENOTTY for the rest
+examples/crash.c                        a faulting guest, reported as 128 + signal
+examples/signal.c                       a guest installing its own handlers
+examples/signal-external.c              a signal from outside the process
+examples/sigaltstack.c                  sigaltstack round-trips
 examples/fileio.c                       open/read/write/lseek/fstat/dup/close
 examples/guestmmap.c                    mmap/mprotect/MAP_FIXED/munmap, and a
                                         file-backed mapping
@@ -464,8 +490,8 @@ end-to-end run — so a failure names the step that broke:
 | linking | `link-aarch64`, `multi-object-aarch64`, `weak-symbol`, `bss-aarch64`, `align-aarch64`, `lld-crosscheck` |
 | linking (rv64) | `link-load-rv64`, `rv64-multi-object`, `rv64-weak-symbol`, `rv64-bss`, `rv64-reloc-encoding`, `rv64-relax` |
 | loading | `load-run-aarch64`, `run-aarch64`, `run-riscv64`, `inspect-object`, `rv64-inspect-object`, `inspect-linked`, `malformed`, `negative`, `seal-overlap` |
-| syscalls | `unknown-syscall`, `bad-pointer-aarch64`, `guest-trap`, `guest-crash` (a faulting guest is reported as `128 + signal`, not a dead loader), `args-auxv-aarch64`, `big-env`, `identity` (the guest is told the host's pid and ids), `ioctl` (the forwarded requests, and `ENOTTY` for the rest) |
-| signals | `signal` (a handler runs and the guest carries on, twice; a second signal; `SA_RESETHAND`; block and unblock; the signals cold refuses), `signal-external` (a signal from outside the process, both while the guest is running its own code and while it is blocked in a syscall) |
+| syscalls | `unknown-syscall`, `bad-pointer-aarch64`, `guest-trap`, `guest-crash` (a faulting guest is reported as `128 + signal`, not a dead loader), `args-auxv-aarch64`, `big-env`, `identity` (the guest is told the host's pid and ids), `ioctl` (the forwarded requests, and `ENOTTY` for the rest), `file-io` (the fd table on real files), `guest-mmap` (`mmap`/`mprotect`/`MAP_FIXED`/`munmap`) |
+| signals | `signal` (a handler runs and the guest carries on, twice; a second signal; `oldact`; `kill(getpid())` and a signal-0 probe; `SA_RESETHAND` and the reset it leaves behind; the action's own `sa_mask` holding a raise from inside the handler; `SA_SIGINFO`; `SIG_IGN` and `SIG_DFL`; block, unblock and `SIG_SETMASK`; the signals cold refuses, with `EINVAL`), `signal-external` (a signal from outside the process, both while the guest is running its own code and while it is blocked in a syscall), `sigaltstack` |
 | syscalls (rv64) | `rv64-unknown-syscall`, `rv64-guest-trap`, `rv64-errno` |
 | dynamic | `dynamic-aarch64` (freestanding `.so` + PLT), `rv64-dynamic`, `relr` (`DT_RELR` bitmap relocations) |
 | shared libraries | `so-chain` (`DT_NEEDED` two deep), `so-versions` (`DT_VERSYM`/`DT_VERNEED`), `library-path` (`-L` before the sysroot) |
@@ -479,8 +505,11 @@ end-to-end run — so a failure names the step that broke:
 Unit tests cover the pure functions the loader and linker depend on: relocation
 encoding per arch, the `svc` -> `brk` rewrite, the entry stub's instruction and
 literal encoding, the aarch64 TLS gap formula (checked against what lld emits),
-the linker's section bucketing and symbol resolution, and the `struct link_map`
-offsets glibc reads.
+the linker's section bucketing and symbol resolution, the `struct link_map`
+offsets glibc reads, and the signal machinery — the kernel `struct sigaction`
+layout, the handler frame `deliver` builds and `sigreturn` reads back, the
+pending/blocked mask arithmetic, and the overflow guards on the values that come
+out of a file.
 
 One test is not a unit test and not a lit test: `aarch64_only_build` builds cold
 with `--no-default-features` in its own target dir and checks the result still

@@ -45,4 +45,17 @@ wait_for '^pid='
 kill -USR1 "$(sed -n 's/^pid=//p' "$out" | head -1)"
 wait_for '^first hits='
 kill -USR2 "$(sed -n 's/^pid=//p' "$out" | head -1)"
+
+# Bounded, like `wait_for`: a signal that never arrives leaves the guest blocked
+# in `read` forever, and an unbounded `wait` would hang the whole suite instead
+# of failing this one test.
+i=0
+while kill -0 "$pid" 2>/dev/null; do
+    i=$((i + 1))
+    if [ "$i" -gt 200 ]; then
+        echo "guest did not exit after the second signal" >&2
+        exit 1
+    fi
+    sleep 0.05
+done
 wait "$pid"

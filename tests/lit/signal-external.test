@@ -18,4 +18,7 @@
 ; carried on from where it was interrupted.
 ; CHECK: {{^}}first hits=1 sig=10{{$}}
 ; The second arrived mid-syscall, was held, and ran once the trap returned.
-; CHECK: {{^}}second hits=2 sig=12{{$}}
+; `errno=4` is `EINTR`: the host `read` was interrupted, which is what proves
+; the signal landed inside the syscall rather than before it.
+; CHECK: {{^}}second hits=2 sig=12 read=-1 errno=4{{$}}
+; CHECK: guest exit code: 0

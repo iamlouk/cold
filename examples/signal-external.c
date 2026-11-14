@@ -28,6 +28,8 @@ struct guest_sigaction {
 extern int sigaction(int sig, const struct guest_sigaction *act,
                      struct guest_sigaction *oldact);
 extern int getpid(void);
+extern int *__errno_location(void);
+#define errno (*__errno_location())
 
 static volatile int hits;
 static volatile int last_sig;
@@ -56,9 +58,13 @@ int main(void) {
     fflush(stdout);
 
     // Round two: blocked in a syscall, so the signal interrupts cold's own
-    // emulation of it and is held until the trap returns.
+    // emulation of it and is held until the trap returns. The host `read` comes
+    // back with EINTR, so the guest's `read` fails with `errno == EINTR`:
+    // printing that is what proves the signal really did arrive mid-syscall
+    // rather than before it.
     char c;
-    read(0, &c, 1);
-    printf("second hits=%d sig=%d\n", hits, last_sig);
+    errno = 0;
+    long n = read(0, &c, 1);
+    printf("second hits=%d sig=%d read=%ld errno=%d\n", hits, last_sig, n, errno);
     return 0;
 }

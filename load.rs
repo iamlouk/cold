@@ -858,8 +858,6 @@ pub(crate) fn find_library(dirs: &[PathBuf], root: &Path, name: &str) -> Result<
     Err(format!("{name}: not found (tried {})", tried.join(", ")))
 }
 
-/// Load each `DT_NEEDED` library of the images in `group` from the sysroot,
-/// breadth-first, appending to `images`.
 /// The image whose *basename* is `name`'s, which is how a `DT_NEEDED` string
 /// names a library cold loaded from a path.
 ///
@@ -873,6 +871,8 @@ pub(crate) fn find_image(images: &[Image], name: &str) -> Option<usize> {
         .position(|i| Path::new(&i.name).file_name() == Some(want))
 }
 
+/// Load each `DT_NEEDED` library of the images in `group` from the sysroot,
+/// breadth-first, appending to `images`.
 pub(crate) fn load_needed(
     images: &mut Vec<Image>,
     group: Range<usize>,
@@ -1058,11 +1058,11 @@ pub(crate) fn relocate(
 /// Resolve the deferred IRELATIVE (ifunc) relocations by calling each resolver
 /// and storing what it returns.
 ///
-/// This is the one place the loader runs guest code outside the guest's own
-/// entry path, and it is unavoidable: an ifunc's address *is* the return value
-/// of a function. ld.so does the same, in the same place — after relocation,
-/// before the initialisers, because an initialiser may call the resolved
-/// function.
+/// This is the first of the three places the loader runs guest code outside the
+/// guest's own entry path — the other two are the initialisers and a signal
+/// handler — and it is unavoidable: an ifunc's address *is* the return value of
+/// a function. ld.so does the same, in the same place — after relocation, before
+/// the initialisers, because an initialiser may call the resolved function.
 ///
 /// glibc's resolvers read `_rtld_global_ro.dl_hwcap` out of ld.so's data. That
 /// struct is zero here, which means "no optional CPU features", so the resolvers

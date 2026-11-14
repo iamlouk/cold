@@ -26,18 +26,54 @@
 ; sees — not Darwin's 30/31.
 ; CHECK: {{^}}usr2 hits=3 sig=12{{$}}
 
-; `SA_RESETHAND` delivers once and puts the action back to `SIG_DFL`.
-; CHECK: {{^}}alrm hits=4 sig=14{{$}}
+; `oldact` reports the action that was installed, so a guest can save and
+; restore it.
+; CHECK: {{^}}oldact=0 same=1{{$}}
+
+; `kill(getpid(), sig)` is the same delivery as `raise`, through the other
+; syscall: `raise` is `tgkill`, `kill` names the process.
+; CHECK: {{^}}kill=0{{$}}
+; CHECK: {{^}}killed hits=4 sig=10{{$}}
+
+; Signal 0 is an existence check, not a delivery.
+; CHECK: {{^}}probe=0 hits=4{{$}}
+
+; `SA_RESETHAND` delivers once and puts the action back to `SIG_DFL`, which
+; `oldact` then reports as the null handler.
+; CHECK: {{^}}alrm hits=5 sig=14{{$}}
+; CHECK: {{^}}resethand=1{{$}}
+
+; The action's own `sa_mask` blocks a signal for the handler's duration: the
+; handler raises SIGUSR1, sees the count unchanged, and the held signal arrives
+; once it has returned.
+; CHECK: {{^}}masked nested=6 hits=7 sig=10{{$}}
+
+; `SA_SIGINFO` puts the `siginfo_t` in the handler's second argument, and its
+; first `int` is the signal that arrived.
+; CHECK: {{^}}siginfo hits=8 sig=12 info=12{{$}}
+
+; `SIG_IGN` discards the signal: no handler runs and the guest survives.
+; CHECK: {{^}}ignored hits=8{{$}}
+
+; `SIG_DFL` puts the host's default action back.
+; CHECK: {{^}}dfl=1{{$}}
 
 ; A blocked signal is held rather than delivered, and arrives on unblock. The
 ; count not moving on the first line is the assertion.
-; CHECK: {{^}}blocked hits=4{{$}}
-; CHECK: {{^}}unblocked hits=5{{$}}
+; CHECK: {{^}}blocked hits=8{{$}}
+; CHECK: {{^}}unblocked hits=9{{$}}
 
-; The three signals cold keeps for itself are refused with EINVAL rather than
+; `oldset` reports the mask from before the change, and `SIG_SETMASK` replaces
+; it outright.
+; CHECK: {{^}}oldset=1{{$}}
+; CHECK: {{^}}cleared hits=9{{$}}
+
+; The signals cold keeps for itself are refused with EINVAL rather than
 ; accepted and silently never delivered: SIGTRAP is the syscall trap, SIGSEGV
-; the crash handler, SIGKILL uncatchable.
-; CHECK: {{^}}trap=-1{{$}}
-; CHECK: {{^}}segv=-1{{$}}
-; CHECK: {{^}}kill=-1{{$}}
+; and SIGBUS the crash handler, SIGKILL and SIGSTOP uncatchable.
+; CHECK: {{^}}trap=-1 errno=22{{$}}
+; CHECK: {{^}}segv=-1 errno=22{{$}}
+; CHECK: {{^}}bus=-1 errno=22{{$}}
+; CHECK: {{^}}kill=-1 errno=22{{$}}
+; CHECK: {{^}}stop=-1 errno=22{{$}}
 ; CHECK: guest exit code: 0

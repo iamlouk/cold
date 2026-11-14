@@ -1,0 +1,16 @@
+; A guest that dies from a signal it raised itself, with no handler installed.
+;
+; This pins the exit-code convention. cold reports `128 + the *Darwin* signal
+; number`, because it is a host process reporting to a host shell: SIGUSR1 is 10
+; on Linux and 30 on Darwin, so the status is 158, not 138. The guest never
+; installed a handler, so the signal takes its default action and cold dies with
+; it — which is why the status has to be read from the shell rather than from
+; cold's own report.
+;
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/sigfatal_aarch64.s -o %t.d/sigfatal.o
+; RUN: %cold link --arch aarch64 -o %t.d/sigfatal.elf %t.d/sigfatal.o
+; RUN: sh %S/sigfatal.sh %cold %t.d/sigfatal.elf | %FileCheck %s
+
+; 128 + 30, Darwin's SIGUSR1.
+; CHECK: {{^}}exit=158{{$}}

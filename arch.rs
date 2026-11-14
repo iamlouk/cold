@@ -169,7 +169,10 @@ mod helpers {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aarch64::{R_AARCH64_ADR_PREL_PG_HI21, R_AARCH64_CALL26};
+    use crate::aarch64::{
+        R_AARCH64_ADD_ABS_LO12_NC, R_AARCH64_ADR_PREL_PG_HI21, R_AARCH64_CALL26,
+        R_AARCH64_JUMP26,
+    };
     use crate::riscv64::{
         R_RISCV_CALL, R_RISCV_PCREL_HI20, R_RISCV_PCREL_LO12_I, R_RISCV_PCREL_LO12_S,
     };
@@ -185,6 +188,31 @@ mod tests {
         // target 0x100 from place 0 -> delta>>2 = 0x40
         a.apply(&reloc(R_AARCH64_CALL26, 0x100, 0, 0), &mut img).unwrap();
         assert_eq!(u32::from_le_bytes(img[0..4].try_into().unwrap()), 0x9400_0040);
+    }
+
+    /// `b` and `bl` share the immediate field and differ only in the opcode, so
+    /// the same delta has to land in the same place.
+    #[test]
+    fn aarch64_jump26_encoding() {
+        let a = crate::aarch64::AArch64;
+        let mut img = 0x1400_0000u32.to_le_bytes().to_vec(); // b <imm26>
+        a.apply(&reloc(R_AARCH64_JUMP26, 0x100, 0, 0), &mut img).unwrap();
+        assert_eq!(u32::from_le_bytes(img[0..4].try_into().unwrap()), 0x1400_0040);
+    }
+
+    /// `add x8, x8, #imm12` carries the low 12 bits of the symbol in bits 21:10
+    /// and nothing else: the opcode, Rn and Rd all have to survive.
+    #[test]
+    fn aarch64_add_abs_lo12_nc_keeps_the_instruction() {
+        let a = crate::aarch64::AArch64;
+        // `add x8, x8, #0` is 0x9100_0108; the relocation supplies the 0x234.
+        let mut img = 0x9100_0108u32.to_le_bytes().to_vec();
+        a.apply(&reloc(R_AARCH64_ADD_ABS_LO12_NC, 0x1234, 0, 0), &mut img)
+            .unwrap();
+        let got = u32::from_le_bytes(img[0..4].try_into().unwrap());
+        assert_eq!(got, 0x9108_d108, "add x8, x8, #0x234");
+        assert_eq!(got & 0x1f, 8, "Rd must survive");
+        assert_eq!((got >> 5) & 0x1f, 8, "Rn must survive");
     }
 
     /// `adrp`'s immlo is bits 30:29 and immhi is 23:5, so a mask that keeps

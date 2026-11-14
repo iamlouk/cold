@@ -95,8 +95,8 @@ extern "C" {
 
 /// The host's VM page size. On Apple Silicon this is 16 KiB, not the 4 KiB the
 /// ELF format assumes, and `mprotect` rounds every range up to it. That is why
-/// the linker leaves a whole host page between the R-X and RW segments: a 4 KiB
-/// gap would let the RX seal swallow the start of `.data`.
+/// the linker starts the RW segment on a `SEGMENT_ALIGN` boundary: a 4 KiB gap
+/// would let the RX seal swallow the start of `.data`.
 pub fn host_page_size() -> usize {
     unsafe { getpagesize() as usize }
 }
@@ -105,7 +105,7 @@ pub fn host_page_size() -> usize {
 /// forwarded to the guest).
 pub const ENV_DEBUG: &str = "COLD_DEBUG";
 
-/// `COLD_DEBUG=1` turns on syscall/relocation tracing and the crash dump.
+/// `COLD_DEBUG=1` turns on the `[dbg]`/`[svc]` traces and the crash dump.
 pub fn debug_enabled() -> bool {
     std::env::var_os(ENV_DEBUG).is_some()
 }
@@ -120,6 +120,9 @@ pub const UC_X8: usize = UC_X0 + 8 * 8;
 pub const UC_LR: usize = 0x138;
 pub const UC_SP: usize = 0x140;
 pub const UC_PC: usize = 0x148;
+/// `cpsr` in the low 32 bits, `__pad` in the high. Read and written as one word
+/// so the pad round-trips untouched.
+pub const UC_CPSR: usize = 0x150;
 pub const UC_FAR: usize = 0x38;
 
 /// `struct timespec` is `{ time_t tv_sec; long tv_nsec; }` on both Linux and
@@ -181,6 +184,22 @@ pub fn write_hex(fd: i32, v: u64) {
     unsafe { write(fd, buf.as_ptr(), n) };
 }
 
+/// The one `sigaction` call: a handler address and a flag word, nothing else.
+///
+/// `sa_mask` is left empty on purpose — cold tracks the guest's mask itself, and
+/// the host's mask would only add a second, disagreeing copy.
+fn install_sigaction(sig: i32, handler: usize, flags: i32) -> Result<(), String> {
+    unsafe {
+        let mut sa: libc_sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handler;
+        sa.sa_flags = flags;
+        if sigaction(sig, &sa, std::ptr::null_mut()) != 0 {
+            return Err(format!("sigaction({sig}) failed: errno {}", last_errno()));
+        }
+    }
+    Ok(())
+}
+
 /// Install `f` for `sig` on an alternate stack, so a guest with a broken sp
 /// still gets its handler run.
 ///
@@ -200,14 +219,8 @@ fn install_handler(
         if sigaltstack(&ss, std::ptr::null_mut()) != 0 {
             return Err(format!("sigaltstack failed: errno {}", last_errno()));
         }
-        let mut sa: libc_sigaction = std::mem::zeroed();
-        sa.sa_sigaction = f as usize;
-        sa.sa_flags = flags;
-        if sigaction(sig, &sa, std::ptr::null_mut()) != 0 {
-            return Err(format!("sigaction({sig}) failed: errno {}", last_errno()));
-        }
+        install_sigaction(sig, f as usize, flags)
     }
-    Ok(())
 }
 
 /// Install `f` as the SIGTRAP handler (the guest's patched `brk` sites).
@@ -310,35 +323,23 @@ pub fn darwin_to_linux_signal(sig: i32) -> Option<u64> {
 /// `SA_ONSTACK` so this shim runs on cold's alternate stack rather than on the
 /// guest's: `deliver` builds the guest's handler frame just below the *guest's*
 /// interrupted sp, and a shim running on that same stack would have its own
-/// frame overwritten by it. `SA_SIGINFO` because the guest's action may want the
-/// `siginfo_t`. The guest's handler itself still runs on the guest's stack —
-/// `deliver` points the restored sp at the frame it built there.
+/// frame overwritten by it. `SA_SIGINFO` because that is the only way Darwin
+/// passes the `ucontext` as the third argument, which is the only thing this
+/// shim uses; whether the *guest's* handler gets a `siginfo_t` is decided
+/// separately, by `deliver` testing the guest action's own `SA_SIGINFO` bit. The
+/// guest's handler itself still runs on the guest's stack — `deliver` points the
+/// restored sp at the frame it built there.
 pub fn install_guest_signal(
     sig: i32,
     f: extern "C" fn(i32, *mut c_void, *mut c_void),
 ) -> Result<(), String> {
-    unsafe {
-        let mut sa: libc_sigaction = std::mem::zeroed();
-        sa.sa_sigaction = f as usize;
-        sa.sa_flags = SA_ONSTACK | SA_SIGINFO;
-        if sigaction(sig, &sa, std::ptr::null_mut()) != 0 {
-            return Err(format!("sigaction({sig}) failed: errno {}", last_errno()));
-        }
-    }
-    Ok(())
+    install_sigaction(sig, f as usize, SA_ONSTACK | SA_SIGINFO)
 }
 
 /// Put `sig` back to the host's default action, which is what the guest's
 /// `SIG_DFL` means.
 pub fn reset_signal(sig: i32) -> Result<(), String> {
-    unsafe {
-        let mut sa: libc_sigaction = std::mem::zeroed();
-        sa.sa_sigaction = SIG_DFL;
-        if sigaction(sig, &sa, std::ptr::null_mut()) != 0 {
-            return Err(format!("sigaction({sig}) failed: errno {}", last_errno()));
-        }
-    }
-    Ok(())
+    install_sigaction(sig, SIG_DFL, 0)
 }
 
 /// Deliver `sig` to this process, which is what the guest's `kill`/`tgkill` do.
@@ -456,7 +457,7 @@ pub struct stack_t {
 /// The guest's exit code when the entry stub returned instead of exiting.
 ///
 /// This is a loader bug, not a guest exit, so it must not collide with the
-/// guest-visible codes `load.rs` uses (126 for a guest trap, 127 for an
+/// guest-visible codes `runtime.rs` uses (126 for a guest trap, 127 for an
 /// unsupported syscall) — otherwise the report cannot tell them apart.
 const EXIT_GUEST_RETURNED: i32 = 125;
 
@@ -541,8 +542,8 @@ pub fn run_guest_body(f: extern "C" fn()) -> Result<i32, String> {
 /// `MAP_JIT|MAP_FIXED` with `EINVAL`, so executable memory is always
 /// kernel-placed. That is why a natively executed guest has to be `ET_DYN`.
 pub fn mmap_rw_jit(len: usize) -> Result<usize, String> {
-    // Same recipe as moos/wasm jit.rs: disable the thread's JIT write-protect
-    // before mapping so the pages start writable.
+    // Same recipe as any arm64 JIT: clear the thread's write-protect before
+    // mapping, so the pages start writable.
     unsafe { pthread_jit_write_protect_np(0) };
     let p = unsafe {
         mmap(
@@ -819,8 +820,9 @@ mod tests {
         assert_eq!(offset_of!(stack_t, ss_flags), 16);
     }
 
-    /// The Linux values are 0x4000_0000, 0x0400_0000 and 0x4000_0000, and XNU
-    /// would ignore all three.
+    /// The Linux values are 0x0800_0000, 4 and 0x4000_0000, and XNU would
+    /// ignore all three. A dropped `SA_ONSTACK` is what put a handler frame on
+    /// the guest's own stack.
     #[test]
     fn signal_flags_are_darwins() {
         assert_eq!(SA_ONSTACK, 0x1);
