@@ -13,8 +13,9 @@
 ; "unsupported ABI". `-fPIC` and `-relocation-model=pic` are both needed: the
 ; first sets the IR's PIC level, the second is what llc actually acts on.
 ;
-; The sysroot has no `Scrt1.o` that cold can use, so the startup stub is
-; hand-written (glibcstart_riscv64.s), exactly as on aarch64.
+; The sysroot carries only what this test needs — `libc.so.6`, the ld.so it
+; names, and the headers `stdio.h` reaches — so there is no `Scrt1.o` and the
+; startup stub is hand-written (glibcstart_riscv64.s), exactly as on aarch64.
 ; RUN: mkdir -p %t.d
 ; RUN: %clang --target=aarch64-linux-gnu -D__riscv_xlen=64 -fPIC -O1 -emit-llvm -S -isystem %examples/sysroot-riscv64/usr/include -isystem %examples/sysroot-riscv64/usr/include/riscv64-linux-gnu %examples/hello_glibc.c -o %t.d/hello.ll
 ; RUN: %llc -mtriple=riscv64-unknown-linux-gnu -target-abi lp64d -relocation-model=pic -filetype=obj -O1 %t.d/hello.ll -o %t.d/hello.o
