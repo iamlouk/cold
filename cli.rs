@@ -132,6 +132,7 @@ fn phdr_name(t: u32) -> &'static str {
         PT_INTERP => "INTERP",
         PT_NOTE => "NOTE",
         PT_PHDR => "PHDR",
+        PT_TLS => "TLS",
         PT_GNU_EH_FRAME => "GNU_EH_FRAME",
         PT_GNU_STACK => "GNU_STACK",
         PT_GNU_RELRO => "GNU_RELRO",
@@ -167,6 +168,12 @@ fn dyn_tag_name(t: i64) -> String {
         DT_RELASZ => "DT_RELASZ".into(),
         DT_RELAENT => "DT_RELAENT".into(),
         DT_JMPREL => "DT_JMPREL".into(),
+        DT_INIT => "DT_INIT".into(),
+        DT_FINI => "DT_FINI".into(),
+        DT_INIT_ARRAY => "DT_INIT_ARRAY".into(),
+        DT_FINI_ARRAY => "DT_FINI_ARRAY".into(),
+        DT_INIT_ARRAYSZ => "DT_INIT_ARRAYSZ".into(),
+        DT_FINI_ARRAYSZ => "DT_FINI_ARRAYSZ".into(),
         other => format!("DT_{other}"),
     }
 }

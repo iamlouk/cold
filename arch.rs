@@ -33,6 +33,15 @@ pub trait Arch {
     fn paired_high(&self, _rtype: u32) -> Option<u32> {
         None
     }
+    /// Distance from the thread pointer to the first byte of the static TLS
+    /// block. ELF has two layouts: variant 1 puts the block *after* TP (with a
+    /// gap for the TCB), variant 2 puts it before. The gap also absorbs the
+    /// padding that makes `TP + gap` congruent to `p_vaddr` modulo `p_align`,
+    /// which is what lets a linker bake a TP-relative offset into an
+    /// instruction before the runtime address is known.
+    fn tls_tp_gap(&self, _tls_vaddr: u64, _tls_align: u64) -> u64 {
+        0
+    }
     /// Patch one relocation into `image`.
     fn apply(&self, r: &Reloc, image: &mut [u8]) -> Result<(), String>;
 }
@@ -47,6 +56,12 @@ pub enum DynKind {
     Copy,
     /// Call the resolver at bias + addend, store the result.
     Irelative,
+    /// TP-relative offset of a TLS symbol: `st_value + addend + tp_gap`.
+    TlsTprel,
+    /// Which module owns the TLS block. We have one module, so this is 1.
+    TlsDtpmod,
+    /// Offset of a TLS symbol inside its module's block: `st_value + addend`.
+    TlsDtprel,
     /// A dynamic relocation type this arch does not implement.
     Unsupported(u32),
 }
@@ -172,6 +187,18 @@ mod tests {
         assert_eq!(got & 0x7f, 0x23, "store opcode must survive");
         assert_eq!((got >> 7) & 0x1f, 0x36 & 0x1f, "imm[4:0]");
         assert_eq!((got >> 25) & 0x7f, (0x36 >> 5) & 0x7f, "imm[11:5]");
+    }
+
+    /// The aarch64 TP gap must match what lld bakes into a local-exec guest:
+    /// `st_value + 16 + ((p_vaddr - 16) & (p_align - 1))`. Verified against a
+    /// real lld link of `__thread int x = 5; __thread char buf[64];`, where
+    /// lld emitted `add x0, x8, #0x10` for `x` and `#0x14` for `buf`.
+    #[test]
+    fn aarch64_tls_tp_gap_matches_lld() {
+        let a = crate::aarch64::AArch64;
+        assert_eq!(a.tls_tp_gap(0x2033c, 4), 0x10);
+        // p_align 16 with p_vaddr 0x2033c: (0x2033c - 16) & 15 = 12, so 28.
+        assert_eq!(a.tls_tp_gap(0x2033c, 16), 0x1c);
     }
 
     #[test]

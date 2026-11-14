@@ -13,6 +13,9 @@ pub const R_AARCH64_COPY: u32 = 1024;
 pub const R_AARCH64_GLOB_DAT: u32 = 1025;
 pub const R_AARCH64_JUMP_SLOT: u32 = 1026;
 pub const R_AARCH64_RELATIVE: u32 = 1027;
+pub const R_AARCH64_TLS_DTPMOD64: u32 = 1028;
+pub const R_AARCH64_TLS_DTPREL64: u32 = 1029;
+pub const R_AARCH64_TLS_TPREL64: u32 = 1030;
 pub const R_AARCH64_IRELATIVE: u32 = 1032;
 
 // Instruction encodings the loader patches (see load.rs).
@@ -22,31 +25,61 @@ pub const AARCH64_SVC0: u32 = 0xD400_0001; // svc #0
 /// cannot work: x16/x17 are ordinary scratch registers that real guests
 /// (musl's `_start_c`, `__libc_start_main`) use for their own tail calls.
 pub const AARCH64_BRK0: u32 = 0xD420_0000;
-pub const AARCH64_B: u32 = 0x1400_0000; // b <imm26>
 const AARCH64_MOV_SP_X17: u32 = 0x9100_023F; // mov sp, x17
+const AARCH64_MSR_TPIDR_EL0_X17: u32 = 0xD51B_D051; // msr tpidr_el0, x17
+const AARCH64_BLR_X9: u32 = 0xD63F_0120; // blr x9
+const AARCH64_BR_X9: u32 = 0xD61F_0120; // br x9
 const INSN_SIZE: usize = 4;
 
-/// `ldr x17, [pc, #12]` / `mov sp, x17` / `b entry` / `.quad sp`.
-pub const ENTRY_STUB_SIZE: usize = 20;
-
 /// LDR (literal) 64-bit: `ldr x<rt>, <byte_off>` (byte_off must be 4-aligned).
-fn ldr_literal(rt: u32, byte_off: u32) -> u32 {
-    0x5800_0000 | (((byte_off / 4) & 0x7_ffff) << 5) | rt
+fn ldr_literal(rt: u32, byte_off: i64) -> u32 {
+    debug_assert!(byte_off % 4 == 0);
+    let imm19 = ((byte_off / 4) as u32) & 0x7_ffff;
+    0x5800_0000 | (imm19 << 5) | rt
 }
 
-/// The entry stub: install the guest stack pointer, then branch to `entry`.
-/// The loader places it on its own JIT page and seals it RX.
-pub fn entry_stub(stub_addr: u64, entry: u64, sp: u64) -> Result<[u8; ENTRY_STUB_SIZE], String> {
-    let delta = entry as i64 - (stub_addr + 2 * INSN_SIZE as u64) as i64;
-    if delta % INSN_SIZE as i64 != 0 || !(-(1 << 27)..(1 << 27)).contains(&delta) {
-        return Err(format!("entry stub branch out of range: {delta:#x}"));
+/// The entry stub: install the guest stack pointer and thread pointer, run the
+/// image's initialisers, then branch to `entry`.
+///
+/// The initialisers have to run *here* rather than from the loader because they
+/// are guest code: they may execute `svc`, so the `svc` -> `brk` rewrite and the
+/// SIGTRAP handler must already be in place, and the guest must already have a
+/// stack. `blr` clobbers x30, which is fine — `_start` does not expect a return
+/// address.
+pub fn entry_stub(entry: u64, sp: u64, tp: u64, inits: &[u64]) -> Vec<u8> {
+    let code_words = 4 + 2 * inits.len() + 2;
+    let lit_base = code_words * INSN_SIZE;
+    let mut code = Vec::with_capacity(code_words);
+    let mut lits = Vec::with_capacity(inits.len() + 3);
+    let ldr = |code: &mut Vec<u32>, rt: u32, lit_index: usize| {
+        let word = code.len();
+        let off = (lit_base + lit_index * 8) as i64 - (word * INSN_SIZE) as i64;
+        code.push(ldr_literal(rt, off));
+    };
+
+    ldr(&mut code, 17, 0);
+    code.push(AARCH64_MOV_SP_X17);
+    ldr(&mut code, 17, 1);
+    code.push(AARCH64_MSR_TPIDR_EL0_X17);
+    lits.push(sp);
+    lits.push(tp);
+    for (i, init) in inits.iter().enumerate() {
+        ldr(&mut code, 9, 2 + i);
+        code.push(AARCH64_BLR_X9);
+        lits.push(*init);
     }
-    let mut out = [0u8; ENTRY_STUB_SIZE];
-    out[0..4].copy_from_slice(&ldr_literal(17, 12).to_le_bytes());
-    out[4..8].copy_from_slice(&AARCH64_MOV_SP_X17.to_le_bytes());
-    out[8..12].copy_from_slice(&(AARCH64_B | ((delta >> 2) as u32 & 0x03ff_ffff)).to_le_bytes());
-    out[12..20].copy_from_slice(&sp.to_le_bytes());
-    Ok(out)
+    ldr(&mut code, 9, 2 + inits.len());
+    code.push(AARCH64_BR_X9);
+    lits.push(entry);
+
+    let mut out = Vec::with_capacity(lit_base + lits.len() * 8);
+    for w in code {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    for v in lits {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
 }
 
 /// Rewrite every `svc #0` in `code` to `brk #0`, returning the patched offsets.
@@ -79,8 +112,19 @@ impl Arch for AArch64 {
             R_AARCH64_ABS64 | R_AARCH64_GLOB_DAT | R_AARCH64_JUMP_SLOT => DynKind::Sym,
             R_AARCH64_COPY => DynKind::Copy,
             R_AARCH64_IRELATIVE => DynKind::Irelative,
+            R_AARCH64_TLS_TPREL64 => DynKind::TlsTprel,
+            R_AARCH64_TLS_DTPMOD64 => DynKind::TlsDtpmod,
+            R_AARCH64_TLS_DTPREL64 => DynKind::TlsDtprel,
             other => DynKind::Unsupported(other),
         }
+    }
+    /// Variant 1: TP is followed by a two-pointer gap (the TCB), then padding
+    /// that makes `TP + gap` congruent to `p_vaddr` modulo `p_align`, then the
+    /// static TLS block. This is the same formula lld uses, so a guest linked
+    /// by lld and loaded by cold agrees with one linked and loaded by glibc.
+    fn tls_tp_gap(&self, tls_vaddr: u64, tls_align: u64) -> u64 {
+        let tcb = 2 * 8;
+        tcb + (tls_vaddr.wrapping_sub(tcb) & (tls_align - 1))
     }
     fn apply(&self, r: &Reloc, image: &mut [u8]) -> Result<(), String> {
         let sa = r.s.wrapping_add(r.addend as u64);
@@ -113,5 +157,74 @@ impl Arch for AArch64 {
             }
             other => Err(format!("aarch64: unsupported relocation type {other}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn word(stub: &[u8], i: usize) -> u32 {
+        u32::from_le_bytes(stub[i * 4..i * 4 + 4].try_into().unwrap())
+    }
+
+    fn quad(stub: &[u8], byte_off: usize) -> u64 {
+        u64::from_le_bytes(stub[byte_off..byte_off + 8].try_into().unwrap())
+    }
+
+    /// Where does `ldr x<rt>, [pc, #imm]` at word `i` actually load from?
+    fn ldr_target(stub: &[u8], i: usize) -> usize {
+        let w = word(stub, i);
+        assert_eq!(w & 0xff00_0000, 0x5800_0000, "word {i} is not an ldr literal");
+        let imm19 = ((w >> 5) & 0x7_ffff) as i64;
+        let imm19 = (imm19 << 45) >> 45; // sign-extend from bit 18
+        (i * 4) as i64 as usize + (imm19 * 4) as usize
+    }
+
+    #[test]
+    fn entry_stub_installs_sp_tp_and_runs_inits_in_order() {
+        let (entry, sp, tp) = (0x1_0000, 0x2_0000, 0x3_0000);
+        let inits = [0x4_0000u64, 0x5_0000];
+        let stub = entry_stub(entry, sp, tp, &inits);
+
+        // 4 setup words + 2 per init + 2 to branch to the entry, then 3 + n quads.
+        assert_eq!(stub.len(), (6 + 2 * inits.len()) * 4 + (3 + inits.len()) * 8);
+
+        assert_eq!(word(&stub, 1), AARCH64_MOV_SP_X17);
+        assert_eq!(word(&stub, 3), AARCH64_MSR_TPIDR_EL0_X17);
+        assert_eq!(word(&stub, 5), AARCH64_BLR_X9);
+        assert_eq!(word(&stub, 7), AARCH64_BLR_X9);
+        assert_eq!(word(&stub, 9), AARCH64_BR_X9);
+
+        // Every literal must be reachable from the instruction that reads it.
+        assert_eq!(quad(&stub, ldr_target(&stub, 0)), sp);
+        assert_eq!(quad(&stub, ldr_target(&stub, 2)), tp);
+        assert_eq!(quad(&stub, ldr_target(&stub, 4)), inits[0]);
+        assert_eq!(quad(&stub, ldr_target(&stub, 6)), inits[1]);
+        assert_eq!(quad(&stub, ldr_target(&stub, 8)), entry);
+    }
+
+    #[test]
+    fn entry_stub_without_inits_still_branches_to_entry() {
+        let stub = entry_stub(0x1_0000, 0x2_0000, 0, &[]);
+        assert_eq!(stub.len(), 6 * 4 + 3 * 8);
+        assert_eq!(word(&stub, 5), AARCH64_BR_X9);
+        assert_eq!(quad(&stub, ldr_target(&stub, 0)), 0x2_0000);
+        assert_eq!(quad(&stub, ldr_target(&stub, 2)), 0);
+        assert_eq!(quad(&stub, ldr_target(&stub, 4)), 0x1_0000);
+    }
+
+    #[test]
+    fn patch_syscalls_rewrites_only_svc() {
+        let mut code = Vec::new();
+        for w in [AARCH64_SVC0, 0xd503_201f, AARCH64_SVC0, 0xd65f_03c0] {
+            code.extend_from_slice(&w.to_le_bytes());
+        }
+        let sites = patch_syscalls(&mut code);
+        assert_eq!(sites, vec![0, 8]);
+        assert_eq!(word(&code, 0), AARCH64_BRK0);
+        assert_eq!(word(&code, 1), 0xd503_201f, "nop must survive");
+        assert_eq!(word(&code, 2), AARCH64_BRK0);
+        assert_eq!(word(&code, 3), 0xd65f_03c0, "ret must survive");
     }
 }

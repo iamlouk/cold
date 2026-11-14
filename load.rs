@@ -179,6 +179,23 @@ struct Image {
     phdrs: Vec<Phdr>,
     bias: u64,
     dyninfo: Option<DynInfo>,
+    tls: Option<TlsSeg>,
+}
+
+/// One image's `PT_TLS` segment, before it is placed in the shared TLS region.
+///
+/// The linker already baked TP-relative offsets into the guest's instructions,
+/// so the only freedom left is *where* each block sits. `tp_offset` is that
+/// choice: the block starts at `TP + tp_offset`.
+struct TlsSeg {
+    offset: u64,
+    filesz: u64,
+    memsz: u64,
+    align: u64,
+    /// The gap the linker assumed when it computed its TP-relative offsets.
+    /// Any placement congruent to this modulo `align` is correct.
+    gap: u64,
+    tp_offset: u64,
 }
 
 impl Image {
@@ -210,7 +227,7 @@ impl Image {
         }
         register_mapping(base, map_len);
         let dyninfo = parse_dynamic(&file, &phdrs).map_err(|e| format!("{name}: {e}"))?;
-        Ok(Image { name: name.to_string(), file, ehdr, phdrs, bias, dyninfo })
+        Ok(Image { name: name.to_string(), file, ehdr, phdrs, bias, dyninfo, tls: None })
     }
 
     /// Runtime address of a link-time vaddr.
@@ -231,12 +248,12 @@ impl Image {
         self.loads().filter(|p| p.flags & PF_X != 0)
     }
 
-    /// (name, runtime addr, size) for each defined dynsym entry.
+    /// Every defined dynsym entry.
     ///
     /// TODO(dynamic): the dynsym table's length is inferred from "it ends where
     /// DT_STRTAB starts", which holds for every real layout but is not
     /// guaranteed. DT_HASH's nchain or DT_GNU_HASH would give the real count.
-    fn dynsyms(&self) -> Result<Vec<(String, u64, u64)>, String> {
+    fn dynsyms(&self) -> Result<Vec<DynSym>, String> {
         let Some(d) = &self.dyninfo else {
             return Ok(Vec::new());
         };
@@ -252,18 +269,76 @@ impl Image {
         while d.symtab + (i + 1) * SYM_SIZE as u64 <= d.strtab {
             let mut r = Reader::at(&self.file, (d.symtab + i * SYM_SIZE as u64) as usize);
             let name_off = r.u32()?;
-            let _info = r.u8()?;
+            let info = r.u8()?;
             let _other = r.u8()?;
             let shndx = r.u16()?;
             let value = r.u64()?;
             let size = r.u64()?;
             if shndx != SHN_UNDEF {
-                out.push((str_at(strtab, name_off)?, self.bias + value, size));
+                out.push(DynSym {
+                    name: str_at(strtab, name_off)?,
+                    value,
+                    size,
+                    stype: info & 0xf,
+                });
             }
             i += 1;
         }
         Ok(out)
     }
+
+    /// Record this image's `PT_TLS` segment. Placement happens later, in
+    /// `setup_tls_region`, because every module's block has to share one thread
+    /// pointer.
+    fn describe_tls(&mut self, a: &dyn Arch) -> Result<(), String> {
+        let Some(p) = self.phdrs.iter().find(|p| p.p_type == PT_TLS) else {
+            return Ok(());
+        };
+        if p.memsz == 0 {
+            return Ok(());
+        }
+        if p.filesz > p.memsz {
+            return Err(format!(
+                "{}: PT_TLS filesz {:#x} > memsz {:#x}",
+                self.name, p.filesz, p.memsz
+            ));
+        }
+        if !p.align.is_power_of_two() {
+            return Err(format!("{}: PT_TLS align {:#x} is not a power of two", self.name, p.align));
+        }
+        if p.offset.checked_add(p.filesz).is_none_or(|end| end > self.file.len() as u64) {
+            return Err(format!("{}: PT_TLS file range out of bounds", self.name));
+        }
+        self.tls = Some(TlsSeg {
+            offset: p.offset,
+            filesz: p.filesz,
+            memsz: p.memsz,
+            align: p.align,
+            gap: a.tls_tp_gap(p.vaddr, p.align),
+            tp_offset: 0,
+        });
+        Ok(())
+    }
+
+    /// Symbols whose value is a resolver to call, not an address to use.
+    fn ifuncs(&self) -> Result<Vec<String>, String> {
+        Ok(self
+            .dynsyms()?
+            .into_iter()
+            .filter(|s| s.stype == STT_GNU_IFUNC)
+            .map(|s| s.name)
+            .collect())
+    }
+}
+
+/// One defined dynamic symbol. `value` is an offset, not an address: for a TLS
+/// symbol it is the offset inside the module's TLS block, which is why the
+/// scope has to remember which image defined it.
+struct DynSym {
+    name: String,
+    value: u64,
+    size: u64,
+    stype: u8,
 }
 
 /// A loader must never trust the guest: reject segment metadata that would make
@@ -329,11 +404,20 @@ pub fn load(
         load_needed(&mut images, sysroot, arch)?;
     }
 
+    // TLS blocks come before relocation: a TP-relative relocation needs to know
+    // where each block will sit.
+    let a = arch.make();
+    for img in &mut images {
+        img.describe_tls(&*a)?;
+    }
+    let tp = setup_tls_region(&mut images)?;
+
     let scope = Scope::build(&images)?;
     let mut relocs_skipped = Vec::new();
-    let relocs_applied = relocate(&images, &scope, &*arch.make(), &mut relocs_skipped)?;
+    let relocs_applied = relocate(&images, &scope, &*a, &mut relocs_skipped)?;
     let svc_patched = patch_and_seal(&images, arch)?;
     let entry = images[0].entry();
+    let inits = init_functions(&images);
 
     let mut verify = Vec::new();
     if images.len() > 1 {
@@ -346,6 +430,16 @@ pub fn load(
         }
     }
     verify.push(format!("entry instruction: {:#010x}", sys::read_u32(entry as usize)));
+    if tp != 0 {
+        let blocks: Vec<String> = images
+            .iter()
+            .filter_map(|i| i.tls.as_ref().map(|t| format!("{}+{:#x}", i.name, t.tp_offset)))
+            .collect();
+        verify.push(format!("TLS: tp={tp:#x} blocks {}", blocks.join(" ")));
+    }
+    if !inits.is_empty() {
+        verify.push(format!("initialisers: {}", inits.len()));
+    }
     for p in images[0].loads() {
         verify.push(format!(
             "PT_LOAD vaddr {:#x} filesz {:#x} memsz {:#x} flags {:#x}",
@@ -354,7 +448,7 @@ pub fn load(
     }
 
     if run && arch == ArchKind::AArch64 {
-        let code = run_guest(&images, entry, guest_args, env)?;
+        let code = run_guest(&images, entry, tp, &inits, guest_args, env)?;
         verify.push(format!("guest exit code: {code}"));
     }
 
@@ -370,6 +464,23 @@ pub fn load(
     })
 }
 
+/// Where ld.so looks for a `DT_NEEDED` name inside a sysroot, in order. A real
+/// sysroot is laid out like a Linux filesystem, so the library is usually not at
+/// the root.
+const SYSROOT_SUBDIRS: [&str; 3] = ["", "lib", "usr/lib"];
+
+fn find_library(sysroot: &Path, name: &str) -> Result<std::path::PathBuf, String> {
+    let mut tried = Vec::new();
+    for sub in SYSROOT_SUBDIRS {
+        let path = sysroot.join(sub).join(name);
+        if path.is_file() {
+            return Ok(path);
+        }
+        tried.push(path.display().to_string());
+    }
+    Err(format!("{name}: not found in sysroot (tried {})", tried.join(", ")))
+}
+
 /// Load each `DT_NEEDED` library from the sysroot, depth-first.
 fn load_needed(images: &mut Vec<Image>, sysroot: &Path, arch: ArchKind) -> Result<(), String> {
     let mut queue: Vec<String> = images[0].dyninfo.as_ref().unwrap().needed.clone();
@@ -377,7 +488,7 @@ fn load_needed(images: &mut Vec<Image>, sysroot: &Path, arch: ArchKind) -> Resul
         if images.iter().any(|i| i.name.ends_with(&lib)) {
             continue;
         }
-        let path = sysroot.join(&lib);
+        let path = find_library(sysroot, &lib)?;
         let file = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let img = Image::load(&lib, file, arch)?;
         if let Some(d) = &img.dyninfo {
@@ -394,27 +505,36 @@ fn load_needed(images: &mut Vec<Image>, sysroot: &Path, arch: ArchKind) -> Resul
 
 /// The global symbol scope: every defined dynsym across all images, first
 /// definition wins (main first, then libraries in load order).
+///
+/// A symbol is stored with the index of the image that defines it, not with a
+/// finished address: a TLS symbol's `st_value` is an offset inside that image's
+/// TLS block, so only the owner knows how to turn it into a number.
 struct Scope {
-    syms: HashMap<String, (u64, u64)>,
+    syms: HashMap<String, (usize, DynSym)>,
 }
 
 impl Scope {
     fn build(images: &[Image]) -> Result<Scope, String> {
         let mut syms = HashMap::new();
-        for img in images {
-            for (name, addr, size) in img.dynsyms()? {
-                syms.entry(name).or_insert((addr, size));
+        for (idx, img) in images.iter().enumerate() {
+            for sym in img.dynsyms()? {
+                syms.entry(sym.name.clone()).or_insert((idx, sym));
             }
         }
         Ok(Scope { syms })
     }
-    fn lookup(&self, name: &str) -> Option<(u64, u64)> {
-        self.syms.get(name).copied()
+    fn lookup(&self, name: &str) -> Option<&(usize, DynSym)> {
+        self.syms.get(name)
     }
 }
 
-/// Apply RELA + JMPREL for every image, then the IRELATIVE (ifunc) resolvers in
-/// a second pass — a resolver may call functions that must already be relocated.
+/// Apply RELA + JMPREL for every image.
+///
+/// IRELATIVE (ifunc) relocations are collected and then refused: their addend
+/// is a *resolver* to call, and a resolver is ordinary libc code that expects
+/// libc to be initialised (TLS, the allocator, `__libc_early_init`). Calling one
+/// from the loader dereferences uninitialised state and dies with
+/// EXC_BAD_ACCESS. Reporting the affected symbols is more useful than a crash.
 fn relocate(
     images: &[Image],
     scope: &Scope,
@@ -428,27 +548,40 @@ fn relocate(
         let Some(d) = &img.dyninfo else { continue };
         for (off, size) in [(d.rela, d.relasz), (d.jmprel, d.pltrelsz)] {
             if off != 0 && size != 0 {
-                applied += apply_rela_table(img, off, size, scope, a, &mut irel, skipped)?;
+                applied += apply_rela_table(images, img, off, size, scope, a, &mut irel, skipped)?;
             }
         }
     }
-    for (target, resolver, owner_bias) in irel {
-        let f: extern "C" fn() -> u64 =
-            unsafe { std::mem::transmute((owner_bias + resolver) as usize) };
-        sys::write_u64(target as usize, f());
-        applied += 1;
+    if !irel.is_empty() {
+        let mut names = Vec::new();
+        for img in images {
+            names.extend(img.ifuncs()?);
+        }
+        names.sort();
+        names.dedup();
+        let resolvers: Vec<String> = irel.iter().map(|(_, r)| format!("{r:#x}")).collect();
+        return Err(format!(
+            "{} IRELATIVE (ifunc) relocation(s) cannot be resolved. Each one names a resolver \
+             function that must be *called* to learn the real implementation, and a resolver is \
+             ordinary libc code that expects libc to be initialised first (TLS, the allocator, \
+             __libc_early_init). cold does not run them.\n  resolvers: {}\n  ifunc symbols: {}",
+            irel.len(),
+            resolvers.join(", "),
+            if names.is_empty() { "<none exported>".to_string() } else { names.join(", ") }
+        ));
     }
     Ok(applied)
 }
 
 #[allow(clippy::too_many_arguments)] // one call site, and every argument is distinct
 fn apply_rela_table(
+    images: &[Image],
     img: &Image,
     rela_off: u64,
     rela_sz: u64,
     scope: &Scope,
     a: &dyn Arch,
-    irelative_out: &mut Vec<(u64, u64, u64)>,
+    irelative_out: &mut Vec<(u64, u64)>,
     skipped: &mut Vec<u32>,
 ) -> Result<usize, String> {
     let mut n = 0;
@@ -468,35 +601,62 @@ fn apply_rela_table(
             ));
         }
         let target = img.bias + offset;
-        match a.dyn_kind(rtype) {
-            DynKind::Relative => sys::write_u64(target as usize, img.bias.wrapping_add(addend as u64)),
+        let kind = a.dyn_kind(rtype);
+        // Resolve the symbol once; every kind except RELATIVE and IRELATIVE
+        // needs it, and the owner decides what its `st_value` means.
+        let sym = if matches!(kind, DynKind::Relative | DynKind::Irelative) {
+            None
+        } else {
+            let (name, bind) = sym_name_bind(img, sym_idx)?;
+            match scope.lookup(&name) {
+                Some((owner, s)) => Some((*owner, s.value, s.size)),
+                // Weak undefined symbols resolve to 0 (ELF rule).
+                None if bind == STB_WEAK => Some((usize::MAX, 0, 0)),
+                None => return Err(format!("{}: unresolved symbol '{name}'", img.name)),
+            }
+        };
+        match kind {
+            DynKind::Relative => {
+                sys::write_u64(target as usize, img.bias.wrapping_add(addend as u64))
+            }
             DynKind::Sym => {
-                let (name, bind) = sym_name_bind(img, sym_idx)?;
-                match scope.lookup(&name) {
-                    Some((s, _)) => sys::write_u64(target as usize, s.wrapping_add(addend as u64)),
-                    // Weak undefined symbols resolve to 0 (ELF rule).
-                    None if bind == STB_WEAK => sys::write_u64(target as usize, addend as u64),
-                    None => return Err(format!("{}: unresolved symbol '{name}'", img.name)),
-                }
+                let (owner, value, _) = sym.unwrap();
+                let base = if owner == usize::MAX { 0 } else { images[owner].bias };
+                sys::write_u64(target as usize, base.wrapping_add(value).wrapping_add(addend as u64));
             }
             DynKind::Copy => {
-                let (name, bind) = sym_name_bind(img, sym_idx)?;
-                let (s, size) = match scope.lookup(&name) {
-                    Some(v) => v,
-                    None if bind == STB_WEAK => (0, 0),
-                    None => return Err(format!("{}: unresolved symbol '{name}'", img.name)),
-                };
+                let (owner, value, size) = sym.unwrap();
                 if size > img.span() {
                     return Err(format!(
-                        "{}: COPY relocation for '{name}' is {size:#x} bytes, larger than the image",
+                        "{}: COPY relocation is {size:#x} bytes, larger than the image",
                         img.name
                     ));
                 }
+                let src = if owner == usize::MAX {
+                    0
+                } else {
+                    (images[owner].bias + value) as usize
+                };
                 unsafe {
-                    std::ptr::copy_nonoverlapping(s as *const u8, target as *mut u8, size as usize)
+                    std::ptr::copy_nonoverlapping(src as *const u8, target as *mut u8, size as usize)
                 };
             }
-            DynKind::Irelative => irelative_out.push((target, addend as u64, img.bias)),
+            // TP-relative: where the owner's block sits, plus the symbol's
+            // offset inside it. This is the number the linker would have baked
+            // into an instruction had the symbol been local.
+            DynKind::TlsTprel => {
+                let (owner, value, _) = sym.unwrap();
+                let at = images[owner].tls.as_ref().map_or(0, |t| t.tp_offset);
+                sys::write_u64(target as usize, at.wrapping_add(value).wrapping_add(addend as u64));
+            }
+            // Offset inside the module's block, no TP involved.
+            DynKind::TlsDtprel => {
+                let (_, value, _) = sym.unwrap();
+                sys::write_u64(target as usize, value.wrapping_add(addend as u64));
+            }
+            // One module, so every TLS symbol belongs to module 1.
+            DynKind::TlsDtpmod => sys::write_u64(target as usize, 1),
+            DynKind::Irelative => irelative_out.push((target, img.bias + addend as u64)),
             DynKind::Unsupported(t) => skipped.push(t),
         }
         n += 1;
@@ -525,6 +685,71 @@ impl Image {
         let min = self.loads().map(|p| p.vaddr).min().unwrap_or(0);
         self.loads().map(|p| p.vaddr + p.memsz).max().unwrap_or(0) - min
     }
+}
+
+/// Lay every module's TLS block out in one region and return the thread pointer.
+///
+/// There is only one `TPIDR_EL0`, so all modules have to share it, and the two
+/// ways a guest reaches its TLS constrain the placement differently:
+///
+/// - The main executable uses the local-exec model, so the linker baked
+///   `st_value + gap` straight into its instructions. Its block must therefore
+///   sit at exactly `gap` — no freedom at all.
+/// - A shared library cannot use local-exec (its offset is unknown at link
+///   time), so it reaches its block through an `R_*_TLS_TPREL64` dynamic
+///   relocation that *we* fill in. Any offset congruent to its gap modulo its
+///   alignment is correct, so it can be packed after the others.
+fn setup_tls_region(images: &mut [Image]) -> Result<u64, String> {
+    if images.iter().all(|i| i.tls.is_none()) {
+        return Ok(0);
+    }
+    let mut cursor = 0u64;
+    for (idx, img) in images.iter_mut().enumerate() {
+        let Some(tls) = &mut img.tls else { continue };
+        tls.tp_offset = if idx == 0 {
+            tls.gap
+        } else {
+            cursor + (tls.gap.wrapping_sub(cursor) & (tls.align - 1))
+        };
+        cursor = tls.tp_offset + tls.memsz;
+    }
+    let len = align_up(cursor, sys::host_page_size() as u64) as usize;
+    let base = sys::mmap_rw(len)?;
+    register_mapping(base, len);
+    for img in images.iter() {
+        let Some(tls) = &img.tls else { continue };
+        let src = &img.file[tls.offset as usize..(tls.offset + tls.filesz) as usize];
+        sys::copy_to((base as u64 + tls.tp_offset) as usize, src);
+    }
+    Ok(base as u64)
+}
+
+/// The initialisers to run before `e_entry`, in the order ld.so would run them:
+/// dependencies first (so `images` is walked in reverse), and within one image
+/// `DT_INIT` before `DT_INIT_ARRAY` in ascending order.
+///
+/// An array entry of 0 or -1 means "skip" — glibc uses those to let a
+/// preloaded object disable an initialiser.
+fn init_functions(images: &[Image]) -> Vec<u64> {
+    let mut out = Vec::new();
+    for img in images.iter().rev() {
+        let Some(d) = &img.dyninfo else { continue };
+        if d.init != 0 {
+            out.push(img.bias + d.init);
+        }
+        if d.init_array == 0 || d.init_arraysz == 0 {
+            continue;
+        }
+        let count = d.init_arraysz / 8;
+        for i in 0..count {
+            let slot = img.addr(d.init_array + i * 8);
+            let f = sys::read_u64(slot);
+            if f != 0 && f != u64::MAX {
+                out.push(f);
+            }
+        }
+    }
+    out
 }
 
 /// Rewrite every `svc #0` to `brk #0` in the executable segments, then seal
@@ -588,6 +813,8 @@ fn check_seal_ranges(images: &[Image]) -> Result<(), String> {
 fn run_guest(
     images: &[Image],
     entry: u64,
+    tp: u64,
+    inits: &[u64],
     guest_args: &[String],
     env: &EnvSpec,
 ) -> Result<i32, String> {
@@ -606,14 +833,15 @@ fn run_guest(
     // The stub gets its own JIT page: XNU allows only one non-contiguous RX
     // seal per JIT mapping, so it cannot share the image mapping.
     let stub_addr = sys::mmap_rw_jit_at(None, sys::host_page_size())? as u64;
-    let stub = aarch64::entry_stub(stub_addr, entry, stack_top)?;
+    let stub = aarch64::entry_stub(entry, stack_top, tp, inits);
     sys::copy_to(stub_addr as usize, &stub);
     sys::mprotect_exec_page(stub_addr as usize, stub.len() as u64)?;
 
     if sys::debug_enabled() {
         eprintln!(
-            "[dbg] bias={:#x} entry={entry:#x} stub={stub_addr:#x} sp={stack_top:#x}",
-            main.bias
+            "[dbg] bias={:#x} entry={entry:#x} stub={stub_addr:#x} sp={stack_top:#x} tp={tp:#x} inits={}",
+            main.bias,
+            inits.len()
         );
     }
     TRACE_SYSCALLS.store(sys::debug_enabled(), Ordering::Relaxed);
@@ -940,6 +1168,11 @@ struct DynInfo {
     relasz: u64,
     jmprel: u64,
     pltrelsz: u64,
+    /// `DT_INIT`: a single initialiser function.
+    init: u64,
+    /// `DT_INIT_ARRAY` / `DT_INIT_ARRAYSZ`: an array of them.
+    init_array: u64,
+    init_arraysz: u64,
 }
 
 fn parse_dynamic(file: &[u8], phdrs: &[Phdr]) -> Result<Option<DynInfo>, String> {
@@ -954,6 +1187,9 @@ fn parse_dynamic(file: &[u8], phdrs: &[Phdr]) -> Result<Option<DynInfo>, String>
         relasz: 0,
         jmprel: 0,
         pltrelsz: 0,
+        init: 0,
+        init_array: 0,
+        init_arraysz: 0,
     };
     // DT_NEEDED holds a strtab offset, and DT_STRTAB may come later in the
     // table, so collect the offsets and resolve the names afterwards.
@@ -971,6 +1207,9 @@ fn parse_dynamic(file: &[u8], phdrs: &[Phdr]) -> Result<Option<DynInfo>, String>
             DT_RELASZ => info.relasz = val,
             DT_JMPREL => info.jmprel = val,
             DT_PLTRELSZ => info.pltrelsz = val,
+            DT_INIT => info.init = val,
+            DT_INIT_ARRAY => info.init_array = val,
+            DT_INIT_ARRAYSZ => info.init_arraysz = val,
             _ => {}
         }
     }

@@ -1,0 +1,10 @@
+; An ifunc: `foo`'s address is only known after a resolver function has been
+; called. cold recognises R_AARCH64_IRELATIVE and refuses, naming the resolver,
+; instead of calling into uninitialised libc and dying with EXC_BAD_ACCESS.
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -nostdlib -pie -o %t.d/ifunc %examples/ifunc.c %examples/ifuncuser.c
+; RUN: %not %cold load --arch aarch64 --run %t.d/ifunc 2>&1 | %FileCheck %s
+
+; CHECK: 1 IRELATIVE (ifunc) relocation(s) cannot be resolved
+; CHECK: resolvers: 0x{{[0-9a-f]+}}
+; CHECK: ifunc symbols:

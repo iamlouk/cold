@@ -19,6 +19,7 @@ pub const PT_DYNAMIC: u32 = 2;
 pub const PT_INTERP: u32 = 3;
 pub const PT_NOTE: u32 = 4;
 pub const PT_PHDR: u32 = 6;
+pub const PT_TLS: u32 = 7;
 pub const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
 pub const PT_GNU_STACK: u32 = 0x6474_e551;
 pub const PT_GNU_RELRO: u32 = 0x6474_e552;
@@ -43,6 +44,7 @@ pub const SHT_GNU_HASH: u32 = 0x6fff_fff6;
 pub const SHF_WRITE: u64 = 0x1;
 pub const SHF_ALLOC: u64 = 0x2;
 pub const SHF_EXECINSTR: u64 = 0x4;
+pub const SHF_TLS: u64 = 0x400;
 
 pub const SHN_UNDEF: u16 = 0;
 pub const SHN_ABS: u16 = 0xfff1;
@@ -50,6 +52,10 @@ pub const SHN_ABS: u16 = 0xfff1;
 pub const STB_LOCAL: u8 = 0;
 pub const STB_GLOBAL: u8 = 1;
 pub const STB_WEAK: u8 = 2;
+
+/// A symbol whose value is a function returning the real implementation's
+/// address. Resolving one means *calling* it, which is why the loader refuses.
+pub const STT_GNU_IFUNC: u8 = 10;
 
 pub const DT_NULL: i64 = 0;
 pub const DT_NEEDED: i64 = 1;
@@ -59,7 +65,13 @@ pub const DT_SYMTAB: i64 = 6;
 pub const DT_RELA: i64 = 7;
 pub const DT_RELASZ: i64 = 8;
 pub const DT_RELAENT: i64 = 9;
+pub const DT_INIT: i64 = 12;
+pub const DT_FINI: i64 = 13;
 pub const DT_JMPREL: i64 = 23;
+pub const DT_INIT_ARRAY: i64 = 25;
+pub const DT_FINI_ARRAY: i64 = 26;
+pub const DT_INIT_ARRAYSZ: i64 = 27;
+pub const DT_FINI_ARRAYSZ: i64 = 28;
 
 pub const EHDR_SIZE: usize = 64;
 pub const PHDR_SIZE: usize = 56;

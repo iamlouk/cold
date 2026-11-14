@@ -39,6 +39,25 @@ through a small stub that installs the guest stack. On Linux the kernel does
 exactly this; for dynamic binaries `e_entry` is `ld.so`, which is the part we
 replace with our own mini ld.so (`load_needed` + `Scope` + `relocate`).
 
+**Initialisers** (`init_functions`): before `e_entry`, the loader calls each
+image's `DT_INIT` and then its `DT_INIT_ARRAY` entries in ascending order, with
+dependencies first — the order ld.so uses. They run from the entry stub rather
+than from the loader because they are guest code: they may execute `svc`, so the
+`svc` -> `brk` rewrite and the SIGTRAP handler must already be in place, and the
+guest must already have a stack.
+
+**Thread-local storage** (`setup_tls_region`): every module's `PT_TLS` segment
+is copied into one region, and `TPIDR_EL0` is set to its base. The two ways a
+guest reaches its TLS constrain placement differently. The main executable uses
+the local-exec model, so the linker baked `st_value + gap` straight into its
+instructions and its block must sit at exactly `gap`. A shared library cannot
+use local-exec (its offset is unknown at link time), so it reaches its block
+through an `R_*_TLS_TPREL64` dynamic relocation that the loader fills in, and
+any offset congruent to its gap modulo its alignment works. The gap itself is
+`2 * 8 + ((p_vaddr - 16) & (p_align - 1))` on aarch64 — the same formula lld
+uses, so a guest linked by lld and loaded by cold agrees with one linked and
+loaded by glibc.
+
 **Syscalls**: guests are real Linux aarch64 code. The loader rewrites every
 `svc #0` to `brk #0` and installs a SIGTRAP handler; the handler reads the
 number from `x8` and args from `x0`-`x5` out of the interrupted `ucontext`,
@@ -50,6 +69,17 @@ cannot work). The handler first checks the trap pc against the table of sites
 we actually patched, so a guest's own `brk` (musl's `a_crash()` is literally
 `brk #0`) is reported as a guest trap instead of being misread as a syscall.
 The guest runs in a forked child so its exit status is reported like `waitpid`.
+
+## What cold refuses to do: ifunc
+
+`R_*_IRELATIVE` relocations (ifuncs) name a *resolver function* that must be
+called to learn the real implementation's address. A resolver is ordinary libc
+code that expects libc to be initialised first — TLS, the allocator,
+`__libc_early_init`. Calling one from the loader dereferences uninitialised state
+and dies with `EXC_BAD_ACCESS`. cold therefore recognises the relocation, names
+the resolvers and the exported ifunc symbols, and stops with an explanation
+instead of crashing. This is the concrete reason a real glibc `printf` hello
+world does not run here yet; everything up to that point does.
 
 ## Why ET_DYN and not ET_EXEC
 
@@ -104,17 +134,35 @@ link.rs       the linker
 load.rs       the loader (incl. Linux syscall interception)
 sys.rs        Darwin FFI: mmap/MAP_JIT/mprotect/signals/fork
 tests/lit/    lit + FileCheck suite (run via `cargo test`)
-examples/asm/ guest programs: sum_aarch64.s, sum_riscv64.rs, args/brk/badsys
+examples/asm/ guest programs: sum, args, brk, badsys, bss, weak, libfoo,
+              dynmain, init, dtinit, initlib, initmain
+examples/tls.c + tlslib.c + tlsuser.c   thread-local storage, both models
+examples/ifunc.c + ifuncuser.c          an ifunc the linker cannot fold
 examples/hello_musl.c + .elf  real static-PIE musl libc hello world
 examples/sysroot/             Debian aarch64 glibc sysroot (for the .so work)
+third_party/riscv64-sim/      submodule: the rv64 interpreter to embed
 ```
 
 ## Tests
 
-`cargo test` runs the relocation-encoding unit tests and drives the
-lit/FileCheck suite in `tests/lit/` using the LLVM build at
-`~/dev/llvm-project/build/rel+deb/bin` (`llvm-lit`, `FileCheck`; override with
-`COLD_LLVM_BIN`/`COLD_BIN`). One test links with the real `ld.lld -pie` and
-runs that output through our loader as a cross-check; another runs the real
-static-PIE musl hello world (`examples/hello_musl.elf`) and checks its
-argc/argv/env output.
+`cargo test` runs the unit tests and drives the lit/FileCheck suite in
+`tests/lit/` using the LLVM build at `~/dev/llvm-project/build/rel+deb/bin`
+(`llvm-lit`, `FileCheck`; override with `COLD_LLVM_BIN`/`COLD_BIN`).
+
+The suite is deliberately granular — one test per mechanism, not one big
+end-to-end run — so a failure names the step that broke:
+
+| Area | Tests |
+| --- | --- |
+| linking | `link-aarch64`, `multi-object-aarch64`, `weak-symbol`, `bss-aarch64`, `link-load-rv64`, `rv64-reloc-encoding`, `lld-crosscheck` |
+| loading | `load-run-aarch64`, `inspect-object`, `inspect-linked`, `malformed`, `negative` |
+| syscalls | `unknown-syscall`, `bad-pointer-aarch64`, `guest-trap`, `args-auxv-aarch64`, `big-env` |
+| dynamic | `dynamic-aarch64` (freestanding `.so` + PLT) |
+| initialisers | `init-aarch64` (array), `init-dt-init` (single), `init-order` (across images) |
+| TLS | `tls-aarch64` (local-exec), `tls-dynamic` (library, TPREL64) |
+| ifunc | `ifunc` (refused with an explanation) |
+| libc | `musl-hello-aarch64` (real static-PIE musl) |
+
+Unit tests cover the pure functions the loader depends on: relocation encoding
+per arch, the `svc` -> `brk` rewrite, the entry stub's instruction and literal
+encoding, and the aarch64 TLS gap formula (checked against what lld emits).

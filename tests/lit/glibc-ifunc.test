@@ -1,0 +1,9 @@
+; The glibc wall, as a diagnostic rather than a supertest. libc.so.6 carries two
+; R_AARCH64_IRELATIVE relocations whose resolvers are libc functions that need
+; libc to be initialised first. cold refuses them and names what it found, so a
+; reader can see exactly which step is missing instead of getting a crash.
+; RUN: %not %cold load --arch aarch64 --sysroot %examples/sysroot %examples/sysroot/lib/libc.so.6 2>&1 | %FileCheck %s
+
+; CHECK: 2 IRELATIVE (ifunc) relocation(s) cannot be resolved
+; CHECK: resolvers: 0x{{[0-9a-f]+}}, 0x{{[0-9a-f]+}}
+; CHECK: ifunc symbols: __gettimeofday, gettimeofday, memchr, memcpy, memmove, memset, strlen

@@ -7,6 +7,9 @@ pub const R_RISCV_64: u32 = 2; // also the static "absolute 64-bit" type
 pub const R_RISCV_RELATIVE: u32 = 3;
 pub const R_RISCV_COPY: u32 = 4;
 pub const R_RISCV_JUMP_SLOT: u32 = 5;
+pub const R_RISCV_TLS_DTPMOD64: u32 = 7;
+pub const R_RISCV_TLS_DTPREL64: u32 = 8;
+pub const R_RISCV_TLS_TPREL64: u32 = 9;
 pub const R_RISCV_CALL: u32 = 18; // auipc+jalr pair
 pub const R_RISCV_CALL_PLT: u32 = 19; // same encoding; what compilers emit for globals
 pub const R_RISCV_PCREL_HI20: u32 = 23;
@@ -45,8 +48,16 @@ impl Arch for Riscv64 {
             R_RISCV_64 | R_RISCV_JUMP_SLOT => DynKind::Sym,
             R_RISCV_COPY => DynKind::Copy,
             R_RISCV_IRELATIVE => DynKind::Irelative,
+            R_RISCV_TLS_TPREL64 => DynKind::TlsTprel,
+            R_RISCV_TLS_DTPMOD64 => DynKind::TlsDtpmod,
+            R_RISCV_TLS_DTPREL64 => DynKind::TlsDtprel,
             other => DynKind::Unsupported(other),
         }
+    }
+    /// Variant 1 with no TCB gap: TP is followed directly by the padding that
+    /// makes `TP` congruent to `p_vaddr` modulo `p_align`.
+    fn tls_tp_gap(&self, tls_vaddr: u64, tls_align: u64) -> u64 {
+        tls_vaddr & (tls_align - 1)
     }
     fn paired_high(&self, rtype: u32) -> Option<u32> {
         matches!(rtype, R_RISCV_PCREL_LO12_I | R_RISCV_PCREL_LO12_S)
