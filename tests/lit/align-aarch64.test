@@ -1,0 +1,18 @@
+; A section whose `sh_addralign` exceeds its bucket's base alignment.
+;
+; `layout` sizes each bucket by measuring from the bucket's start and then places
+; sections by measuring from the bucket's absolute address. Those two agree only
+; if the base is a multiple of every alignment inside the bucket. With a
+; `.balign 4096` in `.rodata` and a base that is merely 16-byte aligned, the
+; section was placed up to a page past the end of the range sized for it, so it
+; fell outside `PT_LOAD` #1 and the guest faulted reading its own string.
+;
+; The guest writes a 3-byte string out of that section, so a misplaced section
+; shows up as a fault rather than as a wrong byte.
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/align_aarch64.s -o %t.d/align.o
+; RUN: %cold link --arch aarch64 -o %t.d/align.elf %t.d/align.o
+; RUN: %cold load --arch aarch64 --run %t.d/align.elf | %FileCheck %s
+
+; CHECK: ok
+; CHECK: guest exit code: 0

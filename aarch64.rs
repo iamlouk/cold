@@ -1,8 +1,7 @@
 //! aarch64 (EM_AARCH64) relocation implementation, plus the two instruction
 //! sequences the loader needs: the `svc` -> `brk` rewrite and the entry stub.
 
-use super::arch::{page, read_u32, write_u32, write_u64, Arch, DynKind, Reloc};
-use super::elf::PAGE_SIZE;
+use super::arch::{read_u32, write_u32, write_u64, Arch, DynKind, Reloc};
 
 // aarch64 relocation types (ELF for the Arm 64-bit Architecture)
 pub const R_AARCH64_ABS64: u32 = 257;
@@ -124,11 +123,18 @@ const AARCH64_ADD_X2_X1_X0_LSL3: u32 = 0x8B00_0C22;
 /// `add x2, x2, #8` — envp.
 const AARCH64_ADD_X2_X2_8: u32 = 0x9100_2042;
 
+/// `adrp`'s page is 4 KiB whatever the ELF page size is: the instruction encodes
+/// a page number, and the ISA fixes its granularity.
+const ADRP_PAGE: u64 = 0x1000;
+
+fn page(x: u64) -> u64 {
+    x & !(ADRP_PAGE - 1)
+}
+
 /// `adrp x<rd>, <page of target>`, or `None` if the page is more than 4 GiB away
 /// from the page containing `pc`.
 fn adrp(rd: u32, pc: u64, target: u64) -> Option<u32> {
-    let page = PAGE_SIZE as i64;
-    let pages = ((target & !(page as u64 - 1)) as i64 - (pc & !(page as u64 - 1)) as i64) / page;
+    let pages = (page(target) as i64 - page(pc) as i64) / ADRP_PAGE as i64;
     if !(-(1 << 20)..(1 << 20)).contains(&pages) {
         return None;
     }

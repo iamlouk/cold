@@ -2,13 +2,24 @@
 ; half's relocation names the `auipc` instruction rather than the target. Get
 ; that wrong and the destination register is clobbered, so check the actual
 ; patched instructions rather than just the relocation count.
+;
+; Both halves matter: a linker that patches the register but leaves the
+; immediate at 0 produces a plausible-looking `addi t3, t3, 0` that reads from
+; the wrong address, so the immediates are checked too.
 ; RUN: mkdir -p %t.d
 ; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/sum_riscv64.rs -o %t.d/sum_rv.o
 ; RUN: %cold link --arch riscv64 -o %t.d/sum_rv.elf %t.d/sum_rv.o
 ; RUN: %objdump -d --no-show-raw-insn %t.d/sum_rv.elf | %FileCheck %s
 
-; `lla t3, ptr` and `lla a1, msg`: rd must stay t3 / a1, not become a0.
-; CHECK: addi t3, t3,
-; CHECK: addi a1, a1,
+; `call helper` is R_RISCV_CALL: `auipc ra` plus a `jalr` whose offset is the
+; low half. A zero offset would call the instruction after the `auipc`.
+; CHECK: jalr {{0x[1-9a-f][0-9a-f]*}}(ra)
+
+; `lla t3, ptr` and `lla a1, msg`: rd must stay t3 / a1, not become a0, and the
+; high half must have been patched away from 0.
+; CHECK: auipc t3, {{0x[1-9a-f][0-9a-f]*}}
+; CHECK: addi t3, t3, {{-?0x[1-9a-f][0-9a-f]*}}
+; CHECK: auipc a1, {{0x[1-9a-f][0-9a-f]*}}
+; CHECK: addi a1, a1, {{-?0x[1-9a-f][0-9a-f]*}}
 ; CHECK-NOT: addi a0, t3,
 ; CHECK-NOT: addi a0, a1,

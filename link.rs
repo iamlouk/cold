@@ -112,6 +112,7 @@ pub fn link(arch: ArchKind, inputs: &[&Path], entry: &str) -> Result<Vec<u8>, St
     }
     let a = arch.make();
     let objects = parse_objects(arch, inputs)?;
+    reject_tls(&objects)?;
     // The R_*_RELATIVE table's size is part of the layout, so count the
     // absolute-pointer relocations before placing anything.
     let nrel = objects
@@ -157,23 +158,39 @@ fn parse_objects(arch: ArchKind, inputs: &[&Path]) -> Result<Vec<Object>, String
 /// laying sections out in input order) is what makes the emitted `.text` /
 /// `.data` section headers describe contiguous, non-overlapping ranges.
 fn layout(objects: &[Object], nrel: usize) -> Result<(Layout, Vec<Vec<u64>>), String> {
+    let alloc = || {
+        objects
+            .iter()
+            .flat_map(|o| o.sections.iter())
+            .filter(|s| s.flags & SHF_ALLOC != 0)
+    };
+    // A bucket's base has to be a multiple of every alignment inside it. The
+    // sizing pass below measures from the bucket's start and the placing pass
+    // from its absolute address; those agree only if the base is a multiple of
+    // each section's `sh_addralign`, and otherwise a section can be placed past
+    // the end of the range sized for it.
+    let mut base_align = [SECTION_ALIGN; BUCKET_COUNT];
+    for sec in alloc() {
+        let bi = bucket_of(sec);
+        base_align[bi] = base_align[bi].max(sec.addralign.max(1));
+    }
+    // .data starts on a fresh segment boundary so PT_LOAD #2 can be mapped RW-
+    // on its own without the loader's RX seal reaching into it.
+    base_align[BUCKET_DATA] = base_align[BUCKET_DATA].max(SEGMENT_ALIGN);
+
     let mut sizes = [0u64; BUCKET_COUNT];
-    for obj in objects {
-        for sec in obj.sections.iter().filter(|s| s.flags & SHF_ALLOC != 0) {
-            let bi = bucket_of(sec);
-            sizes[bi] = align_up(sizes[bi], sec.addralign.max(1)) + sec.image_len();
-        }
+    for sec in alloc() {
+        let bi = bucket_of(sec);
+        sizes[bi] = align_up(sizes[bi], sec.addralign.max(1)) + sec.image_len();
     }
 
     let mut cursor = align_up((EHDR_SIZE + PHDR_SIZE * PHDR_COUNT) as u64, SECTION_ALIGN);
-    let text = Region::at(&mut cursor, sizes[BUCKET_TEXT], SECTION_ALIGN);
-    let rodata = Region::at(&mut cursor, sizes[BUCKET_RODATA], SECTION_ALIGN);
+    let text = Region::at(&mut cursor, sizes[BUCKET_TEXT], base_align[BUCKET_TEXT]);
+    let rodata = Region::at(&mut cursor, sizes[BUCKET_RODATA], base_align[BUCKET_RODATA]);
     let rela = Region::at(&mut cursor, (nrel * RELA_SIZE) as u64, 8);
     let dynamic = Region::at(&mut cursor, (DYN_COUNT * DYN_SIZE) as u64, 8);
-    // .data starts on a fresh segment boundary so PT_LOAD #2 can be mapped RW-
-    // on its own without the loader's RX seal reaching into it.
-    let data = Region::at(&mut cursor, sizes[BUCKET_DATA], SEGMENT_ALIGN);
-    let bss = Region::at(&mut cursor, sizes[BUCKET_BSS], SECTION_ALIGN);
+    let data = Region::at(&mut cursor, sizes[BUCKET_DATA], base_align[BUCKET_DATA]);
+    let bss = Region::at(&mut cursor, sizes[BUCKET_BSS], base_align[BUCKET_BSS]);
     let layout = Layout { text, rodata, data, bss, rela, dynamic };
 
     let mut fill = [text.offset, rodata.offset, data.offset, bss.offset];
@@ -194,6 +211,23 @@ fn layout(objects: &[Object], nrel: usize) -> Result<(Layout, Vec<Vec<u64>>), St
     }
     debug_assert!(fill[BUCKET_TEXT] <= text.end() && fill[BUCKET_BSS] <= bss.end());
     Ok((layout, placed))
+}
+
+/// `cold link` has no TLS model: it would have to emit a `PT_TLS` segment and
+/// rewrite every local-exec offset, which is exactly what lld already does.
+fn reject_tls(objects: &[Object]) -> Result<(), String> {
+    for obj in objects {
+        for sec in &obj.sections {
+            if sec.flags & SHF_TLS != 0 {
+                return Err(format!(
+                    "section '{}' is thread-local; cold link does not implement TLS, \
+                     link TLS guests with lld",
+                    sec.name
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn bucket_of(sec: &Section) -> usize {

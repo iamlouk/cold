@@ -1,23 +1,35 @@
 //! The loader: the kernel-side half of "how a program starts".
 //!
-//! 1. Parse the ELF, mmap one RW region (`MAP_JIT`), copy each `PT_LOAD`'s file
-//!    bytes to `bias + p_vaddr`. (BSS needs no copy: anonymous mmap is zero.)
-//! 2. Walk `PT_DYNAMIC`, apply `R_*_RELATIVE` relocations (add the load bias).
-//! 3. Rewrite every `svc #0` to `brk #0` and seal the executable segments RX.
-//! 4. Build the guest stack (argc/argv/envp/auxv) and jump to `e_entry` through
-//!    a stub that installs `sp`.
+//! Everything here writes through [`Mem`], which is the only thing that differs
+//! between running a guest on the CPU and interpreting it: `HostMem` is the
+//! process's own address space, `impl Mem for Memory` is the rv64 interpreter's
+//! flat array. The pipeline is shared.
 //!
-//! Syscalls are emulated from a SIGTRAP handler — see `trap_handler`.
+//! 1. Parse the ELF and place the image: `alloc_code` for a PIE, `reserve` for
+//!    an `ET_EXEC` (only the flat address space can honour a fixed address).
+//!    Copy each `PT_LOAD`'s file bytes to `bias + p_vaddr`; BSS needs no copy
+//!    because anonymous memory is already zero.
+//! 2. Play ld.so for dynamic executables: load each `DT_NEEDED` from
+//!    `--sysroot`, build the global symbol scope, apply RELA/JMPREL, then call
+//!    the deferred `R_*_IRELATIVE` resolvers. `PT_INTERP` is skipped because we
+//!    do its job.
+//! 3. Lay every module's `PT_TLS` block out in one region and pick the thread
+//!    pointer. A region is allocated even with no `PT_TLS`: libc reaches `errno`
+//!    through the thread pointer at a negative offset.
+//! 4. Build the guest stack (argc/argv/envp/auxv) and, on the native path,
+//!    rewrite every `svc #0` to `brk #0` and every `mrs tpidr_el0` to an `adrp`
+//!    before sealing the executable segments RX.
+//! 5. Jump to `e_entry` through a stub that installs `sp` and runs the
+//!    initialisers, or hand the interpreter a pc and a stack pointer.
 //!
-//! For dynamic executables (`PT_DYNAMIC` with `DT_NEEDED`) we also play ld.so:
-//! load each NEEDED library from `--sysroot`, build a global symbol scope, apply
-//! RELA/JMPREL, then jump to the main entry ourselves. `PT_INTERP` is skipped
-//! because we do its job.
+//! Syscalls are emulated from a SIGTRAP handler on the native path and from the
+//! interpreter's `ecall` hook on the flat one; both land in `translate`.
 //!
 //! Invariant: `bias = base - min_vaddr`, so the runtime address of link-time
 //! vaddr `v` is `bias + v`. Every address computation goes through
 //! `Image::addr` / `Image::entry` for that reason.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
@@ -163,6 +175,10 @@ struct Image {
     phdrs: Vec<Phdr>,
     bias: u64,
     dyninfo: Option<DynInfo>,
+    /// The whole `.dynsym` table, parsed once. Relocation looks symbols up by
+    /// index, so the table has to keep its original order and its undefined
+    /// entries.
+    dynsyms: Vec<DynSym>,
     tls: Option<TlsSeg>,
 }
 
@@ -223,7 +239,10 @@ impl Image {
             mem.copy_to(bias + p.vaddr, src)?;
         }
         let dyninfo = parse_dynamic(&file, &phdrs).map_err(|e| format!("{name}: {e}"))?;
-        Ok(Image { name: name.to_string(), file, ehdr, phdrs, bias, dyninfo, tls: None })
+        let mut img =
+            Image { name: name.to_string(), file, ehdr, phdrs, bias, dyninfo, dynsyms: Vec::new(), tls: None };
+        img.dynsyms = img.parse_dynsyms()?;
+        Ok(img)
     }
 
     /// Runtime address of a link-time vaddr.
@@ -291,8 +310,13 @@ impl Image {
         }
     }
 
-    /// Every defined dynsym entry.
-    fn dynsyms(&self) -> Result<Vec<DynSym>, String> {
+    /// The `.dynsym` table, in file order.
+    fn dynsyms(&self) -> &[DynSym] {
+        &self.dynsyms
+    }
+
+    /// Parse `.dynsym` once, at load time.
+    fn parse_dynsyms(&self) -> Result<Vec<DynSym>, String> {
         let Some(d) = &self.dyninfo else {
             return Ok(Vec::new());
         };
@@ -314,14 +338,14 @@ impl Image {
             let shndx = r.u16()?;
             let value = r.u64()?;
             let size = r.u64()?;
-            if shndx != SHN_UNDEF {
-                out.push(DynSym {
-                    name: str_at(strtab, name_off)?,
-                    value,
-                    size,
-                    stype: info & 0xf,
-                });
-            }
+            out.push(DynSym {
+                name: str_at(strtab, name_off)?,
+                value,
+                size,
+                stype: info & 0xf,
+                bind: info >> 4,
+                defined: shndx != SHN_UNDEF,
+            });
             i += 1;
         }
         Ok(out)
@@ -334,10 +358,10 @@ impl Image {
     /// `STT_GNU_IFUNC` symbol that points at the same place.
     fn ifunc_at(&self, value: u64) -> Result<Option<String>, String> {
         Ok(self
-            .dynsyms()?
-            .into_iter()
+            .dynsyms()
+            .iter()
             .find(|s| s.stype == STT_GNU_IFUNC && s.value == value)
-            .map(|s| s.name))
+            .map(|s| s.name.clone()))
     }
 
     /// Record this image's `PT_TLS` segment. Placement happens later, in
@@ -383,6 +407,9 @@ struct DynSym {
     value: u64,
     size: u64,
     stype: u8,
+    bind: u8,
+    /// `false` for `SHN_UNDEF`: the symbol is imported, not defined here.
+    defined: bool,
 }
 
 /// A loader must never trust the guest: reject segment metadata that would make
@@ -625,34 +652,50 @@ fn load_needed(
     Ok(())
 }
 
-/// The global symbol scope: every defined dynsym across all images, first
-/// definition wins (main first, then libraries in load order).
+/// The global symbol scope: every defined dynsym across all images.
 ///
-/// A symbol is stored with the index of the image that defines it, not with a
-/// finished address: a TLS symbol's `st_value` is an offset inside that image's
-/// TLS block, so only the owner knows how to turn it into a number.
+/// A symbol is stored as the index of the image that defines it plus its index
+/// in that image's `.dynsym`, not as a finished address: a TLS symbol's
+/// `st_value` is an offset inside that image's TLS block, so only the owner
+/// knows how to turn it into a number.
+///
+/// Precedence is ld.so's: a strong definition beats a weak one, and between two
+/// definitions of the same strength the first image wins (main, then libraries
+/// in load order).
 struct Scope {
-    syms: HashMap<String, (usize, DynSym)>,
+    syms: HashMap<String, (usize, usize)>,
 }
 
 impl Scope {
     fn build(images: &[Image]) -> Result<Scope, String> {
-        let mut syms = HashMap::new();
+        let mut syms: HashMap<String, (usize, usize)> = HashMap::new();
         for (idx, img) in images.iter().enumerate() {
-            for sym in img.dynsyms()? {
+            for (si, sym) in img.dynsyms().iter().enumerate() {
                 // An unnamed symbol is a section symbol (`st_name` 0). It has no
                 // name to be looked up by, and inserting it under "" would make
-                // it answer for the null symbol index.
-                if sym.name.is_empty() {
+                // it answer for the null symbol index. A local symbol is not in
+                // the global scope at all.
+                if !sym.defined || sym.bind == STB_LOCAL || sym.name.is_empty() {
                     continue;
                 }
-                syms.entry(sym.name.clone()).or_insert((idx, sym));
+                match syms.entry(sym.name.clone()) {
+                    Entry::Vacant(e) => {
+                        e.insert((idx, si));
+                    }
+                    Entry::Occupied(mut e) => {
+                        let (oi, osi) = *e.get();
+                        let cur = &images[oi].dynsyms()[osi];
+                        if cur.bind == STB_WEAK && sym.bind != STB_WEAK {
+                            e.insert((idx, si));
+                        }
+                    }
+                }
             }
         }
         Ok(Scope { syms })
     }
-    fn lookup(&self, name: &str) -> Option<&(usize, DynSym)> {
-        self.syms.get(name)
+    fn lookup(&self, name: &str) -> Option<(usize, usize)> {
+        self.syms.get(name).copied()
     }
 }
 
@@ -769,8 +812,11 @@ fn apply_rela_table(
             Some((img_idx, 0, 0))
         } else {
             let (name, bind) = sym_name_bind(img, sym_idx)?;
-            match scope.lookup(&name) {
-                Some((owner, s)) => Some((*owner, s.value, s.size)),
+            match scope.lookup(name) {
+                Some((owner, si)) => {
+                    let s = &images[owner].dynsyms()[si];
+                    Some((owner, s.value, s.size))
+                }
                 // Weak undefined symbols resolve to 0 (ELF rule).
                 None if bind == STB_WEAK => Some((usize::MAX, 0, 0)),
                 None => return Err(format!("{}: unresolved symbol '{name}'", img.name)),
@@ -836,16 +882,12 @@ fn apply_rela_table(
 }
 
 /// (name, bind) of a dynsym entry.
-fn sym_name_bind(img: &Image, sym_idx: u32) -> Result<(String, u8), String> {
-    let d = img.dyninfo.as_ref().ok_or("no dynamic section")?;
-    let mut r = Reader::at(&img.file, (d.symtab + sym_idx as u64 * SYM_SIZE as u64) as usize);
-    let name_off = r.u32()?;
-    let info = r.u8()?;
-    let strtab = img
-        .file
-        .get(d.strtab as usize..)
-        .ok_or("DT_STRTAB out of range")?;
-    Ok((str_at(strtab, name_off)?, info >> 4))
+fn sym_name_bind(img: &Image, sym_idx: u32) -> Result<(&str, u8), String> {
+    let sym = img
+        .dynsyms()
+        .get(sym_idx as usize)
+        .ok_or_else(|| format!("{}: dynsym index {sym_idx} is out of range", img.name))?;
+    Ok((&sym.name, sym.bind))
 }
 
 impl Image {
@@ -873,10 +915,12 @@ impl Image {
 ///   time), so it reaches its block through an `R_*_TLS_TPREL64` dynamic
 ///   relocation that *we* fill in. Any offset congruent to its gap modulo its
 ///   alignment is correct, so it can be packed after the others.
+///
+/// A region is allocated even when no module has a `PT_TLS`. A Linux process
+/// always has a thread pointer, and libc reaches `errno` through it at a
+/// *negative* offset (`__errno_location` is `TP - 0xa4` in musl): with `TP = 0`
+/// a guest that never touches TLS still faults on its first failed syscall.
 fn setup_tls_region(images: &mut [Image], a: &dyn Arch, mem: &mut dyn Mem) -> Result<u64, String> {
-    if images.iter().all(|i| i.tls.is_none()) {
-        return Ok(0);
-    }
     // The TCB lives at TP itself, so the first block that is packed (rather
     // than placed at its own gap) starts after it.
     let mut cursor = a.tls_tcb_size();
@@ -889,7 +933,10 @@ fn setup_tls_region(images: &mut [Image], a: &dyn Arch, mem: &mut dyn Mem) -> Re
         };
         cursor = tls.tp_offset + tls.memsz;
     }
-    let len = align_up(cursor + TCB_HEADROOM, PAGE_SIZE) as usize;
+    // `TCB_HEADROOM` is the space below TP that `errno` and the pthread struct
+    // live in; the page above TP is always mapped so that a guest with no
+    // `PT_TLS` still has somewhere to put its thread pointer.
+    let len = (TCB_HEADROOM + align_up(cursor, PAGE_SIZE).max(PAGE_SIZE)) as usize;
     let base = mem.alloc(len)? + TCB_HEADROOM;
     for img in images.iter() {
         let Some(tls) = &img.tls else { continue };
@@ -941,7 +988,7 @@ mod linkmap {
 fn sym_addr(images: &[Image], scope: &Scope, name: &str) -> Option<u64> {
     scope
         .lookup(name)
-        .map(|(owner, s)| images[*owner].bias + s.value)
+        .map(|(owner, si)| images[owner].bias + images[owner].dynsyms()[si].value)
 }
 
 /// Build the main image's `struct link_map` and install it in ld.so's
@@ -1075,9 +1122,7 @@ fn patch_and_seal(
             for off in aarch64::patch_syscalls(code) {
                 sites.push(seg + off);
             }
-            if tp != 0 {
-                tp_patched += aarch64::patch_thread_pointer(code, seg, tp)?;
-            }
+            tp_patched += aarch64::patch_thread_pointer(code, seg, tp)?;
         }
     }
     sites.sort_unstable();
@@ -1232,9 +1277,7 @@ fn run_guest_interp(
     let mut cpu = CPU::with_memory(flat);
     cpu.set_pc(entry);
     cpu.set_reg(REG_SP, stack_top);
-    if tp != 0 {
-        cpu.set_reg(REG_TP, tp);
-    }
+    cpu.set_reg(REG_TP, tp);
     if sys::debug_enabled() {
         eprintln!(
             "[dbg] interp bias={:#x} entry={entry:#x} sp={stack_top:#x} tp={tp:#x}",

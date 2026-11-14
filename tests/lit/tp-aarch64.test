@@ -1,0 +1,21 @@
+; The thread pointer exists even when the guest has no PT_TLS.
+;
+; A Linux process always has one, and libc reaches errno through it at a
+; negative offset: musl's __errno_location is `TP - 0xa4`. A loader that only
+; allocates a TLS region when some module has a PT_TLS leaves TP at 0, and the
+; guest then faults on its first *failed* syscall -- which is why this bug hid
+; behind a passing hello world and only showed up as a rare SIGSEGV at exit.
+;
+; This guest checks the three properties the loader has to guarantee: TP is not
+; 0, TP is page-aligned (the `adrp` rewrite reproduces it exactly only if it
+; is), and the errno slot below TP is writable.
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/tp_aarch64.s -o %t.d/tp.o
+; RUN: %cold link --arch aarch64 -o %t.d/tp.elf %t.d/tp.o
+; RUN: %cold load --arch aarch64 --run %t.d/tp.elf | %FileCheck %s
+
+; The guest reads TPIDR_EL0 once, and that read is rewritten.
+; CHECK: tp patched: 1
+
+; Exit 0 means all three held; 1, 2 and 3 name the one that did not.
+; CHECK: guest exit code: 0

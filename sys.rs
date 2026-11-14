@@ -296,15 +296,24 @@ pub fn run_in_child(f: extern "C" fn()) -> Result<i32, String> {
 /// Allocate `len` bytes of writable JIT memory. Returns the base address.
 /// On arm64 macOS, MAP_JIT pages start RW (not executable); call
 /// `mprotect_exec` after writing to flip them to RX.
-pub fn mmap_rw_jit_at(addr: Option<usize>, len: usize) -> Result<usize, String> {
+///
+/// There is no "map at this address" variant on purpose: XNU rejects
+/// `MAP_JIT|MAP_FIXED` with `EINVAL`, so executable memory is always
+/// kernel-placed. That is why a natively executed guest has to be `ET_DYN`.
+pub fn mmap_rw_jit(len: usize) -> Result<usize, String> {
     // Same recipe as moos/wasm jit.rs: disable the thread's JIT write-protect
     // before mapping so the pages start writable.
     unsafe { pthread_jit_write_protect_np(0) };
-    let (hint, flags) = match addr {
-        Some(a) => (a as *mut c_void, MAP_PRIVATE | MAP_ANON | MAP_JIT | MAP_FIXED),
-        None => (std::ptr::null_mut(), MAP_PRIVATE | MAP_ANON | MAP_JIT),
+    let p = unsafe {
+        mmap(
+            std::ptr::null_mut(),
+            len,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANON | MAP_JIT,
+            -1,
+            0,
+        )
     };
-    let p = unsafe { mmap(hint, len, PROT_READ | PROT_WRITE, flags, -1, 0) };
     if p == MAP_FAILED {
         return Err("mmap(MAP_JIT) failed".into());
     }

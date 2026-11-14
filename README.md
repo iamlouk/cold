@@ -63,7 +63,12 @@ than from the loader because they are guest code: they may execute `svc`, so the
 guest must already have a stack.
 
 **Thread-local storage** (`setup_tls_region`): every module's `PT_TLS` segment
-is copied into one region, and the thread pointer is set to its base. The two ways a
+is copied into one region, and the thread pointer is set to its base. The region
+is allocated even when no module has a `PT_TLS`: a Linux process always has a
+thread pointer, and libc reaches `errno` through it at a *negative* offset
+(musl's `__errno_location` is `TP - 0xa4`). With `TP = 0` a guest that never
+touches TLS still faults on its first failed syscall — which is how that bug hid
+behind a passing hello world and surfaced as a rare `SIGSEGV` at exit. The two ways a
 guest reaches its TLS constrain placement differently. The main executable uses
 the local-exec model, so the linker baked `st_value + gap` straight into its
 instructions and its block must sit at exactly `gap`. A shared library cannot

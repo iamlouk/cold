@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[cfg(feature = "rv64")]
 use simrv64i::{Memory, MEMORY_BASE};
 
+#[cfg(feature = "rv64")]
 use crate::elf::PAGE_SIZE;
 use crate::sys;
 
@@ -103,7 +104,7 @@ impl Mem for HostMem {
     }
 
     fn alloc_code(&mut self, len: usize) -> Result<u64, String> {
-        let base = sys::mmap_rw_jit_at(None, len)?;
+        let base = sys::mmap_rw_jit(len)?;
         if !register_mapping(base, len) {
             return Err(format!("out of mapping slots, cannot record {len:#x} bytes"));
         }

@@ -35,18 +35,14 @@ pub trait Arch {
     }
     /// How many bytes the thread control block occupies at `TP` itself. The
     /// first TLS block starts after it, so the placement code has to know.
-    fn tls_tcb_size(&self) -> u64 {
-        0
-    }
+    fn tls_tcb_size(&self) -> u64;
     /// Distance from the thread pointer to the first byte of the static TLS
     /// block. ELF has two layouts: variant 1 puts the block *after* TP (with a
     /// gap for the TCB), variant 2 puts it before. The gap also absorbs the
     /// padding that makes `TP + gap` congruent to `p_vaddr` modulo `p_align`,
     /// which is what lets a linker bake a TP-relative offset into an
     /// instruction before the runtime address is known.
-    fn tls_tp_gap(&self, _tls_vaddr: u64, _tls_align: u64) -> u64 {
-        0
-    }
+    fn tls_tp_gap(&self, tls_vaddr: u64, tls_align: u64) -> u64;
     /// Patch one relocation into `image`.
     fn apply(&self, r: &Reloc, image: &mut [u8]) -> Result<(), String>;
 }
@@ -100,7 +96,7 @@ impl ArchKind {
     }
 }
 
-pub(crate) use helpers::{page, read_u32, write_u32, write_u64};
+pub(crate) use helpers::{read_u32, write_u32, write_u64};
 
 mod helpers {
     pub fn read_u32(image: &[u8], off: u64) -> Result<u32, String> {
@@ -125,9 +121,6 @@ mod helpers {
             .ok_or_else(|| format!("relocation place {off:#x} out of bounds"))?;
         slot.copy_from_slice(&v.to_le_bytes());
         Ok(())
-    }
-    pub fn page(x: u64) -> u64 {
-        x & !(crate::elf::PAGE_SIZE - 1)
     }
 }
 

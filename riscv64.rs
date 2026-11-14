@@ -59,6 +59,11 @@ impl Arch for Riscv64 {
     fn tls_tp_gap(&self, tls_vaddr: u64, tls_align: u64) -> u64 {
         tls_vaddr & (tls_align - 1)
     }
+    /// rv64's ABI puts no control block at TP; the thread pointer is the start
+    /// of the block itself.
+    fn tls_tcb_size(&self) -> u64 {
+        0
+    }
     fn paired_high(&self, rtype: u32) -> Option<u32> {
         matches!(rtype, R_RISCV_PCREL_LO12_I | R_RISCV_PCREL_LO12_S)
             .then_some(R_RISCV_PCREL_HI20)
