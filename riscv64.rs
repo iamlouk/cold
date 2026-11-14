@@ -15,6 +15,8 @@ pub const R_RISCV_CALL_PLT: u32 = 19; // same encoding; what compilers emit for 
 pub const R_RISCV_PCREL_HI20: u32 = 23;
 pub const R_RISCV_PCREL_LO12_I: u32 = 24;
 pub const R_RISCV_PCREL_LO12_S: u32 = 25;
+pub const R_RISCV_ALIGN: u32 = 43; // padding the linker may delete
+pub const R_RISCV_RELAX: u32 = 51; // "this sequence may be shortened"
 pub const R_RISCV_IRELATIVE: u32 = 58;
 
 pub(crate) struct Riscv64;
@@ -110,6 +112,12 @@ impl Arch for Riscv64 {
                 let jalr = read_u32(image, r.p + 4)?;
                 write_u32(image, r.p + 4, (jalr & 0x000f_ffff) | (((lo as u32) & 0xfff) << 20))
             }
+            // Relaxation hints, not relocations. `RELAX` marks a sequence the
+            // linker *could* shorten and `ALIGN` asks it to delete the padding
+            // before a section; a linker that does not relax must ignore both.
+            // Every RISC-V assembler emits them by default, so failing here
+            // would reject ordinary toolchain output.
+            R_RISCV_ALIGN | R_RISCV_RELAX => Ok(()),
             other => Err(format!("riscv64: unsupported relocation type {other}")),
         }
     }

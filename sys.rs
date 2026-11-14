@@ -11,7 +11,6 @@ pub const MAP_PRIVATE: i32 = 0x02;
 pub const MAP_ANON: i32 = 0x1000;
 /// Required on arm64 macOS to obtain executable memory at all.
 pub const MAP_JIT: i32 = 0x0800;
-pub const MAP_FIXED: i32 = 0x10;
 pub const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
 /// Darwin signal numbers we install handlers for.
 pub const SIGBUS: i32 = 10;
@@ -242,7 +241,11 @@ pub struct stack_t {
 }
 
 /// The child's exit code when the guest function returned instead of exiting.
-const EXIT_CHILD_RETURNED: i32 = 127;
+///
+/// This is a loader bug, not a guest exit, so it must not collide with the
+/// guest-visible codes `load.rs` uses (126 for a guest trap, 127 for an
+/// unsupported syscall) — otherwise the report cannot tell them apart.
+const EXIT_CHILD_RETURNED: i32 = 125;
 const WIFEXITED_MASK: i32 = 0x7f;
 const WEXITSTATUS_SHIFT: i32 = 8;
 const SIGNAL_BASE: i32 = 128;
@@ -368,43 +371,4 @@ pub fn mprotect_exec(addr: usize, len: usize) -> Result<(), String> {
         return Err(format!("mprotect(RX) on JIT memory failed: errno {e} addr {addr:#x} len {len:#x}"));
     }
     Ok(())
-}
-
-/// Copy `src` into the mapping at `dst`.
-pub fn copy_to(dst: usize, src: &[u8]) {
-    unsafe {
-        std::ptr::copy_nonoverlapping(src.as_ptr(), dst as *mut u8, src.len());
-    }
-}
-
-pub fn write_u64(addr: usize, v: u64) {
-    unsafe {
-        (addr as *mut u64).write_unaligned(v);
-    }
-}
-
-pub fn write_u32(addr: usize, v: u32) {
-    unsafe {
-        (addr as *mut u32).write_unaligned(v);
-    }
-}
-
-pub fn write_u16(addr: usize, v: u16) {
-    unsafe {
-        (addr as *mut u16).write_unaligned(v);
-    }
-}
-
-pub fn write_u8(addr: usize, v: u8) {
-    unsafe {
-        (addr as *mut u8).write_unaligned(v);
-    }
-}
-
-pub fn read_u64(addr: usize) -> u64 {
-    unsafe { (addr as *const u64).read_unaligned() }
-}
-
-pub fn read_u32(addr: usize) -> u32 {
-    unsafe { (addr as *const u32).read_unaligned() }
 }

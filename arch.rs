@@ -1,10 +1,21 @@
-//! Per-architecture relocation policies. ELF parameterizes everything arch
-//! specific behind e_machine + the relocation type numbers, so the linker stays
-//! generic; each arch gets its own file (`aarch64.rs`, `riscv64.rs`).
+//! The per-architecture seam: relocation encoding and TLS layout. ELF
+//! parameterizes both behind `e_machine` and the relocation type numbers, so
+//! the linker and the loader stay generic; each arch gets its own file
+//! (`aarch64.rs`, `riscv64.rs`).
 //!
-//! The trait covers *link-time* relocation only. The loader's executable path
-//! (patching `svc` to `brk`, writing the entry stub) is aarch64-only and lives
-//! in `aarch64.rs` + `load.rs`.
+//! What is deliberately *not* here is how the guest executes. That is not a
+//! property of the ISA but of the host: this host is arm64, so an aarch64 guest
+//! can run on the CPU and an rv64 guest cannot. The two paths differ in kind —
+//! a signal handler over a patched `svc` versus an interpreter calling a Rust
+//! function — so behind one trait they would be one impl that is a no-op and
+//! one that is the whole engine. They live in `load.rs` (`run_guest` /
+//! `run_guest_interp`), and the aarch64-only instruction work they need lives
+//! in `aarch64.rs`. The trait below is the part both arches genuinely share.
+//!
+//! `load.rs` currently spells "runs natively" as `arch == ArchKind::AArch64`.
+//! That is only true because this host is arm64; on an rv64 host the same code
+//! would run rv64 natively and interpret aarch64. Read those checks as "is this
+//! the host's own ISA", not as a fact about the ISA.
 
 use crate::elf::{EM_AARCH64, EM_RISCV};
 
@@ -28,6 +39,12 @@ pub trait Arch {
     /// Dynamic relocation the loader adds the load bias to (R_*_RELATIVE).
     fn relative(&self) -> u32;
     /// What a dynamic-section relocation type means, arch-independently.
+    ///
+    /// `apply` below encodes the *static* relocations a `.o` carries, where the
+    /// arch decides the bit layout. A dynamic relocation is different: the
+    /// loader has to do the same thing on both arches (add a bias, store a
+    /// symbol address, copy bytes), so the arch only classifies it and
+    /// `load.rs::relocate` applies it.
     fn dyn_kind(&self, rtype: u32) -> DynKind;
     /// The "high" half of a paired relocation, if `rtype` is the "low" half.
     fn paired_high(&self, _rtype: u32) -> Option<u32> {
@@ -59,7 +76,10 @@ pub enum DynKind {
     Irelative,
     /// TP-relative offset of a TLS symbol: `st_value + addend + tp_gap`.
     TlsTprel,
-    /// Which module owns the TLS block. We have one module, so this is 1.
+    /// Which module owns the TLS block. Only the general-dynamic model reads
+    /// this, and cold does not implement `__tls_get_addr`, so every block is
+    /// module 1. A guest that asks for a module id it did not get is a gap, not
+    /// a wrong answer cold hides.
     TlsDtpmod,
     /// Offset of a TLS symbol inside its module's block: `st_value + addend`.
     TlsDtprel,

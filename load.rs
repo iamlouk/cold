@@ -79,11 +79,11 @@ const LINUX_SYS_PRLIMIT64: u64 = 261;
 const LINUX_SYS_GETRANDOM: u64 = 278;
 
 const LINUX_EBADF: u64 = 9;
+const LINUX_ENOMEM: u64 = 12;
 const LINUX_EFAULT: u64 = 14;
 const LINUX_EINVAL: u64 = 22;
 const LINUX_ENOENT: u64 = 2;
 const LINUX_ENOTTY: u64 = 25;
-const LINUX_ENOSYS: u64 = 38;
 
 /// The identity we report to the guest (we are not really uid 1000).
 const GUEST_UID: u64 = 1000;
@@ -107,9 +107,9 @@ const STACK_SIZE: usize = 128 * 1024;
 /// Room below the thread pointer for the parts of the TCB that live at negative
 /// offsets. glibc's `__libc_init_first` reads `struct pthread` at `TP - 0x648`,
 /// so a TP at the very base of its mapping faults — nondeterministically, since
-/// it depends on what `mmap` put below. A whole page, because `adrp` needs TP
-/// page-aligned.
-const TCB_HEADROOM: u64 = 0x1000;
+/// it depends on what `mmap` put below. A whole ELF page, because `adrp`
+/// reproduces the thread pointer at 4 KiB granularity.
+const TCB_HEADROOM: u64 = PAGE_SIZE;
 const STACK_ALIGN: usize = 16;
 const AT_RANDOM_LEN: usize = 16;
 
@@ -151,7 +151,16 @@ impl EnvSpec {
         let mut env: Vec<(String, String)> = if self.clear {
             Vec::new()
         } else {
-            std::env::vars().collect()
+            // `vars()` panics on a non-UTF-8 entry, and the host environment is
+            // not ours to validate; a lossy copy is better than a panic.
+            std::env::vars_os()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+                .collect()
         };
         for (k, v) in &self.vars {
             match env.iter_mut().find(|(ek, _)| ek == k) {
@@ -263,6 +272,17 @@ impl Image {
         self.loads().filter(|p| p.flags & PF_X != 0)
     }
 
+    /// The lowest link-time vaddr any `PT_LOAD` covers.
+    fn min_vaddr(&self) -> u64 {
+        self.loads().map(|p| p.vaddr).min().unwrap_or(0)
+    }
+
+    /// How much address space the image spans, from `min_vaddr` to the end of
+    /// the last segment.
+    fn span(&self) -> u64 {
+        self.loads().map(|p| p.vaddr + p.memsz).max().unwrap_or(0) - self.min_vaddr()
+    }
+
     /// How many entries the dynsym table has.
     ///
     /// The table has no length field of its own, so it comes from a hash table:
@@ -356,12 +376,11 @@ impl Image {
     /// An `R_*_IRELATIVE` relocation carries no symbol index — the addend *is*
     /// the resolver's address — so the only way to name it is to find the
     /// `STT_GNU_IFUNC` symbol that points at the same place.
-    fn ifunc_at(&self, value: u64) -> Result<Option<String>, String> {
-        Ok(self
-            .dynsyms()
+    fn ifunc_at(&self, value: u64) -> Option<String> {
+        self.dynsyms()
             .iter()
             .find(|s| s.stype == STT_GNU_IFUNC && s.value == value)
-            .map(|s| s.name.clone()))
+            .map(|s| s.name.clone())
     }
 
     /// Record this image's `PT_TLS` segment. Placement happens later, in
@@ -502,7 +521,7 @@ pub fn load(
     }
     let tp = setup_tls_region(&mut images, &*a, mem)?;
 
-    let scope = Scope::build(&images)?;
+    let scope = Scope::build(&images);
     let mut relocs_skipped = Vec::new();
     let (mut relocs_applied, pending_ifunc) =
         relocate(&images, &scope, &*a, mem, &mut relocs_skipped)?;
@@ -553,7 +572,16 @@ pub fn load(
     verify.push(format!("TLS: tp={tp:#x} blocks {}", blocks.join(" ")));
     verify.push(format!("tp patched: {tp_patched}"));
     if !inits.is_empty() {
-        verify.push(format!("initialisers: {}", inits.len()));
+        // The flat path never runs them: a static guest's own libc runs its
+        // DT_INIT_ARRAY, and a dynamic one would need the loader to play ld.so,
+        // which cannot call guest code there. Say which, rather than reporting
+        // initialisers that were not called.
+        verify.push(match arch {
+            ArchKind::AArch64 => format!("initialisers: {}", inits.len()),
+            ArchKind::Riscv64 => {
+                format!("initialisers: {} (not run on the flat path)", inits.len())
+            }
+        });
     }
     if !pending_ifunc.is_empty() {
         // The names come from the IRELATIVE relocations, not from every
@@ -676,7 +704,7 @@ struct Scope {
 }
 
 impl Scope {
-    fn build(images: &[Image]) -> Result<Scope, String> {
+    fn build(images: &[Image]) -> Scope {
         let mut syms: HashMap<String, (usize, usize)> = HashMap::new();
         for (idx, img) in images.iter().enumerate() {
             for (si, sym) in img.dynsyms().iter().enumerate() {
@@ -701,7 +729,7 @@ impl Scope {
                 }
             }
         }
-        Ok(Scope { syms })
+        Scope { syms }
     }
     fn lookup(&self, name: &str) -> Option<(usize, usize)> {
         self.syms.get(name).copied()
@@ -874,7 +902,7 @@ fn apply_rela_table(
             // One module, so every TLS symbol belongs to module 1.
             DynKind::TlsDtpmod => mem.write_u64(target, 1)?,
             DynKind::Irelative => {
-                let name = img.ifunc_at(addend as u64)?.unwrap_or_default();
+                let name = img.ifunc_at(addend as u64).unwrap_or_default();
                 irelative_out.push((target, img.bias + addend as u64, name));
             }
             // Not applied, so not counted: the report is the teaching output,
@@ -897,19 +925,6 @@ fn sym_name_bind(img: &Image, sym_idx: u32) -> Result<(&str, u8), String> {
         .get(sym_idx as usize)
         .ok_or_else(|| format!("{}: dynsym index {sym_idx} is out of range", img.name))?;
     Ok((&sym.name, sym.bind))
-}
-
-impl Image {
-    /// The lowest link-time vaddr any `PT_LOAD` covers.
-    fn min_vaddr(&self) -> u64 {
-        self.loads().map(|p| p.vaddr).min().unwrap_or(0)
-    }
-
-    /// How much address space the image spans, from `min_vaddr` to the end of
-    /// the last segment.
-    fn span(&self) -> u64 {
-        self.loads().map(|p| p.vaddr + p.memsz).max().unwrap_or(0) - self.min_vaddr()
-    }
 }
 
 /// Lay every module's TLS block out in one region and return the thread pointer.
@@ -993,6 +1008,16 @@ mod linkmap {
     pub const SIZE: usize = 0x400;
 }
 
+/// `_rtld_global`'s first namespace, `_dl_ns[0]` — the only one cold fills in.
+/// Same provenance as [`linkmap`]: glibc 2.36 aarch64, read off the code that
+/// dereferences it.
+mod rtld {
+    /// `_dl_ns[0]._ns_loaded`: the main image's `struct link_map`.
+    pub const NS0_LOADED: u64 = 0x00;
+    /// `_dl_ns[0]._ns_nloaded`: how many objects that namespace holds.
+    pub const NS0_NLOADED: u64 = 0x08;
+}
+
 /// A symbol's runtime address, if the scope defines it.
 fn sym_addr(images: &[Image], scope: &Scope, name: &str) -> Option<u64> {
     scope
@@ -1058,8 +1083,8 @@ fn setup_rtld_global(
     // `_dl_ns[0]`: the base namespace, holding just the main image. `_dl_nns`
     // stays zero, so `_dl_fini` walks nothing — cold runs the initialisers
     // itself and registers no finaliser.
-    mem.write_u64(rtld_global, map)?;
-    mem.write_u32(rtld_global + 8, 1)?;
+    mem.write_u64(rtld_global + rtld::NS0_LOADED, map)?;
+    mem.write_u32(rtld_global + rtld::NS0_NLOADED, 1)?;
 
     // The rest of what libc imports from ld.so. `__libc_enable_secure` is 0
     // because nothing here is setuid; the two guards stay 0, which is a valid
@@ -1136,7 +1161,16 @@ fn patch_and_seal(
     }
     sites.sort_unstable();
     let patched = sites.len();
-    let _ = SVC_SITES.set(sites);
+    // The trap handler reads this table from a signal handler, so it cannot be
+    // swapped out later: a second load in the same process would leave the
+    // handler matching the first guest's sites and report every syscall as a
+    // guest trap. Say so instead of silently dropping the new table.
+    if SVC_SITES.set(sites).is_err() {
+        return Err(
+            "the loader can only run one guest per process: the syscall site table is already set"
+                .into(),
+        );
+    }
     for img in images {
         for p in img.exec_loads() {
             mem.seal_exec(img.addr(p.vaddr), p.memsz)?;
@@ -1147,16 +1181,18 @@ fn patch_and_seal(
 
 /// `mprotect` rounds the range *out* to whole host pages (16 KiB on Apple
 /// Silicon), so an executable segment's seal can reach into the next segment.
-/// If a writable segment starts inside that rounding, the guest's first store
+/// If a *writable* segment starts inside that rounding, the guest's first store
 /// would fault — reject the image up front instead of failing mysteriously
-/// later. The rounding here must match `sys::mprotect_exec_page` exactly, or
-/// the guard checks a smaller range than the seal actually covers.
+/// later. A read-only segment inside the seal is harmless (it is already
+/// readable), so only `PF_W` counts. The rounding here must match
+/// `sys::mprotect_exec_page` exactly, or the guard checks a smaller range than
+/// the seal actually covers.
 fn check_seal_ranges(images: &[Image]) -> Result<(), String> {
     let page = sys::host_page_size() as u64;
     for img in images {
         for x in img.exec_loads() {
             let (seal_start, seal_end) = sys::seal_range(img.addr(x.vaddr), x.memsz);
-            for p in img.loads().filter(|p| p.flags & PF_X == 0) {
+            for p in img.loads().filter(|p| p.flags & PF_W != 0) {
                 let start = img.addr(p.vaddr);
                 let end = start + p.memsz;
                 if start < seal_end && end > seal_start {
@@ -1258,8 +1294,11 @@ impl SyscallHandler for InterpHost {
 /// would be a bug; a dynamic guest's initialisers are ld.so's job, which is why
 /// the native path runs them.
 ///
-/// TODO(dynamic-rv64): once a dynamically linked rv64 guest is supported, this
-/// path has to run them too — it is the ld.so in that case.
+/// TODO(dynamic-rv64): a dynamically linked rv64 guest already loads and
+/// relocates (`rv64-dynamic.test`), so this path *is* its ld.so and its
+/// initialisers are silently skipped. Running them means handing the
+/// interpreter a pc before `e_entry` and a way to return, which is why the
+/// report says "not run on the flat path" instead of pretending otherwise.
 #[cfg(feature = "rv64")]
 fn run_guest_interp(
     mut flat: Memory,
@@ -1438,7 +1477,7 @@ fn translate(nr: u64, a: [u64; 6], mem: &mut dyn Mem) -> SysResult {
             let base = GUEST_HEAP_BASE.load(Ordering::Relaxed);
             if base == 0 {
                 let Ok(b) = mem.alloc(GUEST_HEAP_SIZE) else {
-                    return SysResult::Value(errno(LINUX_ENOSYS));
+                    return SysResult::Value(errno(LINUX_ENOMEM));
                 };
                 GUEST_HEAP_BASE.store(b, Ordering::Relaxed);
                 GUEST_BRK.store(b, Ordering::Relaxed);
@@ -1458,6 +1497,10 @@ fn translate(nr: u64, a: [u64; 6], mem: &mut dyn Mem) -> SysResult {
         }
         // Anonymous private mappings for the guest allocator (plain RW: guest
         // data never needs to be executable, so no MAP_JIT here).
+        //
+        // HACK: `prot` and `flags` are ignored. Every mapping is anonymous RW
+        // and MAP_FIXED is not honoured, so a guest that asks for PROT_NONE or
+        // a specific address gets neither.
         LINUX_SYS_MMAP => {
             let len = a[1] as usize;
             if len == 0 {
@@ -1465,7 +1508,7 @@ fn translate(nr: u64, a: [u64; 6], mem: &mut dyn Mem) -> SysResult {
             }
             match mem.alloc(len) {
                 Ok(b) => SysResult::Value(b),
-                Err(_) => SysResult::Value(errno(LINUX_ENOSYS)),
+                Err(_) => SysResult::Value(errno(LINUX_ENOMEM)),
             }
         }
         // HACK: no-ops. The guest's mappings are never unmapped or re-protected;
@@ -1530,8 +1573,12 @@ fn translate(nr: u64, a: [u64; 6], mem: &mut dyn Mem) -> SysResult {
                     return SysResult::Value(errno(LINUX_EFAULT));
                 }
             }
-            let _ = mem.copy_to(buf, b"Linux\0");
-            let _ = mem.copy_to(buf + UTSNAME_FIELD_LEN as u64, b"cold\0");
+            let fields = [(0, "Linux"), (UTSNAME_FIELD_LEN as u64, "cold")];
+            for (off, s) in fields {
+                if mem.copy_to(buf + off, s.as_bytes()).is_err() {
+                    return SysResult::Value(errno(LINUX_EFAULT));
+                }
+            }
             SysResult::Value(0)
         }
         LINUX_SYS_PRLIMIT64 => SysResult::Value(0),
@@ -1627,7 +1674,7 @@ fn build_initial_stack(
         (AT_EGID, GUEST_UID),
         (AT_SECURE, 0),
         (AT_RANDOM, random_ptr),
-        (AT_EXECFN, argv[0]),
+        (AT_EXECFN, argv.first().copied().unwrap_or(0)),
     ];
 
     let mut sp = str_area & !(STACK_ALIGN as u64 - 1);

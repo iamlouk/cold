@@ -16,10 +16,12 @@
 ; CHECK: jalr {{0x[1-9a-f][0-9a-f]*}}(ra)
 
 ; `lla t3, ptr` and `lla a1, msg`: rd must stay t3 / a1, not become a0, and the
-; high half must have been patched away from 0.
+; high half must have been patched away from 0. The CHECK-NOTs sit between the
+; `auipc` and its `addi`, which is exactly where a wrong rd would land — at the
+; end of the file they would scan nothing and could never fire.
 ; CHECK: auipc t3, {{0x[1-9a-f][0-9a-f]*}}
+; CHECK-NOT: addi a0, t3,
 ; CHECK: addi t3, t3, {{-?0x[1-9a-f][0-9a-f]*}}
 ; CHECK: auipc a1, {{0x[1-9a-f][0-9a-f]*}}
-; CHECK: addi a1, a1, {{-?0x[1-9a-f][0-9a-f]*}}
-; CHECK-NOT: addi a0, t3,
 ; CHECK-NOT: addi a0, a1,
+; CHECK: addi a1, a1, {{-?0x[1-9a-f][0-9a-f]*}}

@@ -1,7 +1,17 @@
 ; A strong definition beats a weak one on rv64, regardless of link order.
+;
+; The fixture is checked first: if `.weak pick` were dropped from
+; weak_riscv64.rs, both definitions would be strong and the link would fail with
+; a duplicate-symbol error instead of testing anything — or, worse, a linker
+; that ignored the weak binding would still exit 2 and look correct.
 ; RUN: mkdir -p %t.d
 ; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/weak_riscv64.rs -o %t.d/weak.o
 ; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type lib --emit=obj -O %examples/asm/weaklib_riscv64.rs -o %t.d/weaklib.o
+; RUN: %cold inspect %t.d/weak.o | %FileCheck %s --check-prefix=WEAK
+; RUN: %cold inspect %t.d/weaklib.o | %FileCheck %s --check-prefix=STRONGOBJ
+
+; WEAK: WEAK   pick                     shndx {{[1-9][0-9]*}}
+; STRONGOBJ: GLOBAL pick                     shndx {{[1-9][0-9]*}}
 
 ; RUN: %cold link --arch riscv64 -o %t.d/a.elf %t.d/weak.o %t.d/weaklib.o
 ; RUN: %cold load --arch riscv64 --run %t.d/a.elf | %FileCheck %s --check-prefix=STRONG

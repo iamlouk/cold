@@ -49,6 +49,10 @@ pub trait Mem {
     /// of faulting.
     fn contains(&self, addr: u64, len: u64) -> bool;
     /// Make `addr..addr+len` executable and no longer writable.
+    ///
+    /// An address space with no protection to enforce may implement this as a
+    /// no-op; nothing above the seam may rely on a write to sealed memory
+    /// failing.
     fn seal_exec(&mut self, addr: u64, len: u64) -> Result<(), String>;
 }
 
@@ -71,7 +75,7 @@ static MAPPING_SLOTS: AtomicUsize = AtomicUsize::new(0);
 /// Record a mapping so `contains` can answer for it. Returns false when the
 /// table is full: the caller must then fail the allocation rather than hand the
 /// guest memory that `contains` will deny.
-pub fn register_mapping(start: usize, len: usize) -> bool {
+fn register_mapping(start: usize, len: usize) -> bool {
     let n = MAPPING_SLOTS.load(Ordering::Relaxed);
     if n + 2 > MAX_MAPPINGS {
         return false;
@@ -245,6 +249,9 @@ impl Mem for Memory {
     fn contains(&self, addr: u64, len: u64) -> bool {
         // Nothing below MEMORY_BASE is guest memory: a guest NULL dereference
         // must be an EFAULT, not a read of the interpreter's own low bytes.
+        // Above it, the whole array counts: the flat space has no per-mapping
+        // registry, so a pointer into a region the loader never handed out is
+        // accepted here and only rejected by the bounds check on the access.
         addr >= MEMORY_BASE
             && addr.checked_add(len).is_some_and(|end| end <= self.size() as u64)
     }

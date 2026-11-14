@@ -21,20 +21,23 @@
 
 ; printf goes through musl's stdio, which needs brk/mmap/ioctl/futex/... — all
 ; of them reached through the interpreter's ecall hook, translated by the same
-; table the SIGTRAP handler uses.
-; CHECK: hello from musl printf, argc=3
-; CHECK-NEXT: argv[0]=
-; CHECK-NEXT: argv[1]=one
-; CHECK-NEXT: argv[2]=two
-; CHECK-NEXT: env: FOO=bar
+; table the SIGTRAP handler uses. The lines are anchored: the loader's own
+; report follows on stdout, and an unanchored pattern would happily match a
+; substring of it.
+; CHECK: {{^}}hello from musl printf, argc=3{{$}}
+; CHECK-NEXT: {{^}}argv[0]=
+; CHECK-NEXT: {{^}}argv[1]=one{{$}}
+; CHECK-NEXT: {{^}}argv[2]=two{{$}}
+; CHECK-NEXT: {{^}}env: FOO=bar{{$}}
 
 ; An ET_EXEC is placed at its link-time addresses, so the bias is zero.
 ; CHECK: load bias:       0x0
 ; CHECK: entry (runtime): 0x101d4
 ; CHECK: guest exit code: 0
 
-; The interpreter is a cargo feature. Without it cold still parses and inspects
-; rv64 ELFs, it just refuses to run them.
+; Without --run the loader must place the image and stop: no guest code runs, so
+; there is no exit code and none of the guest's output.
 ; RUN: %cold load --arch riscv64 %examples/hello_musl_rv64.elf 2>&1 | %FileCheck %s --check-prefix=LOADONLY
 ; LOADONLY: PT_LOAD count:   2
+; LOADONLY-NOT: hello from musl printf
 ; LOADONLY-NOT: guest exit code

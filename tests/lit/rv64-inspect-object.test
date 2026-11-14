@@ -1,0 +1,22 @@
+; `cold inspect` on an rv64 relocatable object: the tool a learner uses to see
+; what the compiler emitted, before the linker touches it. The relocation types
+; are the rv64 psABI numbers, and they are the input that
+; rv64-reloc-encoding.test then checks the linker turned into instructions.
+; RUN: mkdir -p %t.d
+; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/sum_riscv64.rs -o %t.d/sum_rv.o
+; RUN: %cold inspect %t.d/sum_rv.o | %FileCheck %s
+
+; CHECK: type:          REL (object)  e_machine: 243
+
+; The symbols the relocations below point at.
+; CHECK: LOCAL  helper
+; CHECK: LOCAL  ptr
+; CHECK: LOCAL  msg
+; CHECK: GLOBAL _start
+
+; R_RISCV_PCREL_HI20 (23) and R_RISCV_PCREL_LO12_I (24) come in pairs, one pair
+; per `lla`; R_RISCV_64 (2) is the `.quad value` in .data that becomes a
+; RELATIVE at load time.
+; CHECK-DAG: rela sec {{[0-9]+}} off 0x{{[0-9a-f]+}} type 23 sym {{[1-9][0-9]*}} addend 0x0
+; CHECK-DAG: rela sec {{[0-9]+}} off 0x{{[0-9a-f]+}} type 24 sym {{[1-9][0-9]*}} addend 0x0
+; CHECK-DAG: rela sec {{[0-9]+}} off 0x{{[0-9a-f]+}} type 2 sym {{[1-9][0-9]*}} addend 0x0

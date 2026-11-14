@@ -9,6 +9,8 @@
 ; RUN: %cold load --arch riscv64 --run %t.d/bss.elf | %FileCheck %s --check-prefix=EXEC
 
 ; The RW segment must be bigger in memory than in the file: that gap is .bss.
+; 0x10 of .data in the file, 0x14 in memory.
+; INSPECT: phdr LOAD      off 0x{{[0-9a-f]+}} vaddr 0x{{[0-9a-f]+}} filesz 0x10 memsz 0x14 flags 0x6
 ; INSPECT: .bss         NOBITS    addr 0x{{[0-9a-f]+}} off 0x{{[0-9a-f]+}} size 0x0004
 
 ; The guest stores 5 into .data and 7 into .bss, reads both back, exits 12.

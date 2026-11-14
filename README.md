@@ -24,6 +24,24 @@ last one for real:
 | `printf`, `malloc`, `_start` | | | ✓ | (the guest's own libc) |
 | `svc #0` → the host | ✓ | | | ✓ `trap_handler` |
 
+## Where to start reading
+
+The files are roughly in dependency order, so each one only leans on the ones
+above it:
+
+1. `elf.rs` — the data structures. Everything else is a walk over these; skim
+   the types and come back when a field name puzzles you.
+2. `arch.rs` — the seam. Read this early: it says what is per-ISA and, just as
+   importantly, what is not.
+3. `link.rs` — `.o` in, static-PIE out. Start at the module doc, which has the
+   memory-layout diagram.
+4. `load.rs` — the same image, mapped and run. Read `load()` top to bottom, then
+   each function it calls in turn.
+5. `aarch64.rs` / `riscv64.rs` — the per-arch bits, now that you know who calls
+   them.
+6. `mem.rs` — the one trait that separates "runs on the CPU" from "interpreted".
+7. `sys.rs` — the Darwin FFI, for when you want to know what `mmap` really did.
+
 ## The 60-second tour
 
 **Linker** (`link.rs`): parse each `.o` (sections, symtab, rela) → sort every
@@ -147,17 +165,51 @@ the loader refuses an image whose writable segment falls inside an RX seal
 (`check_seal_ranges`) rather than failing mysteriously later.
 
 **arm64 macOS JIT note**: `pthread_jit_write_protect_np(0)` before
-`mmap(RW|MAP_JIT)`, write, then `mprotect(RX)` — same recipe as
-`moos/wasm/jit.rs`. The entry stub gets its own JIT page because XNU allows only
-one non-contiguous RX seal per JIT mapping.
+`mmap(RW|MAP_JIT)`, write, then `mprotect(RX)`. The entry stub gets its own JIT
+page because XNU allows only one non-contiguous RX seal per JIT mapping.
+
+## Build and test
+
+```sh
+cargo build                   # target/debug/cold
+cargo test                    # unit tests + the lit/FileCheck suite
+```
+
+`cargo test` does **not** rebuild the binary, and the lit suite executes
+`target/debug/cold` rather than a fresh copy — so always `cargo build` first, or
+you are testing the last build. To keep a private build (useful when several
+people share the checkout), set both knobs:
+
+```sh
+export CARGO_TARGET_DIR=/tmp/cold
+export COLD_BIN=/tmp/cold/debug/cold
+cargo build && cargo test
+```
+
+The rv64 interpreter is behind the default-on `rv64` cargo feature. Built with
+`--no-default-features`, cold still links and inspects rv64 ELFs but cannot run
+them, and the `riscv64-sim` submodule is not needed. Do not build that way into
+a target dir you also test from: it overwrites the binary and every rv64 test
+then fails with "built without the rv64 feature".
+
+Running a guest by hand needs the binary signed, because arm64 macOS only
+executes `MAP_JIT` memory in a signed process (the lit driver signs it itself):
+
+```sh
+codesign -s - -f target/debug/cold
+```
+
+`COLD_DEBUG=1` traces the loader and installs a `SIGSEGV`/`SIGBUS` dump;
+`COLD_NO_FORK=1` runs the guest in-process instead of in a forked child.
 
 ## Use
 
 ```sh
-./test.sh                     # cargo test: unit tests + lit/FileCheck suite
-sh examples/build.sh          # build the example .o files
+./test.sh                     # same as `cargo test`
+sh examples/build.sh          # builds examples/sum_{aarch64,riscv64}.o
 cold link  --arch aarch64 -o sum.elf examples/sum_aarch64.o
 cold load  --arch aarch64 --run sum.elf     # prints "ok", reports exit 42
+cold link  --arch riscv64 -o sum_rv.elf examples/sum_riscv64.o
 cold load  --arch riscv64 --run sum_rv.elf  # interpreted, reports exit 42
 cold inspect sum.elf                        # headers, phdrs, sections, dynamic,
                                             # symbols, relocations
@@ -174,7 +226,7 @@ cold load --arch riscv64 --run examples/hello_musl_rv64.elf one two
 ## Files
 
 ```
-lib.rs        crate root (moos-style: lib.rs + cli.rs)
+lib.rs        crate root (lib.rs + cli.rs, no src/)
 cli.rs        the `cold` binary + the #[test] that drives the lit suite
 arch.rs       Arch trait + ArchKind (the per-arch seam)
 aarch64.rs    R_AARCH64_* relocations, svc/brk encodings, the entry stub
@@ -185,13 +237,18 @@ load.rs       the loader (incl. Linux syscall interception)
 mem.rs        the Mem trait: the process's address space vs the interpreter's
 sys.rs        Darwin FFI: mmap/MAP_JIT/mprotect/signals/fork
 tests/lit/    lit + FileCheck suite (run via `cargo test`)
-examples/asm/ guest programs: sum, args, brk, badsys, bss, weak, libfoo,
-              dynmain, init, dtinit, initlib, initmain
+examples/asm/ guest programs: aarch64 in .s, rv64 in .rs (sum, args, brk,
+              badsys, badptr, bss, weak, libfoo, dynmain, init, dtinit,
+              initlib, initmain, align, tp, trap, tls, glibcstart)
 examples/tls.c + tlslib.c + tlsuser.c   thread-local storage, both models
+examples/tlsclobber.c + tlsspin.c       the TPIDR_EL0 rewrite, two ways
+examples/tlshidden.c + tlshiddenuser.c  a hidden __thread var (TPREL64, sym 0)
 examples/ifunc.c + ifuncuser.c          an ifunc the linker cannot fold
 examples/hello_musl.c + .elf  real static-PIE musl libc hello world (aarch64)
+examples/hello_glibc.c        the same through glibc's __libc_start_main
 examples/hello_musl_rv64.elf  the same source, static ET_EXEC, for the interpreter
 examples/sysroot/             Debian aarch64 glibc sysroot (for the .so work)
+examples/sysroot-riscv64/     the rv64 musl sysroot
 riscv64-sim/                  submodule: the rv64 interpreter, embedded
 ```
 
@@ -206,14 +263,16 @@ end-to-end run — so a failure names the step that broke:
 
 | Area | Tests |
 | --- | --- |
-| linking | `link-aarch64`, `multi-object-aarch64`, `weak-symbol`, `bss-aarch64`, `link-load-rv64`, `rv64-reloc-encoding`, `lld-crosscheck` |
+| linking | `link-aarch64`, `multi-object-aarch64`, `weak-symbol`, `bss-aarch64`, `align-aarch64`, `lld-crosscheck` |
+| linking (rv64) | `link-load-rv64`, `rv64-multi-object`, `rv64-weak-symbol`, `rv64-bss`, `rv64-reloc-encoding` |
 | loading | `load-run-aarch64`, `inspect-object`, `inspect-linked`, `malformed`, `negative` |
 | syscalls | `unknown-syscall`, `bad-pointer-aarch64`, `guest-trap`, `args-auxv-aarch64`, `big-env` |
-| dynamic | `dynamic-aarch64` (freestanding `.so` + PLT) |
+| syscalls (rv64) | `rv64-unknown-syscall`, `rv64-guest-trap` |
+| dynamic | `dynamic-aarch64` (freestanding `.so` + PLT), `rv64-dynamic` |
 | initialisers | `init-aarch64` (array), `init-dt-init` (single), `init-order` (across images) |
-| TLS | `tls-aarch64` (local-exec), `tls-dynamic` (library, TPREL64) |
-| ifunc | `ifunc` (refused with an explanation) |
-| libc | `musl-hello-aarch64` (real static-PIE musl) |
+| TLS | `tls-aarch64` (local-exec), `tls-dynamic` (library, TPREL64), `tls-hidden`, `tp-aarch64`, `tls-clobber`, `tls-preempt`, `rv64-tls` |
+| ifunc | `ifunc` (refused on the flat path, with an explanation), `glibc-ifunc` (called, natively) |
+| libc | `musl-hello-aarch64`, `glibc-hello`, `musl-hello-rv64`, `glibc-hello-riscv64` |
 
 Unit tests cover the pure functions the loader depends on: relocation encoding
 per arch, the `svc` -> `brk` rewrite, the entry stub's instruction and literal

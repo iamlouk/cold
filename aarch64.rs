@@ -186,6 +186,11 @@ pub fn patch_thread_pointer(code: &mut [u8], pc_base: u64, tp: u64) -> Result<us
 }
 
 /// Rewrite every `svc #0` in `code` to `brk #0`, returning the patched offsets.
+///
+/// TODO: this scans every 4-byte word, so a literal pool or jump table that
+/// happens to encode `svc #0` is rewritten too. A real loader knows where the
+/// instructions are (it disassembles, or the compiler tells it); cold does not.
+/// The same caveat applies to `patch_thread_pointer`.
 pub fn patch_syscalls(code: &mut [u8]) -> Vec<u64> {
     let mut sites = Vec::new();
     let mut off = 0usize;

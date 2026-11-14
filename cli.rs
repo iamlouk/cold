@@ -2,8 +2,10 @@
 //!
 //! Usage:
 //!   cold link   --arch ARCH -o OUT.elf [--entry SYM] OBJ...
-//!   cold load   --arch ARCH [--run] [--clear-env] [--env K=V]... FILE.elf [ARGS...]
+//!   cold load   --arch ARCH [--run] [--sysroot DIR] [--clear-env] [--env K=V]... FILE.elf [ARGS...]
 //!   cold inspect FILE.elf
+//!
+//! `cold <cmd> --help` explains each flag.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -26,10 +28,13 @@ struct Cli {
 enum Cmd {
     /// Link relocatable objects into one static-PIE ELF
     Link {
+        /// ISA of the input objects; every object must match it
         #[arg(long, value_enum)]
         arch: ArchKind,
+        /// output file
         #[arg(short, long)]
         output: PathBuf,
+        /// entry symbol; the image's e_entry is its address
         #[arg(long, default_value = cold::link::ENTRY_DEFAULT)]
         entry: String,
         /// input object files
@@ -37,11 +42,15 @@ enum Cmd {
     },
     /// Load an ELF image; with --run, execute it (Linux-ABI syscalls intercepted)
     Load {
+        /// ISA of the guest; must match its e_machine
         #[arg(long, value_enum)]
         arch: ArchKind,
-        /// run the guest in a forked child and report its exit code
+        /// run the guest and report its exit code: aarch64 runs natively in a
+        /// forked child, rv64 runs on the interpreter, in-process
         #[arg(long)]
         run: bool,
+        /// where to look for DT_NEEDED libraries, relative to the current
+        /// directory (so the default only resolves from the repo root)
         #[arg(long, default_value = "examples/sysroot/lib")]
         sysroot: PathBuf,
         /// drop all host environment variables before applying --env
@@ -53,7 +62,7 @@ enum Cmd {
         /// ELF file (also becomes the guest's argv[0])
         file: PathBuf,
         /// extra guest command-line arguments
-        #[arg(trailing_var_arg = true)]
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
     /// Dump headers, program headers, sections, dynamic tags, symbols, relocations
@@ -122,6 +131,9 @@ fn cmd_load(
     let env_spec = EnvSpec { clear: clear_env, vars };
     let report = cold::load::load(file, arch, run, &guest_args, sysroot, &env_spec)?;
     print!("{report}");
+    // The guest's exit code is in the report, not in cold's exit status: cold
+    // succeeded at loading and running it, and a guest that exits 42 is not a
+    // loader failure.
     Ok(())
 }
 
@@ -363,10 +375,18 @@ mod tests {
     #[test]
     fn lit_suite() {
         let manifest = env!("CARGO_MANIFEST_DIR");
-        // CARGO_BIN_EXE_<name> is only set for integration tests, so this is a
-        // runtime lookup with the cargo target dir as the fallback.
-        let cold = std::env::var("CARGO_BIN_EXE_cold")
-            .unwrap_or_else(|_| format!("{manifest}/target/debug/cold"));
+        // The binary under test. `CARGO_BIN_EXE_<name>` is only set for
+        // integration tests, so derive it from this test executable's own path
+        // (`<target>/debug/deps/cold-<hash>`), which follows CARGO_TARGET_DIR.
+        // An explicit COLD_BIN wins, so a caller can point the suite at another
+        // build — lit.cfg.py reads the same variable.
+        let cold = std::env::var("COLD_BIN").unwrap_or_else(|_| {
+            let mut path = std::env::current_exe().expect("test executable path");
+            path.pop(); // the test binary
+            path.pop(); // deps/
+            path.push("cold");
+            path.to_string_lossy().into_owned()
+        });
         // arm64 macOS only executes MAP_JIT memory in signed processes.
         let _ = Command::new("codesign").args(["-s", "-", &cold]).status();
         let lit = llvm_lit();
