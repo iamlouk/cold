@@ -20,11 +20,16 @@ pub const R_AARCH64_IRELATIVE: u32 = 1032;
 
 // Instruction encodings the loader patches (see load.rs).
 pub const AARCH64_SVC0: u32 = 0xD400_0001; // svc #0
-/// `brk #0`: the loader rewrites every `svc #0` to this and emulates the
-/// syscall from a SIGTRAP handler. A register-based trampoline (`blr x16`)
+/// The `brk` immediate the loader rewrites every `svc #0` into, and emulates
+/// the syscall from a SIGTRAP handler. A register-based trampoline (`blr x16`)
 /// cannot work: x16/x17 are ordinary scratch registers that real guests
 /// (musl's `_start_c`, `__libc_start_main`) use for their own tail calls.
-pub const AARCH64_BRK0: u32 = 0xD420_0000;
+///
+/// The immediate is what tells our traps apart from a guest's own `brk #0`
+/// (musl's `a_crash()` is literally that): it is part of the instruction the
+/// trap pc points at, so no table of patched sites is needed — which matters
+/// because `dlopen` patches more code after the guest has started.
+pub const BRK_SYSCALL: u16 = 0x100;
 const AARCH64_MOV_SP_X17: u32 = 0x9100_023F; // mov sp, x17
 const AARCH64_MSR_TPIDR_EL0_X17: u32 = 0xD51B_D051; // msr tpidr_el0, x17
 const AARCH64_MOV_X0_ZERO: u32 = 0xD280_0000; // movz x0, #0
@@ -185,24 +190,35 @@ pub fn patch_thread_pointer(code: &mut [u8], pc_base: u64, tp: u64) -> Result<us
     Ok(patched)
 }
 
-/// Rewrite every `svc #0` in `code` to `brk #0`, returning the patched offsets.
+/// `brk #<imm16>`.
+pub fn brk(imm: u16) -> u32 {
+    0xD420_0000 | ((imm as u32) << 5)
+}
+
+/// The immediate of a `brk`, or `None` if `word` is not one.
+pub fn brk_imm(word: u32) -> Option<u16> {
+    (word & 0xFFE0_001F == 0xD420_0000).then_some(((word >> 5) & 0xffff) as u16)
+}
+
+/// Rewrite every `svc #0` in `code` to `brk #BRK_SYSCALL`, returning how many
+/// there were.
 ///
 /// TODO: this scans every 4-byte word, so a literal pool or jump table that
 /// happens to encode `svc #0` is rewritten too. A real loader knows where the
 /// instructions are (it disassembles, or the compiler tells it); cold does not.
 /// The same caveat applies to `patch_thread_pointer`.
-pub fn patch_syscalls(code: &mut [u8]) -> Vec<u64> {
-    let mut sites = Vec::new();
+pub fn patch_syscalls(code: &mut [u8]) -> usize {
+    let mut patched = 0;
     let mut off = 0usize;
     while off + INSN_SIZE <= code.len() {
         let word = u32::from_le_bytes(code[off..off + INSN_SIZE].try_into().unwrap());
         if word == AARCH64_SVC0 {
-            code[off..off + INSN_SIZE].copy_from_slice(&AARCH64_BRK0.to_le_bytes());
-            sites.push(off as u64);
+            code[off..off + INSN_SIZE].copy_from_slice(&brk(BRK_SYSCALL).to_le_bytes());
+            patched += 1;
         }
         off += INSN_SIZE;
     }
-    sites
+    patched
 }
 
 pub(crate) struct AArch64;
@@ -338,12 +354,25 @@ mod tests {
         for w in [AARCH64_SVC0, 0xd503_201f, AARCH64_SVC0, 0xd65f_03c0] {
             code.extend_from_slice(&w.to_le_bytes());
         }
-        let sites = patch_syscalls(&mut code);
-        assert_eq!(sites, vec![0, 8]);
-        assert_eq!(word(&code, 0), AARCH64_BRK0);
+        assert_eq!(patch_syscalls(&mut code), 2);
+        assert_eq!(word(&code, 0), brk(BRK_SYSCALL));
         assert_eq!(word(&code, 1), 0xd503_201f, "nop must survive");
-        assert_eq!(word(&code, 2), AARCH64_BRK0);
+        assert_eq!(word(&code, 2), brk(BRK_SYSCALL));
         assert_eq!(word(&code, 3), 0xd65f_03c0, "ret must survive");
+    }
+
+    /// The trap handler tells our syscall traps apart from a guest's own `brk`
+    /// by the immediate alone, so the decoder has to be exact: `brk #0` is
+    /// musl's `a_crash()`, and reading it as a syscall would turn a crash into
+    /// a nonsense syscall.
+    #[test]
+    fn brk_imm_decodes_only_brk() {
+        assert_eq!(brk_imm(brk(0)), Some(0));
+        assert_eq!(brk_imm(brk(BRK_SYSCALL)), Some(BRK_SYSCALL));
+        assert_eq!(brk_imm(brk(0xffff)), Some(0xffff));
+        assert_eq!(brk_imm(0xd503_201f), None, "nop");
+        assert_eq!(brk_imm(AARCH64_SVC0), None, "svc");
+        assert_eq!(brk_imm(0xd65f_03c0), None, "ret");
     }
 
     /// Where does the `adrp` at word `i` point, given the runtime address of

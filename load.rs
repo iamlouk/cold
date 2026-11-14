@@ -113,19 +113,13 @@ const STACK_ALIGN: usize = 16;
 const AT_RANDOM_LEN: usize = 16;
 
 const EXIT_UNSUPPORTED_SYSCALL: i32 = 127;
-/// The guest executed a `brk` that is not one of our patched syscall sites.
+/// The guest executed a `brk` that is not one of our syscall traps.
 const EXIT_GUEST_TRAP: i32 = 126;
 
 /// The symbol a libc defines to run its own initialisers. musl and glibc both
 /// call `.init_array` from here, so a guest that defines it does not need the
 /// loader to do it — and would run them twice if the loader did.
 const LIBC_START_MAIN: &str = "__libc_start_main";
-
-/// Runtime addresses of the instructions we rewrote from `svc #0` to `brk #0`,
-/// sorted. The SIGTRAP handler uses it to tell our syscall traps apart from a
-/// guest's own `brk` — musl's `a_crash()` is literally `brk #0`, so without
-/// this check a guest crash would be misread as a syscall.
-static SVC_SITES: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
 
 /// Set by the loader before running: mirror COLD_DEBUG into a flag the signal
 /// handler can read (getenv is not async-signal-safe).
@@ -1530,8 +1524,8 @@ fn loader_runs_initialisers(img: &Image) -> Result<bool, String> {
     Ok(!img.defines_libc_start_main()?)
 }
 
-/// Rewrite every `svc #0` to `brk #0` in the executable segments, then seal
-/// those segments RX. Returns the number of patched sites.
+/// Rewrite every `svc #0` to `brk #BRK_SYSCALL` in the executable segments,
+/// then seal those segments RX. Returns the number of patched sites.
 fn patch_and_seal(
     images: &[Image],
     arch: ArchKind,
@@ -1542,30 +1536,16 @@ fn patch_and_seal(
         return Ok((0, 0));
     }
     check_seal_ranges(images)?;
-    let mut sites = Vec::new();
+    let mut patched = 0;
     let mut tp_patched = 0;
     for img in images {
         for p in img.exec_loads() {
             let seg = img.addr(p.vaddr);
             // Still writable here: the seal below happens after the patch.
             let code = mem.bytes_mut(seg, p.filesz as usize)?;
-            for off in aarch64::patch_syscalls(code) {
-                sites.push(seg + off);
-            }
+            patched += aarch64::patch_syscalls(code);
             tp_patched += aarch64::patch_thread_pointer(code, seg, tp)?;
         }
-    }
-    sites.sort_unstable();
-    let patched = sites.len();
-    // The trap handler reads this table from a signal handler, so it cannot be
-    // swapped out later: a second load in the same process would leave the
-    // handler matching the first guest's sites and report every syscall as a
-    // guest trap. Say so instead of silently dropping the new table.
-    if SVC_SITES.set(sites).is_err() {
-        return Err(
-            "the loader can only run one guest per process: the syscall site table is already set"
-                .into(),
-        );
     }
     for img in images {
         for p in img.exec_loads() {
@@ -1749,20 +1729,31 @@ fn run_guest_interp(
 // Syscall interception.
 // ---------------------------------------------------------------------------
 
-/// SIGTRAP handler: every `svc #0` in the guest was rewritten to `brk #0`, so
-/// this is where Linux syscalls get emulated. We read the number from x8 and
-/// the args from x0-x5 out of the interrupted context, translate the call,
-/// store the result in x0, skip the 4-byte `brk`, and let the guest continue.
-/// No register convention is involved, so guest code is free to use x16/x17.
+/// SIGTRAP handler: every `svc #0` in the guest was rewritten to
+/// `brk #BRK_SYSCALL`, so this is where Linux syscalls get emulated. We read the
+/// number from x8 and the args from x0-x5 out of the interrupted context,
+/// translate the call, store the result in x0, skip the 4-byte `brk`, and let
+/// the guest continue. No register convention is involved, so guest code is free
+/// to use x16/x17.
+///
+/// The trap says what it is: the immediate in the instruction at the trap pc
+/// distinguishes our syscall traps from a guest's own `brk` (musl's `a_crash()`
+/// is literally `brk #0`), so a crash is reported as a crash rather than
+/// misread as a syscall.
 extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_void) {
     let pc = sys::uc_get(uc, sys::UC_PC);
-    let is_syscall_site = SVC_SITES
-        .get()
-        .is_some_and(|sites| sites.binary_search(&pc).is_ok());
-    if !is_syscall_site {
+    let imm = HostMem.read_u32(pc).ok().and_then(aarch64::brk_imm);
+    if imm != Some(aarch64::BRK_SYSCALL) {
         sys::write_str(2, "error: guest trapped at ");
         sys::write_hex(2, pc);
-        sys::write_str(2, " (not a patched syscall site)\n");
+        match imm {
+            Some(imm) => {
+                sys::write_str(2, " (brk #");
+                sys::write_dec(2, imm as u64);
+                sys::write_str(2, ")\n");
+            }
+            None => sys::write_str(2, " (not a brk)\n"),
+        }
         unsafe { sys::_exit(EXIT_GUEST_TRAP) }
     }
     let nr = sys::uc_get(uc, sys::UC_X8);

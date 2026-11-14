@@ -15,7 +15,7 @@ pub const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
 /// Darwin signal numbers we install handlers for.
 pub const SIGBUS: i32 = 10;
 pub const SIGSEGV: i32 = 11;
-/// `brk` traps: our patched syscall sites.
+/// `brk` traps: the loader's rewritten syscall sites.
 pub const SIGTRAP: i32 = 5;
 const SA_ONSTACK: i32 = 0x4000_0000;
 const SA_SIGINFO: i32 = 0x0400_0000;
