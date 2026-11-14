@@ -122,3 +122,141 @@ impl Arch for Riscv64 {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The 12-bit I-type immediate, sign-extended.
+    fn i_imm(insn: u32) -> i64 {
+        (insn as i32 as i64) >> 20
+    }
+
+    /// The 12-bit S-type immediate, sign-extended. It is split across bits
+    /// 31:25 and 11:7, which is why the packing is worth a round trip.
+    fn s_imm(insn: u32) -> i64 {
+        let hi = ((insn >> 25) & 0x7f) as i64;
+        let lo = ((insn >> 7) & 0x1f) as i64;
+        (((hi << 5) | lo) << 52) >> 52
+    }
+
+    fn reloc(rtype: u32, s: u64, addend: i64, p: u64, paired: Option<i64>) -> Reloc {
+        Reloc { rtype, s, addend, p, paired }
+    }
+
+    /// `sd a0, 0(sp)` and `ld a0, 0(sp)`: a store and a load with the same
+    /// operands, so a rewrite that clobbers the opcode turns one into the other.
+    const SD_A0_0_SP: u32 = 0x00a1_3023;
+    const LD_A0_0_SP: u32 = 0x0001_3503;
+
+    /// The low half of a PC-relative pair is signed: a delta just past a 4 KiB
+    /// boundary rounds the high half up and the low half goes negative. Masking
+    /// instead of subtracting gives 0x801 here and lands 4 KiB off.
+    #[test]
+    fn low12_goes_negative_when_the_high_half_rounds_up() {
+        let a = Riscv64;
+        let lo = |delta| a.low12(&reloc(R_RISCV_PCREL_LO12_I, 0, 0, 0, Some(delta))).unwrap();
+        assert_eq!(lo(0x7ff), 0x7ff);
+        assert_eq!(lo(0x801), -0x7ff);
+        assert_eq!(lo(0x1000), 0);
+        assert_eq!(lo(-0x801), 0x7ff);
+    }
+
+    /// A low half with no high half is a malformed object, not a zero.
+    #[test]
+    fn low12_without_a_pair_is_an_error() {
+        let e = Riscv64.low12(&reloc(R_RISCV_PCREL_LO12_I, 0, 0, 0, None)).unwrap_err();
+        assert!(e.contains("no paired R_RISCV_PCREL_HI20"), "{e}");
+    }
+
+    /// Bits 6:0 are the opcode and bits 14:12 the width, so writing the
+    /// immediate without masking turns a store into a load.
+    #[test]
+    fn lo12_s_keeps_the_store_opcode() {
+        let mut image = SD_A0_0_SP.to_le_bytes().to_vec();
+        let r = reloc(R_RISCV_PCREL_LO12_S, 0, 0, 0, Some(0x801));
+        Riscv64.apply(&r, &mut image).unwrap();
+        let insn = u32::from_le_bytes(image[..4].try_into().unwrap());
+        assert_eq!(insn & 0x7f, 0x23, "opcode must stay a store");
+        assert_eq!((insn >> 12) & 0x7, 0x3, "funct3 must stay sd");
+        assert_eq!(s_imm(insn), -0x7ff);
+    }
+
+    /// The I-type immediate is bits 31:20; opcode, funct3, rs1 and rd all live
+    /// below it and have to survive.
+    #[test]
+    fn lo12_i_keeps_the_load_operands() {
+        let mut image = LD_A0_0_SP.to_le_bytes().to_vec();
+        let r = reloc(R_RISCV_PCREL_LO12_I, 0, 0, 0, Some(0x801));
+        Riscv64.apply(&r, &mut image).unwrap();
+        let insn = u32::from_le_bytes(image[..4].try_into().unwrap());
+        assert_eq!(insn & 0x000f_ffff, LD_A0_0_SP & 0x000f_ffff);
+        assert_eq!(i_imm(insn), -0x7ff);
+    }
+
+    /// `auipc` carries a 20-bit signed page offset, so a target more than 2 GiB
+    /// away cannot be reached. Truncating instead would silently jump elsewhere.
+    #[test]
+    fn pcrel_hi20_out_of_range_is_an_error() {
+        let mut image = vec![0u8; 4];
+        let e = Riscv64
+            .apply(&reloc(R_RISCV_PCREL_HI20, 1 << 32, 0, 0, None), &mut image)
+            .unwrap_err();
+        assert!(e.contains("pcrel_hi20 out of range"), "{e}");
+    }
+
+    /// `R_RISCV_CALL` is an `auipc`/`jalr` pair at `p` and `p+4`. Both halves
+    /// have to be written, and together they have to reconstruct the delta.
+    #[test]
+    fn call_writes_both_halves_of_the_pair() {
+        let mut image = Vec::new();
+        image.extend_from_slice(&0x0000_0097u32.to_le_bytes()); // auipc ra, 0
+        image.extend_from_slice(&0x0000_80e7u32.to_le_bytes()); // jalr ra, 0(ra)
+        let delta = 0x1234i64;
+        Riscv64.apply(&reloc(R_RISCV_CALL, delta as u64, 0, 0, None), &mut image).unwrap();
+        let auipc = u32::from_le_bytes(image[0..4].try_into().unwrap());
+        let jalr = u32::from_le_bytes(image[4..8].try_into().unwrap());
+        let hi = (auipc as i32) >> 12;
+        assert_eq!(hi as i64 * 4096 + i_imm(jalr), delta);
+        assert_eq!(auipc & 0xfff, 0x097, "auipc opcode and rd must survive");
+        assert_eq!(jalr & 0x000f_ffff, 0x0000_80e7 & 0x000f_ffff, "jalr operands must survive");
+    }
+
+    /// The absolute 64-bit type is what a pointer in `.data` becomes, and the
+    /// addend is part of the value rather than a separate adjustment.
+    #[test]
+    fn abs64_writes_the_whole_pointer_plus_the_addend() {
+        let mut image = vec![0u8; 8];
+        let r = reloc(R_RISCV_64, 0x1234_5678_9abc_def0, 0x20, 0, None);
+        Riscv64.apply(&r, &mut image).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(image[..8].try_into().unwrap()),
+            0x1234_5678_9abc_df10
+        );
+    }
+
+    /// Every RISC-V assembler emits these by default, so a linker that does not
+    /// relax has to ignore them rather than reject ordinary toolchain output.
+    #[test]
+    fn relaxation_hints_are_ignored() {
+        let mut image = vec![0u8; 4];
+        for rtype in [R_RISCV_ALIGN, R_RISCV_RELAX] {
+            Riscv64.apply(&reloc(rtype, 0, 0, 0, None), &mut image).unwrap();
+        }
+        assert_eq!(image, vec![0u8; 4]);
+    }
+
+    #[test]
+    fn an_unknown_relocation_type_is_an_error() {
+        let e = Riscv64.apply(&reloc(999, 0, 0, 0, None), &mut vec![0u8; 4]).unwrap_err();
+        assert!(e.contains("unsupported relocation type 999"), "{e}");
+    }
+
+    /// A place past the end of the image is a malformed object, not a wild
+    /// write into whatever follows.
+    #[test]
+    fn a_place_past_the_image_is_an_error() {
+        let e = Riscv64.apply(&reloc(R_RISCV_64, 0, 0, 0x100, None), &mut vec![0u8; 8]).unwrap_err();
+        assert!(e.contains("out of bounds"), "{e}");
+    }
+}
