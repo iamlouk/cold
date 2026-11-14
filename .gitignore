@@ -1,5 +1,2 @@
 build/
-target/
-examples/*.o
-tests/lit/Output/
 tests/lit/.lit_test_times.txt
