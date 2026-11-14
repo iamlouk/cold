@@ -1,5 +1,5 @@
--2.310586e-02 inspect-object.test
--3.056526e-02 link-aarch64.test
--3.839374e-02 link-load-rv64.test
--3.029490e-02 lld-crosscheck.test
--2.481771e-02 load-run-aarch64.test
+1.523411e-01 inspect-object.test
+1.635520e-01 link-aarch64.test
+1.645010e-01 link-load-rv64.test
+1.680779e-01 lld-crosscheck.test
+1.705270e-01 load-run-aarch64.test

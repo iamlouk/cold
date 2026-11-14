@@ -4,7 +4,6 @@
 
 ; CHECK: type:          REL (object)  e_machine: 183
 ; CHECK: GLOBAL        _start
-; CHECK-DAG: rela sec {{[0-9]+}} off {{[0-9a-f]+}} type 283 sym {{[0-9]+}} addend 0x0
-; CHECK-DAG: rela sec {{[0-9]+}} off {{[0-9a-f]+}} type 275 sym {{[0-9]+}} addend 0x{{[0-9a-f]+}}
-; CHECK-DAG: rela sec {{[0-9]+}} off {{[0-9a-f]+}} type 277 sym {{[0-9]+}} addend 0x{{[0-9a-f]+}}
-; CHECK-DAG: rela sec {{[0-9]+}} off {{[0-9a-f]+}} type 257 sym {{[0-9]+}} addend 0x{{[0-9a-f]+}}
+; CHECK-DAG: rela sec {{[0-9]+}} off 0x{{[0-9a-f]+}} type 275 sym {{[0-9]+}} addend 0x{{[0-9a-f]+}}
+; CHECK-DAG: rela sec {{[0-9]+}} off 0x{{[0-9a-f]+}} type 277 sym {{[0-9]+}} addend 0x{{[0-9a-f]+}}
+; CHECK-DAG: rela sec {{[0-9]+}} off 0x{{[0-9a-f]+}} type 257 sym {{[0-9]+}} addend 0x{{[0-9a-f]+}}

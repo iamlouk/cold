@@ -50,8 +50,8 @@ impl ArchKind {
     }
     pub fn make(&self) -> Box<dyn Arch> {
         match self {
-            Self::AArch64 => Box::new(crate::arch_aarch64::AArch64),
-            Self::Riscv64 => Box::new(crate::arch_riscv64::Riscv64),
+            Self::AArch64 => Box::new(crate::aarch64::AArch64),
+            Self::Riscv64 => Box::new(crate::riscv64::Riscv64),
         }
     }
 }
@@ -90,12 +90,12 @@ mod helpers {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch_aarch64::R_AARCH64_CALL26;
-    use crate::arch_riscv64::{R_RISCV_CALL};
+    use crate::aarch64::R_AARCH64_CALL26;
+    use crate::riscv64::R_RISCV_CALL;
 
     #[test]
     fn aarch64_call26_encoding() {
-        let a = crate::arch_aarch64::AArch64;
+        let a = crate::aarch64::AArch64;
         let mut img = 0x9400_0000u32.to_le_bytes().to_vec(); // bl <imm26>
         // target 0x100 from place 0 -> delta>>2 = 0x40
         a.apply(R_AARCH64_CALL26, &mut img, 0, 0x100, 0, 0).unwrap();
@@ -104,7 +104,7 @@ mod tests {
 
     #[test]
     fn riscv64_call_pair() {
-        let a = crate::arch_riscv64::Riscv64;
+        let a = crate::riscv64::Riscv64;
         let mut img = vec![0u8; 8];
         // auipc t0,0 = 0x00000297 ; jalr ra,0(t0) = 0x00028067
         img[0..4].copy_from_slice(&0x0000_0297u32.to_le_bytes());

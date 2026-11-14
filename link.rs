@@ -97,8 +97,8 @@ pub fn link(arch: ArchKind, inputs: &[&Path], entry: &str) -> Result<Vec<u8>, St
     let mut globals: HashMap<String, (u64, bool)> = HashMap::new(); // name -> (value, weak)
     for (oi, obj) in objects.iter().enumerate() {
         for sym in &obj.symbols {
-            if sym.bind == STB_LOCAL || sym.shndx == SHN_UNDEF {
-                continue;
+            if sym.bind == STB_LOCAL || sym.shndx == SHN_UNDEF || sym.name.starts_with('$') {
+                continue; // $d/$x mapping symbols carry no link meaning
             }
             let value = local_sym_value(&placed[oi], sym)?;
             let weak = sym.bind == STB_WEAK;
@@ -122,6 +122,9 @@ pub fn link(arch: ArchKind, inputs: &[&Path], entry: &str) -> Result<Vec<u8>, St
             .symbols
             .get(sym_idx as usize)
             .ok_or_else(|| format!("symbol index {sym_idx} out of range"))?;
+        if sym.name.starts_with('$') {
+            return Ok(0); // mapping symbol
+        }
         if sym.shndx == SHN_UNDEF {
             match globals.get(&sym.name) {
                 Some((v, _)) => Ok(*v),
@@ -304,10 +307,7 @@ fn emit(
     serialize_sym(&mut w, 0, STB_LOCAL, SHN_UNDEF, 0);
     for (oi, obj) in objects.iter().enumerate() {
         for sym in &obj.symbols {
-            if sym.name.is_empty() {
-                continue; // unnamed locals (section symbols)
-            }
-            let value = if sym.shndx == SHN_UNDEF {
+            let value = if sym.shndx == SHN_UNDEF || sym.name.starts_with('$') {
                 globals.get(&sym.name).map(|(v, _)| *v).unwrap_or(0)
             } else {
                 local_sym_value(&placed[oi], sym)?

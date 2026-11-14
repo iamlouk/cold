@@ -17,7 +17,7 @@ use std::io::Write;
 use std::path::Path;
 
 use crate::arch::ArchKind;
-use crate::arch_aarch64::{AARCH64_BLR_X16, AARCH64_SVC0};
+use crate::aarch64::{AARCH64_BLR_X16, AARCH64_SVC0};
 use crate::elf::*;
 use crate::sys;
 
@@ -50,11 +50,8 @@ pub struct LoadReport {
 pub fn load(path: &Path, arch: ArchKind, run: bool) -> Result<LoadReport, String> {
     let file = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let ehdr = parse_ehdr(&file)?;
-    if ehdr.e_type != ET_DYN {
-        return Err(format!(
-            "e_type {}: only static-PIE (ET_DYN) supported. TODO: ET_EXEC at fixed address",
-            ehdr.e_type
-        ));
+    if ehdr.e_type != ET_DYN && ehdr.e_type != ET_EXEC {
+        return Err(format!("e_type {}: want ET_DYN (static-PIE) or ET_EXEC", ehdr.e_type));
     }
     if ehdr.machine != arch.machine() {
         return Err(format!(
@@ -73,7 +70,14 @@ pub fn load(path: &Path, arch: ArchKind, run: bool) -> Result<LoadReport, String
 
     // 2. Map and copy. The stub needs 16-byte alignment for its literal load.
     let map_len = (span as usize) + STUB_SIZE + 16;
-    let base = sys::mmap_rw_jit(map_len)?;
+    // ET_DYN: map anywhere, bias = base - min_vaddr. ET_EXEC: map fixed at the
+    // link-time address, bias = 0.
+    let fixed = if ehdr.e_type == ET_EXEC {
+        Some(crate::elf::align_up(min_vaddr, 0x1000) as usize)
+    } else {
+        None
+    };
+    let base = sys::mmap_rw_jit_at(fixed, map_len)?;
     let bias = base as u64 - min_vaddr;
     for p in &loads {
         let src = file
@@ -139,19 +143,31 @@ pub fn load(path: &Path, arch: ArchKind, run: bool) -> Result<LoadReport, String
         }
         let entry_addr = bias + ehdr.entry - min_vaddr;
         let trampoline = linux_syscall_trampoline as extern "C" fn() -> u64;
-        let branch = 0x1400_0000u32
-            | (((entry_addr - (stub_addr + 4)) >> 2) as u32 & 0x03ff_ffff);
+        let delta = entry_addr as i64 - (stub_addr + 4) as i64;
+        if delta % 4 != 0 || delta < -(1 << 27) || delta >= (1 << 27) {
+            return Err(format!("entry stub branch out of range: {delta:#x}"));
+        }
+        let branch = 0x1400_0000u32 | ((delta >> 2) as u32 & 0x03ff_ffff);
         sys::copy_to(stub_addr as usize, &STUB_LDR_X16.to_le_bytes());
         sys::copy_to((stub_addr + 4) as usize, &branch.to_le_bytes());
         sys::write_u64((stub_addr + 8) as usize, trampoline as u64);
+        let _ = STUB_LITERAL.set(stub_addr + 8);
         sys::mprotect_exec(base, map_len)?;
         if run {
+            // Run the guest in a forked child so its exit_group status is
+            // reported, not propagated (mirrors execve + waitpid).
             let stub: extern "C" fn() = unsafe { std::mem::transmute(stub_addr as usize) };
-            stub();
+            let code = sys::run_in_child(stub);
             return Ok(LoadReport {
-                arch, bias, entry: entry_addr, segments: loads.len(),
-                relocs_applied, relocs_skipped, svc_patched,
-                returned: true, verify: vec![],
+                arch,
+                bias,
+                entry: entry_addr,
+                segments: loads.len(),
+                relocs_applied,
+                relocs_skipped,
+                svc_patched,
+                returned: false,
+                verify: vec![format!("guest exit code: {code}")],
             });
         }
     }
@@ -210,8 +226,17 @@ extern "C" fn linux_syscall_trampoline() -> u64 {
             options(nostack),
         );
     }
-    translate(nr, a)
+    let r = translate(nr, a);
+    // x16 is call-clobbered scratch: reload it from the entry stub's literal
+    // (stub+8 holds this trampoline's address) so the next patched svc lands here.
+    let lit = STUB_LITERAL.get().copied().unwrap_or(0);
+    unsafe {
+        core::arch::asm!("ldr x16, [{p}]", p = in(reg) lit, options(nostack));
+    }
+    r
 }
+
+static STUB_LITERAL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 
 fn translate(nr: u64, a: [u64; 6]) -> u64 {
     match nr {

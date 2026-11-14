@@ -177,6 +177,8 @@ mod tests {
         let cold = option_env!("CARGO_BIN_EXE_cold")
             .map(|p| p.to_string())
             .unwrap_or_else(|| format!("{manifest}/build/cargo/debug/cold"));
+        // arm64 macOS only executes MAP_JIT memory in signed processes.
+        let _ = Command::new("codesign").args(["-s", "-", &cold]).status();
         let status = Command::new("python3")
             .arg(LLVM_LIT)
             .arg("-v")

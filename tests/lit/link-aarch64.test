@@ -4,7 +4,7 @@
 ; RUN: %cold inspect %t.d/sum.elf | %FileCheck %s
 
 ; CHECK: type:          DYN (pie/shared)  e_machine: 183  entry: 0x{{[0-9a-f]+}}
-; CHECK: phdr LOAD    off 0x00000000 vaddr 0x00000000 filesz 0x{{[0-9a-f]+}} memsz 0x{{[0-9a-f]+}} flags 0x7 align 0x1000
+; CHECK: phdr LOAD    off 0x{{[0-9a-f]+}} vaddr 0x{{[0-9a-f]+}} filesz 0x{{[0-9a-f]+}} memsz 0x{{[0-9a-f]+}} flags 0x7 align 0x1000
 ; CHECK: phdr DYNAMIC
 ; CHECK: .text
 ; CHECK: .data

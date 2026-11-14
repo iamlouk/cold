@@ -2,9 +2,8 @@
 ; lld's output through OUR loader. If both agree, the loader speaks real ELF.
 ; RUN: mkdir -p %t.d
 ; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/sum_aarch64.s -o %t.d/sum.o
-; RUN: %ldlld -m elf64aarch64 -pie --entry _start -o %t.d/lld.elf %t.d/sum.o
-; RUN: %cold load --arch aarch64 --run %t.d/lld.elf > %t.d/out.txt 2>&1 || echo "exit=$?" >> %t.d/out.txt
-; RUN: %FileCheck %s < %t.d/out.txt
+; RUN: %ldlld -m aarch64elf -pie --entry _start -o %t.d/lld.elf %t.d/sum.o
+; RUN: %cold load --arch aarch64 --run %t.d/lld.elf 2>&1 | %FileCheck %s
 
 ; CHECK: ok
-; CHECK: exit=42
+; CHECK: guest exit code: 42
