@@ -1,6 +1,6 @@
 //! riscv64 (EM_RISCV) relocation implementation.
 
-use super::arch::{read_u32, write_u32, write_u64, Arch};
+use super::arch::{read_u32, write_u32, write_u64, Arch, DynKind};
 
 // riscv relocation types
 pub const R_RISCV_ABS64: u32 = 2;
@@ -9,6 +9,10 @@ pub const R_RISCV_PCREL_HI20: u32 = 23;
 pub const R_RISCV_PCREL_LO12_S: u32 = 24;
 pub const R_RISCV_PCREL_LO12_I: u32 = 25;
 pub const R_RISCV_RELATIVE: u32 = 3;
+pub const R_RISCV_64: u32 = 2;
+pub const R_RISCV_JUMP_SLOT: u32 = 5;
+pub const R_RISCV_GLOB_DAT: u32 = 6;
+pub const R_RISCV_IRELATIVE: u32 = 58;
 
 pub(crate) struct Riscv64;
 
@@ -18,6 +22,14 @@ impl Arch for Riscv64 {
     }
     fn relative(&self) -> u32 {
         R_RISCV_RELATIVE
+    }
+    fn dyn_kind(&self, rtype: u32) -> DynKind {
+        match rtype {
+            R_RISCV_RELATIVE => DynKind::Relative,
+            R_RISCV_64 | R_RISCV_GLOB_DAT | R_RISCV_JUMP_SLOT => DynKind::Sym,
+            R_RISCV_IRELATIVE => DynKind::Irelative,
+            _ => DynKind::Skip,
+        }
     }
     fn apply(
         &self,

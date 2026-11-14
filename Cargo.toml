@@ -13,6 +13,7 @@ name = "cold"
 path = "cli.rs"
 
 [dependencies]
+clap = { version = "4.6.7", features = ["derive"] }
 
 [profile.dev]
 opt-level = 1

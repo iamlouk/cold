@@ -9,6 +9,8 @@ pub trait Arch {
     fn abs64(&self) -> u32;
     /// Dynamic relocation the loader adds the load bias to (R_*_RELATIVE).
     fn relative(&self) -> u32;
+    /// What a dynamic-section relocation type means, arch-independently.
+    fn dyn_kind(&self, rtype: u32) -> DynKind;
     /// Patch one relocation into `image` at byte offset `place`.
     /// s = resolved symbol value, a = addend, p = vaddr of the place (base 0 at link time).
     fn apply(
@@ -22,20 +24,24 @@ pub trait Arch {
     ) -> Result<(), String>;
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DynKind {
+    Relative,  // bias + addend
+    Sym,       // resolved symbol address (+ addend)
+    Copy,      // copy st_size bytes from symbol
+    Irelative, // call resolver at bias + addend, store result
+    Skip,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, clap::ValueEnum)]
 pub enum ArchKind {
+    #[value(name = "aarch64")]
     AArch64,
+    #[value(name = "riscv64")]
     Riscv64,
 }
 
 impl ArchKind {
-    pub fn from_str(s: &str) -> Result<Self, String> {
-        match s {
-            "aarch64" | "arm64" => Ok(Self::AArch64),
-            "riscv64" | "rv64" => Ok(Self::Riscv64),
-            other => Err(format!("unknown arch '{other}' (want aarch64|riscv64)")),
-        }
-    }
     pub fn name(&self) -> &'static str {
         match self {
             Self::AArch64 => "aarch64",

@@ -1,0 +1,19 @@
+; A real statically-linked musl libc hello world (static-PIE, built from
+; examples/hello_musl.c in an alpine container) running under our loader:
+; printf goes through musl's stdio, which needs brk/mmap/ioctl/futex/...
+; The loader forwards argv and filters the environment (--clear-env/--env).
+; RUN: %cold load --arch aarch64 --run --clear-env --env FOO=bar --env BAZ=qux %examples/hello_musl.elf one two 2>&1 | %FileCheck %s
+
+; CHECK: hello from musl printf, argc=3
+; CHECK-NEXT: argv[0]=
+; CHECK-NEXT: argv[1]=one
+; CHECK-NEXT: argv[2]=two
+; CHECK-NEXT: env: FOO=bar
+; CHECK-NEXT: env: BAZ=qux
+; CHECK: guest exit code: 0
+
+; Host env vars are forwarded when --clear-env is absent, and --env overrides
+; an existing one.
+; RUN: env FOO=host %cold load --arch aarch64 --run --env FOO=override %examples/hello_musl.elf 2>&1 | %FileCheck %s --check-prefix=OVERRIDE
+; OVERRIDE: env: FOO=override
+; OVERRIDE-NOT: env: FOO=host

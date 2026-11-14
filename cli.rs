@@ -2,18 +2,70 @@
 //!
 //! Usage:
 //!   cold link   --arch ARCH -o OUT.elf [--entry SYM] OBJ...
-//!   cold load   --arch ARCH [--run] FILE.elf
+//!   cold load   --arch ARCH [--run] [--clear-env] [--env K=V]... FILE.elf [ARGS...]
 //!   cold inspect FILE.elf
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
 
 use cold::arch::ArchKind;
 use cold::elf::*;
+use cold::load::EnvSpec;
+
+/// Educational multi-arch (aarch64/rv64) ELF linker and loader
+#[derive(Parser)]
+#[command(name = "cold", version, about)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Link relocatable objects into one static-PIE ELF
+    Link {
+        #[arg(long, value_enum)]
+        arch: ArchKind,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = cold::link::ENTRY_DEFAULT)]
+        entry: String,
+        /// input object files
+        objects: Vec<PathBuf>,
+    },
+    /// Load an ELF image; with --run, execute it (Linux-ABI syscalls intercepted)
+    Load {
+        #[arg(long, value_enum)]
+        arch: ArchKind,
+        /// run the guest in a forked child and report its exit code
+        #[arg(long)]
+        run: bool,
+        #[arg(long, default_value = "examples/sysroot/lib")]
+        sysroot: PathBuf,
+        /// drop all host environment variables before applying --env
+        #[arg(long)]
+        clear_env: bool,
+        /// set/override one guest env var (KEY=VAL, repeatable)
+        #[arg(long = "env", value_name = "KEY=VAL")]
+        env: Vec<String>,
+        /// ELF file (also becomes the guest's argv[0])
+        file: PathBuf,
+        /// extra guest command-line arguments
+        #[arg(trailing_var_arg = true)]
+        args: Vec<String>,
+    },
+    /// Dump ELF headers, sections, symbols, relocations
+    Inspect {
+        /// ELF file
+        file: PathBuf,
+    },
+}
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match run(&args) {
+    let cli = Cli::parse();
+    match run(&cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
@@ -22,95 +74,59 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: &[String]) -> Result<(), String> {
-    match args.first().map(String::as_str) {
-        Some("link") => cmd_link(&args[1..]),
-        Some("load") => cmd_load(&args[1..]),
-        Some("inspect") => cmd_inspect(&args[1..]),
-        Some(other) => Err(format!("unknown command '{other}' (want link|load|inspect)")),
-        None => Err("usage: cold <link|load|inspect> ...".into()),
-    }
-}
-
-struct Opts {
-    arch: ArchKind,
-    output: PathBuf,
-    entry: String,
-    run: bool,
-    positional: Vec<PathBuf>,
-}
-
-fn parse_opts(args: &[String], need_output: bool) -> Result<Opts, String> {
-    let mut arch = None;
-    let mut output = None;
-    let mut entry = cold::link::ENTRY_DEFAULT.to_string();
-    let mut run = false;
-    let mut positional = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let flag = args[i].as_str();
-        let take = |i: &mut usize| -> Result<String, String> {
-            *i += 1;
-            args.get(*i).cloned().ok_or_else(|| format!("flag {flag} needs a value"))
-        };
-        match flag {
-            "--arch" => arch = Some(ArchKind::from_str(&take(&mut i)?)?),
-            "-o" | "--output" => output = Some(PathBuf::from(take(&mut i)?)),
-            "--entry" => entry = take(&mut i)?,
-            "--run" => run = true,
-            other if other.starts_with('-') => return Err(format!("unknown flag {other}")),
-            other => positional.push(PathBuf::from(other)),
+fn run(cli: &Cli) -> Result<(), String> {
+    match &cli.cmd {
+        Cmd::Link { arch, output, entry, objects } => cmd_link(*arch, output, entry, objects),
+        Cmd::Load { arch, run, sysroot, clear_env, env, file, args } => {
+            cmd_load(*arch, *run, sysroot, *clear_env, env, file, args)
         }
-        i += 1;
+        Cmd::Inspect { file } => cmd_inspect(file),
     }
-    let arch = arch.ok_or("missing --arch")?;
-    if need_output && output.is_none() {
-        return Err("missing -o OUT".into());
-    }
-    Ok(Opts {
-        arch,
-        output: output.unwrap_or_default(),
-        entry,
-        run,
-        positional,
-    })
 }
 
-fn cmd_link(args: &[String]) -> Result<(), String> {
-    let o = parse_opts(args, true)?;
-    if o.positional.is_empty() {
+fn cmd_link(arch: ArchKind, output: &Path, entry: &str, objects: &[PathBuf]) -> Result<(), String> {
+    if objects.is_empty() {
         return Err("no input objects".into());
     }
-    let refs: Vec<&std::path::Path> = o.positional.iter().map(|p| p.as_path()).collect();
-    let out = cold::link::link(o.arch, &refs, &o.entry)?;
-    std::fs::write(&o.output, &out).map_err(|e| format!("{}: {e}", o.output.display()))?;
+    let refs: Vec<&Path> = objects.iter().map(|p| p.as_path()).collect();
+    let out = cold::link::link(arch, &refs, entry)?;
+    std::fs::write(output, &out).map_err(|e| format!("{}: {e}", output.display()))?;
     println!(
         "linked {} object(s) -> {} ({} bytes, {} entry {:#x})",
         refs.len(),
-        o.output.display(),
+        output.display(),
         out.len(),
-        o.entry,
+        entry,
         parse_ehdr(&out)?.entry
     );
     Ok(())
 }
 
-fn cmd_load(args: &[String]) -> Result<(), String> {
-    let o = parse_opts(args, false)?;
-    let file = o.positional.first().ok_or("missing FILE.elf")?;
-    let guest_args: Vec<String> = o
-        .positional
-        .iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
-    let report = cold::load::load(file, o.arch, o.run, &guest_args)?;
+fn cmd_load(
+    arch: ArchKind,
+    run: bool,
+    sysroot: &Path,
+    clear_env: bool,
+    env: &[String],
+    file: &Path,
+    args: &[String],
+) -> Result<(), String> {
+    let mut vars = Vec::new();
+    for kv in env {
+        let (k, v) = kv.split_once('=').ok_or_else(|| format!("--env {kv}: want KEY=VAL"))?;
+        vars.push((k.to_string(), v.to_string()));
+    }
+    // The ELF path is the guest's argv[0]; anything after it is extra argv.
+    let mut guest_args = vec![file.to_string_lossy().into_owned()];
+    guest_args.extend(args.iter().cloned());
+    let env_spec = EnvSpec { clear: clear_env, vars };
+    let report = cold::load::load(file, arch, run, &guest_args, sysroot, &env_spec)?;
     print!("{report}");
     Ok(())
 }
 
-fn cmd_inspect(args: &[String]) -> Result<(), String> {
-    let file = args.first().ok_or("missing FILE")?;
-    let buf = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+fn cmd_inspect(file: &Path) -> Result<(), String> {
+    let buf = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let ehdr = parse_ehdr(&buf)?;
     let type_name = match ehdr.e_type {
         ET_REL => "REL (object)",
@@ -118,7 +134,7 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
         ET_DYN => "DYN (pie/shared)",
         _ => "?",
     };
-    println!("file:          {file}");
+    println!("file:          {}", file.display());
     println!("type:          {type_name}  e_machine: {}  entry: {:#x}", ehdr.machine, ehdr.entry);
     let phdrs = parse_phdrs(&buf, ehdr.phoff, ehdr.phnum)?;
     for p in &phdrs {

@@ -12,6 +12,8 @@ pub const MAP_ANON: i32 = 0x1000;
 pub const MAP_JIT: i32 = 0x0800;
 pub const MAP_FIXED: i32 = 0x10;
 pub const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
+/// Darwin signal number for `brk` traps (our patched syscall sites).
+pub const SIGTRAP: i32 = 5;
 
 extern "C" {
     fn mmap(
@@ -25,16 +27,185 @@ extern "C" {
     fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
     fn pthread_jit_write_protect_np(enabled: i32);
     fn fork() -> i32;
+    #[cfg(target_os = "macos")]
+    fn sigaction(sig: i32, sa: *const libc_sigaction, old: *mut libc_sigaction) -> i32;
+    #[cfg(target_os = "macos")]
+    fn sigaltstack(ss: *const stack_t, old: *mut stack_t) -> i32;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
-    fn _exit(code: i32) -> !;
+    pub fn _exit(code: i32) -> !;
+}
+
+// arm64 Darwin ucontext_t -> mcontext offsets, verified with a C harness that
+// dumps the raw ucontext of a deliberate `brk #0`: exception state far at
+// 0x38 / esr at 0x40, then x0..x28 at 0x48, fp 0x130, lr 0x138, sp 0x140,
+// pc 0x148.
+pub const UC_X0: usize = 0x48;
+pub const UC_LR: usize = 0x138;
+pub const UC_SP: usize = 0x140;
+pub const UC_PC: usize = 0x148;
+pub const UC_FAR: usize = 0x38;
+
+/// Read one 64-bit slot of the interrupted thread's register context.
+pub fn uc_get(uc: *mut c_void, off: usize) -> u64 {
+    unsafe { *((uc as *const u8).add(off) as *const u64) }
+}
+
+/// Write one 64-bit slot (used to set x0 = syscall result and advance pc).
+pub fn uc_set(uc: *mut c_void, off: usize, v: u64) {
+    unsafe { *((uc as *mut u8).add(off) as *mut u64) = v };
+}
+
+/// Async-signal-safe write of a string to `fd`.
+pub fn write_str(fd: i32, s: &str) {
+    unsafe { write(fd, s.as_ptr(), s.len()) };
+}
+
+/// Async-signal-safe decimal write (no allocation, no formatting machinery).
+pub fn write_dec(fd: i32, v: u64) {
+    let mut buf = [0u8; 20];
+    let mut n = buf.len();
+    let mut v = v;
+    loop {
+        n -= 1;
+        buf[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    unsafe { write(fd, buf[n..].as_ptr(), buf.len() - n) };
+}
+
+/// Install `f` as the SIGTRAP handler (the guest's patched `brk #0` sites)
+/// on an alternate stack, so a guest with a broken sp still gets emulated.
+pub fn install_trap_handler(f: extern "C" fn(i32, *mut c_void, *mut c_void)) {
+    unsafe {
+        static mut ALTSTACK: [u8; 64 * 1024] = [0; 64 * 1024];
+        let mut ss: stack_t = std::mem::zeroed();
+        ss.ss_sp = core::ptr::addr_of_mut!(ALTSTACK) as *mut c_void;
+        ss.ss_size = core::mem::size_of::<[u8; 64 * 1024]>();
+        ss.ss_flags = 0;
+        sigaltstack(&ss, std::ptr::null_mut());
+        let mut sa: libc_sigaction = std::mem::zeroed();
+        sa.sa_sigaction = f as usize;
+        sa.sa_flags = 0x40000000 | 0x04000000; // SA_ONSTACK | SA_SIGINFO
+        sigaction(SIGTRAP, &sa, std::ptr::null_mut());
+    }
+}
+
+/// Append `s` to `buf` at `n` (truncating at the end).
+unsafe fn put_str(buf: &mut [u8], n: &mut usize, s: &str) {
+    for &b in s.as_bytes() {
+        if *n < buf.len() {
+            buf[*n] = b;
+            *n += 1;
+        }
+    }
+}
+
+/// Append `v` as `0x`-prefixed lowercase hex.
+unsafe fn put_hex(buf: &mut [u8], n: &mut usize, v: u64) {
+    put_str(buf, n, "0x");
+    let mut started = false;
+    for i in (0..16).rev() {
+        let d = ((v >> (i * 4)) & 0xf) as u8;
+        started |= d != 0;
+        if started || i == 0 {
+            let c = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+            if *n < buf.len() {
+                buf[*n] = c;
+                *n += 1;
+            }
+        }
+    }
+}
+
+/// Debug-only crash dump. Signal handlers must not allocate (a fault inside
+/// the allocator would deadlock), so this formats into a static buffer.
+#[cfg(target_os = "macos")]
+extern "C" fn segv_handler(sig: i32, _info: *mut c_void, uc: *mut c_void) {
+    static mut BUF: [u8; 512] = [0; 512];
+    unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(BUF);
+        let mut n = 0usize;
+        let rd = |off: usize| *((uc as *const u8).add(off) as *const u64);
+        put_str(buf, &mut n, "[sig ");
+        put_hex(buf, &mut n, sig as u64);
+        put_str(buf, &mut n, "] pc=");
+        put_hex(buf, &mut n, rd(UC_PC));
+        put_str(buf, &mut n, " far=");
+        put_hex(buf, &mut n, rd(UC_FAR));
+        put_str(buf, &mut n, " sp=");
+        put_hex(buf, &mut n, rd(UC_SP));
+        put_str(buf, &mut n, " lr=");
+        put_hex(buf, &mut n, rd(UC_LR));
+        for i in 0..9 {
+            put_str(buf, &mut n, if i == 0 { "\n  x0=" } else { " x" });
+            if i > 0 {
+                put_hex(buf, &mut n, i as u64);
+                put_str(buf, &mut n, "=");
+            }
+            put_hex(buf, &mut n, rd(UC_X0 + 8 * i));
+        }
+        for i in [16usize, 17, 29] {
+            put_str(buf, &mut n, " x");
+            put_hex(buf, &mut n, i as u64);
+            put_str(buf, &mut n, "=");
+            put_hex(buf, &mut n, rd(UC_X0 + 8 * i));
+        }
+        put_str(buf, &mut n, "\n");
+        write(2, buf.as_ptr(), n);
+        _exit(128 + sig);
+    }
+}
+extern "C" {
+    #[cfg(target_os = "macos")]
+    pub fn write(fd: i32, buf: *const u8, n: usize) -> isize;
 }
 
 /// Run `f` in a forked child; returns the child's exit code (or 128+sig).
+#[cfg(target_os = "macos")]
+#[repr(C)]
+pub struct libc_sigaction {
+    pub sa_sigaction: usize,
+    pub sa_mask: [u32; 4], // Darwin sigset_t is 4 x u32, so sa_flags sits at offset 24
+    pub sa_flags: i32,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+pub struct stack_t {
+    pub ss_sp: *mut c_void,
+    pub ss_flags: i32,
+    pub ss_size: usize,
+}
+
 const WIFEXITED_MASK: i32 = 0x7f;
 const WEXITSTATUS_SHIFT: i32 = 8;
 const SIGNAL_BASE: i32 = 128;
 
 pub fn run_in_child(f: extern "C" fn()) -> Result<i32, String> {
+    if std::env::var_os("COLD_DEBUG").is_some() {
+        unsafe {
+            // Alternate stack so the handler still runs if the guest trashed sp.
+            static mut ALTSTACK: [u8; 64 * 1024] = [0; 64 * 1024];
+            let mut ss: stack_t = std::mem::zeroed();
+            ss.ss_sp = core::ptr::addr_of_mut!(ALTSTACK) as *mut c_void;
+            ss.ss_size = core::mem::size_of::<[u8; 64 * 1024]>();
+            ss.ss_flags = 0;
+            sigaltstack(&ss, std::ptr::null_mut());
+            let mut sa: libc_sigaction = std::mem::zeroed();
+            let handler: extern "C" fn(i32, *mut c_void, *mut c_void) = segv_handler;
+            sa.sa_sigaction = handler as usize;
+            sa.sa_flags = 0x40000000 | 0x04000000; // SA_ONSTACK | SA_SIGINFO
+            sigaction(11, &sa, std::ptr::null_mut()); // SIGSEGV
+            sigaction(10, &sa, std::ptr::null_mut()); // SIGBUS
+        }
+    }
+    if std::env::var_os("COLD_NO_FORK").is_some() {
+        f();
+        return Ok(0);
+    }
     let pid = unsafe { fork() };
     if pid < 0 {
         return Err("fork failed".into());
@@ -88,10 +259,25 @@ pub fn mmap_rw(len: usize) -> Result<usize, String> {
     Ok(p as usize)
 }
 
-/// Flip JIT memory from writable to executable (W^X on arm64).
+/// Page-align and flip a range to RX.
+pub fn mprotect_exec_page(addr: usize, len: u64) -> Result<(), String> {
+    let page = crate::elf::PAGE_SIZE as usize;
+    let start = addr & !(page - 1);
+    let end = (addr + len as usize + page - 1) & !(page - 1);
+    mprotect_exec(start, end - start)
+}
+
+extern "C" {
+    fn __error() -> *mut i32;
+}
+
+/// Flip JIT memory from writable to executable (W^X on arm64). XNU re-arms
+/// the thread's JIT write-protect after each RX flip, so disable it first.
 pub fn mprotect_exec(addr: usize, len: usize) -> Result<(), String> {
+    unsafe { pthread_jit_write_protect_np(0) };
     if unsafe { mprotect(addr as *mut c_void, len, PROT_READ | PROT_EXEC) } != 0 {
-        return Err("mprotect(RX) on JIT memory failed".into());
+        let e = unsafe { *__error() };
+        return Err(format!("mprotect(RX) on JIT memory failed: errno {e} addr {addr:#x} len {len:#x}"));
     }
     Ok(())
 }

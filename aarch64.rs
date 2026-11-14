@@ -1,6 +1,6 @@
 //! aarch64 (EM_AARCH64) relocation implementation.
 
-use super::arch::{page, read_u32, write_u32, write_u64, Arch};
+use super::arch::{page, read_u32, write_u32, write_u64, Arch, DynKind};
 // aarch64 relocation types (ELF for the Arm 64-bit Architecture)
 pub const R_AARCH64_ABS64: u32 = 257;
 pub const R_AARCH64_ADR_PREL_PG_HI21: u32 = 275;
@@ -8,10 +8,18 @@ pub const R_AARCH64_ADD_ABS_LO12_NC: u32 = 277;
 pub const R_AARCH64_JUMP26: u32 = 282;
 pub const R_AARCH64_CALL26: u32 = 283;
 pub const R_AARCH64_RELATIVE: u32 = 1027;
+pub const R_AARCH64_COPY: u32 = 1024;
+pub const R_AARCH64_GLOB_DAT: u32 = 1025;
+pub const R_AARCH64_JUMP_SLOT: u32 = 1026;
+pub const R_AARCH64_IRELATIVE: u32 = 1032;
 
 // Instruction encodings the loader patches (see load.rs).
 pub const AARCH64_SVC0: u32 = 0xD400_0001; // svc #0
-pub const AARCH64_BLR_X16: u32 = 0xD63F_0200; // blr x16
+/// `brk #0`: the loader rewrites every `svc #0` to this and emulates the
+/// syscall from a SIGTRAP handler. A register-based trampoline (`blr x16`)
+/// cannot work: x16/x17 are ordinary scratch registers that real guests
+/// (musl's `_start_c`, `__libc_start_main`) use for their own tail calls.
+pub const AARCH64_BRK0: u32 = 0xD420_0000;
 pub const AARCH64_B: u32 = 0x1400_0000; // b <imm26>
 
 pub(crate) struct AArch64;
@@ -22,6 +30,15 @@ impl Arch for AArch64 {
     }
     fn relative(&self) -> u32 {
         R_AARCH64_RELATIVE
+    }
+    fn dyn_kind(&self, rtype: u32) -> DynKind {
+        match rtype {
+            R_AARCH64_RELATIVE => DynKind::Relative,
+            R_AARCH64_ABS64 | R_AARCH64_GLOB_DAT | R_AARCH64_JUMP_SLOT => DynKind::Sym,
+            R_AARCH64_COPY => DynKind::Copy,
+            R_AARCH64_IRELATIVE => DynKind::Irelative,
+            _ => DynKind::Skip,
+        }
     }
     fn apply(
         &self,
