@@ -38,6 +38,8 @@ pub const SIGBUS: i32 = 10;
 pub const SIGSEGV: i32 = 11;
 /// `brk` traps: the loader's rewritten syscall sites.
 pub const SIGTRAP: i32 = 5;
+/// `SIG_DFL` is 0 on both systems, so the guest's value passes straight through.
+pub const SIG_DFL: usize = 0;
 /// Darwin's `SA_ONSTACK`, `SA_SIGINFO` and `SA_NODEFER`. Not Linux's values:
 /// these are read by XNU, not by the guest.
 const SA_ONSTACK: i32 = 0x0001;
@@ -68,6 +70,7 @@ extern "C" {
     fn sigaction(sig: i32, sa: *const libc_sigaction, old: *mut libc_sigaction) -> i32;
     #[cfg(target_os = "macos")]
     fn sigaltstack(ss: *const stack_t, old: *mut stack_t) -> i32;
+    fn raise(sig: i32) -> i32;
     fn sigsetjmp(env: *mut c_void, savemask: i32) -> i32;
     fn siglongjmp(env: *mut c_void, val: i32) -> !;
     pub fn _exit(code: i32) -> !;
@@ -232,6 +235,121 @@ pub fn install_crash_handlers() -> Result<(), String> {
     Ok(())
 }
 
+/// Linux's signal numbers, which are asm-generic's and so the same on aarch64
+/// and riscv64, mapped onto Darwin's. The two disagree for most of the ones a
+/// guest actually uses: `SIGUSR1` is 10 on Linux and 30 here, `SIGCHLD` 17 and
+/// 20, `SIGBUS` 7 and 10.
+///
+/// `None` for a signal Darwin has no number for (`SIGSTKFLT`, `SIGPWR`) and for
+/// the ones cold keeps for itself — `SIGTRAP` is the syscall trap, `SIGSEGV` and
+/// `SIGBUS` are the crash handler — plus `SIGKILL`/`SIGSTOP`, which no process
+/// can catch.
+pub fn linux_to_darwin_signal(sig: u64) -> Option<i32> {
+    Some(match sig {
+        1 => 1,   // SIGHUP
+        2 => 2,   // SIGINT
+        3 => 3,   // SIGQUIT
+        4 => 4,   // SIGILL
+        6 => 6,   // SIGABRT
+        8 => 8,   // SIGFPE
+        10 => 30, // SIGUSR1
+        12 => 31, // SIGUSR2
+        13 => 13, // SIGPIPE
+        14 => 14, // SIGALRM
+        15 => 15, // SIGTERM
+        17 => 20, // SIGCHLD
+        18 => 19, // SIGCONT
+        20 => 18, // SIGTSTP
+        21 => 21, // SIGTTIN
+        22 => 22, // SIGTTOU
+        23 => 16, // SIGURG
+        24 => 24, // SIGXCPU
+        25 => 25, // SIGXFSZ
+        26 => 26, // SIGVTALRM
+        27 => 27, // SIGPROF
+        28 => 28, // SIGWINCH
+        29 => 23, // SIGIO
+        31 => 12, // SIGSYS
+        _ => return None,
+    })
+}
+
+/// The inverse of [`linux_to_darwin_signal`], for a signal the host delivered.
+pub fn darwin_to_linux_signal(sig: i32) -> Option<u64> {
+    Some(match sig {
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        4 => 4,
+        6 => 6,
+        8 => 8,
+        30 => 10,
+        31 => 12,
+        13 => 13,
+        14 => 14,
+        15 => 15,
+        20 => 17,
+        19 => 18,
+        18 => 20,
+        21 => 21,
+        22 => 22,
+        16 => 23,
+        24 => 24,
+        25 => 25,
+        26 => 26,
+        27 => 27,
+        28 => 28,
+        23 => 29,
+        12 => 31,
+        _ => return None,
+    })
+}
+
+/// Install `f` for a signal the *guest* asked to catch.
+///
+/// `SA_ONSTACK` so this shim runs on cold's alternate stack rather than on the
+/// guest's: `deliver` builds the guest's handler frame just below the *guest's*
+/// interrupted sp, and a shim running on that same stack would have its own
+/// frame overwritten by it. `SA_SIGINFO` because the guest's action may want the
+/// `siginfo_t`. The guest's handler itself still runs on the guest's stack —
+/// `deliver` points the restored sp at the frame it built there.
+pub fn install_guest_signal(
+    sig: i32,
+    f: extern "C" fn(i32, *mut c_void, *mut c_void),
+) -> Result<(), String> {
+    unsafe {
+        let mut sa: libc_sigaction = std::mem::zeroed();
+        sa.sa_sigaction = f as usize;
+        sa.sa_flags = SA_ONSTACK | SA_SIGINFO;
+        if sigaction(sig, &sa, std::ptr::null_mut()) != 0 {
+            return Err(format!("sigaction({sig}) failed: errno {}", last_errno()));
+        }
+    }
+    Ok(())
+}
+
+/// Put `sig` back to the host's default action, which is what the guest's
+/// `SIG_DFL` means.
+pub fn reset_signal(sig: i32) -> Result<(), String> {
+    unsafe {
+        let mut sa: libc_sigaction = std::mem::zeroed();
+        sa.sa_sigaction = SIG_DFL;
+        if sigaction(sig, &sa, std::ptr::null_mut()) != 0 {
+            return Err(format!("sigaction({sig}) failed: errno {}", last_errno()));
+        }
+    }
+    Ok(())
+}
+
+/// Deliver `sig` to this process, which is what the guest's `kill`/`tgkill` do.
+///
+/// `raise(3)` rather than `kill(getpid(), ...)`: it targets the calling thread,
+/// so the signal is delivered before this returns and the guest's handler runs
+/// while the caller still has its frame.
+pub fn raise_signal(sig: i32) -> i32 {
+    unsafe { raise(sig) }
+}
+
 /// Append `s` to `buf` at `n` (truncating at the end).
 unsafe fn put_str(buf: &mut [u8], n: &mut usize, s: &str) {
     for &b in s.as_bytes() {
@@ -344,7 +462,7 @@ const EXIT_GUEST_RETURNED: i32 = 125;
 
 /// What a shell reports for a process killed by a signal, which is what a guest
 /// crash becomes now that there is no child to `waitpid`.
-const SIGNAL_BASE: i32 = 128;
+pub const SIGNAL_BASE: i32 = 128;
 
 /// Darwin's `sigjmp_buf`: 196 bytes, 4-byte aligned — `jmp_buf`'s 192 plus the
 /// saved-mask flag. Measured, and pinned by a test.
@@ -708,6 +826,27 @@ mod tests {
         assert_eq!(SA_ONSTACK, 0x1);
         assert_eq!(SA_SIGINFO, 0x40);
         assert_eq!(SA_NODEFER, 0x10);
+    }
+
+    /// The two systems disagree on most signal numbers, so the mapping has to
+    /// round-trip — and the signals cold keeps for itself must not be in it.
+    #[test]
+    fn the_signal_numbers_round_trip() {
+        for linux in 1..65u64 {
+            if let Some(host) = linux_to_darwin_signal(linux) {
+                assert_eq!(darwin_to_linux_signal(host), Some(linux), "linux {linux}");
+            }
+        }
+        // SIGTRAP is the syscall trap, SIGBUS/SIGSEGV the crash handler, and
+        // SIGKILL/SIGSTOP cannot be caught by anyone.
+        for linux in [5, 7, 9, 11, 19] {
+            assert_eq!(linux_to_darwin_signal(linux), None, "linux {linux}");
+        }
+        // The ones that actually differ, pinned: a guest's SIGUSR1 is 10 and
+        // Darwin's is 30, SIGUSR2 12 and 31, SIGCHLD 17 and 20.
+        assert_eq!(linux_to_darwin_signal(10), Some(30));
+        assert_eq!(linux_to_darwin_signal(12), Some(31));
+        assert_eq!(linux_to_darwin_signal(17), Some(20));
     }
 
     /// `sigsetjmp` writes this struct, so a short buffer is memory corruption

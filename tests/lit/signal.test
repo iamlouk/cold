@@ -1,0 +1,43 @@
+; A guest that installs its own signal handlers.
+;
+; The loader does not call the handler itself. It rewrites the interrupted
+; context so the guest resumes *at* the handler, which keeps the handler on the
+; guest's own stack running as ordinary guest code — and that is what lets the
+; handler return through `rt_sigreturn` as a plain syscall rather than a second
+; signal-handler trick.
+;
+; The sysroot has no <asm/sigcontext.h>, so <signal.h> will not compile; the
+; fixture declares the pieces it needs with the layouts measured from the
+; sysroot's own headers.
+;
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -pie -nostartfiles -nodefaultlibs -isystem %examples/sysroot/usr/include -isystem %examples/sysroot/usr/include/aarch64-linux-gnu -o %t.d/signal %examples/signal.c %examples/asm/glibcstart_aarch64.s -L%examples/sysroot/lib -lc
+; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %t.d/signal | %FileCheck %s
+
+; The handler runs and the guest carries on afterwards, which is the whole
+; `rt_sigreturn` path: the restorer stub traps, cold restores the machine from
+; the frame, and the guest resumes where it was interrupted.
+; CHECK: {{^}}usr1 hits=1 sig=10{{$}}
+
+; Twice, so the frame is rebuilt rather than consumed.
+; CHECK: {{^}}again hits=2{{$}}
+
+; A second signal gets its own handler, and the Linux number is what the guest
+; sees — not Darwin's 30/31.
+; CHECK: {{^}}usr2 hits=3 sig=12{{$}}
+
+; `SA_RESETHAND` delivers once and puts the action back to `SIG_DFL`.
+; CHECK: {{^}}alrm hits=4 sig=14{{$}}
+
+; A blocked signal is held rather than delivered, and arrives on unblock. The
+; count not moving on the first line is the assertion.
+; CHECK: {{^}}blocked hits=4{{$}}
+; CHECK: {{^}}unblocked hits=5{{$}}
+
+; The three signals cold keeps for itself are refused with EINVAL rather than
+; accepted and silently never delivered: SIGTRAP is the syscall trap, SIGSEGV
+; the crash handler, SIGKILL uncatchable.
+; CHECK: {{^}}trap=-1{{$}}
+; CHECK: {{^}}segv=-1{{$}}
+; CHECK: {{^}}kill=-1{{$}}
+; CHECK: guest exit code: 0

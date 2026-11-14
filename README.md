@@ -207,6 +207,34 @@ file-backed mapping is mapped anonymous and filled from the descriptor, because 
 flat address space has no way to map a file; `MAP_SHARED` is therefore treated as
 `MAP_PRIVATE`, and a write to the mapping never reaches the file.
 
+**Signals**: `rt_sigaction`, `rt_sigprocmask`, `sigaltstack`, `kill` and `tgkill`
+are real. The loader does not call the guest's handler: it rewrites the
+interrupted `ucontext` so the guest resumes *at* the handler, on the guest's own
+stack, as ordinary guest code. That is what lets the handler return through
+`rt_sigreturn` as a plain syscall — `lr` points at an eight-byte stub, `movz x8,
+#139; brk #0x100`, and the trap restores the machine from the frame cold built.
+The frame is cold's own layout, not Linux's `rt_sigframe`, and the `ucontext_t`
+in it is a zeroed placeholder: a handler that dereferences it gets zeroes rather
+than a fault.
+
+Two paths reach `deliver`, and they are separate on purpose. A signal the guest
+raises itself arrives through `tgkill`, so the trap handler already has the
+guest's context. One that arrives from outside interrupts whatever the process
+was doing, and the host handler's `ucontext` describes that — which is the guest
+only if the guest was running. If it was inside a syscall, the context describes
+cold's own code on the alternate stack, where there is no guest stack to build a
+frame on; the signal is parked in an atomic and delivered once the trap returns.
+It cannot wait for the runtime lock instead: that lock is held for the whole of a
+syscall, including a blocking one, so waiting would deadlock against the thread
+the signal interrupted.
+
+`SIGTRAP`, `SIGSEGV` and `SIGBUS` are refused with `EINVAL` rather than accepted
+and never delivered — cold owns all three — and so are `SIGKILL` and `SIGSTOP`,
+which no process can catch. `SIGTRAP` is never blockable, or the guest's next
+`brk` would hang. `sigaltstack` is recorded but not used: cold's own handlers
+already own the process's alternate stack. The rv64 interpreter has none of
+this — it installs no host handler, so `rt_sigreturn` is `ENOSYS` there.
+
 ## How cold calls ifunc resolvers
 
 `R_*_IRELATIVE` relocations (ifuncs) name a *resolver function* that must be
@@ -437,6 +465,7 @@ end-to-end run — so a failure names the step that broke:
 | linking (rv64) | `link-load-rv64`, `rv64-multi-object`, `rv64-weak-symbol`, `rv64-bss`, `rv64-reloc-encoding`, `rv64-relax` |
 | loading | `load-run-aarch64`, `run-aarch64`, `run-riscv64`, `inspect-object`, `rv64-inspect-object`, `inspect-linked`, `malformed`, `negative`, `seal-overlap` |
 | syscalls | `unknown-syscall`, `bad-pointer-aarch64`, `guest-trap`, `guest-crash` (a faulting guest is reported as `128 + signal`, not a dead loader), `args-auxv-aarch64`, `big-env`, `identity` (the guest is told the host's pid and ids), `ioctl` (the forwarded requests, and `ENOTTY` for the rest) |
+| signals | `signal` (a handler runs and the guest carries on, twice; a second signal; `SA_RESETHAND`; block and unblock; the signals cold refuses), `signal-external` (a signal from outside the process, both while the guest is running its own code and while it is blocked in a syscall) |
 | syscalls (rv64) | `rv64-unknown-syscall`, `rv64-guest-trap`, `rv64-errno` |
 | dynamic | `dynamic-aarch64` (freestanding `.so` + PLT), `rv64-dynamic`, `relr` (`DT_RELR` bitmap relocations) |
 | shared libraries | `so-chain` (`DT_NEEDED` two deep), `so-versions` (`DT_VERSYM`/`DT_VERNEED`), `library-path` (`-L` before the sysroot) |

@@ -1,0 +1,21 @@
+; A guest that waits for a signal from outside the process.
+;
+; The two delivery paths differ. A signal that arrives while the guest is running
+; its own code is delivered straight away: cold rewrites the interrupted context
+; so the guest resumes at its handler. One that arrives while cold is emulating a
+; syscall interrupts cold's own code, where there is no guest stack to build a
+; handler frame on, so it is held until the trap returns.
+;
+; The driver sends SIGUSR1 while the guest spins in its own loop and SIGUSR2
+; while it is blocked in `read`, so both paths are exercised.
+;
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -pie -nostartfiles -nodefaultlibs -isystem %examples/sysroot/usr/include -isystem %examples/sysroot/usr/include/aarch64-linux-gnu -o %t.d/signal-external %examples/signal-external.c %examples/asm/glibcstart_aarch64.s -L%examples/sysroot/lib -lc
+; RUN: sh %S/signal-external.sh %cold %examples/sysroot %t.d/signal-external %t.d/out.txt %t.d/stdin.fifo
+; RUN: %FileCheck %s < %t.d/out.txt
+
+; The handler ran for the signal that arrived in guest code, and the guest
+; carried on from where it was interrupted.
+; CHECK: {{^}}first hits=1 sig=10{{$}}
+; The second arrived mid-syscall, was held, and ran once the trap returned.
+; CHECK: {{^}}second hits=2 sig=12{{$}}

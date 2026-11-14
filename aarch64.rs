@@ -203,6 +203,12 @@ pub fn brk(imm: u16) -> u32 {
     0xD420_0000 | ((imm as u32) << 5)
 }
 
+/// `movz x<rd>, #<imm16>` — a small constant into a register with no literal
+/// pool, which is what a stub needs.
+pub fn movz_x(rd: u32, imm: u16) -> u32 {
+    0xD280_0000 | ((imm as u32) << 5) | rd
+}
+
 /// The immediate of a `brk`, or `None` if `word` is not one.
 pub fn brk_imm(word: u32) -> Option<u16> {
     (word & 0xFFE0_001F == 0xD420_0000).then_some(((word >> 5) & 0xffff) as u16)
