@@ -14,4 +14,6 @@
 
 ; CHECK: dynamic: 2 image(s), 1346 relocs, 559 svc patched
 ; CHECK: initialisers: 4
-; CHECK: ifunc: 2 resolver(s) deferred (no --run) [__gettimeofday, gettimeofday, memchr, memcpy, memmove, memset, strlen]
+; The names are the two ifuncs whose resolvers the IRELATIVE relocations point
+; at, not every STT_GNU_IFUNC symbol in libc (there are seven of those).
+; CHECK: ifunc: 2 resolver(s) deferred (no --run) [memchr, strlen]

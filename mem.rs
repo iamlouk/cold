@@ -28,6 +28,12 @@ pub trait Mem {
     fn alloc(&mut self, len: usize) -> Result<u64, String>;
     /// Like [`Mem::alloc`], but the result will be sealed executable later.
     fn alloc_code(&mut self, len: usize) -> Result<u64, String>;
+    /// Place `len` bytes at exactly `addr`.
+    ///
+    /// Only the flat address space can do this. A native `ET_EXEC` would need
+    /// `MAP_FIXED`, which XNU rejects for JIT memory, so the native path
+    /// refuses `ET_EXEC` before it gets here.
+    fn reserve(&mut self, addr: u64, len: usize) -> Result<u64, String>;
     fn read_u32(&self, addr: u64) -> Result<u32, String>;
     fn read_u64(&self, addr: u64) -> Result<u64, String>;
     fn write_u64(&mut self, addr: u64, v: u64) -> Result<(), String>;
@@ -102,6 +108,13 @@ impl Mem for HostMem {
             return Err(format!("out of mapping slots, cannot record {len:#x} bytes"));
         }
         Ok(base as u64)
+    }
+
+    fn reserve(&mut self, addr: u64, _len: usize) -> Result<u64, String> {
+        Err(format!(
+            "cannot place an ET_EXEC image at {addr:#x}: the kernel chooses the base \
+             address for a natively executed guest"
+        ))
     }
 
     fn read_u32(&self, addr: u64) -> Result<u32, String> {
@@ -184,6 +197,12 @@ impl Mem for Memory {
 
     fn alloc_code(&mut self, len: usize) -> Result<u64, String> {
         Mem::alloc(self, len)
+    }
+
+    fn reserve(&mut self, addr: u64, len: usize) -> Result<u64, String> {
+        Memory::reserve(self, addr, len).ok_or_else(|| {
+            format!("cannot place {len:#x} bytes at {addr:#x}: outside guest memory or already used")
+        })
     }
 
     fn read_u32(&self, addr: u64) -> Result<u32, String> {

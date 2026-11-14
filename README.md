@@ -2,7 +2,10 @@
 
 `cold` links relocatable ELF objects (`.o`) into a static-PIE executable
 (ET_DYN, linked at base 0) and loads/runs it — in-process, on this macOS arm64
-host. No x86 anywhere. The only dependency is `clap` (CLI parsing).
+host. No x86 anywhere. The only external dependency is `clap` (CLI parsing);
+the rv64 execution engine is the in-tree `riscv64-sim` submodule, built with
+`default-features = false` so that cold supplies the ELF parser, the syscalls
+and the CLI.
 
 It exists to answer one question: **who actually does what when a program
 starts?** The answer is spread across four layers, and `cold` implements the
@@ -39,6 +42,19 @@ through a small stub that installs the guest stack. On Linux the kernel does
 exactly this; for dynamic binaries `e_entry` is `ld.so`, which is the part we
 replace with our own mini ld.so (`load_needed` + `Scope` + `relocate`).
 
+**Two engines** (`mem.rs`): the loader never touches memory directly. It writes
+through a `Mem` trait with two implementations, and that is the whole difference
+between running a guest natively and interpreting it. `HostMem` is the process's
+own address space: `alloc` is `mmap`, `seal_exec` is `mprotect`, and the loader
+keeps a registry of the mappings it made so it can find the image again.
+`impl Mem for Memory` is the rv64 interpreter's flat array, where `alloc` is a
+bump pointer and `seal_exec` is a no-op because nothing is ever executed by the
+CPU. Everything above the trait — phdr walking, relocation, TLS, initialisers,
+the syscall table — is shared, so the two paths cannot drift apart. The one
+thing that does not abstract is the syscall *mechanism*: a native guest traps
+into a signal handler, an interpreted guest calls a Rust function. Both end up
+in the same `dispatch` with the same Linux numbers.
+
 **Initialisers** (`init_functions`): before `e_entry`, the loader calls each
 image's `DT_INIT` and then its `DT_INIT_ARRAY` entries in ascending order, with
 dependencies first — the order ld.so uses. They run from the entry stub rather
@@ -47,7 +63,7 @@ than from the loader because they are guest code: they may execute `svc`, so the
 guest must already have a stack.
 
 **Thread-local storage** (`setup_tls_region`): every module's `PT_TLS` segment
-is copied into one region, and `TPIDR_EL0` is set to its base. The two ways a
+is copied into one region, and the thread pointer is set to its base. The two ways a
 guest reaches its TLS constrain placement differently. The main executable uses
 the local-exec model, so the linker baked `st_value + gap` straight into its
 instructions and its block must sit at exactly `gap`. A shared library cannot
@@ -58,36 +74,62 @@ any offset congruent to its gap modulo its alignment works. The gap itself is
 uses, so a guest linked by lld and loaded by cold agrees with one linked and
 loaded by glibc.
 
+**Why the thread pointer is rewritten** (`aarch64::patch_thread_pointer`):
+macOS reserves `TPIDR_EL0`. EL0 can write it, but the kernel restores its own
+value on every context switch — preemption included, not just blocking syscalls.
+A guest that reads it after being descheduled gets a small integer, which is why
+the glibc crashes were nondeterministic and landed at different pcs across runs.
+So cold patches the guest's code instead of trusting the register: every
+`mrs x<rt>, tpidr_el0` becomes `adrp x<rt>, <tp page>` (the TLS block is
+page-aligned, so `adrp` reproduces the thread pointer exactly — same four bytes,
+same register, no flags) and every `msr tpidr_el0, x<rt>` becomes a `nop` (the
+loader owns the thread pointer; glibc's `TLS_INIT_TP` would point it at a block
+cold never filled).
+
 **Syscalls**: guests are real Linux aarch64 code. The loader rewrites every
 `svc #0` to `brk #0` and installs a SIGTRAP handler; the handler reads the
 number from `x8` and args from `x0`-`x5` out of the interrupted `ucontext`,
 translates Linux→Darwin (`write`→stdout, `brk`/`mmap`→a guest heap,
 `exit_group`→`_exit`, ...), writes the result back into `x0`, skips the 4-byte
 `brk`, and returns. No register convention is involved, so guest code is free
-to use `x16`/`x17` (musl does, for its own tail calls — a `blr x16` trampoline
-cannot work). The handler first checks the trap pc against the table of sites
+to use `x16`/`x17` (musl does, for its own tail calls), which is why the syscall
+is emulated from a SIGTRAP handler rather than a register-based trampoline. The handler first checks the trap pc against the table of sites
 we actually patched, so a guest's own `brk` (musl's `a_crash()` is literally
 `brk #0`) is reported as a guest trap instead of being misread as a syscall.
 The guest runs in a forked child so its exit status is reported like `waitpid`.
 
-## What cold refuses to do: ifunc
+## How cold calls ifunc resolvers
 
 `R_*_IRELATIVE` relocations (ifuncs) name a *resolver function* that must be
-called to learn the real implementation's address. A resolver is ordinary libc
-code that expects libc to be initialised first — TLS, the allocator,
-`__libc_early_init`. Calling one from the loader dereferences uninitialised state
-and dies with `EXC_BAD_ACCESS`. cold therefore recognises the relocation, names
-the resolvers and the exported ifunc symbols, and stops with an explanation
-instead of crashing. This is the concrete reason a real glibc `printf` hello
-world does not run here yet; everything up to that point does.
+called to learn the real implementation's address. `apply_irelative` does
+exactly that, in the same place ld.so does: after every other relocation (a
+resolver may read relocated data) and before the initialisers (an initialiser
+may call the resolved function). It is the one place the loader runs guest code
+outside the guest's own entry path, and it is unavoidable — an ifunc's address
+*is* the return value of a function.
 
-## Why ET_DYN and not ET_EXEC
+glibc's resolvers read `_rtld_global_ro.dl_hwcap` out of ld.so's data to pick a
+CPU-specific implementation. That struct is zero here, which reads as "no
+optional CPU features", so the resolvers return their generic implementations —
+the correct answer for a loader that does no feature detection. A resolver that
+returns 0 is a bug in the guest, and cold says so rather than storing a null
+function pointer.
+
+Resolvers only run under `--run`: `cold load` without it must not execute
+anything.
+
+## Why a natively executed guest must be ET_DYN
 
 XNU rejects `MAP_JIT|MAP_FIXED` with `EINVAL`, so executable memory is always
 kernel-placed. A non-PIC `ET_EXEC` guest demands a specific address, so it can
-be linked and inspected here but never run. Everything that executes must be
-position-independent, which is also why the linker emits `R_*_RELATIVE` entries
-and the loader has to add the bias.
+be linked and inspected here but never run natively. Everything that executes on
+the CPU must be position-independent, which is also why the linker emits
+`R_*_RELATIVE` entries and the loader has to add the bias.
+
+The interpreter has no such constraint: it places the image itself, so an
+`ET_EXEC` rv64 guest runs at its link-time addresses, the way a kernel maps one.
+That is why `examples/hello_musl_rv64.elf` is `ET_EXEC` and the aarch64 fixture
+is `ET_DYN`.
 
 ## The 16 KiB page trap
 
@@ -111,7 +153,7 @@ one non-contiguous RX seal per JIT mapping.
 sh examples/build.sh          # build the example .o files
 cold link  --arch aarch64 -o sum.elf examples/sum_aarch64.o
 cold load  --arch aarch64 --run sum.elf     # prints "ok", reports exit 42
-cold load  --arch riscv64 sum_rv.elf        # structural verify (no rv64 exec here)
+cold load  --arch riscv64 --run sum_rv.elf  # interpreted, reports exit 42
 cold inspect sum.elf                        # headers, phdrs, sections, dynamic,
                                             # symbols, relocations
 
@@ -119,6 +161,9 @@ cold inspect sum.elf                        # headers, phdrs, sections, dynamic,
 cold load --arch aarch64 --run examples/hello_musl.elf
 # guest argv + a filtered environment (--clear-env drops the host env):
 cold load --arch aarch64 --run --clear-env --env FOO=bar examples/hello_musl.elf one two
+
+# the same C source, for rv64, on the interpreter:
+cold load --arch riscv64 --run examples/hello_musl_rv64.elf one two
 ```
 
 ## Files
@@ -132,15 +177,17 @@ riscv64.rs    R_RISCV_* relocations
 elf.rs        ELF64 types, parsing, serialization
 link.rs       the linker
 load.rs       the loader (incl. Linux syscall interception)
+mem.rs        the Mem trait: the process's address space vs the interpreter's
 sys.rs        Darwin FFI: mmap/MAP_JIT/mprotect/signals/fork
 tests/lit/    lit + FileCheck suite (run via `cargo test`)
 examples/asm/ guest programs: sum, args, brk, badsys, bss, weak, libfoo,
               dynmain, init, dtinit, initlib, initmain
 examples/tls.c + tlslib.c + tlsuser.c   thread-local storage, both models
 examples/ifunc.c + ifuncuser.c          an ifunc the linker cannot fold
-examples/hello_musl.c + .elf  real static-PIE musl libc hello world
+examples/hello_musl.c + .elf  real static-PIE musl libc hello world (aarch64)
+examples/hello_musl_rv64.elf  the same source, static ET_EXEC, for the interpreter
 examples/sysroot/             Debian aarch64 glibc sysroot (for the .so work)
-third_party/riscv64-sim/      submodule: the rv64 interpreter to embed
+riscv64-sim/                  submodule: the rv64 interpreter, embedded
 ```
 
 ## Tests

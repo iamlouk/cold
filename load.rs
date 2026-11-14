@@ -92,6 +92,12 @@ static GUEST_HEAP_BASE: AtomicU64 = AtomicU64::new(0);
 static GUEST_BRK: AtomicU64 = AtomicU64::new(0);
 
 const STACK_SIZE: usize = 128 * 1024;
+/// Room below the thread pointer for the parts of the TCB that live at negative
+/// offsets. glibc's `__libc_init_first` reads `struct pthread` at `TP - 0x648`,
+/// so a TP at the very base of its mapping faults — nondeterministically, since
+/// it depends on what `mmap` put below. A whole page, because `adrp` needs TP
+/// page-aligned.
+const TCB_HEADROOM: u64 = 0x1000;
 const STACK_ALIGN: usize = 16;
 const AT_RANDOM_LEN: usize = 16;
 
@@ -199,7 +205,13 @@ impl Image {
         // The guest's page size, not the host's: on the interpreter path there
         // are no host pages at all, and the layout must not depend on them.
         let map_len = align_up(span, PAGE_SIZE) as usize;
-        let base = mem.alloc_code(map_len)?;
+        // A kernel maps an ET_EXEC at its link-time addresses and a PIE
+        // wherever it likes. Only the flat address space can do the former.
+        let base = if ehdr.e_type == ET_EXEC {
+            mem.reserve(min_vaddr, map_len)?
+        } else {
+            mem.alloc_code(map_len)?
+        };
         // On the host path `base` is a high mmap address, so this cannot
         // underflow; on the flat path it starts at MEMORY_BASE, so an image
         // linked above that would wrap.
@@ -315,6 +327,19 @@ impl Image {
         Ok(out)
     }
 
+    /// The name of the ifunc whose resolver sits at `value`, if any.
+    ///
+    /// An `R_*_IRELATIVE` relocation carries no symbol index — the addend *is*
+    /// the resolver's address — so the only way to name it is to find the
+    /// `STT_GNU_IFUNC` symbol that points at the same place.
+    fn ifunc_at(&self, value: u64) -> Result<Option<String>, String> {
+        Ok(self
+            .dynsyms()?
+            .into_iter()
+            .find(|s| s.stype == STT_GNU_IFUNC && s.value == value)
+            .map(|s| s.name))
+    }
+
     /// Record this image's `PT_TLS` segment. Placement happens later, in
     /// `setup_tls_region`, because every module's block has to share one thread
     /// pointer.
@@ -348,26 +373,6 @@ impl Image {
         Ok(())
     }
 
-    /// Symbols whose value is a resolver to call, not an address to use.
-    fn ifuncs(&self) -> Result<Vec<String>, String> {
-        Ok(self
-            .dynsyms()?
-            .into_iter()
-            .filter(|s| s.stype == STT_GNU_IFUNC)
-            .map(|s| s.name)
-            .collect())
-    }
-}
-
-/// Every exported ifunc symbol across all images, sorted and deduplicated.
-fn ifunc_names(images: &[Image]) -> Result<Vec<String>, String> {
-    let mut names = Vec::new();
-    for img in images {
-        names.extend(img.ifuncs()?);
-    }
-    names.sort();
-    names.dedup();
-    Ok(names)
 }
 
 /// One defined dynamic symbol. `value` is an offset, not an address: for a TLS
@@ -422,9 +427,12 @@ pub fn load(
 ) -> Result<LoadReport, String> {
     let file = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let ehdr = parse_ehdr(&file)?;
-    if ehdr.e_type != ET_DYN {
+    // A natively executed guest must be position-independent: XNU rejects
+    // MAP_JIT|MAP_FIXED, so the kernel has to choose the base address. The
+    // interpreter has no such constraint — it places the image itself.
+    if ehdr.e_type != ET_DYN && arch == ArchKind::AArch64 {
         return Err(format!(
-            "e_type {}: only ET_DYN (position-independent) guests can run here — \
+            "e_type {}: only ET_DYN (position-independent) guests can run natively — \
              XNU rejects MAP_JIT|MAP_FIXED, so the kernel must choose the base address",
             ehdr.e_type
         ));
@@ -475,9 +483,9 @@ pub fn load(
     // Only call the resolvers when we are actually going to run: they are guest
     // code, and `cold load` without --run must not execute anything.
     // An ifunc resolver is guest code, so only the native engine can call it.
-    // It runs here rather than in the child because the child is forked later;
-    // the crash dump is installed first so a faulting resolver is reported
-    // instead of taking the loader down silently.
+    // It runs here rather than in the child because the child is forked later,
+    // so under COLD_DEBUG=1 the crash dump is installed first: a faulting
+    // resolver is then reported instead of taking the loader down silently.
     let ifuncs = if run && arch == ArchKind::AArch64 {
         sys::install_crash_handlers();
         let n = apply_irelative(&pending_ifunc, mem)?;
@@ -512,7 +520,14 @@ pub fn load(
         verify.push(format!("initialisers: {}", inits.len()));
     }
     if !pending_ifunc.is_empty() {
-        let names = ifunc_names(&images)?;
+        // The names come from the IRELATIVE relocations, not from every
+        // STT_GNU_IFUNC symbol: those are different sets, and only the former
+        // are resolvers cold actually calls.
+        let names: Vec<&str> = pending_ifunc
+            .iter()
+            .map(|(_, _, n)| n.as_str())
+            .filter(|n| !n.is_empty())
+            .collect();
         verify.push(format!(
             "ifunc: {} resolver(s) {}{}",
             pending_ifunc.len(),
@@ -641,6 +656,10 @@ impl Scope {
     }
 }
 
+/// A deferred IRELATIVE relocation: where the result goes, the resolver to call,
+/// and the symbol name (only for the trace output).
+type PendingIfunc = (u64, u64, String);
+
 /// Apply RELA + JMPREL for every image, returning the count and the IRELATIVE
 /// (ifunc) relocations that still need a resolver call.
 ///
@@ -654,7 +673,7 @@ fn relocate(
     a: &dyn Arch,
     mem: &mut dyn Mem,
     skipped: &mut Vec<u32>,
-) -> Result<(usize, Vec<(u64, u64)>), String> {
+) -> Result<(usize, Vec<PendingIfunc>), String> {
     let mut irel = Vec::new();
     let mut applied = 0;
     // Libraries first, then main: both see the full scope.
@@ -684,14 +703,14 @@ fn relocate(
 /// return their generic implementations — correct for a loader that does no
 /// feature detection. A resolver that returns 0 is a bug in the guest, and we
 /// say so rather than storing a null function pointer.
-fn apply_irelative(pending: &[(u64, u64)], mem: &mut dyn Mem) -> Result<usize, String> {
+fn apply_irelative(pending: &[PendingIfunc], mem: &mut dyn Mem) -> Result<usize, String> {
     if pending.is_empty() {
         return Ok(0);
     }
     // A resolver is guest code: it may execute `svc`, so the trap handler has to
     // be live before the first call.
     sys::install_trap_handler(trap_handler);
-    for (target, resolver) in pending {
+    for (target, resolver, _) in pending {
         let f: extern "C" fn() -> u64 = unsafe { std::mem::transmute(*resolver as usize) };
         let addr = f();
         if addr == 0 {
@@ -713,7 +732,7 @@ fn apply_rela_table(
     scope: &Scope,
     a: &dyn Arch,
     mem: &mut dyn Mem,
-    irelative_out: &mut Vec<(u64, u64)>,
+    irelative_out: &mut Vec<PendingIfunc>,
     skipped: &mut Vec<u32>,
 ) -> Result<usize, String> {
     let img = &images[img_idx];
@@ -799,7 +818,10 @@ fn apply_rela_table(
             }
             // One module, so every TLS symbol belongs to module 1.
             DynKind::TlsDtpmod => mem.write_u64(target, 1)?,
-            DynKind::Irelative => irelative_out.push((target, img.bias + addend as u64)),
+            DynKind::Irelative => {
+                let name = img.ifunc_at(addend as u64)?.unwrap_or_default();
+                irelative_out.push((target, img.bias + addend as u64, name));
+            }
             // Not applied, so not counted: the report is the teaching output,
             // and a guest with an unimplemented relocation type must not look
             // fully relocated.
@@ -867,8 +889,8 @@ fn setup_tls_region(images: &mut [Image], a: &dyn Arch, mem: &mut dyn Mem) -> Re
         };
         cursor = tls.tp_offset + tls.memsz;
     }
-    let len = align_up(cursor, sys::host_page_size() as u64) as usize;
-    let base = mem.alloc(len)?;
+    let len = align_up(cursor + TCB_HEADROOM, PAGE_SIZE) as usize;
+    let base = mem.alloc(len)? + TCB_HEADROOM;
     for img in images.iter() {
         let Some(tls) = &img.tls else { continue };
         let src = &img.file[tls.offset as usize..(tls.offset + tls.filesz) as usize];
@@ -1176,10 +1198,14 @@ impl SyscallHandler for InterpHost {
 /// the three registers the ABI defines at `_start` and hand the machine to the
 /// interpreter.
 ///
-/// The initialisers are *not* run here, unlike the native path: the guest's own
-/// libc runs them from its own `DT_INIT_ARRAY` during `__libc_start_main`, and
-/// running them twice would be a bug. On the native path cold runs them because
-/// it also has to be the dynamic loader; here the guest is self-contained.
+/// The initialisers are *not* run here, unlike the native path. The rule is
+/// about who plays ld.so: a static guest's own libc runs its `DT_INIT_ARRAY`
+/// during `__libc_start_main` (musl's `libc_start_init`), so running them again
+/// would be a bug; a dynamic guest's initialisers are ld.so's job, which is why
+/// the native path runs them.
+///
+/// TODO(dynamic-rv64): once a dynamically linked rv64 guest is supported, this
+/// path has to run them too — it is the ld.so in that case.
 #[cfg(feature = "rv64")]
 fn run_guest_interp(
     mut flat: Memory,
