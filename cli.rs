@@ -1,8 +1,9 @@
 //! cold — educational multi-arch (aarch64/rv64) ELF linker + loader.
 //!
 //! Usage:
-//!   cold link   --arch ARCH -o OUT.elf [--entry SYM] OBJ...
-//!   cold load   --arch ARCH [--run] [--sysroot DIR] [--clear-env] [--env K=V]... FILE.elf [ARGS...]
+//!   cold link    --arch ARCH -o OUT.elf [--entry SYM] OBJ...
+//!   cold load    [--arch ARCH] [--run] [--sysroot DIR] [--clear-env] [--env K=V]... FILE.elf [ARGS...]
+//!   cold run     [--sysroot DIR] [--clear-env] [--env K=V]... FILE.elf [ARGS...]
 //!   cold inspect FILE.elf
 //!
 //! `cold <cmd> --help` explains each flag.
@@ -42,17 +43,17 @@ enum Cmd {
     },
     /// Load an ELF image; with --run, execute it (Linux-ABI syscalls intercepted)
     Load {
-        /// ISA of the guest; must match its e_machine
+        /// ISA of the guest; default: read it from the ELF header
         #[arg(long, value_enum)]
-        arch: ArchKind,
+        arch: Option<ArchKind>,
         /// run the guest and report its exit code: aarch64 runs natively in a
         /// forked child, rv64 runs on the interpreter, in-process
         #[arg(long)]
         run: bool,
-        /// where to look for DT_NEEDED libraries, relative to the current
-        /// directory (so the default only resolves from the repo root)
-        #[arg(long, default_value = "examples/sysroot/lib")]
-        sysroot: PathBuf,
+        /// where to look for DT_NEEDED libraries; default: the sysroot for the
+        /// guest's arch under examples/
+        #[arg(long)]
+        sysroot: Option<PathBuf>,
         /// drop all host environment variables before applying --env
         #[arg(long)]
         clear_env: bool,
@@ -62,6 +63,24 @@ enum Cmd {
         /// ELF file (also becomes the guest's argv[0])
         file: PathBuf,
         /// extra guest command-line arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Load and run an ELF image, taking its ISA from the header
+    Run {
+        /// where to look for DT_NEEDED libraries; default: the sysroot for the
+        /// guest's arch under examples/
+        #[arg(long)]
+        sysroot: Option<PathBuf>,
+        /// drop all host environment variables before applying --env
+        #[arg(long)]
+        clear_env: bool,
+        /// set/override one guest env var (KEY=VAL, repeatable)
+        #[arg(long = "env", value_name = "KEY=VAL")]
+        env: Vec<String>,
+        /// ELF file (also becomes the guest's argv[0])
+        file: PathBuf,
+        /// guest command-line arguments
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -87,7 +106,10 @@ fn run(cli: &Cli) -> Result<(), String> {
     match &cli.cmd {
         Cmd::Link { arch, output, entry, objects } => cmd_link(*arch, output, entry, objects),
         Cmd::Load { arch, run, sysroot, clear_env, env, file, args } => {
-            cmd_load(*arch, *run, sysroot, *clear_env, env, file, args)
+            cmd_load(*arch, *run, sysroot.as_deref(), *clear_env, env, file, args)
+        }
+        Cmd::Run { sysroot, clear_env, env, file, args } => {
+            cmd_load(None, true, sysroot.as_deref(), *clear_env, env, file, args)
         }
         Cmd::Inspect { file } => cmd_inspect(file),
     }
@@ -112,9 +134,9 @@ fn cmd_link(arch: ArchKind, output: &Path, entry: &str, objects: &[PathBuf]) -> 
 }
 
 fn cmd_load(
-    arch: ArchKind,
+    arch: Option<ArchKind>,
     run: bool,
-    sysroot: &Path,
+    sysroot: Option<&Path>,
     clear_env: bool,
     env: &[String],
     file: &Path,

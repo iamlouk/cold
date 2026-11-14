@@ -223,6 +223,18 @@ cold load --arch aarch64 --run --clear-env --env FOO=bar examples/hello_musl.elf
 cold load --arch riscv64 --run examples/hello_musl_rv64.elf one two
 ```
 
+`cold run` is `cold load --run` with the ISA taken from `e_machine`, so the
+arch never has to be repeated — the header already says it. The sysroot default
+follows the arch too, so a dynamic guest needs no flags either:
+
+```sh
+cold run examples/hello_musl_rv64.elf one two   # riscv64, from the header
+cold run sum.elf                                # aarch64, from the header
+```
+
+`--arch` still exists on `load` and is still checked: an explicit arch that
+disagrees with the header is an error rather than a silent override.
+
 ## Files
 
 ```
@@ -264,14 +276,14 @@ end-to-end run — so a failure names the step that broke:
 | Area | Tests |
 | --- | --- |
 | linking | `link-aarch64`, `multi-object-aarch64`, `weak-symbol`, `bss-aarch64`, `align-aarch64`, `lld-crosscheck` |
-| linking (rv64) | `link-load-rv64`, `rv64-multi-object`, `rv64-weak-symbol`, `rv64-bss`, `rv64-reloc-encoding` |
-| loading | `load-run-aarch64`, `inspect-object`, `inspect-linked`, `malformed`, `negative` |
+| linking (rv64) | `link-load-rv64`, `rv64-multi-object`, `rv64-weak-symbol`, `rv64-bss`, `rv64-reloc-encoding`, `rv64-relax` |
+| loading | `load-run-aarch64`, `run-aarch64`, `run-riscv64`, `inspect-object`, `rv64-inspect-object`, `inspect-linked`, `malformed`, `negative`, `seal-overlap` |
 | syscalls | `unknown-syscall`, `bad-pointer-aarch64`, `guest-trap`, `args-auxv-aarch64`, `big-env` |
-| syscalls (rv64) | `rv64-unknown-syscall`, `rv64-guest-trap` |
+| syscalls (rv64) | `rv64-unknown-syscall`, `rv64-guest-trap`, `rv64-errno` |
 | dynamic | `dynamic-aarch64` (freestanding `.so` + PLT), `rv64-dynamic` |
 | initialisers | `init-aarch64` (array), `init-dt-init` (single), `init-order` (across images) |
-| TLS | `tls-aarch64` (local-exec), `tls-dynamic` (library, TPREL64), `tls-hidden`, `tp-aarch64`, `tls-clobber`, `tls-preempt`, `rv64-tls` |
-| ifunc | `ifunc` (refused on the flat path, with an explanation), `glibc-ifunc` (called, natively) |
+| TLS | `tls-aarch64` (local-exec), `tls-dynamic` (library, TPREL64), `tls-hidden`, `tp-aarch64`, `tls-clobber`, `tls-preempt`, `rv64-tls`, `rv64-tls-dynamic`, `rv64-tp` |
+| ifunc | `ifunc` (refused on the flat path, with an explanation), `rv64-ifunc`, `glibc-ifunc` (called, natively) |
 | libc | `musl-hello-aarch64`, `glibc-hello`, `musl-hello-rv64`, `glibc-hello-riscv64` |
 
 Unit tests cover the pure functions the loader depends on: relocation encoding

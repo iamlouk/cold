@@ -32,7 +32,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::aarch64;
@@ -463,16 +463,63 @@ fn validate_loads(loads: &[&Phdr], file_len: u64) -> Result<(), String> {
 // difference is how many images end up in the list.
 // ---------------------------------------------------------------------------
 
+/// Where `DT_NEEDED` libraries are looked up when the caller names no sysroot.
+///
+/// This is a *fixture* path, not a system one: cold has no `ld.so.cache`, so
+/// the default points at the sysroots committed under `examples/`. It is
+/// absolute, resolved at build time against the repo root, so that `cold run`
+/// works from any directory — a relative default would silently fail to find
+/// libc anywhere but the repo root.
+///
+/// The two arches have separate trees because a sysroot is a set of *Linux*
+/// libraries: an aarch64 libc cannot satisfy an rv64 guest.
+pub fn default_sysroot(arch: ArchKind) -> PathBuf {
+    let tree = match arch {
+        ArchKind::AArch64 => "sysroot",
+        ArchKind::Riscv64 => "sysroot-riscv64",
+    };
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("examples")
+        .join(tree)
+        .join("lib")
+}
+
+/// Load `path`, and with `run` execute it.
+///
+/// `arch` may be `None`, in which case the ELF header decides — that is what
+/// lets `cold run` work on either arch without being told which. A `Some` that
+/// disagrees with `e_machine` is an error rather than a silent override: the
+/// caller asked for something the file is not.
 pub fn load(
     path: &Path,
-    arch: ArchKind,
+    arch: Option<ArchKind>,
     run: bool,
     guest_args: &[String],
-    sysroot: &Path,
+    sysroot: Option<&Path>,
     env: &EnvSpec,
 ) -> Result<LoadReport, String> {
     let file = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let ehdr = parse_ehdr(&file)?;
+    let arch = match arch {
+        Some(a) if a.machine() != ehdr.machine => {
+            return Err(format!(
+                "e_machine {:#x} does not match --arch {}",
+                ehdr.machine,
+                a.name()
+            ))
+        }
+        Some(a) => a,
+        None => ArchKind::from_machine(ehdr.machine).ok_or_else(|| {
+            format!(
+                "e_machine {:#x}: cold has no backend for it (aarch64 is {EM_AARCH64:#x}, \
+                 riscv64 is {EM_RISCV:#x})",
+                ehdr.machine
+            )
+        })?,
+    };
+    let sysroot = sysroot
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| default_sysroot(arch));
     // A natively executed guest must be position-independent: XNU rejects
     // MAP_JIT|MAP_FIXED, so the kernel has to choose the base address. The
     // interpreter has no such constraint — it places the image itself.
@@ -481,13 +528,6 @@ pub fn load(
             "e_type {}: only ET_DYN (position-independent) guests can run natively — \
              XNU rejects MAP_JIT|MAP_FIXED, so the kernel must choose the base address",
             ehdr.e_type
-        ));
-    }
-    if ehdr.machine != arch.machine() {
-        return Err(format!(
-            "e_machine {:#x} does not match --arch {}",
-            ehdr.machine,
-            arch.name()
         ));
     }
 
@@ -510,7 +550,7 @@ pub fn load(
     let mut images = vec![Image::load("<main>", file, arch, mem)?];
     let needed = images[0].dyninfo.as_ref().map(|d| d.needed.clone()).unwrap_or_default();
     if !needed.is_empty() {
-        load_needed(&mut images, sysroot, arch, mem)?;
+        load_needed(&mut images, &sysroot, arch, mem)?;
     }
 
     // TLS blocks come before relocation: a TP-relative relocation needs to know

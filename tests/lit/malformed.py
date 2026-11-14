@@ -4,12 +4,13 @@ loader reject it cleanly instead of panicking.
 
     malformed.py <what> <src> <dst>
 
-`what` is one of: shinfo, addralign, reloff, filesz.
+`what` is one of: shinfo, addralign, reloff, filesz, machine.
 """
 import struct
 import sys
 
 # ELF64 header field offsets.
+E_MACHINE = 0x12
 E_PHOFF = 0x20
 E_SHOFF = 0x28
 E_SHENTSIZE = 0x3A
@@ -66,6 +67,10 @@ def main():
         phoff = struct.unpack_from("<Q", buf, E_PHOFF)[0]
         struct.pack_into("<Q", buf, phoff + P_FILESZ, 0x2000)
         struct.pack_into("<Q", buf, phoff + P_MEMSZ, 0x10)
+    elif what == "machine":
+        # An e_machine cold has no backend for: x86-64, which this project
+        # deliberately does not support.
+        struct.pack_into("<H", buf, E_MACHINE, 0x3E)
     else:
         raise SystemExit(f"unknown corruption: {what}")
     open(dst, "wb").write(buf)

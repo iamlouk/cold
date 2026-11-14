@@ -1,0 +1,24 @@
+; `cold run` is `cold load --run` with the ISA taken from the ELF header, so
+; neither --arch nor --sysroot is needed. The header already says which arch a
+; file is; asking the user to repeat it is asking them to be wrong.
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/sum_aarch64.s -o %t.d/sum.o
+; RUN: %cold link --arch aarch64 -o %t.d/sum.elf %t.d/sum.o
+; RUN: %cold run %t.d/sum.elf 2>&1 | %FileCheck %s
+
+; The guest writes "ok\n" through the intercepted write syscall, then
+; exit_group(42).
+; CHECK: {{^}}ok{{$}}
+; CHECK: arch:            aarch64
+; CHECK: guest exit code: 42
+
+; The same file through `load` with no --arch: the detection is in the loader,
+; not in the `run` subcommand, so both commands get it.
+; RUN: %cold load %t.d/sum.elf 2>&1 | %FileCheck %s --check-prefix=LOADONLY
+; LOADONLY: arch:            aarch64
+; LOADONLY-NOT: guest exit code
+
+; An explicit --arch that disagrees with the header is an error, not a silent
+; override: the caller asked for something the file is not.
+; RUN: %not %cold load --arch riscv64 %t.d/sum.elf 2>&1 | %FileCheck %s --check-prefix=MISMATCH
+; MISMATCH: e_machine 0xb7 does not match --arch riscv64

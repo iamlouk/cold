@@ -23,6 +23,16 @@
 ; RUN: %cold inspect %t.d/hello_glibc | %FileCheck %s --check-prefix=INSPECT
 ; RUN: %cold load --arch riscv64 --sysroot %examples/sysroot-riscv64 --run %t.d/hello_glibc -- one two | %FileCheck %s
 
+; And through `cold run`, with neither --arch nor --sysroot: the header says
+; riscv64, and the sysroot default follows the arch, so this is the whole
+; command line. A dynamic guest is the case where the sysroot default matters —
+; a static one never opens it.
+; RUN: %cold run %t.d/hello_glibc -- one two | %FileCheck %s --check-prefix=RUNCMD
+; RUNCMD: {{^}}hello from glibc, argc=3{{$}}
+; RUNCMD: arch:            riscv64
+; RUNCMD: dynamic: 3 image(s), 1462 relocs, 0 svc patched
+; RUNCMD: guest exit code: 0
+
 ; The link step on its own, so a linker problem does not surface as a mysterious
 ; runtime failure. One dependency, three PLT slots (printf, __libc_start_main,
 ; abort), and the version tables glibc needs.

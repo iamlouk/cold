@@ -108,6 +108,16 @@ impl ArchKind {
             Self::Riscv64 => EM_RISCV,
         }
     }
+    /// The arch an `e_machine` names, or `None` if cold has no backend for it.
+    /// This is what lets a command work on either arch without being told
+    /// which: the ELF header already says.
+    pub fn from_machine(machine: u16) -> Option<Self> {
+        match machine {
+            EM_AARCH64 => Some(Self::AArch64),
+            EM_RISCV => Some(Self::Riscv64),
+            _ => None,
+        }
+    }
     pub fn make(&self) -> Box<dyn Arch> {
         match self {
             Self::AArch64 => Box::new(crate::aarch64::AArch64),
