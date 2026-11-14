@@ -16,6 +16,10 @@ use crate::elf::*;
 const SEGMENT_FLAGS: u32 = PF_R | PF_W | PF_X;
 const SEGMENT_ALIGN: u64 = 0x1000;
 const PHDR_COUNT: usize = 2; // PT_LOAD + PT_DYNAMIC
+const SECTION_ALIGN: u64 = 16;
+// Section header indices used in sh_link, derived from OUT_NAMES order.
+const SH_SYMTAB: usize = 7;
+const SH_STRTAB: usize = 8;
 const DYN_COUNT: usize = 4; // DT_RELA, DT_RELASZ, DT_RELAENT, DT_NULL
 pub const ENTRY_DEFAULT: &str = "_start";
 
@@ -74,7 +78,7 @@ pub fn link(arch: ArchKind, inputs: &[&Path], entry: &str) -> Result<Vec<u8>, St
         .iter()
         .map(|o| vec![u64::MAX; o.sections.len()])
         .collect();
-    let mut cursor = align_up((EHDR_SIZE + PHDR_SIZE * PHDR_COUNT) as u64, 16);
+    let mut cursor = align_up((EHDR_SIZE + PHDR_SIZE * PHDR_COUNT) as u64, SECTION_ALIGN);
     for (oi, obj) in objects.iter().enumerate() {
         for (si, sec) in obj.sections.iter().enumerate() {
             if sec.flags & SHF_ALLOC == 0 {
@@ -97,7 +101,7 @@ pub fn link(arch: ArchKind, inputs: &[&Path], entry: &str) -> Result<Vec<u8>, St
     let mut globals: HashMap<String, (u64, bool)> = HashMap::new(); // name -> (value, weak)
     for (oi, obj) in objects.iter().enumerate() {
         for sym in &obj.symbols {
-            if sym.bind == STB_LOCAL || sym.shndx == SHN_UNDEF || sym.name.starts_with('$') {
+            if sym.bind == STB_LOCAL || sym.shndx == SHN_UNDEF || is_mapping_symbol(sym) {
                 continue; // $d/$x mapping symbols carry no link meaning
             }
             let value = local_sym_value(&placed[oi], sym)?;
@@ -122,7 +126,7 @@ pub fn link(arch: ArchKind, inputs: &[&Path], entry: &str) -> Result<Vec<u8>, St
             .symbols
             .get(sym_idx as usize)
             .ok_or_else(|| format!("symbol index {sym_idx} out of range"))?;
-        if sym.name.starts_with('$') {
+        if is_mapping_symbol(sym) {
             return Ok(0); // mapping symbol
         }
         if sym.shndx == SHN_UNDEF {
@@ -173,6 +177,11 @@ pub fn link(arch: ArchKind, inputs: &[&Path], entry: &str) -> Result<Vec<u8>, St
         .ok_or_else(|| format!("entry symbol '{entry}' not found"))?;
 
     emit(arch, &*a, image, filesz, memsz, &buckets, &relative, entry_addr, &objects, &placed, &globals)
+}
+
+fn is_mapping_symbol(sym: &Symbol) -> bool {
+    // $d/$x mapping symbols from the assembler carry no link meaning.
+    sym.name.starts_with('$')
 }
 
 fn bucket_of(sec: &Section) -> usize {
@@ -307,7 +316,7 @@ fn emit(
     serialize_sym(&mut w, 0, STB_LOCAL, SHN_UNDEF, 0);
     for (oi, obj) in objects.iter().enumerate() {
         for sym in &obj.symbols {
-            let value = if sym.shndx == SHN_UNDEF || sym.name.starts_with('$') {
+            let value = if sym.shndx == SHN_UNDEF || is_mapping_symbol(sym) {
                 globals.get(&sym.name).map(|(v, _)| *v).unwrap_or(0)
             } else {
                 local_sym_value(&placed[oi], sym)?
@@ -329,7 +338,7 @@ fn emit(
         size: b.size(),
         link: 0,
         info: 0,
-        addralign: 16,
+        addralign: SECTION_ALIGN,
         entsize: 0,
     };
     serialize_shdr(&mut w, &bucket_shdr(&buckets[0], shnames[0]));
@@ -338,17 +347,17 @@ fn emit(
     serialize_shdr(&mut w, &bucket_shdr(&buckets[3], shnames[3]));
     serialize_shdr(&mut w, &Shdr {
         name_off: shnames[4], sh_type: SHT_RELA, flags: SHF_ALLOC, addr: rela_off,
-        offset: rela_off, size: (relative.len() * RELA_SIZE) as u64, link: 6, info: 0,
+        offset: rela_off, size: (relative.len() * RELA_SIZE) as u64, link: SH_SYMTAB as u32, info: 0,
         addralign: 8, entsize: RELA_SIZE as u64,
     });
     serialize_shdr(&mut w, &Shdr {
         name_off: shnames[5], sh_type: SHT_DYNAMIC, flags: SHF_ALLOC | SHF_WRITE, addr: dyn_off,
-        offset: dyn_off, size: (DYN_COUNT * DYN_SIZE) as u64, link: 7, info: 0,
+        offset: dyn_off, size: (DYN_COUNT * DYN_SIZE) as u64, link: SH_STRTAB as u32, info: 0,
         addralign: 8, entsize: DYN_SIZE as u64,
     });
     serialize_shdr(&mut w, &Shdr {
         name_off: shnames[6], sh_type: SHT_SYMTAB, flags: 0, addr: 0,
-        offset: symtab_off, size: (symtab_count * SYM_SIZE) as u64, link: 7, info: 1,
+        offset: symtab_off, size: (symtab_count * SYM_SIZE) as u64, link: SH_STRTAB as u32, info: 1,
         addralign: 8, entsize: SYM_SIZE as u64,
     });
     serialize_shdr(&mut w, &Shdr {

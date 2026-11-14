@@ -30,19 +30,26 @@ extern "C" {
 }
 
 /// Run `f` in a forked child; returns the child's exit code (or 128+sig).
-pub fn run_in_child(f: extern "C" fn()) -> i32 {
+const WIFEXITED_MASK: i32 = 0x7f;
+const WEXITSTATUS_SHIFT: i32 = 8;
+const SIGNAL_BASE: i32 = 128;
+
+pub fn run_in_child(f: extern "C" fn()) -> Result<i32, String> {
     let pid = unsafe { fork() };
+    if pid < 0 {
+        return Err("fork failed".into());
+    }
     if pid == 0 {
         f();
         unsafe { _exit(127) }
     }
     let mut status = 0i32;
     unsafe { waitpid(pid, &mut status, 0) };
-    if status & 0x7f == 0 {
-        (status >> 8) & 0xff
+    Ok(if status & WIFEXITED_MASK == 0 {
+        (status >> WEXITSTATUS_SHIFT) & 0xff
     } else {
-        128 + (status & 0x7f)
-    }
+        SIGNAL_BASE + (status & WIFEXITED_MASK)
+    })
 }
 
 /// Allocate `len` bytes of writable JIT memory. Returns the base address.
@@ -82,10 +89,6 @@ pub fn write_u64(addr: usize, v: u64) {
     unsafe {
         (addr as *mut u64).write_unaligned(v);
     }
-}
-
-pub fn read_u64(addr: usize) -> u64 {
-    unsafe { (addr as *const u64).read_unaligned() }
 }
 
 pub fn read_u32(addr: usize) -> u32 {

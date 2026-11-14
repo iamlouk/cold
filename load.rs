@@ -17,8 +17,11 @@ use std::io::Write;
 use std::path::Path;
 
 use crate::arch::ArchKind;
-use crate::aarch64::{AARCH64_BLR_X16, AARCH64_SVC0};
+use crate::aarch64::{AARCH64_B, AARCH64_BLR_X16, AARCH64_SVC0};
 use crate::elf::*;
+
+const INSTR_SIZE: u64 = 4;
+const STUB_ALIGN: u64 = 16;
 use crate::sys;
 
 // Linux aarch64 syscall numbers (asm-generic ABI, shared with riscv64).
@@ -43,7 +46,6 @@ pub struct LoadReport {
     pub relocs_applied: usize,
     pub relocs_skipped: Vec<u32>,
     pub svc_patched: usize,
-    pub returned: bool,
     pub verify: Vec<String>,
 }
 
@@ -73,7 +75,7 @@ pub fn load(path: &Path, arch: ArchKind, run: bool) -> Result<LoadReport, String
     // ET_DYN: map anywhere, bias = base - min_vaddr. ET_EXEC: map fixed at the
     // link-time address, bias = 0.
     let fixed = if ehdr.e_type == ET_EXEC {
-        Some(crate::elf::align_up(min_vaddr, 0x1000) as usize)
+        Some(crate::elf::align_up(min_vaddr, PAGE_SIZE) as usize)
     } else {
         None
     };
@@ -89,6 +91,8 @@ pub fn load(path: &Path, arch: ArchKind, run: bool) -> Result<LoadReport, String
     // 3. Dynamic relocations.
     let mut relocs_applied = 0usize;
     let mut relocs_skipped = Vec::new();
+    let arch_impl = arch.make();
+    let entry_addr = bias + ehdr.entry - min_vaddr;
     if let Some(d) = phdrs.iter().find(|p| p.p_type == PT_DYNAMIC) {
         let mut r = Reader::at(&file, d.offset as usize);
         let mut rela_off = 0u64;
@@ -113,7 +117,7 @@ pub fn load(path: &Path, arch: ArchKind, run: bool) -> Result<LoadReport, String
                 let info = rr.u64()?;
                 let addend = rr.i64()?;
                 let rtype = (info & 0xffff_ffff) as u32;
-                if rtype == arch.make().relative() {
+                if rtype == arch_impl.relative() {
                     sys::write_u64(
                         (base as u64 + offset - min_vaddr) as usize,
                         bias.wrapping_add(addend as u64),
@@ -128,28 +132,27 @@ pub fn load(path: &Path, arch: ArchKind, run: bool) -> Result<LoadReport, String
 
     // 4. Syscall interception + entry stub (aarch64 only on this host).
     let mut svc_patched = 0usize;
-    let stub_addr = crate::elf::align_up(base as u64 + span, 16);
+    let stub_addr = crate::elf::align_up(base as u64 + span, STUB_ALIGN);
     if arch == ArchKind::AArch64 {
         for p in loads.iter().filter(|p| p.flags & PF_X != 0) {
             let seg = (base as u64 + p.vaddr - min_vaddr) as usize;
             let mut off = 0u64;
-            while off + 4 <= p.filesz {
+            while off + INSTR_SIZE <= p.filesz {
                 if sys::read_u32(seg + off as usize) == AARCH64_SVC0 {
                     sys::copy_to(seg + off as usize, &AARCH64_BLR_X16.to_le_bytes());
                     svc_patched += 1;
                 }
-                off += 4;
+                off += INSTR_SIZE;
             }
         }
-        let entry_addr = bias + ehdr.entry - min_vaddr;
         let trampoline = linux_syscall_trampoline as extern "C" fn() -> u64;
-        let delta = entry_addr as i64 - (stub_addr + 4) as i64;
-        if delta % 4 != 0 || delta < -(1 << 27) || delta >= (1 << 27) {
+        let delta = entry_addr as i64 - (stub_addr + INSTR_SIZE) as i64;
+        if delta % INSTR_SIZE as i64 != 0 || delta < -(1 << 27) || delta >= (1 << 27) {
             return Err(format!("entry stub branch out of range: {delta:#x}"));
         }
-        let branch = 0x1400_0000u32 | ((delta >> 2) as u32 & 0x03ff_ffff);
+        let branch = AARCH64_B | ((delta >> 2) as u32 & 0x03ff_ffff);
         sys::copy_to(stub_addr as usize, &STUB_LDR_X16.to_le_bytes());
-        sys::copy_to((stub_addr + 4) as usize, &branch.to_le_bytes());
+        sys::copy_to((stub_addr + INSTR_SIZE) as usize, &branch.to_le_bytes());
         sys::write_u64((stub_addr + 8) as usize, trampoline as u64);
         let _ = STUB_LITERAL.set(stub_addr + 8);
         sys::mprotect_exec(base, map_len)?;
@@ -157,7 +160,7 @@ pub fn load(path: &Path, arch: ArchKind, run: bool) -> Result<LoadReport, String
             // Run the guest in a forked child so its exit_group status is
             // reported, not propagated (mirrors execve + waitpid).
             let stub: extern "C" fn() = unsafe { std::mem::transmute(stub_addr as usize) };
-            let code = sys::run_in_child(stub);
+            let code = sys::run_in_child(stub)?;
             return Ok(LoadReport {
                 arch,
                 bias,
@@ -166,14 +169,12 @@ pub fn load(path: &Path, arch: ArchKind, run: bool) -> Result<LoadReport, String
                 relocs_applied,
                 relocs_skipped,
                 svc_patched,
-                returned: false,
                 verify: vec![format!("guest exit code: {code}")],
             });
         }
     }
 
     // Verification report (rv64, or load without --run).
-    let entry_addr = bias + ehdr.entry - min_vaddr;
     let mut verify = vec![format!("entry instruction: {:#010x}", sys::read_u32(entry_addr as usize))];
     for p in &loads {
         verify.push(format!(
@@ -184,7 +185,7 @@ pub fn load(path: &Path, arch: ArchKind, run: bool) -> Result<LoadReport, String
     Ok(LoadReport {
         arch, bias, entry: entry_addr, segments: loads.len(),
         relocs_applied, relocs_skipped, svc_patched,
-        returned: false, verify,
+        verify,
     })
 }
 
@@ -199,9 +200,6 @@ impl std::fmt::Display for LoadReport {
             writeln!(f, "relocs skipped:  {:?}", self.relocs_skipped)?;
         }
         writeln!(f, "svc patched:     {}", self.svc_patched)?;
-        if self.returned {
-            writeln!(f, "guest returned without exit syscall")?;
-        }
         for line in &self.verify {
             writeln!(f, "{line}")?;
         }
@@ -243,7 +241,7 @@ fn translate(nr: u64, a: [u64; 6]) -> u64 {
         LINUX_SYS_WRITE => {
             let [fd, buf, count] = [a[0], a[1], a[2]];
             if fd != 1 && fd != 2 {
-                return (-(LINUX_EBADF as i64)) as u64;
+                return errno(LINUX_EBADF);
             }
             let bytes = unsafe { std::slice::from_raw_parts(buf as *const u8, count as usize) };
             let out: &mut dyn Write = if fd == 1 {
@@ -253,11 +251,16 @@ fn translate(nr: u64, a: [u64; 6]) -> u64 {
             };
             match out.write_all(bytes).and_then(|_| out.flush()) {
                 Ok(()) => count,
-                Err(_) => (-(LINUX_EBADF as i64)) as u64,
+                Err(_) => errno(LINUX_EBADF),
             }
         }
         LINUX_SYS_EXIT | LINUX_SYS_EXIT_GROUP => std::process::exit(a[0] as i32),
         // TODO(dynamic): brk/mmap/mprotect for a guest allocator; writev; etc.
-        _ => (-(LINUX_ENOSYS as i64)) as u64,
+        _ => errno(LINUX_ENOSYS),
     }
+}
+
+/// Negative errno as the u64 the kernel would return in x0.
+fn errno(e: u64) -> u64 {
+    (-(e as i64)) as u64
 }

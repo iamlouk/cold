@@ -1,10 +1,6 @@
 #!/bin/sh
-# Build and run everything: cargo unit tests + the lit/FileCheck suite
-# (tests/lit.rs drives lit under `cargo build
-codesign -s - build/cargo/debug/cold 2>/dev/null || true
-cargo test`).
+# Run everything: unit tests + the lit/FileCheck suite (driven from the
+# #[test] in cli.rs, which also ad-hoc signs the binary for MAP_JIT exec).
 set -e
 cd "$(dirname "$0")"
-cargo build
-codesign -s - build/cargo/debug/cold 2>/dev/null || true
 cargo test

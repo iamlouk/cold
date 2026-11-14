@@ -83,7 +83,7 @@ mod helpers {
         Ok(())
     }
     pub fn page(x: u64) -> u64 {
-        x & !0xfff
+        x & !(crate::elf::PAGE_SIZE - 1)
     }
 }
 

@@ -169,7 +169,11 @@ mod tests {
     //! Drives the LLVM lit + FileCheck suite in tests/lit under `cargo test`.
     use std::process::Command;
 
-    const LLVM_LIT: &str = "/Users/lou/dev/llvm-project/build/rel+deb/bin/llvm-lit";
+    fn llvm_lit() -> String {
+    std::env::var("COLD_LLVM_BIN")
+        .map(|d| format!("{d}/llvm-lit"))
+        .unwrap_or_else(|_| "/Users/lou/dev/llvm-project/build/rel+deb/bin/llvm-lit".to_string())
+}
 
     #[test]
     fn lit_suite() {
@@ -180,7 +184,7 @@ mod tests {
         // arm64 macOS only executes MAP_JIT memory in signed processes.
         let _ = Command::new("codesign").args(["-s", "-", &cold]).status();
         let status = Command::new("python3")
-            .arg(LLVM_LIT)
+            .arg(llvm_lit())
             .arg("-v")
             .arg("tests/lit")
             .current_dir(manifest)

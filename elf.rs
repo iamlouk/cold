@@ -254,7 +254,12 @@ pub fn parse_shdrs(buf: &[u8], shoff: u64, shnum: u16) -> Result<Vec<Shdr>, Stri
     Ok(out)
 }
 
+pub const PAGE_SIZE: u64 = 0x1000;
+
 pub fn str_at(strtab: &[u8], off: u32) -> Result<String, String> {
+    if off as usize >= strtab.len() {
+        return Err(format!("string offset {off:#x} out of range"));
+    }
     let end = strtab[off as usize..]
         .iter()
         .position(|&b| b == 0)

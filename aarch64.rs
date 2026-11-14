@@ -12,6 +12,7 @@ pub const R_AARCH64_RELATIVE: u32 = 1027;
 // Instruction encodings the loader patches (see load.rs).
 pub const AARCH64_SVC0: u32 = 0xD400_0001; // svc #0
 pub const AARCH64_BLR_X16: u32 = 0xD63F_0200; // blr x16
+pub const AARCH64_B: u32 = 0x1400_0000; // b <imm26>
 
 pub(crate) struct AArch64;
 
