@@ -97,6 +97,7 @@ name = "cold"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "simrv64i",
 ]
 
 [[package]]
@@ -140,6 +141,10 @@ checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
 ]
+
+[[package]]
+name = "simrv64i"
+version = "0.1.0"
 
 [[package]]
 name = "strsim"

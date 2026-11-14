@@ -127,18 +127,8 @@ pub fn write_dec(fd: i32, v: u64) {
 /// Async-signal-safe `0x`-prefixed hex write.
 pub fn write_hex(fd: i32, v: u64) {
     let mut buf = [0u8; 18];
-    buf[0] = b'0';
-    buf[1] = b'x';
-    let mut started = false;
-    let mut n = 2;
-    for i in (0..16).rev() {
-        let d = ((v >> (i * 4)) & 0xf) as u8;
-        started |= d != 0;
-        if started || i == 0 {
-            buf[n] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
-            n += 1;
-        }
-    }
+    let mut n = 0;
+    unsafe { put_hex(&mut buf, &mut n, v) };
     unsafe { write(fd, buf.as_ptr(), n) };
 }
 
@@ -251,15 +241,24 @@ pub struct stack_t {
     pub ss_size: usize,
 }
 
+/// The child's exit code when the guest function returned instead of exiting.
+const EXIT_CHILD_RETURNED: i32 = 127;
 const WIFEXITED_MASK: i32 = 0x7f;
 const WEXITSTATUS_SHIFT: i32 = 8;
 const SIGNAL_BASE: i32 = 128;
 
-pub fn run_in_child(f: extern "C" fn()) -> Result<i32, String> {
+/// Install the `COLD_DEBUG=1` crash dump. Idempotent, and separate from
+/// `run_in_child` because the loader runs guest code (ifunc resolvers) before
+/// it forks.
+pub fn install_crash_handlers() {
     if debug_enabled() {
         install_handler(SIGSEGV, segv_handler);
         install_handler(SIGBUS, segv_handler);
     }
+}
+
+pub fn run_in_child(f: extern "C" fn()) -> Result<i32, String> {
+    install_crash_handlers();
     if std::env::var_os(ENV_NO_FORK).is_some() {
         // HACK: no fork, so the guest's exit status is lost — the guest's
         // _exit() takes the whole process down with it.
@@ -272,7 +271,9 @@ pub fn run_in_child(f: extern "C" fn()) -> Result<i32, String> {
     }
     if pid == 0 {
         f();
-        unsafe { _exit(127) }
+        // The guest's own `_exit` normally ends the child; reaching here means
+        // it returned instead, which is a loader bug.
+        unsafe { _exit(EXIT_CHILD_RETURNED) }
     }
     let mut status = 0i32;
     loop {
@@ -328,14 +329,21 @@ pub fn mmap_rw(len: usize) -> Result<usize, String> {
     Ok(p as usize)
 }
 
-/// Page-align a range to the host page size and flip it to RX. The host page
-/// size (16 KiB on Apple Silicon), not the ELF 4 KiB page, is what `mprotect`
-/// actually rounds to.
+/// The range `mprotect` will actually touch for `addr..addr+len`: it rounds the
+/// start *down* and the end *up* to whole host pages. The host page size
+/// (16 KiB on Apple Silicon), not the ELF 4 KiB page, is what it rounds to.
+///
+/// The loader's overlap guard has to use this same function, or it checks a
+/// smaller range than the seal really covers.
+pub fn seal_range(addr: u64, len: u64) -> (u64, u64) {
+    let page = host_page_size() as u64;
+    (addr & !(page - 1), (addr + len + page - 1) & !(page - 1))
+}
+
+/// Page-align a range to the host page size and flip it to RX.
 pub fn mprotect_exec_page(addr: usize, len: u64) -> Result<(), String> {
-    let page = host_page_size();
-    let start = addr & !(page - 1);
-    let end = (addr + len as usize + page - 1) & !(page - 1);
-    mprotect_exec(start, end - start)
+    let (start, end) = seal_range(addr as u64, len);
+    mprotect_exec(start as usize, (end - start) as usize)
 }
 
 extern "C" {

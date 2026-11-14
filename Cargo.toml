@@ -12,8 +12,17 @@ path = "lib.rs"
 name = "cold"
 path = "cli.rs"
 
+[features]
+default = ["rv64"]
+# The rv64 execution engine. Off, cold still links and inspects rv64 ELFs; it
+# just cannot run them, and the `riscv64-sim` submodule is not needed.
+rv64 = ["dep:simrv64i"]
+
 [dependencies]
 clap = { version = "4.6.7", features = ["derive"] }
+# The rv64 interpreter. `default-features = false` is the std-only library: no
+# clap, no ELF parser, no host syscalls. cold supplies all three.
+simrv64i = { path = "riscv64-sim/rust", default-features = false, optional = true }
 
 [profile.dev]
 opt-level = 1

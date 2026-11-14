@@ -33,6 +33,11 @@ pub trait Arch {
     fn paired_high(&self, _rtype: u32) -> Option<u32> {
         None
     }
+    /// How many bytes the thread control block occupies at `TP` itself. The
+    /// first TLS block starts after it, so the placement code has to know.
+    fn tls_tcb_size(&self) -> u64 {
+        0
+    }
     /// Distance from the thread pointer to the first byte of the static TLS
     /// block. ELF has two layouts: variant 1 puts the block *after* TP (with a
     /// gap for the TCB), variant 2 puts it before. The gap also absorbs the

@@ -2,6 +2,7 @@
 //! sequences the loader needs: the `svc` -> `brk` rewrite and the entry stub.
 
 use super::arch::{page, read_u32, write_u32, write_u64, Arch, DynKind, Reloc};
+use super::elf::PAGE_SIZE;
 
 // aarch64 relocation types (ELF for the Arm 64-bit Architecture)
 pub const R_AARCH64_ABS64: u32 = 257;
@@ -48,7 +49,15 @@ fn ldr_literal(rt: u32, byte_off: i64) -> u32 {
 /// stack. `blr` clobbers x30, which is fine — `_start` does not expect a return
 /// address.
 pub fn entry_stub(entry: u64, sp: u64, tp: u64, inits: &[u64]) -> Vec<u8> {
-    let code_words = 5 + 2 * inits.len() + 2;
+    /// `ldr` + `mov` for sp, `ldr` + `msr` for tp, `ldr` + `blr` per
+    /// initialiser, then `mov x0, 0` and `ldr` + `br` for the entry.
+    const FIXED_WORDS: usize = 7;
+    const WORDS_PER_INIT: usize = 2;
+    /// `ldr x0, [sp]`, `add x1, sp, #8`, `add x2, x1, x0, lsl #3`,
+    /// `add x2, x2, #8`: the `(argc, argv, envp)` an initialiser takes.
+    const ARGV_WORDS: usize = 4;
+    let argv_words = if inits.is_empty() { 0 } else { ARGV_WORDS };
+    let code_words = FIXED_WORDS + argv_words + WORDS_PER_INIT * inits.len();
     let lit_base = code_words * INSN_SIZE;
     let mut code = Vec::with_capacity(code_words);
     let mut lits = Vec::with_capacity(inits.len() + 3);
@@ -58,20 +67,31 @@ pub fn entry_stub(entry: u64, sp: u64, tp: u64, inits: &[u64]) -> Vec<u8> {
         code.push(ldr_literal(rt, off));
     };
 
-    // x0 is `rtld_fini` at entry. cold registers no finaliser, and glibc's
-    // `_start` hands x0 straight to `__cxa_atexit`, so it must not be garbage.
-    code.push(AARCH64_MOV_X0_ZERO);
     ldr(&mut code, 17, 0);
     code.push(AARCH64_MOV_SP_X17);
     ldr(&mut code, 17, 1);
     code.push(AARCH64_MSR_TPIDR_EL0_X17);
     lits.push(sp);
     lits.push(tp);
+    if !inits.is_empty() {
+        // The ABI calls `DT_INIT`/`DT_INIT_ARRAY` functions as
+        // `(argc, argv, envp)`, exactly as `_dl_init` does. `envp` sits after
+        // `argv`'s NULL terminator: `sp + 8 + 8*(argc+1)`.
+        code.push(AARCH64_LDR_X0_SP);
+        code.push(AARCH64_ADD_X1_SP_8);
+        code.push(AARCH64_ADD_X2_X1_X0_LSL3);
+        code.push(AARCH64_ADD_X2_X2_8);
+    }
     for (i, init) in inits.iter().enumerate() {
         ldr(&mut code, 9, 2 + i);
         code.push(AARCH64_BLR_X9);
         lits.push(*init);
     }
+    // x0 is `rtld_fini` at entry. cold registers no finaliser, and glibc's
+    // `_start` hands x0 straight to `__cxa_atexit`, so it must not be garbage.
+    // This has to come *after* the initialisers: they are arbitrary guest code
+    // and clobber x0 like any other caller-saved register.
+    code.push(AARCH64_MOV_X0_ZERO);
     ldr(&mut code, 9, 2 + inits.len());
     code.push(AARCH64_BR_X9);
     lits.push(entry);
@@ -86,16 +106,29 @@ pub fn entry_stub(entry: u64, sp: u64, tp: u64, inits: &[u64]) -> Vec<u8> {
     out
 }
 
+/// The thread control block: `TP[0]` points back at `TP`, `TP[8]` is the
+/// dynamic thread vector. Variant-1 TLS puts the first block after it.
+pub const AARCH64_TCB_SIZE: u64 = 2 * 8;
+
 /// `mrs x<rt>, tpidr_el0` and `msr tpidr_el0, x<rt>`, with the register in the
 /// low five bits.
 const AARCH64_MRS_TPIDR_EL0: u32 = 0xD53B_D040;
 const AARCH64_MSR_TPIDR_EL0: u32 = 0xD51B_D040;
 const AARCH64_NOP: u32 = 0xD503_201F;
+/// `ldr x0, [sp]` — argc.
+const AARCH64_LDR_X0_SP: u32 = 0xF940_03E0;
+/// `add x1, sp, #8` — argv.
+const AARCH64_ADD_X1_SP_8: u32 = 0x9100_23E1;
+/// `add x2, x1, x0, lsl #3` — past argv's NULL terminator.
+const AARCH64_ADD_X2_X1_X0_LSL3: u32 = 0x8B00_0C22;
+/// `add x2, x2, #8` — envp.
+const AARCH64_ADD_X2_X2_8: u32 = 0x9100_2042;
 
 /// `adrp x<rd>, <page of target>`, or `None` if the page is more than 4 GiB away
 /// from the page containing `pc`.
 fn adrp(rd: u32, pc: u64, target: u64) -> Option<u32> {
-    let pages = ((target & !0xfff) as i64 - (pc & !0xfff) as i64) >> 12;
+    let page = PAGE_SIZE as i64;
+    let pages = ((target & !(page as u64 - 1)) as i64 - (pc & !(page as u64 - 1)) as i64) / page;
     if !(-(1 << 20)..(1 << 20)).contains(&pages) {
         return None;
     }
@@ -187,8 +220,10 @@ impl Arch for AArch64 {
     /// static TLS block. This is the same formula lld uses, so a guest linked
     /// by lld and loaded by cold agrees with one linked and loaded by glibc.
     fn tls_tp_gap(&self, tls_vaddr: u64, tls_align: u64) -> u64 {
-        let tcb = 2 * 8;
-        tcb + (tls_vaddr.wrapping_sub(tcb) & (tls_align - 1))
+        AARCH64_TCB_SIZE + (tls_vaddr.wrapping_sub(AARCH64_TCB_SIZE) & (tls_align - 1))
+    }
+    fn tls_tcb_size(&self) -> u64 {
+        AARCH64_TCB_SIZE
     }
     fn apply(&self, r: &Reloc, image: &mut [u8]) -> Result<(), String> {
         let sa = r.s.wrapping_add(r.addend as u64);
@@ -251,31 +286,38 @@ mod tests {
         let inits = [0x4_0000u64, 0x5_0000];
         let stub = entry_stub(entry, sp, tp, &inits);
 
-        // 5 setup words + 2 per init + 2 to branch to the entry, then 3 + n quads.
-        assert_eq!(stub.len(), (7 + 2 * inits.len()) * 4 + (3 + inits.len()) * 8);
+        // 7 setup words + 4 for (argc, argv, envp) + 2 per init, then 3 + n quads.
+        assert_eq!(stub.len(), (11 + 2 * inits.len()) * 4 + (3 + inits.len()) * 8);
 
-        assert_eq!(word(&stub, 0), AARCH64_MOV_X0_ZERO);
-        assert_eq!(word(&stub, 2), AARCH64_MOV_SP_X17);
-        assert_eq!(word(&stub, 4), AARCH64_MSR_TPIDR_EL0_X17);
-        assert_eq!(word(&stub, 6), AARCH64_BLR_X9);
-        assert_eq!(word(&stub, 8), AARCH64_BLR_X9);
-        assert_eq!(word(&stub, 10), AARCH64_BR_X9);
+        assert_eq!(word(&stub, 1), AARCH64_MOV_SP_X17);
+        assert_eq!(word(&stub, 3), AARCH64_MSR_TPIDR_EL0_X17);
+        // Initialisers take (argc, argv, envp), read off the guest stack.
+        assert_eq!(word(&stub, 4), AARCH64_LDR_X0_SP);
+        assert_eq!(word(&stub, 5), AARCH64_ADD_X1_SP_8);
+        assert_eq!(word(&stub, 6), AARCH64_ADD_X2_X1_X0_LSL3);
+        assert_eq!(word(&stub, 7), AARCH64_ADD_X2_X2_8);
+        assert_eq!(word(&stub, 9), AARCH64_BLR_X9);
+        assert_eq!(word(&stub, 11), AARCH64_BLR_X9);
+        // x0 is zeroed *after* the initialisers, which clobber it.
+        assert_eq!(word(&stub, 12), AARCH64_MOV_X0_ZERO);
+        assert_eq!(word(&stub, 14), AARCH64_BR_X9);
 
         // Every literal must be reachable from the instruction that reads it.
-        assert_eq!(quad(&stub, ldr_target(&stub, 1)), sp);
-        assert_eq!(quad(&stub, ldr_target(&stub, 3)), tp);
-        assert_eq!(quad(&stub, ldr_target(&stub, 5)), inits[0]);
-        assert_eq!(quad(&stub, ldr_target(&stub, 7)), inits[1]);
-        assert_eq!(quad(&stub, ldr_target(&stub, 9)), entry);
+        assert_eq!(quad(&stub, ldr_target(&stub, 0)), sp);
+        assert_eq!(quad(&stub, ldr_target(&stub, 2)), tp);
+        assert_eq!(quad(&stub, ldr_target(&stub, 8)), inits[0]);
+        assert_eq!(quad(&stub, ldr_target(&stub, 10)), inits[1]);
+        assert_eq!(quad(&stub, ldr_target(&stub, 13)), entry);
     }
 
     #[test]
     fn entry_stub_without_inits_still_branches_to_entry() {
         let stub = entry_stub(0x1_0000, 0x2_0000, 0, &[]);
         assert_eq!(stub.len(), 7 * 4 + 3 * 8);
+        assert_eq!(word(&stub, 4), AARCH64_MOV_X0_ZERO);
         assert_eq!(word(&stub, 6), AARCH64_BR_X9);
-        assert_eq!(quad(&stub, ldr_target(&stub, 1)), 0x2_0000);
-        assert_eq!(quad(&stub, ldr_target(&stub, 3)), 0);
+        assert_eq!(quad(&stub, ldr_target(&stub, 0)), 0x2_0000);
+        assert_eq!(quad(&stub, ldr_target(&stub, 2)), 0);
         assert_eq!(quad(&stub, ldr_target(&stub, 5)), 0x1_0000);
     }
 

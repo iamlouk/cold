@@ -7,4 +7,5 @@ pub mod riscv64;
 pub mod elf;
 pub mod link;
 pub mod load;
+pub mod mem;
 pub mod sys;

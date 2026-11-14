@@ -11,8 +11,9 @@
 ; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -nostdlib -pie -o %t.d/tlshiddenuser %examples/tlshiddenuser.c -L%t.d -ltlshidden
 ; RUN: %cold load --arch aarch64 --run --sysroot %t.d %t.d/tlshiddenuser | %FileCheck %s
 
-; The library is the only module with TLS, so its block starts at offset 0.
-; CHECK: TLS: tp=0x{{[0-9a-f]+}} blocks libtlshidden.so+0x0
+; The library is the only module with TLS, so its block is the first one packed
+; after the thread control block: TP+0x10, not TP+0.
+; CHECK: TLS: tp=0x{{[0-9a-f]+}} blocks libtlshidden.so+0x10
 
 ; `hidden` is 13, read through the symbol-0 TPREL relocation.
 ; CHECK: guest exit code: 13
