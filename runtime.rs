@@ -283,9 +283,15 @@ pub(crate) struct Runtime {
     /// number spaces are kept apart. The standard three start as `dup`s of the
     /// host's own, which is what makes `close(1)` in the guest harmless.
     fds: Vec<Option<HostFd>>,
-    /// False until the standard three have been `dup`ed. Seeding is lazy
-    /// because `dup` is a syscall, and the runtime is created before the guest
-    /// is.
+    /// False until the standard three have been `dup`ed.
+    ///
+    /// Seeding cannot move into a constructor. The table belongs to the guest,
+    /// and `start` keeps the one the guest already has, so a table built by
+    /// `Runtime::new` would be dropped on the floor — three host descriptors
+    /// leaked per load. Nor can it move into `start`: an ifunc resolver reaches
+    /// the table before `run_guest` does, and the interpreter never publishes a
+    /// runtime at all. So it happens on first use, which is also the only point
+    /// that knows the guest actually wants a descriptor.
     fds_seeded: bool,
     /// The guest's `brk` region, and how far it has been bumped.
     heap_base: u64,
@@ -590,6 +596,12 @@ impl Runtime {
     }
 
     /// Point 0, 1 and 2 at copies of the host's own descriptors, once.
+    ///
+    /// Every accessor calls this rather than a constructor, because the table
+    /// has to be seeded before the *first* use and there is no single earlier
+    /// point: `insert_fd` in particular must seed before it looks for a free
+    /// slot, or the first `open` would hand the guest fd 0 and collide with its
+    /// stdin.
     fn seed_fds(&mut self) {
         if self.fds_seeded {
             return;
