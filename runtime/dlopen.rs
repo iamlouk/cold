@@ -2,6 +2,8 @@
 //! `_rtld_global_ro`, the stubs the guest calls through, and the lock boundary
 //! that lets a `dlopen` run guest code after the runtime lock is released.
 
+use std::ops::Range;
+
 use super::*;
 use crate::rtld::dlfcn;
 
@@ -151,17 +153,24 @@ pub(crate) fn dl_open(file: u64, mode: i32, mem: &mut dyn Mem) -> u64 {
         Ok(n) => n,
         Err(e) => return fail(e, 0),
     };
-    // The guard is a temporary, so the lock is released before the guest code
-    // below: a resolver or an initialiser may itself call `dlopen`.
+    // The guard is a temporary of its own statement, so the lock is released
+    // before the guest code below: a resolver or an initialiser may itself call
+    // `dlopen`. It must not be a `match runtime().open(..)` scrutinee, whose
+    // temporaries live across the arms — `fail` takes the lock again.
     let loaded = runtime().open(&name, mode, mem);
-    let (handle, pending) = match loaded {
+    let opened = match loaded {
         Ok(v) => v,
         Err(e) => return fail(e, 0),
     };
-    if let Err(e) = run_pending(&pending, mem) {
+    if let Err(e) = run_pending(&opened.pending, mem) {
+        // The images are in the list but their initialisers never ran, so mark
+        // them as not loaded: a second `dlopen` has to report the failure
+        // rather than hand back a handle to a library whose ifuncs are still
+        // resolvers.
+        runtime().abandon(opened.group);
         return fail(e, 0);
     }
-    handle
+    opened.handle
 }
 
 /// `dlsym(handle, name, caller)`: the address of `name` in `handle`'s scope.
@@ -177,7 +186,8 @@ pub(crate) fn dl_sym(handle: u64, name: u64, caller: u64, mem: &mut dyn Mem) -> 
     }
 }
 
-/// `dlclose(handle)`: cold never unloads, so this only checks the handle.
+/// `dlclose(handle)`: the guest's `dlclose`. See [`Process::close`] for why
+/// nothing is unloaded.
 pub(crate) fn dl_close(handle: u64) -> u64 {
     let closed = runtime().close(handle);
     match closed {
@@ -193,6 +203,12 @@ pub(crate) fn dl_error(mem: &mut dyn Mem) -> u64 {
 
 /// Run the guest code a `dlopen` deferred: ifunc resolvers first (an initialiser
 /// may call the resolved function), then the new images' initialisers.
+///
+/// FIXME: `apply_irelative` installs the trap handler, and `install_handler`
+/// calls `sigaltstack`, which fails with EPERM while a handler is running on the
+/// alternate stack — which is where this runs. So a `dlopen`ed library with an
+/// `IRELATIVE` relocation fails with "sigaltstack failed: errno 1". The fix is
+/// to install the alternate stack once per thread, in `sys`.
 pub(crate) fn run_pending(pending: &Pending, mem: &mut dyn Mem) -> Result<(), String> {
     apply_irelative(&pending.ifuncs, mem)?;
     if pending.inits.is_empty() {
@@ -240,14 +256,23 @@ pub(crate) fn dependency_closure(images: &[Image], idx: usize) -> Vec<usize> {
     out
 }
 
+/// What a `dlopen` produced: the handle the guest gets, the guest code still to
+/// run, and the images it added.
+///
+/// The group is what [`Process::abandon`] needs if that guest code fails, so it
+/// comes back from [`Process::open`] rather than being recomputed by the caller.
+pub(crate) struct Opened {
+    pub(crate) handle: u64,
+    pub(crate) pending: Pending,
+    pub(crate) group: Range<usize>,
+}
+
 impl Process {
-    /// `dlopen`: load `name` and return its handle plus the guest code still to
-    /// run.
-    pub(crate) fn open(&mut self, name: &str, mode: i32, mem: &mut dyn Mem) -> Result<(u64, Pending), String> {
+    /// `dlopen`: load `name` and return what the guest still has to run, plus
+    /// the images it added.
+    pub(crate) fn open(&mut self, name: &str, mode: i32, mem: &mut dyn Mem) -> Result<Opened, String> {
         let arch = self.arch().ok_or("dlopen: no guest is running")?;
-        // The image keeps its name for the rest of the process, so it has to
-        // outlive this call. Leaked for the same reason the file bytes are.
-        let name: &'static str = leak_str(name);
+        let mark = self.images.len();
         if mode & RTLD_GLOBAL != 0 {
             return Err(format!("dlopen({name}): RTLD_GLOBAL is not supported, only RTLD_LOCAL"));
         }
@@ -259,18 +284,25 @@ impl Process {
         if let Some(idx) = find_image(&self.images, name) {
             // A handle of 0 means the image is in the list but was never
             // finished: `run_pending` failed after `load_group` had already
-            // linked it in. Reporting success would hand the guest a library
-            // whose initialisers never ran.
+            // linked it in, and `abandon` cleared its map. Reporting success
+            // would hand the guest a library whose initialisers never ran.
             if self.images[idx].map == 0 {
                 return Err(format!(
                     "dlopen({name}): a previous load of this library failed"
                 ));
             }
-            return Ok((self.images[idx].map, Pending::default()));
+            return Ok(Opened {
+                handle: self.images[idx].map,
+                pending: Pending::default(),
+                group: mark..mark,
+            });
         }
         let path = find_library(&self.dirs, &self.root, name)?;
         let file = read_leaked(&path)?;
-        let mark = self.images.len();
+        // The image keeps its name for the rest of the process, so it has to
+        // outlive this call. Leaked for the same reason the file bytes are, and
+        // only here: the idempotent path above must not leak a name per call.
+        let name: &'static str = leak_str(name);
         let loaded = self.load_group(name, file, arch, mem);
         if loaded.is_err() {
             // The memory stays mapped — `Mem` has no unmap — but a half-loaded
@@ -281,6 +313,19 @@ impl Process {
         loaded
     }
 
+    /// Mark a `dlopen`ed group as not loaded, so a second `dlopen` of it reports
+    /// the failure instead of handing back a handle.
+    ///
+    /// The images stay in the list and in the namespace: cold never unmaps, and
+    /// dropping them would make the next `dlopen` map and relocate a second copy
+    /// of a library that is already half-initialised. Nothing walks the
+    /// namespace (`_dl_nns` is 0), so a stale map there is inert.
+    pub(crate) fn abandon(&mut self, group: Range<usize>) {
+        for img in &mut self.images[group] {
+            img.map = 0;
+        }
+    }
+
     /// The body of `open`, split out so a failure can roll the image list back.
     pub(crate) fn load_group(
         &mut self,
@@ -288,7 +333,7 @@ impl Process {
         file: &'static [u8],
         arch: ArchKind,
         mem: &mut dyn Mem,
-    ) -> Result<(u64, Pending), String> {
+    ) -> Result<Opened, String> {
         let start = self.images.len();
         self.images.push(Image::load(name, file, arch, mem)?);
         load_needed(&mut self.images, start..start + 1, &self.dirs, &self.root, arch, mem)?;
@@ -325,11 +370,23 @@ impl Process {
             return Err(format!("{name}: unsupported relocation type(s) {skipped:?}"));
         }
         patch_and_seal(&self.images, group.clone(), arch, mem)?;
-        let inits = init_functions(&self.images, group, mem)?.run;
-        let (map, _) = build_link_map(&self.images[start], mem)?;
-        self.images[start].map = map;
-        self.link_into_namespace(map, mem)?;
-        Ok((map, Pending { ifuncs, inits }))
+        let inits = init_functions(&self.images, group.clone(), mem)?.run;
+        // Every image in the group gets its map, not just the one the guest
+        // named: a dependency loaded here is a library that is already loaded,
+        // so `dlopen` of it by name is the idempotent path, and a map left at 0
+        // would make it report "a previous load of this library failed".
+        let mut maps = Vec::with_capacity(group.len());
+        for i in group.clone() {
+            let (map, _) = build_link_map(&self.images[i], mem)?;
+            self.images[i].map = map;
+            maps.push(map);
+        }
+        self.link_into_namespace(&maps, mem)?;
+        Ok(Opened {
+            handle: self.images[start].map,
+            pending: Pending { ifuncs, inits },
+            group,
+        })
     }
 
     /// The scope a `dlopen`ed image is relocated and searched in: its own
@@ -344,10 +401,11 @@ impl Process {
         Scope::build_over(&self.images, group.into_iter().chain(0..self.global_len))
     }
 
-    /// Append `map` to `_dl_ns[0]`'s list, so the namespace describes what is
-    /// actually loaded. `_dl_nns` stays 0, so `_dl_fini` still walks nothing.
-    pub(crate) fn link_into_namespace(&self, map: u64, mem: &mut dyn Mem) -> Result<(), String> {
-        if self.rtld_global == 0 || map == 0 {
+    /// Append `maps` to `_dl_ns[0]`'s list, in order, so the namespace describes
+    /// what is actually loaded. `_dl_nns` stays 0, so `_dl_fini` still walks
+    /// nothing.
+    pub(crate) fn link_into_namespace(&self, maps: &[u64], mem: &mut dyn Mem) -> Result<(), String> {
+        if self.rtld_global == 0 {
             return Ok(());
         }
         let head = mem.read_u64(self.rtld_global + global::NS0_LOADED)?;
@@ -362,14 +420,24 @@ impl Process {
             }
             tail = next;
         }
-        mem.write_u64(tail + linkmap::L_NEXT, map)?;
-        mem.write_u64(map + linkmap::L_PREV, tail)?;
-        let n = mem.read_u32(self.rtld_global + global::NS0_NLOADED)?;
-        mem.write_u32(self.rtld_global + global::NS0_NLOADED, n + 1)?;
+        let mut n = mem.read_u32(self.rtld_global + global::NS0_NLOADED)?;
+        for &map in maps.iter().filter(|&&m| m != 0) {
+            mem.write_u64(tail + linkmap::L_NEXT, map)?;
+            mem.write_u64(map + linkmap::L_PREV, tail)?;
+            tail = map;
+            n += 1;
+        }
+        mem.write_u32(self.rtld_global + global::NS0_NLOADED, n)?;
         Ok(())
     }
 
     /// The address `name` resolves to, as seen through `handle`.
+    ///
+    /// FIXME: an `STT_GNU_IFUNC` symbol resolves to its *resolver*, not to the
+    /// implementation the resolver picks, because the answer is `bias +
+    /// st_value`. glibc's `dlsym` calls the resolver. `relocate` has the same
+    /// hole for every symbol-based relocation, so the fix belongs next to
+    /// `apply_irelative`: one helper that calls a resolver, used by all three.
     pub(crate) fn sym(&self, handle: u64, name: &str, caller: u64) -> Result<u64, String> {
         let found = match handle {
             RTLD_DEFAULT => self.global.lookup(&self.images, None, name, None),

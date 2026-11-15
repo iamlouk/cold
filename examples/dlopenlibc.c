@@ -21,11 +21,23 @@ int main(void) {
     }
     printf("dlopen(libc.so.6) ok\n");
 
-    int (*atoi)(const char *) = (int (*)(const char *))dlsym(h, "atoi");
-    if (!atoi) {
+    int (*atoi_fn)(const char *) = (int (*)(const char *))dlsym(h, "atoi");
+    if (!atoi_fn) {
         printf("dlsym(atoi) failed: %s\n", dlerror());
         return 2;
     }
-    printf("atoi(\"42\") = %d\n", atoi("42"));
+    printf("atoi(\"42\") = %d\n", atoi_fn("42"));
+
+    /* A second `dlopen` is the same handle, not a second copy of libc. */
+    void *again = dlopen("libc.so.6", RTLD_LAZY);
+    printf("same handle = %s\n", again == h ? "yes" : "no");
+
+    /* ld.so is a startup image too, and not the main one: its map is the second
+     * one `_dl_ns[0]` chains. `_rtld_global` is the symbol cold fills in, so
+     * finding it proves the handle is ld.so's own map and not the main one. */
+    void *ld = dlopen("ld-linux-aarch64.so.1", RTLD_LAZY);
+    printf("dlopen(ld.so) = %s\n", ld ? "ok" : dlerror());
+    printf("dlsym(ld.so, _rtld_global) = %s\n",
+           ld && dlsym(ld, "_rtld_global") ? "found" : "missing");
     return 0;
 }

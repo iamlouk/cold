@@ -12,7 +12,13 @@
  *   - `after dlclose` proves the library stays mapped, and `same handle` proves
  *     a second `dlopen` is idempotent;
  *   - the second library proves the namespace list is walked, and that a
- *     `DT_NEEDED` of a `dlopen`ed library is followed. */
+ *     `DT_NEEDED` of a `dlopen`ed library is followed;
+ *   - `dlopen(dep)` proves that dependency got a map of its own, so `dlopen` of
+ *     it is the idempotent path rather than "a previous load failed";
+ *   - `RTLD_NEXT` proves the search starts after the caller, not at the global
+ *     scope;
+ *   - `badifunc again` proves a load that failed after the image was linked in
+ *     stays failed. */
 #include <dlfcn.h>
 #include <stdio.h>
 
@@ -68,6 +74,27 @@ int main(void) {
     /* The dependency is in the plugin's scope, not the global one. */
     printf("dlsym(RTLD_DEFAULT, chain_value) = %s\n",
            dlsym(RTLD_DEFAULT, "chain_value") ? "found" : "missing");
+
+    /* The dependency is loaded too, so `dlopen` of it by name is the idempotent
+     * path — and it has to hand back a handle, not "a previous load of this
+     * library failed". */
+    void *dep = dlopen("libdlopenchainlib.so", RTLD_NOW);
+    printf("dlopen(dep) = %s\n", dep ? "ok" : dlerror());
+    int (*chain_value)(void) = dep ? (int (*)(void))dlsym(dep, "chain_value") : 0;
+    printf("chain_value() = %d\n", chain_value ? chain_value() : -1);
+
+    /* `RTLD_NEXT` searches everything loaded after the caller, so it finds the
+     * RTLD_LOCAL plugin that `RTLD_DEFAULT` above could not. */
+    printf("dlsym(RTLD_NEXT, plug_answer) = %s\n",
+           dlsym(RTLD_NEXT, "plug_answer") ? "found" : "missing");
+
+    /* A library whose ifunc resolver returns 0 fails after it is already in the
+     * image list. A second `dlopen` must report the failure, not hand back a
+     * handle to a library whose initialisers never ran. */
+    void *badifunc = dlopen("libdlopenbadifunc.so", RTLD_NOW);
+    printf("badifunc = %s\n", badifunc ? "ok" : "nil");
+    void *badifunc_again = dlopen("libdlopenbadifunc.so", RTLD_NOW);
+    printf("badifunc again = %s\n", badifunc_again ? "ok" : "nil");
 
     void *bad = dlopen("libnosuchplugin.so", RTLD_NOW);
     printf("bad = %p, dlerror = %s\n", bad, dlerror());
