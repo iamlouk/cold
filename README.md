@@ -662,40 +662,40 @@ symlink into `~/dev/sysroots` for each. `tests/fetch-sysroots.sh` rebuilds the
 two libc trees from a container image (Debian for aarch64, Ubuntu 22.04 for
 riscv64, which needs qemu in the engine); busybox comes from any static build.
 A checkout without them fails at lit configuration rather than one test at a
-time.
+time. A test that needs one says `REQUIRES: <name>` and lit skips it when the
+link does not resolve; busybox is the only optional one, and it is a static musl
+PIE from Alpine (`apk add busybox-static`, then copy `/bin/busybox.static`).
 
-The suite is deliberately granular — one test per mechanism, not one big
-end-to-end run — so a failure names the step that broke:
+One file per mechanism, not one per assertion: a failure names the mechanism,
+and the `; ---- name ----` markers inside say which case broke. Each block keeps
+its own FileCheck prefix, so its RUN lines stay independent.
 
-| Area | Tests |
+| File | What it covers |
 | --- | --- |
-| linking | `link-aarch64`, `multi-object-aarch64`, `weak-symbol`, `bss-aarch64`, `align-aarch64`, `lld-crosscheck` |
-| linking (rv64) | `link-load-rv64`, `rv64-multi-object`, `rv64-weak-symbol`, `rv64-bss`, `rv64-reloc-encoding`, `rv64-relax` |
-| loading | `load-run-aarch64`, `run-aarch64`, `run-riscv64`, `inspect-object`, `rv64-inspect-object`, `inspect-linked`, `malformed`, `negative`, `seal-overlap` |
-| syscalls | `unknown-syscall`, `bad-pointer-aarch64`, `guest-trap`, `guest-crash` (a faulting guest is reported as `128 + signal`, not a dead loader), `args-auxv-aarch64`, `big-env`, `identity` (the guest is told the host's pid and ids), `ioctl` (the forwarded requests, and `ENOTTY` for the rest), `verbose` (silent by default, the guest's status as cold's, and the two trace levels), `file-io` (the fd table on real files), `guest-mmap` (`mmap`/`mprotect`/`MAP_FIXED`/`munmap`), `syscalls-aarch64` (`rseq` and `madvise`, the two glibc's startup path needs, `rseq`'s argument checks, the `mprotect` widening, and a length that wraps the address space), `clocks-aarch64` (the clock ids are the guest's, not the host's: monotonic is uptime and realtime is the epoch, so a `FUTEX_WAIT_BITSET` with an absolute monotonic deadline actually waits) |
-| signals | `signal` (a handler runs and the guest carries on, twice; a second signal; `oldact`; `kill(getpid())` and a signal-0 probe; `SA_RESETHAND` and the reset it leaves behind; the action's own `sa_mask` holding a raise from inside the handler; `SA_SIGINFO`; `SIG_IGN` and `SIG_DFL`; block, unblock and `SIG_SETMASK`; the signals cold refuses, with `EINVAL`), `signal-external` (a signal from outside the process, both while the guest is running its own code and while it is blocked in a syscall), `sigaltstack`, `sigfatal` (a signal with no handler takes its default action, and the status is `128 + the Darwin number`) |
-| threads | `threads-aarch64` (`clone`, the child starts with `x0 == 0`, both threads syscall, the child's `exit` leaves the process alive, `CLONE_CHILD_CLEARTID` releases the parent's wait, `gettid` differs), `threads3-aarch64` (the same through `clone3`, whose stack argument is the base plus a size), `threadsig-aarch64` (`tgkill` reaching another thread, checked by comparing the handler's `gettid` against the tid `clone` returned), `clone-regs-aarch64` (the child inherits the parent's register file, with `x0` zeroed and `sp` replaced), `clone-nested-aarch64` (a thread cloning a thread), `clone-refuse-aarch64` (every `clone`/`clone3` shape cold refuses), `clone-detached-aarch64` (`CLONE_DETACHED` accepted and ignored, through both `clone` and `clone3`), `tgkill-aarch64` (`tgkill(getpid(), getpid(), sig)` reaches the main thread, `ESRCH` for an unknown tid, signal 0 as a probe, `EINVAL` past `NSIG`, `gettid == getpid`), `set-tid-aarch64` (`set_tid_address` reports the tid and *replaces* the word `CLONE_CHILD_CLEARTID` installed), `clone-settid-aarch64` (`CLONE_CHILD_SETTID` is the *parent*'s write, so the word is there as soon as `clone` returns and a bad pointer is `EFAULT` from the call itself), `crash-thread-aarch64` (a fault on a worker kills the process, the way it does on Linux) |
-| per-thread TLS | `clone-settls-aarch64` (`CLONE_SETTLS` gives each child its own thread pointer, through `clone` and through `clone3`, with no libc involved), `pthreads` (a real glibc `pthread_create`/`pthread_join`, with a `__thread` variable each thread must see its own copy of), `musl-pthreads-aarch64` (the same through musl, which shares no code with glibc between `pthread_create` and `clone`) |
-| futex | `futex-wait` (`FUTEX_WAIT` blocks and `FUTEX_WAKE` wakes, checked by the wake's count), `futex-eagain` (a word that is not the expected value), `futex-timeout` (a relative timeout, and a zero one), `futex-join` (`pthread_join`'s wait: the clear and the wake are one step), `futex-requeue` (`FUTEX_CMP_REQUEUE`), `futex-bitset` (`FUTEX_WAIT_BITSET`/`FUTEX_WAKE_BITSET`) |
-| native symbols | `native-symbol-aarch64` (cold's own `pthread_self`/`getpid`/`gettid` win over another image's definitions) |
-| W^X | `wx-aarch64` (a guest asking for `PROT_EXEC` is refused with `EPERM` and a warning) |
-| syscalls (rv64) | `rv64-unknown-syscall`, `rv64-guest-trap`, `rv64-errno` |
-| dynamic | `dynamic-aarch64` (freestanding `.so` + PLT), `rv64-dynamic`, `relr` (`DT_RELR` bitmap relocations) |
-| shared libraries | `so-chain` (`DT_NEEDED` two deep), `so-versions` (`DT_VERSYM`/`DT_VERNEED`), `library-path` (`-L` before the sysroot) |
-| initialisers | `init-aarch64` (array), `init-dt-init` (single), `init-order` (across images) |
-| TLS | `tls-aarch64` (local-exec), `tls-dynamic` (library, TPREL64), `tls-hidden`, `tp-aarch64`, `tls-clobber`, `tls-preempt`, `rv64-tls`, `rv64-tls-dynamic`, `rv64-tp` |
-| combined | `tls-ifunc` (TLS in a library, an ifunc in the executable, and a resolver that reads the TLS variable) |
-| ifunc | `ifunc` (refused on the flat path, with an explanation; called natively; a resolver returning 0 is refused), `rv64-ifunc`, `glibc-ifunc` |
-| libc | `musl-hello-aarch64`, `glibc-hello`, `musl-hello-rv64`, `glibc-hello-riscv64` |
-| dlopen | `dlopen` (load, `dlsym`, call, `dlerror`, `dlclose`, a missing library, a library with its own `DT_NEEDED`, and the `RTLD_LOCAL` scope), `dlopen-loaded` (a library that was already loaded, so the handle is the map cold built at startup), `dlopen-refuse` (every mode and entry point cold refuses, and `dladdr`'s zero) |
-| real guests | `busybox-fs` (a static musl busybox under `--fs-mode chroot`: `cat`, `ls`, `pwd`, symlinks absolute and relative, `readlink`, `lstat`, `..` escapes, `find`, `cd`, and the `deny` and `passthrough` modes), `busybox-tools` (the applets one at a time — `cp`/`mv`/`ln`/`rm` for the mutating calls, `touch`+`chmod` for the variadic `mode` argument, `tar`/`gzip` for the descriptor table, `find` for `getdents`), `busybox-sh` (the shell's builtins, grammar, expansion, redirection and exit status — everything that does not need `fork`) |
-
-Real-world guests are too big to commit. They live in `~/dev/sysroots/<name>/`
-and `examples/<name>` is a symlink into it, so the repo tracks the link and the
-test sources only. A test that needs one says `REQUIRES: <name>` and lit skips
-it when the link does not resolve. `examples/busybox` is
-`~/dev/sysroots/busybox/bin/busybox`, a static musl PIE from Alpine
-(`apk add busybox-static`, then copy `/bin/busybox.static`).
+| `link` | `cold link` itself: one object, several, a cross-check against `ld.lld`, `DT_RELR` bitmaps, weak and absolute symbols, `.bss`, alignment |
+| `link-negative` | the inputs the linker must refuse, and the malformed ELFs `cold inspect` must survive |
+| `inspect` | `cold inspect` on an object and on a linked image |
+| `run` | `cold run` and `cold load --run`, the ISA from the header, the sysroot default |
+| `verbose` | silent by default, the guest's status as cold's, and the two trace levels |
+| `args` | the initial stack: `argc`/`argv`/`envp`/auxv, a huge environment refused, and the host's pid and ids reported to the guest |
+| `syscalls` | `rseq` and `madvise` (what glibc's startup needs), the `mprotect` widening, the clock ids, `poll`, `ioctl` (forwarded requests, `ENOTTY` for the rest), an unknown number, a bad pointer, and a guest `brk` reported as a trap |
+| `fs` | the descriptor table on real files: `openat`/`read`/`write`/`lseek`/`fstat`/`dup`/`close`, and the path syscalls |
+| `mmap` | `mmap`/`mprotect`/`MAP_FIXED`/`munmap`, and `PROT_EXEC` refused with `EPERM` and a warning |
+| `signals` | a handler runs and the guest carries on; `oldact`; `kill(getpid())`; `SA_RESETHAND`; the action's own `sa_mask`; `SA_SIGINFO`; `SIG_IGN`/`SIG_DFL`; block and unblock; the signals cold refuses; a signal from outside the process, both in guest code and mid-syscall; `sigaltstack`; a signal with no handler taking its default action (`128 + the Darwin number`); a faulting guest |
+| `threads` | `clone` and `clone3`, the child's `x0 == 0` and inherited registers, `CLONE_CHILD_CLEARTID`, `CLONE_CHILD_SETTID`, `CLONE_DETACHED`, `CLONE_SETTLS`, `set_tid_address`, `tgkill`, a thread cloning a thread, every shape cold refuses, and a fault on a worker killing the process |
+| `futex` | `FUTEX_WAIT`/`WAKE`, a word that is not the expected value, a relative and a zero timeout, `pthread_join`'s wait, `FUTEX_CMP_REQUEUE`, `WAIT_BITSET`/`WAKE_BITSET`, and `WAKE_OP` |
+| `tls` | local-exec, a library's `TPREL64`, a hidden variable, the thread pointer, the `TPIDR_EL0` rewrite, preemption, and TLS in a library with an ifunc resolver that reads it |
+| `pthreads` | a real glibc `pthread_create`/`pthread_join` with a `__thread` variable each thread sees its own copy of; the same through musl; cold's own `pthread_self`/`getpid`/`gettid` winning over another image's definitions; and the trampoline's register discipline |
+| `glibc` | `hello_glibc` through `__libc_start_main`, an ifunc the linker cannot fold, and a static-PIE musl hello world |
+| `dynamic` | a freestanding `.so` and its PLT, `DT_NEEDED` two deep, `DT_VERSYM`/`DT_VERNEED`, `-L` before the sysroot, and the `mprotect` round-out warning |
+| `init` | `.init_array`, `DT_INIT`, and the order across images |
+| `dlopen` | load, `dlsym`, call, `dlerror`, `dlclose`, a missing library, a library with its own `DT_NEEDED`, the `RTLD_LOCAL` scope, a handle for a library already loaded, and every mode cold refuses |
+| `fork-exec` | `fork`/`vfork`/`clone3`-as-process, `execve` re-execing cold, a pipe across the exec, and a failed exec |
+| `rv64-link` | the same linker cases on the interpreter's ISA, plus `link-load-rv64` |
+| `rv64-run` | the interpreter: `.bss`, dynamic linking, errno, a guest trap, ifunc, TLS, the thread pointer, an unknown syscall, and the two libc hello worlds |
+| `busybox-fs` | busybox under `--fs-mode chroot` and `deny`: `cat`, `ls`, `pwd`, symlinks, `..` escapes, `find`, `cd` |
+| `busybox-tools` | the applets over the syscall layer: `cp`, `mv`, `ln -s`, `find`, `tar`, `gzip`, `chmod`, `touch` |
+| `busybox-sh` | `sh` itself: the grammar, expansion, redirection, the exit status, and running another program through `fork` + `execve` |
 
 Unit tests cover the pure functions the loader and linker depend on: relocation
 encoding per arch, the `svc` -> `brk` rewrite, the `mrs`/`msr` thread-pointer

@@ -1,3 +1,8 @@
+; One file per mechanism, not one per assertion: the `; ---- name ----`
+; markers say which test each block came from, and each block keeps its own
+; FileCheck prefix so its RUN lines stay independent.
+
+; ---- dlopen.test ----
 ; `dlopen` from a glibc guest.
 ;
 ; libc's `dlopen` is a thin wrapper: it reads a `struct dlfcn_hook *` out of
@@ -19,60 +24,124 @@
 ; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o %t.d/libdlopenchain.so %examples/dlopenchain.c -L%t.d -ldlopenchainlib
 ; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o %t.d/libdlopenifunc.so %examples/dlopenifunc.c
 ; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o %t.d/libdlopenbadifunc.so %examples/dlopenbadifunc.c
-; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 -L %t.d %fixtures/dlopenmain.elf | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 -L %t.d %fixtures/dlopenmain.elf | %FileCheck %s --check-prefix=DLOPEN
 
 ; The plugin's own writes go straight to fd 1, so they land before the guest's
 ; buffered `printf` output. `plug init` exactly once is the point: an initialiser
 ; that ran twice would print it twice, and one that never ran would not print it
 ; at all. `plug ran` twice is the two calls to `plug_answer`.
-; CHECK-DAG: {{^}}plug init{{$}}
-; CHECK-DAG: {{^}}plug ran{{$}}
-; CHECK-DAG: {{^}}plug ran{{$}}
-; CHECK-NOT: {{^}}plug init{{$}}
+; DLOPEN-DAG: {{^}}plug init{{$}}
+; DLOPEN-DAG: {{^}}plug ran{{$}}
+; DLOPEN-DAG: {{^}}plug ran{{$}}
+; DLOPEN-NOT: {{^}}plug init{{$}}
 
 ; The handle is non-NULL, so the library was placed and relocated.
-; CHECK: {{^}}dlopen ok{{$}}
+; DLOPEN: {{^}}dlopen ok{{$}}
 ; The symbol resolved to the plugin's code and the call worked.
-; CHECK: {{^}}plug_answer() = 42{{$}}
+; DLOPEN: {{^}}plug_answer() = 42{{$}}
 ; A `R_AARCH64_RELATIVE` in the plugin's `.data.rel.ro` got the load bias.
-; CHECK: {{^}}plug_name = plug{{$}}
+; DLOPEN: {{^}}plug_name = plug{{$}}
 ; A miss returns NULL and sets the error; reading the error clears it.
-; CHECK: {{^}}missing = (nil), dlerror = dlsym: symbol 'no_such_symbol' not found{{$}}
-; CHECK: {{^}}dlerror again = (null){{$}}
+; DLOPEN: {{^}}missing = (nil), dlerror = dlsym: symbol 'no_such_symbol' not found{{$}}
+; DLOPEN: {{^}}dlerror again = (null){{$}}
 ; `dlopen(NULL)` is a handle on what is already loaded, and `RTLD_DEFAULT` is
 ; the global scope: libc is in it, the RTLD_LOCAL plugin is not.
-; CHECK: {{^}}dlopen(NULL) = ok{{$}}
-; CHECK: {{^}}dlsym(RTLD_DEFAULT, printf) = found{{$}}
-; CHECK: {{^}}dlsym(RTLD_DEFAULT, plug_answer) = missing{{$}}
+; DLOPEN: {{^}}dlopen(NULL) = ok{{$}}
+; DLOPEN: {{^}}dlsym(RTLD_DEFAULT, printf) = found{{$}}
+; DLOPEN: {{^}}dlsym(RTLD_DEFAULT, plug_answer) = missing{{$}}
 ; `dlclose` succeeds but never unloads: cold has no unmap, so the library stays
 ; mapped and its handle stays valid.
-; CHECK: {{^}}dlclose = 0{{$}}
-; CHECK: {{^}}after dlclose, dlsym = found{{$}}
-; CHECK: {{^}}after dlclose, call = 42{{$}}
+; DLOPEN: {{^}}dlclose = 0{{$}}
+; DLOPEN: {{^}}after dlclose, dlsym = found{{$}}
+; DLOPEN: {{^}}after dlclose, call = 42{{$}}
 ; A second `dlopen` of the same library is the same handle, not a second copy.
-; CHECK: {{^}}same handle = yes{{$}}
+; DLOPEN: {{^}}same handle = yes{{$}}
 ; A second, different library, whose own `DT_NEEDED` has to be loaded too. This
 ; is also what makes `link_into_namespace` walk a non-empty list.
-; CHECK: {{^}}chain_answer() = 42{{$}}
+; DLOPEN: {{^}}chain_answer() = 42{{$}}
 ; The dependency is in the plugin's scope, not the global one.
-; CHECK: {{^}}dlsym(RTLD_DEFAULT, chain_value) = missing{{$}}
+; DLOPEN: {{^}}dlsym(RTLD_DEFAULT, chain_value) = missing{{$}}
 ; The dependency is loaded, so `dlopen` of it by name is the idempotent path.
 ; It has to hand back a handle: a dependency with no map of its own would report
 ; "a previous load of this library failed" for a library that is plainly there.
-; CHECK: {{^}}dlopen(dep) = ok{{$}}
-; CHECK: {{^}}chain_value() = 40{{$}}
+; DLOPEN: {{^}}dlopen(dep) = ok{{$}}
+; DLOPEN: {{^}}chain_value() = 40{{$}}
 ; `RTLD_NEXT` searches everything loaded after the caller, so it reaches the
 ; RTLD_LOCAL plugin that `RTLD_DEFAULT` could not.
-; CHECK: {{^}}dlsym(RTLD_NEXT, plug_answer) = found{{$}}
+; DLOPEN: {{^}}dlsym(RTLD_NEXT, plug_answer) = found{{$}}
 ; `dlsym` of an ifunc calls the resolver, so the call reaches the implementation
 ; rather than the resolver.
-; CHECK: {{^}}plug_ifunc() = 11{{$}}
+; DLOPEN: {{^}}plug_ifunc() = 11{{$}}
 ; A library whose ifunc resolver returns 0 fails *after* `load_group` has
 ; linked it in. The second `dlopen` must report the failure rather than hand
 ; back a handle to a library whose initialisers never ran.
-; CHECK: {{^}}badifunc = nil{{$}}
-; CHECK: {{^}}badifunc again = nil{{$}}
+; DLOPEN: {{^}}badifunc = nil{{$}}
+; DLOPEN: {{^}}badifunc again = nil{{$}}
 ; A library that is not there is an error the guest can report, not a crash, and
 ; the message lists every directory that was tried.
-; CHECK: {{^}}bad = (nil), dlerror = libnosuchplugin.so: not found (tried {{.*}}/libnosuchplugin.so, {{.*}}){{$}}
-; CHECK: {{^}}guest exit code: 0{{$}}
+; DLOPEN: {{^}}bad = (nil), dlerror = libnosuchplugin.so: not found (tried {{.*}}/libnosuchplugin.so, {{.*}}){{$}}
+; DLOPEN: {{^}}guest exit code: 0{{$}}
+
+; ---- dlopen-loaded.test ----
+; `dlopen` of a library that is already loaded.
+;
+; libc is in the namespace from the start, so this is `dlopen`'s idempotent
+; path: `find_image` matches the name against the images the guest started
+; with, and the handle is the `struct link_map` cold built for that image at
+; startup. Every image needs one, not just the main one — a zero map is how
+; `dlopen` reports "a previous load of this library failed", so a libc with no
+; map turns a library that is plainly there into an error.
+;
+; The symbol is `atoi`: it is in libc, it is not a macro, it is a plain `FUNC`
+; rather than an `IFUNC`, and its result is printable.
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/dlopenlibc.elf | %FileCheck %s --check-prefix=DLOPEN_LOADED
+
+; The handle is non-NULL, so the image had a map to hand back.
+; DLOPEN_LOADED: {{^}}dlopen(libc.so.6) ok{{$}}
+; And the handle is a usable scope: the symbol resolved to libc's code and the
+; call worked.
+; DLOPEN_LOADED: {{^}}atoi("42") = 42{{$}}
+; A second `dlopen` is the same handle, not a second copy of libc.
+; DLOPEN_LOADED: {{^}}same handle = yes{{$}}
+; ld.so is a startup image too, and not the main one: its map is the second one
+; `_dl_ns[0]` chains. A loader that only mapped the main image fails here.
+; DLOPEN_LOADED: {{^}}dlopen(ld.so) = ok{{$}}
+; DLOPEN_LOADED: {{^}}dlsym(ld.so, _rtld_global) = found{{$}}
+; DLOPEN_LOADED: {{^}}guest exit code: 0{{$}}
+
+; ---- dlopen-refuse.test ----
+; Everything `dlopen` refuses, and the one thing it answers with a zero.
+;
+; Each refusal is a documented behaviour with its own message. Pinning them
+; matters because the alternative to a refusal is a crash or a silently wrong
+; answer: `RTLD_GLOBAL` would put a late library in the global scope, `RTLD_NOLOAD`
+; would have to answer "already loaded" without loading, `dlvsym` would have to
+; pick a version, and a `PT_TLS` library would need a thread pointer that is
+; already fixed by the time the guest calls `dlopen`.
+;
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o %t.d/libdlopenplug.so %examples/dlopenplug.c
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o %t.d/libdlopenplugtls.so %examples/dlopenplugtls.c
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 -L %t.d %fixtures/dlopenrefuse.elf | %FileCheck %s --check-prefix=DLOPEN_REFUSE
+
+; The one `dlopen` that succeeds still runs the plugin's initialiser, and its
+; raw `svc` write lands before the guest's buffered `printf` output.
+; DLOPEN_REFUSE-DAG: {{^}}plug init{{$}}
+
+; `RTLD_GLOBAL` and `RTLD_NOLOAD` are checked before the idempotence path, so
+; they are refused even though the library is loadable.
+; DLOPEN_REFUSE: {{^}}RTLD_GLOBAL = refused, dlerror = dlopen(libdlopenplug.so): RTLD_GLOBAL is not supported, only RTLD_LOCAL{{$}}
+; DLOPEN_REFUSE: {{^}}RTLD_NOLOAD = refused, dlerror = dlopen(libdlopenplug.so): RTLD_NOLOAD is not supported{{$}}
+; The plain `dlopen` works, so the refusals above are about the mode and not
+; about the library.
+; DLOPEN_REFUSE: {{^}}dlvsym = (nil), dlerror = dlvsym is not implemented{{$}}
+; DLOPEN_REFUSE: {{^}}dlinfo = -1, dlerror = dlinfo is not implemented{{$}}
+; DLOPEN_REFUSE: {{^}}dlmopen = (nil), dlerror = dlmopen is not implemented{{$}}
+; `dladdr` returning 0 means "no object contains this address", which is an
+; answer, not a failure — so it must leave the error state clear.
+; DLOPEN_REFUSE: {{^}}dladdr = 0, dlerror = (null){{$}}
+; A handle cold never handed out is rejected rather than dereferenced.
+; DLOPEN_REFUSE: {{^}}dlclose(bogus) = -1, dlerror = 0x1234 is not a handle cold handed out{{$}}
+; A `PT_TLS` library is refused at load time, before anything is mapped.
+; DLOPEN_REFUSE: {{^}}tls = refused, dlerror = libdlopenplugtls.so: thread-local storage in a dlopen'd library is not supported{{$}}
+; DLOPEN_REFUSE: {{^}}guest exit code: 0{{$}}

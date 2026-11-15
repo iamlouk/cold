@@ -1,0 +1,66 @@
+; One file per mechanism, not one per assertion: the `; ---- name ----`
+; markers say which test each block came from, and each block keeps its own
+; FileCheck prefix so its RUN lines stay independent.
+
+; ---- guest-mmap.test ----
+; The guest's own memory mappings: mmap, mprotect, MAP_FIXED, munmap, and a
+; file-backed mapping.
+;
+; Before this, every guest `mmap` was an anonymous RW page and `munmap` and
+; `mprotect` were no-ops. Now the protection bits and the address hint reach the
+; host, and the mapping registry follows them so `contains` keeps answering for
+; exactly what is mapped.
+;
+; RUN: mkdir -p %t.d
+; RUN: printf 'hello from a file' > %t.d/input.txt
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/guestmmap.elf -- %t.d/input.txt | %FileCheck %s --check-prefix=GUEST_MMAP
+
+; An anonymous RW mapping the guest can write to.
+; GUEST_MMAP: {{^}}mapped=written by the guest{{$}}
+
+; `mprotect(PROT_READ)` succeeds and leaves the contents alone.
+; GUEST_MMAP: {{^}}readonly=written by the guest{{$}}
+
+; `MAP_FIXED` over the same address returns that address, and the old contents
+; are gone: the mapping was replaced, not reused.
+; GUEST_MMAP: {{^}}fixed=1{{$}}
+; GUEST_MMAP: {{^}}fixed_zeroed=1{{$}}
+
+; GUEST_MMAP: {{^}}unmapped{{$}}
+
+; `munmap` really unmapped it, so `mprotect` on the range now fails. This is the
+; check that tells a real `munmap`/`mprotect` from a pair of no-ops.
+; GUEST_MMAP: {{^}}protect_after_unmap=1{{$}}
+
+; A file-backed mapping: cold maps anonymous memory and fills it from the
+; descriptor, because a flat address space has no way to map a file.
+; GUEST_MMAP: {{^}}file=hello from a file{{$}}
+
+; Filling the mapping must not move the descriptor's offset.
+; GUEST_MMAP: {{^}}offset=0{{$}}
+; GUEST_MMAP: guest exit code: 0
+
+; Without a path the guest stops after the anonymous half, which is the part
+; that runs on both engines.
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/guestmmap.elf 2>&1 | %FileCheck %s --check-prefix=GUEST_MMAP_NOFILE
+; GUEST_MMAP_NOFILE: {{^}}protect_after_unmap=1{{$}}
+; GUEST_MMAP_NOFILE-NOT: {{^}}file=
+; GUEST_MMAP_NOFILE: guest exit code: 0
+
+; ---- wx-aarch64.test ----
+; A guest that asks for executable memory is refused, with a warning.
+;
+; cold rewrites guest instructions at load time (`svc` -> `brk`, `mrs` ->
+; `adrp`), and the `brk` immediate is the only thing that tells a syscall trap
+; from a guest's own `brk`. Code that appears after the loader has run would
+; escape both, so `mmap` and `mprotect` answer `EPERM`.
+;
+; The guest also checks the control case — a mapping without `PROT_EXEC` still
+; works — so the test cannot pass by refusing everything.
+; RUN: mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/wx.elf 2>&1 | %FileCheck %s --check-prefix=WX_AARCH64
+
+; WX_AARCH64: warning: guest mmap asked for PROT_EXEC
+; WX_AARCH64: warning: guest mprotect asked for PROT_EXEC
+; WX_AARCH64: {{^}}refused{{$}}
+; WX_AARCH64: guest exit code: 0

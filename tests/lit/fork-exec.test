@@ -1,0 +1,64 @@
+; One file per mechanism, not one per assertion: the `; ---- name ----`
+; markers say which test each block came from, and each block keeps its own
+; FileCheck prefix so its RUN lines stay independent.
+
+; ---- fork-aarch64.test ----
+; `fork` is a second process, and the child resumes guest code.
+;
+; aarch64 has no `fork` syscall, so this exercises the `clone`-without-`CLONE_VM`
+; path, plus the two other spellings that reach it: `vfork` (`CLONE_VFORK`) and
+; `clone3` with an exit signal. The child must get its own pid, run to
+; `exit_group`, and hand that status back to the parent's `wait4` — which only
+; works if a forked child exits like a real process instead of falling through
+; to the loader's report.
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/fork.elf 2>&1 | %FileCheck %s --check-prefix=FORK_AARCH64
+
+; FORK_AARCH64: {{^}}fork{{$}}
+; FORK_AARCH64: {{^}}vfork{{$}}
+; FORK_AARCH64: {{^}}clone3{{$}}
+; FORK_AARCH64: guest exit code: 0
+
+; ---- exec-aarch64.test ----
+; `execve` re-execs cold itself, so the execed process also runs under cold.
+;
+; The guest's argv[0] has to survive as its own rather than becoming the image
+; path — a shell execs `/bin/ls` as `ls` — and the new image's exit status has
+; to reach whoever waited for this process.
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/exec.elf -- %fixtures/execchild.elf | %FileCheck %s --check-prefix=EXEC_AARCH64
+
+; EXEC_AARCH64: {{^}}exec{{$}}
+; EXEC_AARCH64: {{^}}execchild{{$}}
+; EXEC_AARCH64: argv: custom-argv0{{$}}
+; EXEC_AARCH64: argv: {{.*}}execchild.elf{{$}}
+; EXEC_AARCH64: argv: extra{{$}}
+; EXEC_AARCH64: guest exit code: 42
+
+; ---- exec-pipe-aarch64.test ----
+; A descriptor survives `execve`, which is what lets `sh` run `ls | cat`: the
+; shell pipes, forks, points the child's stdout at the write end and execs.
+;
+; cold re-execs itself, so the guest's descriptor numbering has to travel with
+; it. Without that the exec'd image would start with a fresh table and write to
+; the terminal instead of the pipe, and the parent's read would block forever.
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/execpipe.elf -- %fixtures/execwriter.elf 2>&1 | %FileCheck %s --check-prefix=EXEC_PIPE_AARCH64
+
+; The child's own output went into the pipe, not to stdout.
+; EXEC_PIPE_AARCH64-NOT: {{^}}through the pipe{{$}}
+; EXEC_PIPE_AARCH64: {{^}}parent read: through the pipe{{$}}
+; EXEC_PIPE_AARCH64: guest exit code: 0
+
+; ---- exec-fail-aarch64.test ----
+; `execve` reports a bad image to the guest instead of ending the process.
+;
+; cold re-execs itself, so without an explicit check a missing or unexecutable
+; image would kill the whole process with a loader error. `sh` depends on the
+; errno: it prints "not found" and carries on.
+; RUN: mkdir -p %t.d
+; RUN: printf 'not an elf\n' > %t.d/notelf
+; RUN: chmod +x %t.d/notelf
+; RUN: printf 'x\n' > %t.d/noexec
+; RUN: chmod -x %t.d/noexec
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/execfail.elf -- %t.d/missing %t.d/noexec %t.d/notelf | %FileCheck %s --check-prefix=EXEC_FAIL_AARCH64
+
+; EXEC_FAIL_AARCH64: {{^}}execfail{{$}}
+; EXEC_FAIL_AARCH64: guest exit code: 0

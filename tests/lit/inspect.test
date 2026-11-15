@@ -1,0 +1,43 @@
+; One file per mechanism, not one per assertion: the `; ---- name ----`
+; markers say which test each block came from, and each block keeps its own
+; FileCheck prefix so its RUN lines stay independent.
+
+; ---- inspect-object.test ----
+; RUN: mkdir -p %t.d
+; RUN: %cold inspect %fixtures/sum.o | %FileCheck %s --check-prefix=INSPECT_OBJECT
+; RUN: %cold inspect %fixtures/main.o | %FileCheck %s --check-prefix=INSPECT_OBJECT_CALL
+
+; INSPECT_OBJECT: type:          REL (object)  e_machine: 183
+; INSPECT_OBJECT: GLOBAL        guest_main
+; INSPECT_OBJECT-DAG: rela sec {{[0-9]+}} off 0x{{[0-9a-f]+}} type 275 sym {{[0-9]+}} addend 0x{{[0-9a-f]+}}
+; INSPECT_OBJECT-DAG: rela sec {{[0-9]+}} off 0x{{[0-9a-f]+}} type 277 sym {{[0-9]+}} addend 0x{{[0-9a-f]+}}
+; INSPECT_OBJECT-DAG: rela sec {{[0-9]+}} off 0x{{[0-9a-f]+}} type 257 sym {{[0-9]+}} addend 0x{{[0-9a-f]+}}
+
+; A call to a symbol defined in another object is the only thing that needs a
+; CALL26 relocation; `answer` is undefined here, so it shows shndx 0.
+; INSPECT_OBJECT_CALL: GLOBAL        answer                   shndx 0
+; INSPECT_OBJECT_CALL: rela sec {{[0-9]+}} off 0x{{[0-9a-f]+}} type 283 sym {{[0-9]+}} addend 0x{{[0-9a-f]+}}
+
+; ---- inspect-linked.test ----
+; `inspect` must show the symbols, relocations and dynamic tags of a LINKED
+; image, not just of a relocatable object — that is the tool a learner uses to
+; see what the linker produced.
+; RUN: mkdir -p %t.d
+; RUN: %cold link --arch aarch64 -o %t.d/sum.elf %fixtures/sum.o %fixtures/shims.o
+; RUN: %cold inspect %t.d/sum.elf | %FileCheck %s --check-prefix=INSPECT_LINKED
+
+; INSPECT_LINKED: program headers:
+; INSPECT_LINKED: phdr LOAD      off 0x000000 vaddr 0x000000 filesz 0x{{[0-9a-f]+}} memsz 0x{{[0-9a-f]+}} flags 0x5 align 0x4000
+; INSPECT_LINKED: phdr LOAD      off 0x{{[0-9a-f]+}} vaddr 0x{{[0-9a-f]+}} filesz 0x{{[0-9a-f]+}} memsz 0x{{[0-9a-f]+}} flags 0x6 align 0x4000
+; INSPECT_LINKED: phdr DYNAMIC
+; INSPECT_LINKED: sections:
+; INSPECT_LINKED: .text        PROGBITS  addr 0x{{[0-9a-f]+}} off 0x{{[0-9a-f]+}} size 0x{{[0-9a-f]+}} flags 0x6 load 0
+; INSPECT_LINKED: .data        PROGBITS  addr 0x{{[0-9a-f]+}} off 0x{{[0-9a-f]+}} size 0x{{[0-9a-f]+}} flags 0x3 load 1
+; INSPECT_LINKED: dynamic:
+; INSPECT_LINKED: DT_RELA
+; INSPECT_LINKED: DT_RELASZ
+; INSPECT_LINKED: symbols:
+; INSPECT_LINKED: GLOBAL _start
+; INSPECT_LINKED: relocations:
+; The .quad ptr -> RELATIVE entry the loader has to re-apply at run time.
+; INSPECT_LINKED: type 1027

@@ -1,0 +1,233 @@
+; One file per mechanism, not one per assertion: the `; ---- name ----`
+; markers say which test each block came from, and each block keeps its own
+; FileCheck prefix so its RUN lines stay independent.
+
+; ---- threads-aarch64.test ----
+; A guest with two threads, written against raw syscalls so it needs no libc and
+; therefore no TLS.
+;
+; This is the whole `clone` path in one run: the child starts at the instruction
+; after the parent's `brk` with x0 == 0, both threads make syscalls, the child's
+; `exit` ends only that thread, `CLONE_PARENT_SETTID` and `CLONE_CHILD_SETTID`
+; write two different words, `CLONE_CHILD_CLEARTID` clears the word the parent
+; futex-waits on (which is what `pthread_join` waits for), and `gettid` differs.
+;
+; The output order is deterministic: the child writes before it exits, and the
+; parent only writes once the child has cleared the word.
+; RUN: mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/threads.elf 2>&1 | %FileCheck %s --check-prefix=THREADS_AARCH64
+
+; THREADS_AARCH64-NOT: same tid
+; THREADS_AARCH64: {{^}}child{{$}}
+; THREADS_AARCH64-NEXT: {{^}}main{{$}}
+; THREADS_AARCH64: guest exit code: 0
+
+; ---- threads3-aarch64.test ----
+; The same two-thread guest as `threads-aarch64.test`, created with `clone3`.
+;
+; glibc prefers `clone3` over `clone` when the kernel has it, so refusing it
+; would mean relying on the guest's `ENOSYS` fallback. The difference that
+; matters: `clone3` names the *base* of the child's stack and its size, where
+; `clone` names the top.
+; RUN: mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/threads3.elf 2>&1 | %FileCheck %s --check-prefix=THREADS3_AARCH64
+
+; THREADS3_AARCH64-NOT: stuck
+; THREADS3_AARCH64: {{^}}child{{$}}
+; THREADS3_AARCH64-NEXT: {{^}}main{{$}}
+; THREADS3_AARCH64: guest exit code: 0
+
+; ---- threadsig-aarch64.test ----
+; A guest that signals another one of its own threads.
+;
+; `tgkill` with a tid that is not the caller's cannot be delivered locally: the
+; caller has no interrupted context for the target. cold hands the signal to the
+; host thread instead, whose `guest_signal_handler` builds the frame exactly as
+; it does for a signal from outside the process.
+;
+; The handler records its own `gettid` and the parent compares that against the
+; tid `clone` returned, so a signal delivered to the parent instead of the child
+; is reported as "wrong thread" rather than passing.
+; RUN: mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/threadsig.elf 2>&1 | %FileCheck %s --check-prefix=THREADSIG_AARCH64
+
+; THREADSIG_AARCH64-NOT: wrong thread
+; THREADSIG_AARCH64-NOT: missed
+; THREADSIG_AARCH64: {{^}}signalled{{$}}
+; THREADSIG_AARCH64: guest exit code: 0
+
+; ---- tgkill-aarch64.test ----
+; `tgkill`'s tid arithmetic, including the case that used to be broken.
+;
+; Linux gives the main thread the process id as its tid, so
+; `tgkill(getpid(), getpid(), sig)` is how a guest signals itself. cold used to
+; number the main thread 1, so that call missed the thread map and answered
+; `ESRCH`; the first check here is that regression.
+;
+; The rest pins the error paths: an unknown tid is `ESRCH`, signal 0 is an
+; existence check that returns 0 without delivering, a signal number past `NSIG`
+; is `EINVAL`, and `gettid` agrees with `getpid` for the main thread.
+;
+; RUN: mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/tgkill.elf 2>&1 | %FileCheck %s --check-prefix=TGKILL_AARCH64
+
+; TGKILL_AARCH64: {{^}}tid{{$}}
+; TGKILL_AARCH64: guest exit code: 0
+
+; ---- set-tid-aarch64.test ----
+; `set_tid_address`, and what it does to `CLONE_CHILD_CLEARTID`.
+;
+; Linux has one word per thread that the kernel zeroes on exit, and
+; `set_tid_address` is how a thread points it somewhere else. `clone` with
+; `CLONE_CHILD_CLEARTID` sets the same word, so a thread that calls
+; `set_tid_address` afterwards *replaces* the address `clone` installed — the
+; original word is then never cleared. That override is what a `pthread_join`
+; implementation depends on, and it is what the fixture checks: the worker's own
+; word is cleared, the one `clone` named still holds its sentinel.
+;
+; The main thread's `set_tid_address` must report the process id, because that is
+; the main thread's tid.
+;
+; RUN: mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/settid.elf 2>&1 | %FileCheck %s --check-prefix=SET_TID_AARCH64
+
+; SET_TID_AARCH64: {{^}}settid{{$}}
+; SET_TID_AARCH64: guest exit code: 0
+
+; ---- clone-detached-aarch64.test ----
+; `CLONE_DETACHED` is a flag Linux accepts and ignores.
+;
+; It predates `CLONE_THREAD`: it asked the kernel not to keep a waitable record
+; of the child. Since 2.6.16 it has been a no-op, and the kernel's `clone` takes
+; it without looking at it. musl passes it on every `pthread_create`, so a loader
+; that refuses flags it does not recognise answers `EINVAL` and musl reports
+; `EAGAIN` — a thread that could have been created, reported as a resource
+; shortage.
+;
+; Both `clone` and `clone3` are checked, because the flag arrives in a register
+; on one and in a struct on the other, and they are separate code paths.
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/clonedetached.elf 2>&1 | %FileCheck %s --check-prefix=CLONE_DETACHED_AARCH64
+
+; CLONE_DETACHED_AARCH64: {{^}}clonedetached{{$}}
+; CLONE_DETACHED_AARCH64: guest exit code: 0
+
+; ---- clone-nested-aarch64.test ----
+; A worker thread creates another thread.
+;
+; This is the case the jump-out-and-back round trip has to get right per thread:
+; `clone` leaves the trap handler through a thread-local `sigsetjmp` buffer, and
+; a nested clone from a worker must not clobber the main thread's. The output
+; order is deterministic — B writes before it exits, A waits for B, main waits
+; for A — so a clobbered buffer shows up as a missing line or a wrong order
+; rather than as a hang.
+; RUN: mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/clonenested.elf 2>&1 | %FileCheck %s --check-prefix=CLONE_NESTED_AARCH64
+
+; CLONE_NESTED_AARCH64-NOT: stuck
+; CLONE_NESTED_AARCH64: {{^}}b{{$}}
+; CLONE_NESTED_AARCH64-NEXT: {{^}}a{{$}}
+; CLONE_NESTED_AARCH64-NEXT: {{^}}m{{$}}
+; CLONE_NESTED_AARCH64: guest exit code: 0
+
+; ---- clone-refuse-aarch64.test ----
+; `clone`/`clone3` refuse everything that is not a thread, with the errno Linux
+; would use.
+;
+; The other half of `threads-aarch64.test`: that one proves a thread works, this
+; one proves a *process* does not. Without it, a `clone` that quietly created a
+; thread for `CLONE_NEWPID` would look like success.
+; RUN: mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/clonerefuse.elf 2>&1 | %FileCheck %s --check-prefix=CLONE_REFUSE_AARCH64
+
+; CLONE_REFUSE_AARCH64: {{^}}refused{{$}}
+; CLONE_REFUSE_AARCH64: guest exit code: 0
+
+; ---- clone-regs-aarch64.test ----
+; A `clone` child inherits the parent's register file.
+;
+; Linux copies the parent's registers into the child, with x0 zeroed and sp
+; replaced by the stack the parent asked for. glibc's `clone` wrapper depends on
+; it: it passes the thread's start routine in x0 and its argument in x1 across
+; the `svc` and reads them back in the child. cold's entry stub traps so the trap
+; handler can install the whole file.
+;
+; The fixture sets x19..x30 to distinct values before the `svc` and has the child
+; compare each one, reporting a bitmask of mismatches. It also checks that x0 is
+; zero and that sp is the top of the stack the parent asked for — the two
+; registers that are *not* inherited.
+;
+; RUN: mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/cloneregs.elf 2>&1 | %FileCheck %s --check-prefix=CLONE_REGS_AARCH64
+
+; CLONE_REGS_AARCH64: {{^}}regs{{$}}
+; CLONE_REGS_AARCH64: guest exit code: 0
+
+; ---- clone-settid-aarch64.test ----
+; `CLONE_CHILD_SETTID`: the child's tid is written by the *parent*, before
+; `clone` returns.
+;
+; Linux writes both tid words in the parent, and both before the child runs. A
+; loader that lets the child write its own word races the parent's first read of
+; it, and loses whenever the parent gets there first.
+;
+; The deterministic half of the check is the bad pointer: Linux fails the whole
+; `clone` with `EFAULT`, because the write happens before the thread exists. A
+; child-side write cannot fail the call at all, so that case cannot pass by luck.
+;
+; The fixture also pins the order the two words are written in, which is
+; observable through the failure: the kernel writes the child's word first, so a
+; bad child pointer leaves the parent's word alone, and a bad parent pointer
+; leaves the child's word to be undone. cold reports `EFAULT` for both, where
+; Linux ignores the failed parent store and returns the tid.
+; RUN: mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/clonesettid.elf 2>&1 | %FileCheck %s --check-prefix=CLONE_SETTID_AARCH64
+
+; CLONE_SETTID_AARCH64: {{^}}clonesettid{{$}}
+; CLONE_SETTID_AARCH64: guest exit code: 0
+
+; ---- clone-settls-aarch64.test ----
+; `CLONE_SETTLS`: each thread gets its own thread pointer, with no libc involved.
+;
+; Every `mrs x<rt>, tpidr_el0` in the guest was rewritten into a trap that answers
+; with the *calling thread's* pointer, so this is the whole per-thread TLS
+; mechanism in one fixture: the parent builds two blocks, hands one to each child
+; through `CLONE_SETTLS`, and each child reads its own back through the trap and
+; stores into it. The main thread's pointer must not move.
+;
+; The argument order is the part that is easy to get wrong: aarch64's `clone` is
+; `(flags, stack, parent_tidptr, tls, child_tidptr)`, so `tls` is in x3 and
+; `child_tid` in x4 — the opposite of x86_64. Swapping them hands the child the
+; address of a tid word as its thread pointer, which is what this catches.
+;
+; The second child is created with `clone3` instead, where the thread pointer is a
+; field of `struct clone_args` rather than a register. That is a second, separate
+; place to drop it, and a dropped field hands the child the process's pointer.
+; RUN: mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/clonesettls.elf 2>&1 | %FileCheck %s --check-prefix=CLONE_SETTLS_AARCH64
+
+; The guest writes before the loader prints its report, so this comes first.
+; CLONE_SETTLS_AARCH64: {{^}}clonesettls{{$}}
+; CLONE_SETTLS_AARCH64: guest exit code: 0
+
+; ---- crash-thread-aarch64.test ----
+; A crash on a worker thread kills the process, the way it does on Linux.
+;
+; A guest thread is a host thread, and cold's crash handler jumps back to the
+; frame that called the guest. On a worker there is no such frame that leads to
+; the report, so the jump would end only that thread and leave the process
+; running with one fewer worker — a guest that would have died on Linux keeps
+; going here.
+;
+; The crash is fatal, so there is no report to check: the status is the only
+; observable, and it is 128 + SIGSEGV. The fixture's main thread waits on the
+; child's clear-on-exit word, which only the child *finishing* can zero, so a
+; loader that survives the crash prints a line and exits 0 instead of hanging
+; the suite. Waiting on the exit rather than on an "about to crash" flag is what
+; keeps this free of scheduling luck.
+;
+; RUN: mkdir -p %t.d
+; RUN: sh %S/crashthread.sh %cold %fixtures/crashthread.elf | %FileCheck %s --check-prefix=CRASH_THREAD_AARCH64
+
+; 128 + 11.
+; CRASH_THREAD_AARCH64: {{^}}exit=139{{$}}
+; CRASH_THREAD_AARCH64-NOT: survived the crash

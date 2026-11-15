@@ -1,0 +1,170 @@
+; One file per mechanism, not one per assertion: the `; ---- name ----`
+; markers say which test each block came from, and each block keeps its own
+; FileCheck prefix so its RUN lines stay independent.
+
+; ---- tls-aarch64.test ----
+; Thread-local storage, part 1: the local-exec model, where the linker bakes
+; TP-relative offsets straight into the guest's instructions. The loader must
+; map the PT_TLS segment, copy its initialisation image, zero the rest, and
+; point TPIDR_EL0 at it.
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -O1 -ftls-model=local-exec -fuse-ld=lld -nostdlib -pie -o %t.d/tls %examples/tls.c
+; RUN: %cold inspect %t.d/tls | %FileCheck %s --check-prefix=TLS_AARCH64_INSPECT
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %t.d/tls | %FileCheck %s --check-prefix=TLS_AARCH64_EXEC
+
+; .tdata is initialised (PROGBITS, 4 bytes in the file); .tbss is not (NOBITS,
+; 4 bytes of memory only). Both carry SHF_TLS (0x400).
+; TLS_AARCH64_INSPECT: phdr TLS       off 0x{{[0-9a-f]+}} vaddr 0x{{[0-9a-f]+}} filesz 0x4 memsz 0x8 flags 0x4 align 0x4
+; TLS_AARCH64_INSPECT: .tdata       PROGBITS  addr 0x{{[0-9a-f]+}} off 0x{{[0-9a-f]+}} size 0x0004 flags 0x403
+; TLS_AARCH64_INSPECT: .tbss        NOBITS    addr 0x{{[0-9a-f]+}} off 0x{{[0-9a-f]+}} size 0x0004 flags 0x403
+
+; "50": tvar (in .tdata) must be 5, tzero (in .tbss) must be 0. A wrong first
+; digit means .tdata was not copied; a wrong second digit means .tbss was not
+; zeroed.
+; TLS_AARCH64_EXEC: {{^}}50{{$}}
+
+; The gap is the two-pointer TCB plus the padding that makes TP + gap congruent
+; to p_vaddr modulo p_align. With p_align 4 and p_vaddr 0x20374 that padding is
+; zero, so the gap is exactly 16.
+; TLS_AARCH64_EXEC: TLS: tp=0x{{[0-9a-f]+}} blocks <main>+0x10
+; TLS_AARCH64_EXEC: guest exit code: 0
+
+; ---- tls-clobber.test ----
+; Thread-local storage, part 4: the loader owns the thread pointer.
+;
+; macOS reserves TPIDR_EL0. EL0 can write it, but the kernel restores its own
+; value whenever the thread is rescheduled, so a loader that relies on the
+; register loses the guest's thread pointer the first time the guest is
+; preempted. cold therefore rewrites the guest's code instead: every
+; `mrs xN, tpidr_el0` becomes `adrp xN, <block page>` (the block is page-aligned,
+; so adrp reproduces the pointer exactly) and every `msr tpidr_el0, xN` becomes a
+; `nop`.
+;
+; This guest installs its own thread pointer, the way glibc's TLS_INIT_TP does,
+; and then reads a thread-local variable. Both halves of the rewrite have to work
+; for it to print the right digit.
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -O0 -ftls-model=local-exec -fuse-ld=lld -nostdlib -pie -o %t.d/tlsclobber %examples/tlsclobber.c
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %t.d/tlsclobber | %FileCheck %s --check-prefix=TLS_CLOBBER
+
+; `tvar` is 5. Without the rewrite the `msr` zeroes the thread pointer and the
+; guest faults reading through it.
+; TLS_CLOBBER: {{^}}5{{$}}
+
+; One `msr` and one `mrs` in the guest.
+; TLS_CLOBBER: tp patched: 2
+; TLS_CLOBBER: guest exit code: 0
+
+; ---- tls-dynamic.test ----
+; Thread-local storage, part 2: a shared library cannot use the local-exec
+; model, because its TLS offset is unknown at link time. It reaches its block
+; through an R_AARCH64_TLS_TPREL64 dynamic relocation instead, which the loader
+; fills in with the block's offset from the thread pointer.
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -ftls-model=initial-exec -fuse-ld=lld -shared -nostdlib -o %t.d/libtls.so %examples/tlslib.c
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -nostdlib -pie -o %t.d/tlsuser %examples/tlsuser.c -L%t.d -ltls
+; RUN: %coldok load --arch aarch64 --run --verbose 1 --sysroot %t.d %t.d/tlsuser | %FileCheck %s --check-prefix=TLS_DYNAMIC
+
+; The library is the only module with TLS, so its block is the first one packed
+; after the thread control block: TP+0x10, not TP+0. The main image has none.
+; TLS_DYNAMIC: TLS: tp=0x{{[0-9a-f]+}} blocks libtls.so+0x10
+
+; `shared` is 7, read through the loader-filled TPREL relocation.
+; TLS_DYNAMIC: guest exit code: 7
+
+; ---- tls-hidden.test ----
+; Thread-local storage, part 3: a library's *own* thread-local variable.
+;
+; When the variable is hidden the linker resolves it locally, so it emits
+; R_AARCH64_TLS_TPREL64 with symbol index 0 — the null symbol. There is nothing
+; to look up: the addend is the whole offset inside the module's block. A loader
+; that treats index 0 as a real symbol either fails with "unresolved symbol ''"
+; or, worse, finds an unnamed section symbol in the scope and writes a section
+; address into the GOT slot.
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -ftls-model=initial-exec -fuse-ld=lld -shared -nostdlib -o %t.d/libtlshidden.so %examples/tlshidden.c
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -nostdlib -pie -o %t.d/tlshiddenuser %examples/tlshiddenuser.c -L%t.d -ltlshidden
+; RUN: %coldok load --arch aarch64 --run --verbose 1 --sysroot %t.d %t.d/tlshiddenuser | %FileCheck %s --check-prefix=TLS_HIDDEN
+
+; The library is the only module with TLS, so its block is the first one packed
+; after the thread control block: TP+0x10, not TP+0.
+; TLS_HIDDEN: TLS: tp=0x{{[0-9a-f]+}} blocks libtlshidden.so+0x10
+
+; `hidden` is 13, read through the symbol-0 TPREL relocation.
+; TLS_HIDDEN: guest exit code: 13
+
+; ---- tls-ifunc.test ----
+; TLS, a shared library, and an ifunc at once — the three mechanisms that each
+; have their own test, in one guest, because they constrain each other.
+;
+; The library owns the TLS block, so its offset is only known once the loader has
+; placed it, and it is reached through an R_AARCH64_TLS_TPREL64 dynamic
+; relocation. The ifunc lives in the executable, so lld emits a real
+; R_AARCH64_IRELATIVE. And the resolver *reads the library's thread-local
+; variable*, which is guest code running inside the loader's relocation pass:
+; it only sees 7 if the TLS block was placed and its relocation applied before
+; the resolver was called.
+;
+; The resolver returns a different implementation depending on what it read, so
+; the output distinguishes "the ifunc was never called" from "the TLS block was
+; not ready when it was".
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -ftls-model=initial-exec -fuse-ld=lld -shared -nostdlib -o %t.d/libtlsifunc.so %examples/tlsifunclib.c
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -nostdlib -pie -o %t.d/tlsifunc %examples/tlsifunc.c %examples/tlsifuncuser.c -L%t.d -ltlsifunc
+; RUN: %coldok load --arch aarch64 --run --verbose 1 --sysroot %t.d %t.d/tlsifunc | %FileCheck %s --check-prefix=TLS_IFUNC
+
+; The guest writes before the loader prints its report, so this comes first.
+; The resolver read 7, so it returned the implementation that writes this.
+; TLS_IFUNC: {{^}}tlsifunc{{$}}
+; TLS_IFUNC-NOT: tls not placed before the resolver
+
+; Two images, and the resolver ran: the IRELATIVE is counted as applied, not as
+; deferred.
+; TLS_IFUNC: dynamic: 2 image(s), 4 relocs, 3 svc patched
+
+; The library is the only module with TLS, so its block is the first one packed
+; after the thread control block: TP+0x10, not TP+0.
+; TLS_IFUNC: TLS: tp=0x{{[0-9a-f]+}} blocks libtlsifunc.so+0x10
+; TLS_IFUNC: ifunc: 1 resolver(s) called
+; TLS_IFUNC: guest exit code: 0
+
+; ---- tls-preempt.test ----
+; Thread-local storage, part 5: surviving preemption.
+;
+; This is the case that motivated the rewrite in tls-clobber.test. The guest
+; spins long enough to be descheduled, and only then reads its thread-local
+; variable. A loader that leaves the guest's thread pointer in TPIDR_EL0 fails
+; here, because macOS puts its own value back on every context switch.
+;
+; The spin is bounded by the clock, not by an iteration count: what matters is
+; "longer than a scheduling quantum", and 100 ms is ten of them. If the scheduler
+; happens not to preempt, the test still passes, so it can only ever catch the
+; bug, never invent one.
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -O1 -ftls-model=local-exec -fuse-ld=lld -nostdlib -pie -o %t.d/tlsspin %examples/tlsspin.c
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %t.d/tlsspin | %FileCheck %s --check-prefix=TLS_PREEMPT
+
+; TLS_PREEMPT: {{^}}5{{$}}
+; TLS_PREEMPT: tp patched: 1
+; TLS_PREEMPT: guest exit code: 0
+
+; ---- tp-aarch64.test ----
+; The thread pointer exists even when the guest has no PT_TLS.
+;
+; A Linux process always has one, and libc reaches errno through it at a
+; negative offset: musl's __errno_location is `TP - 0xa4`. A loader that only
+; allocates a TLS region when some module has a PT_TLS leaves TP at 0, and the
+; guest then faults on its first *failed* syscall -- which is why this bug hid
+; behind a passing hello world and only showed up as a rare SIGSEGV at exit.
+;
+; This guest checks the three properties the loader has to guarantee: TP is not
+; 0, TP is page-aligned (the `adrp` rewrite reproduces it exactly only if it
+; is), and the errno slot below TP is writable.
+; RUN: mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/tp.elf | %FileCheck %s --check-prefix=TP_AARCH64
+
+; The guest reads TPIDR_EL0 once, and that read is rewritten.
+; TP_AARCH64: tp patched: 1
+
+; Exit 0 means all three held; 1, 2 and 3 name the one that did not.
+; TP_AARCH64: guest exit code: 0

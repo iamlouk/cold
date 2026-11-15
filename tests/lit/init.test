@@ -1,0 +1,45 @@
+; One file per mechanism, not one per assertion: the `; ---- name ----`
+; markers say which test each block came from, and each block keeps its own
+; FileCheck prefix so its RUN lines stay independent.
+
+; ---- init-aarch64.test ----
+; Initialisers, part 1: `.init_array` holds functions the loader must call
+; before `e_entry`, in array order. Each writes one byte, so the output order is
+; the proof: "AB" from the initialisers, then "S" from the entry point.
+; RUN: mkdir -p %t.d
+; RUN: %cold inspect %fixtures/init.elf | %FileCheck %s --check-prefix=INIT_AARCH64_INSPECT
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/init.elf | %FileCheck %s --check-prefix=INIT_AARCH64_EXEC
+
+; Two entries, so DT_INIT_ARRAYSZ is 16.
+; INIT_AARCH64_INSPECT: DT_INIT_ARRAY 0x{{[0-9a-f]+}}
+; INIT_AARCH64_INSPECT: DT_INIT_ARRAYSZ 0x10
+
+; INIT_AARCH64_EXEC: ABS
+; INIT_AARCH64_EXEC: initialisers: 2
+; INIT_AARCH64_EXEC: guest exit code: 0
+
+; ---- init-dt-init.test ----
+; Initialisers, part 2: the single-function form. DT_INIT names one function
+; directly instead of pointing at an array, and the loader must call it before
+; `e_entry` too. Output "IS", not "SI".
+; RUN: mkdir -p %t.d
+; RUN: %cold inspect %fixtures/dtinit.elf | %FileCheck %s --check-prefix=INIT_DT_INIT_INSPECT
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/dtinit.elf | %FileCheck %s --check-prefix=INIT_DT_INIT_EXEC
+
+; INIT_DT_INIT_INSPECT: DT_INIT 0x{{[0-9a-f]+}}
+; INIT_DT_INIT_INSPECT-NOT: DT_INIT_ARRAY
+
+; INIT_DT_INIT_EXEC: IS
+; INIT_DT_INIT_EXEC: initialisers: 1
+; INIT_DT_INIT_EXEC: guest exit code: 0
+
+; ---- init-order.test ----
+; Initialisers, part 3: ordering across images. ld.so runs a dependency's
+; initialisers before the executable's, so the library's 'L' precedes the main
+; image's 'M', and `_start`'s 'S' comes last.
+; RUN: mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --run --verbose 1 --sysroot %fixtures %fixtures/initmain.elf | %FileCheck %s --check-prefix=INIT_ORDER
+
+; INIT_ORDER: LMS
+; INIT_ORDER: initialisers: 2
+; INIT_ORDER: guest exit code: 0

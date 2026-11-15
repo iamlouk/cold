@@ -1,0 +1,73 @@
+; One file per mechanism, not one per assertion: the `; ---- name ----`
+; markers say which test each block came from, and each block keeps its own
+; FileCheck prefix so its RUN lines stay independent.
+
+; ---- futex-wait.test ----
+; FUTEX_WAIT really blocks and FUTEX_WAKE really wakes. A stub that returned 0
+; from every futex op would pass a "did the call return" check, so the fixture
+; asserts the wake's *count*: 1 when a waiter is there, 0 when the table is
+; empty. That is the difference between a table and a lie.
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/futexwait.elf | %FileCheck %s --check-prefix=FUTEX_WAIT
+; FUTEX_WAIT: guest exit code: 0
+
+; ---- futex-eagain.test ----
+; FUTEX_WAIT on a word whose value is not the expected one returns EAGAIN
+; without sleeping. This is the check that makes a futex usable at all: it is
+; how a waiter knows the wake it was about to wait for already happened.
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/futexeagain.elf | %FileCheck %s --check-prefix=FUTEX_EAGAIN
+; FUTEX_EAGAIN: guest exit code: 0
+
+; ---- futex-timeout.test ----
+; FUTEX_WAIT's relative timeout returns ETIMEDOUT, a zero timeout returns
+; immediately, and a timespec with tv_nsec >= 1e9 is EINVAL. The timeout is the
+; one path `pthread_mutex_timedlock` and `pthread_cond_timedwait` use.
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/futextimeout.elf | %FileCheck %s --check-prefix=FUTEX_TIMEOUT
+; FUTEX_TIMEOUT: guest exit code: 0
+
+; ---- futex-bitset.test ----
+; FUTEX_WAIT_BITSET / FUTEX_WAKE_BITSET only match waiters whose bitset
+; intersects the wake's, so one class of waiter on a word can be woken without
+; disturbing the others. A zero bitset can never be woken, so the wait is
+; refused with EINVAL rather than sleeping forever.
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/futexbitset.elf | %FileCheck %s --check-prefix=FUTEX_BITSET
+; FUTEX_BITSET: guest exit code: 0
+
+; ---- futex-requeue.test ----
+; FUTEX_CMP_REQUEUE moves a waiter from one word to another, which is what
+; `pthread_cond_broadcast` does so its waiters contend for the mutex instead of
+; all waking to find it taken. The fixture checks the count, that the source
+; word is empty afterwards, that the destination word has the waiter, and that a
+; CMP_REQUEUE whose expected value is wrong is a no-op.
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/futexrequeue.elf | %FileCheck %s --check-prefix=FUTEX_REQUEUE
+; FUTEX_REQUEUE: guest exit code: 0
+
+; ---- futex-join.test ----
+; The payoff: `pthread_join`'s wait. A thread exits, CLONE_CHILD_CLEARTID clears
+; its tid word and futex-wakes it, and the joiner sleeps until then. Before the
+; futex table existed the joiner spun on the word, which is why this test would
+; have passed either way — what it pins down is that the clear and the wake are
+; one step, so a joiner that saw the zero cannot then sleep forever.
+;
+; The child sleeps before exiting, so the parent is in `futex_wait` when the
+; clear lands. A sleep, not a spin: the parent needs the core more than the
+; child does.
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/futexjoin.elf | %FileCheck %s --check-prefix=FUTEX_JOIN
+; FUTEX_JOIN: guest exit code: 0
+
+; ---- futex-wakeop.test ----
+; `FUTEX_WAKE_OP` stores to `uaddr2` unconditionally and wakes `uaddr2`'s
+; waiters only when the comparison holds, taking the count from `val2` — the
+; timeout slot — rather than from the comparison's argument.
+;
+; Both mistakes are silent: a loader that gates the store leaves the word stale
+; for the waiter it just woke, and one that reads the count from `cmparg` wakes
+; nobody, because `cmparg` is usually 0. glibc's condvar signal is the caller.
+;
+; The fixture pins the store with a false comparison and no waiter (the word
+; changes anyway), then the count with a real waiter and `cmparg` 0 against
+; `val2` 1.
+; RUN: mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/futexwakeop.elf 2>&1 | %FileCheck %s --check-prefix=FUTEX_WAKEOP
+
+; FUTEX_WAKEOP: {{^}}futexwakeop{{$}}
+; FUTEX_WAKEOP: guest exit code: 0

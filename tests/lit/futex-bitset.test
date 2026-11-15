@@ -1,6 +1,0 @@
-; FUTEX_WAIT_BITSET / FUTEX_WAKE_BITSET only match waiters whose bitset
-; intersects the wake's, so one class of waiter on a word can be woken without
-; disturbing the others. A zero bitset can never be woken, so the wait is
-; refused with EINVAL rather than sleeping forever.
-; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/futexbitset.elf | %FileCheck %s
-; CHECK: guest exit code: 0

@@ -1,0 +1,38 @@
+; One file per mechanism, not one per assertion: the `; ---- name ----`
+; markers say which test each block came from, and each block keeps its own
+; FileCheck prefix so its RUN lines stay independent.
+
+; ---- run-aarch64.test ----
+; `cold run` is `cold load --run` with the ISA taken from the ELF header, so
+; neither --arch nor --sysroot is needed. The header already says which arch a
+; file is; asking the user to repeat it is asking them to be wrong.
+; RUN: mkdir -p %t.d
+; RUN: %cold link --arch aarch64 -o %t.d/sum.elf %fixtures/sum.o %fixtures/shims.o
+; RUN: %coldok run --verbose 1 %t.d/sum.elf 2>&1 | %FileCheck %s --check-prefix=RUN_AARCH64
+
+; The guest writes "ok\n" through the intercepted write syscall, then
+; exit_group(42).
+; RUN_AARCH64: {{^}}ok{{$}}
+; RUN_AARCH64: arch:            aarch64
+; RUN_AARCH64: guest exit code: 42
+
+; The same file through `load` with no --arch: the detection is in the loader,
+; not in the `run` subcommand, so both commands get it.
+; RUN: %cold load %t.d/sum.elf 2>&1 | %FileCheck %s --check-prefix=RUN_AARCH64_LOADONLY
+; RUN_AARCH64_LOADONLY: arch:            aarch64
+; RUN_AARCH64_LOADONLY-NOT: guest exit code
+
+; An explicit --arch that disagrees with the header is an error, not a silent
+; override: the caller asked for something the file is not.
+; RUN: %not %cold load --arch riscv64 %t.d/sum.elf 2>&1 | %FileCheck %s --check-prefix=RUN_AARCH64_MISMATCH
+; RUN_AARCH64_MISMATCH: e_machine 0xb7 does not match --arch riscv64
+
+; ---- load-run-aarch64.test ----
+; RUN: mkdir -p %t.d
+; RUN: %cold link --arch aarch64 -o %t.d/sum.elf %fixtures/sum.o %fixtures/shims.o
+; The guest writes "ok\n" via the intercepted write syscall, then exit_group(42)
+; (the SIGTRAP handler turns that into process exit code 42).
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %t.d/sum.elf 2>&1 | %FileCheck %s --check-prefix=LOAD_RUN_AARCH64
+
+; LOAD_RUN_AARCH64: ok
+; LOAD_RUN_AARCH64: guest exit code: 42

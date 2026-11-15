@@ -1,8 +1,0 @@
-; RUN: mkdir -p %t.d
-; RUN: %cold link --arch aarch64 -o %t.d/sum.elf %fixtures/sum.o %fixtures/shims.o
-; The guest writes "ok\n" via the intercepted write syscall, then exit_group(42)
-; (the SIGTRAP handler turns that into process exit code 42).
-; RUN: %coldok load --arch aarch64 --run --verbose 1 %t.d/sum.elf 2>&1 | %FileCheck %s
-
-; CHECK: ok
-; CHECK: guest exit code: 42

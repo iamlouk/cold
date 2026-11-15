@@ -1,0 +1,96 @@
+; One file per mechanism, not one per assertion: the `; ---- name ----`
+; markers say which test each block came from, and each block keeps its own
+; FileCheck prefix so its RUN lines stay independent.
+
+; ---- glibc-hello.test ----
+; The glibc hello world: a real dynamically linked binary, started the way a
+; real one is. `_start` hands control to `__libc_start_main`, which runs the
+; initialisers, sets up stdio, and calls `main`.
+;
+; Three things have to be right for this to print anything, and each is a
+; separate mechanism with its own test:
+;   - the dynamic path (relocations, symbol scope, PLT)  -> dynamic-aarch64.test
+;   - TLS, including the loader owning the thread pointer -> tls-*.test
+;   - ifunc resolvers, called after relocation            -> ifunc.test
+; plus the one thing only glibc needs: `_rtld_global`, the runtime state ld.so's
+; own `_dl_start` would have built, which cold synthesises.
+;
+; The sysroot has no `Scrt1.o`, so the startup stub is hand-written.
+; RUN: mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/hello_glibc.elf -- one two | %FileCheck %s --check-prefix=GLIBC_HELLO
+
+; The program itself, with argv forwarded. The guest writes before the loader
+; prints its report, so these come first.
+; GLIBC_HELLO: {{^}}hello from glibc, argc=3{{$}}
+; GLIBC_HELLO: {{^}}argv[1]=one{{$}}
+; GLIBC_HELLO: {{^}}argv[2]=two{{$}}
+
+; Three images: the executable, libc, and the ld.so that libc needs.
+; GLIBC_HELLO: dynamic: 3 image(s), {{[0-9]+}} relocs, {{[0-9]+}} svc patched
+
+; The thread pointer is rewritten into the guest's code, because macOS resets
+; TPIDR_EL0 on every context switch.
+; GLIBC_HELLO: tp patched: {{[1-9][0-9]*}}
+
+; libc's two ifunc resolvers, called after relocation.
+; GLIBC_HELLO: ifunc: 2 resolver(s) called
+
+; The link maps cold builds for glibc's startup. The number is the total
+; `l_info` fill across the three images — the executable's, libc's and ld.so's —
+; and 39 is what this sysroot carries; a regression in the tag-to-slot mapping
+; changes it. Pinned rather than `{{[1-9][0-9]*}}`, which a loader that filled
+; one slot would also pass.
+; GLIBC_HELLO: rtld: 39 l_info slot(s) filled
+; GLIBC_HELLO: guest exit code: 0
+
+; ---- glibc-ifunc.test ----
+; libc.so.6 as a guest: the largest real ELF the loader handles, and the one that
+; exercises every dynamic feature at once — 1346 relocations, 559 `svc` sites,
+; four initialisers, a TLS block, and two R_AARCH64_IRELATIVE relocations whose
+; resolvers are libc functions.
+;
+; The resolvers are the interesting part. They are ordinary libc code that reads
+; `_rtld_global_ro.dl_hwcap` out of ld.so's data to pick a CPU-specific
+; implementation. cold never runs ld.so's `_dl_start`, so that struct is zero,
+; which reads as "no optional CPU features" — the generic implementations, which
+; is the correct answer for a loader that does no feature detection.
+;
+; Loading without --run must not call them: a resolver is guest code.
+; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot %examples/sysroot/lib/libc.so.6 | %FileCheck %s --check-prefix=GLIBC_IFUNC
+
+; GLIBC_IFUNC: dynamic: 2 image(s), 1346 relocs, 559 svc patched
+; GLIBC_IFUNC: initialisers: 4
+; The names are the two ifuncs whose resolvers the IRELATIVE relocations point
+; at, not every STT_GNU_IFUNC symbol in libc (there are seven of those).
+; GLIBC_IFUNC: ifunc: 2 resolver(s) deferred (no --run) [memchr, strlen]
+
+; ---- musl-hello-aarch64.test ----
+; A real statically-linked musl libc hello world (static-PIE, built from
+; examples/hello_musl.c in an alpine container) running under our loader:
+; printf goes through musl's stdio, which needs brk/mmap/ioctl/futex/...
+; The loader forwards argv and filters the environment (--clear-env/--env).
+; RUN: %coldok load --arch aarch64 --run --verbose 1 --clear-env --env FOO=bar --env BAZ=qux %examples/hello_musl.elf one two 2>&1 | %FileCheck %s --check-prefix=MUSL_HELLO_AARCH64
+
+; MUSL_HELLO_AARCH64: {{^}}hello from musl printf, argc=3{{$}}
+; MUSL_HELLO_AARCH64-NEXT: {{^}}argv[0]=
+; MUSL_HELLO_AARCH64-NEXT: {{^}}argv[1]=one{{$}}
+; MUSL_HELLO_AARCH64-NEXT: {{^}}argv[2]=two{{$}}
+; MUSL_HELLO_AARCH64-NEXT: {{^}}env: FOO=bar{{$}}
+; MUSL_HELLO_AARCH64-NEXT: {{^}}env: BAZ=qux{{$}}
+; MUSL_HELLO_AARCH64: guest exit code: 0
+
+; Host env vars are forwarded when --clear-env is absent, and --env overrides
+; an existing one.
+; RUN: env FOO=host %coldok load --arch aarch64 --run --verbose 1 --env FOO=override %examples/hello_musl.elf 2>&1 | %FileCheck %s --check-prefix=MUSL_HELLO_AARCH64_OVERRIDE
+; MUSL_HELLO_AARCH64_OVERRIDE: env: FOO=override
+; MUSL_HELLO_AARCH64_OVERRIDE-NOT: env: FOO=host
+
+; This guest is a static-PIE: it has a `.dynamic` with DT_INIT_ARRAY, but no
+; PT_INTERP, and it carries musl. musl's `__libc_start_main` runs `.init_array`
+; itself, so the loader must leave it alone — running it here as well would run
+; it twice. The guest still prints, which is the proof that nothing was lost.
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %examples/hello_musl.elf 2>&1 | %FileCheck %s --check-prefix=MUSL_HELLO_AARCH64_DEFER
+; MUSL_HELLO_AARCH64_DEFER: hello from musl printf, argc=1
+; MUSL_HELLO_AARCH64_DEFER: initialisers: {{[1-9][0-9]*}} left to the guest's libc
+; MUSL_HELLO_AARCH64_DEFER-NOT: initialisers: {{[0-9]+}}{{$}}
+; MUSL_HELLO_AARCH64_DEFER: guest exit code: 0

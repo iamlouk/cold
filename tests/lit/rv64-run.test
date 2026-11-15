@@ -1,0 +1,372 @@
+; One file per mechanism, not one per assertion: the `; ---- name ----`
+; markers say which test each block came from, and each block keeps its own
+; FileCheck prefix so its RUN lines stay independent.
+
+; ---- rv64-bss.test ----
+; .bss on rv64: it occupies memory but no file bytes, and both .data and .bss
+; must be writable at run time. The interpreter's flat address space has no
+; mprotect, so this is really a check that the loader sized the RW segment from
+; p_memsz and not p_filesz.
+; RUN: mkdir -p %t.d
+; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/bss_riscv64.rs -o %t.d/bss.o
+; RUN: %cold link --arch riscv64 -o %t.d/bss.elf %t.d/bss.o
+; RUN: %cold inspect %t.d/bss.elf | %FileCheck %s --check-prefix=RV64_BSS_INSPECT
+; RUN: %coldok load --arch riscv64 --run --verbose 1 %t.d/bss.elf | %FileCheck %s --check-prefix=RV64_BSS_EXEC
+
+; The RW segment must be bigger in memory than in the file: that gap is .bss.
+; 0x10 of .data in the file, 0x14 in memory.
+; RV64_BSS_INSPECT: phdr LOAD      off 0x{{[0-9a-f]+}} vaddr 0x{{[0-9a-f]+}} filesz 0x10 memsz 0x14 flags 0x6
+; RV64_BSS_INSPECT: .bss         NOBITS    addr 0x{{[0-9a-f]+}} off 0x{{[0-9a-f]+}} size 0x0004
+
+; The guest stores 5 into .data and 7 into .bss, reads both back, exits 12.
+; RV64_BSS_EXEC: guest exit code: 12
+
+; ---- rv64-dynamic.test ----
+; A dynamically linked rv64 executable: the loader plays ld.so on the flat
+; address space too. It maps libfoo.so from --sysroot, resolves `foo` into the
+; global scope, and patches the JUMP_SLOT before the interpreter starts.
+;
+; This is the same `load_needed` + `Scope` + `relocate` code the aarch64 path
+; uses; only the `Mem` implementation differs.
+;
+; The link step is checked on its own first: if lld did not record the
+; dependency or the PLT relocation, the run below would fail for a reason that
+; has nothing to do with the loader.
+; RUN: mkdir -p %t.d
+; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type lib --emit=obj -O %examples/asm/libfoo_riscv64.rs -o %t.d/libfoo.o
+; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/dynmain_riscv64.rs -o %t.d/dynmain.o
+; RUN: %ldlld -shared -soname libfoo.so -o %t.d/libfoo.so %t.d/libfoo.o
+; RUN: %ldlld -pie -o %t.d/dynmain.elf %t.d/dynmain.o -L%t.d -lfoo
+; RUN: %cold inspect %t.d/dynmain.elf | %FileCheck %s --check-prefix=RV64_DYNAMIC_INSPECT
+; RUN: %cold load --arch riscv64 --sysroot %t.d %t.d/dynmain.elf | %FileCheck %s --check-prefix=RV64_DYNAMIC_LOAD
+; RUN: %coldok load --arch riscv64 --run --verbose 1 --sysroot %t.d %t.d/dynmain.elf | %FileCheck %s --check-prefix=RV64_DYNAMIC_EXEC
+
+; RV64_DYNAMIC_INSPECT: type:          DYN (pie/shared)  e_machine: 243
+; RV64_DYNAMIC_INSPECT: DT_NEEDED    0x{{[0-9a-f]+}}  libfoo.so
+; The one relocation the loader has to apply: R_RISCV_JUMP_SLOT (5) against the
+; undefined `foo`.
+; RV64_DYNAMIC_INSPECT: rela sec {{[0-9]+}} off 0x{{[0-9a-f]+}} type 5 sym {{[1-9][0-9]*}} addend 0x0
+
+; RV64_DYNAMIC_LOAD: dynamic: 2 image(s), 1 relocs, 0 svc patched
+; RV64_DYNAMIC_LOAD: image <main> bias=0x{{[0-9a-f]+}}
+; RV64_DYNAMIC_LOAD: image libfoo.so bias=0x{{[0-9a-f]+}}
+
+; foo() returns 42, which becomes the guest's exit code.
+; RV64_DYNAMIC_EXEC: guest exit code: 42
+
+; A missing DT_NEEDED library must be a clean error, not a crash.
+; RUN: mkdir -p %t.d/empty
+; RUN: %not %cold load --arch riscv64 --sysroot %t.d/empty %t.d/dynmain.elf 2>&1 | %FileCheck %s --check-prefix=RV64_DYNAMIC_MISSING
+; RV64_DYNAMIC_MISSING: libfoo.so
+
+; ---- rv64-errno.test ----
+; A guest that fails a syscall and keeps running. `write` to fd 7 is not a
+; descriptor cold forwards, so the guest gets -EBADF in a0 and carries on.
+;
+; This is the path a hello world never takes, and it is where a broken thread
+; pointer hides: libc reaches errno through TP, so the first *failed* syscall is
+; the first thing that touches it. The guest here is freestanding, so what is
+; under test is the translation table's errno convention — a negative value in
+; a0, not a loader abort — and that the interpreter's ecall hook writes it back.
+; RUN: mkdir -p %t.d
+; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/errno_riscv64.rs -o %t.d/errno.o
+; RUN: %cold link --arch riscv64 -o %t.d/errno.elf %t.d/errno.o
+; RUN: %coldok load --arch riscv64 --run --verbose 1 %t.d/errno.elf | %FileCheck %s --check-prefix=RV64_ERRNO
+
+; The guest survived the failure and wrote to stdout afterwards.
+; RV64_ERRNO: {{^}}ok{{$}}
+
+; ... and exited with the negated errno. EBADF is 9; a syscall that wrongly
+; succeeded would exit 255 (the negated byte count) and one that returned 0
+; would exit 0.
+; RV64_ERRNO: guest exit code: 9
+
+; ---- rv64-guest-trap.test ----
+; A guest `ebreak` must be reported as a trap at its own address, not as a
+; generic "unimplemented instruction". The native path makes the same
+; distinction for `brk #0` (musl's a_crash() is literally `brk #0`), so the two
+; engines agree on what a trap looks like.
+;
+; The interpreter reports it as `Error::Trap { pc }` rather than an
+; `Unimplemented` error, which is what lets the loader name the address.
+;
+; The report goes to stdout and the error to stderr, and stderr is unbuffered,
+; so they are captured separately and concatenated in report-then-error order.
+; That is what lets the trap address be compared against the entry address
+; instead of just being "some hex number".
+; RUN: mkdir -p %t.d
+; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/trap_riscv64.rs -o %t.d/trap.o
+; RUN: %cold link --arch riscv64 -o %t.d/trap.elf %t.d/trap.o
+; RUN: %coldok load --arch riscv64 --run --verbose 1 %t.d/trap.elf > %t.d/out.txt 2> %t.d/err.txt
+; RUN: cat %t.d/out.txt %t.d/err.txt | %FileCheck %s --check-prefix=RV64_GUEST_TRAP
+
+; The report is captured before the error, so the entry address is available as
+; a FileCheck variable by the time the trap is checked. The pc must be the
+; `ebreak` itself — the first instruction of .text, which is where the loader
+; jumped to — not just "some address".
+; RV64_GUEST_TRAP: entry (runtime): 0x[[ENTRY:[0-9a-f]+]]
+; RV64_GUEST_TRAP: guest exit code: 126
+; RV64_GUEST_TRAP: guest trapped at 0x[[ENTRY]] (ebreak)
+
+; ---- rv64-ifunc.test ----
+; An ifunc on rv64. `foo`'s address is the return value of a resolver, so the
+; R_RISCV_IRELATIVE relocation cannot be applied while the relocation tables are
+; walked — the resolver is guest code. The native engine calls it; the flat path
+; cannot, because the loader has no way to run guest code on the interpreter.
+;
+; Dropping the relocation silently would leave the resolver's own address in the
+; GOT slot, so the guest would call the resolver as if it were the
+; implementation. cold refuses instead, and says why.
+; RUN: mkdir -p %t.d
+; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/ifunc_riscv64.rs -o %t.d/ifunc.o
+; RUN: %ldlld -pie -o %t.d/ifunc.elf %t.d/ifunc.o
+; RUN: %cold inspect %t.d/ifunc.elf | %FileCheck %s --check-prefix=RV64_IFUNC_INSPECT
+; RUN: %cold load --arch riscv64 %t.d/ifunc.elf | %FileCheck %s --check-prefix=RV64_IFUNC_LOAD
+; RUN: %not %cold load --arch riscv64 --run --verbose 1 %t.d/ifunc.elf 2>&1 | %FileCheck %s --check-prefix=RV64_IFUNC_EXEC
+
+; R_RISCV_IRELATIVE (58) carries no symbol index: the addend *is* the resolver.
+; RV64_IFUNC_INSPECT: rela sec {{[0-9]+}} off 0x{{[0-9a-f]+}} type 58 sym 0 addend 0x{{[0-9a-f]+}}
+
+; Without --run nothing is executed, so the resolver is only counted — and the
+; relocation it would fill in is not counted as applied.
+; RV64_IFUNC_LOAD: relocs applied:  1
+; RV64_IFUNC_LOAD: ifunc: 1 resolver(s) deferred (no --run)
+
+; With --run the loader must refuse rather than leave a resolver address in the
+; GOT slot.
+; RV64_IFUNC_EXEC: error: <main>: 1 ifunc relocation(s), but only the native engine can call a resolver
+
+; ---- rv64-tls.test ----
+; Thread-local storage on rv64: the local-exec model, where the linker bakes
+; TP-relative offsets into the guest's instructions. rv64 has no TCB gap, so the
+; block starts at TP itself and the gap is `p_vaddr & (p_align - 1)`.
+;
+; `cold link` refuses TLS sections, so lld links this one. That is the point: a
+; guest linked by lld and loaded by cold must agree with a guest linked and
+; loaded by glibc.
+; RUN: mkdir -p %t.d
+; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/tls_riscv64.rs -o %t.d/tls.o
+; RUN: %ldlld -static -o %t.d/tls.elf %t.d/tls.o
+; RUN: %cold inspect %t.d/tls.elf | %FileCheck %s --check-prefix=RV64_TLS_INSPECT
+; RUN: %coldok load --arch riscv64 --run --verbose 1 %t.d/tls.elf | %FileCheck %s --check-prefix=RV64_TLS_EXEC
+
+; .tdata is initialised (4 bytes in the file), .tbss is not (4 bytes of memory
+; only). Both carry SHF_TLS (0x400).
+; RV64_TLS_INSPECT: .tdata       PROGBITS  addr 0x{{[0-9a-f]+}} off 0x{{[0-9a-f]+}} size 0x0004 flags 0x403
+; RV64_TLS_INSPECT: .tbss        NOBITS    addr 0x{{[0-9a-f]+}} off 0x{{[0-9a-f]+}} size 0x0004 flags 0x403
+
+; tvar (in .tdata) must be 5 and tzero (in .tbss) must be 0, so the guest exits
+; 5. A wrong value means .tdata was not copied or .tbss was not zeroed.
+; RV64_TLS_EXEC: TLS: tp=0x{{[0-9a-f]+}} blocks <main>+0x0
+; RV64_TLS_EXEC: guest exit code: 5
+
+; ---- rv64-tls-dynamic.test ----
+; Thread-local storage, part 2 on rv64: a shared library cannot use the
+; local-exec model, because its offset from the thread pointer is unknown at
+; link time. It reaches its block through a GOT slot that an
+; R_RISCV_TLS_TPREL64 dynamic relocation fills in.
+;
+; rv64 has no thread control block, so the library's first variable sits at TP+0
+; and a loader that never applied the relocation would still read it correctly.
+; The fixture therefore has two variables and the guest reads the second one:
+; 5 means the relocation was applied, 7 means the read fell through to TP+0.
+; RUN: mkdir -p %t.d
+; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type lib --emit=obj -O %examples/asm/tlslib_riscv64.rs -o %t.d/tlslib.o
+; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/tlsuser_riscv64.rs -o %t.d/tlsuser.o
+; RUN: %ldlld -shared -soname libtls.so -o %t.d/libtls.so %t.d/tlslib.o
+; RUN: %ldlld -pie -o %t.d/tlsuser %t.d/tlsuser.o -L%t.d -ltls
+; RUN: %cold inspect %t.d/libtls.so | %FileCheck %s --check-prefix=RV64_TLS_DYNAMIC_INSPECT
+; RUN: %coldok load --arch riscv64 --run --verbose 1 --sysroot %t.d %t.d/tlsuser | %FileCheck %s --check-prefix=RV64_TLS_DYNAMIC
+
+; The library's own dynamic relocation: R_RISCV_TLS_TPREL64 (11) against
+; tls_second, which the loader fills in with the block's offset from TP.
+; RV64_TLS_DYNAMIC_INSPECT: rela sec {{[0-9]+}} off 0x{{[0-9a-f]+}} type 11 sym {{[1-9][0-9]*}} addend 0x0
+
+; Two relocations: the TPREL64 above and the JUMP_SLOT for get_second.
+; RV64_TLS_DYNAMIC: dynamic: 2 image(s), 2 relocs, 0 svc patched
+
+; The library is the only module with TLS, so its block starts at TP itself.
+; RV64_TLS_DYNAMIC: TLS: tp=0x{{[1-9a-f][0-9a-f]*}} blocks libtls.so+0x0
+; RV64_TLS_DYNAMIC: guest exit code: 5
+
+; ---- rv64-tp.test ----
+; A guest with no PT_TLS must still get a thread pointer.
+;
+; This is the regression test for the bug where `setup_tls_region` returned 0
+; when no module had a PT_TLS: the guest then read whatever the host had in the
+; register, and libc reaches errno at a *negative* offset from TP, so the first
+; failed syscall stored to a wild address. A hello world never fails a syscall,
+; which is why it hid behind a green suite as a 1-in-13 SIGSEGV at exit.
+;
+; The fix is in the shared `setup_tls_region`, so the flat path inherits it —
+; but only if `run_guest_interp` actually puts the result in `tp`. `rv64-tls`
+; proves the register is *used* (local-exec reads go through it); this proves it
+; is set even when there is nothing to point at.
+; RUN: mkdir -p %t.d
+; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/sum_riscv64.rs -o %t.d/sum.o
+; RUN: %cold link --arch riscv64 -o %t.d/sum.elf %t.d/sum.o
+; RUN: %cold inspect %t.d/sum.elf | %FileCheck %s --check-prefix=RV64_TP_INSPECT
+; RUN: %coldok load --arch riscv64 --run --verbose 1 %t.d/sum.elf | %FileCheck %s --check-prefix=RV64_TP_EXEC
+
+; No TLS segment at all, so the region exists only for the thread pointer.
+; RV64_TP_INSPECT-NOT: phdr TLS
+
+; A non-zero tp: the first hex digit is not 0. `blocks` is empty because no
+; module contributed a block, which is exactly the case that used to yield 0.
+; RV64_TP_EXEC: TLS: tp=0x{{[1-9a-f][0-9a-f]*}} blocks {{$}}
+; RV64_TP_EXEC: guest exit code: 42
+
+; ---- rv64-unknown-syscall.test ----
+; An unknown Linux syscall number must exit the loader with an error on the
+; interpreter path too, not be silently ignored. The flat path reaches the same
+; `translate` table through the interpreter's ecall hook instead of a SIGTRAP.
+; RUN: mkdir -p %t.d
+; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/badsys_riscv64.rs -o %t.d/bad.o
+; RUN: %cold link --arch riscv64 -o %t.d/bad.elf %t.d/bad.o
+; RUN: %coldok load --arch riscv64 --run --verbose 1 %t.d/bad.elf 2>&1 | %FileCheck %s --check-prefix=RV64_UNKNOWN_SYSCALL
+
+; RV64_UNKNOWN_SYSCALL: unsupported linux syscall 9999
+; RV64_UNKNOWN_SYSCALL: guest exit code: 127
+
+; ---- run-riscv64.test ----
+; `cold run` on the rv64 musl hello world, with no flags at all: the ISA comes
+; from e_machine (0xf3) and the sysroot from the arch, so a static guest needs
+; neither. This is the shortest path from a file on disk to a running Linux
+; program on this host.
+; RUN: %coldok run --verbose 1 --clear-env --env FOO=bar %examples/hello_musl_rv64.elf one two 2>&1 | %FileCheck %s --check-prefix=RUN_RISCV64
+
+; RUN_RISCV64: {{^}}hello from musl printf, argc=3{{$}}
+; RUN_RISCV64-NEXT: {{^}}argv[0]=
+; RUN_RISCV64-NEXT: {{^}}argv[1]=one{{$}}
+; RUN_RISCV64-NEXT: {{^}}argv[2]=two{{$}}
+; RUN_RISCV64-NEXT: {{^}}env: FOO=bar{{$}}
+; RUN_RISCV64: arch:            riscv64
+; RUN_RISCV64: guest exit code: 0
+
+; An e_machine cold has no backend for is refused by name, with the two values
+; it does support, rather than falling through to a decode error somewhere deep
+; in the loader. x86-64 is the case that matters: this project does not do it.
+; RUN: %python %S/malformed.py machine %examples/hello_musl_rv64.elf %t.x86.elf
+; RUN: %not %cold run --verbose 1 %t.x86.elf 2>&1 | %FileCheck %s --check-prefix=RUN_RISCV64_NOMACHINE
+; RUN_RISCV64_NOMACHINE: e_machine 0x3e: cold has no backend for it (aarch64 is 0xb7, riscv64 is 0xf3)
+
+; ---- glibc-hello-riscv64.test ----
+; The rv64 glibc hello world: the same C source as the aarch64 fixture, the same
+; loader, a different execution engine and a different libc.
+;
+; This is the rv64 counterpart of glibc-hello.test, and it exercises the same
+; three mechanisms on the flat address space: the dynamic path (relocations,
+; symbol scope, PLT), TLS, and `_rtld_global` — the runtime state ld.so's own
+; `_dl_start` would have built, which cold synthesises.
+;
+; Building it takes a detour. Apple clang has no riscv64 backend, so the C is
+; compiled to LLVM IR for aarch64-linux-gnu (LP64, the same data model) and
+; lowered to rv64 by `llc`. `-D__riscv_xlen=64` is what the riscv64 glibc
+; headers check in `bits/wordsize.h`; without it they refuse with
+; "unsupported ABI". `-fPIC` and `-relocation-model=pic` are both needed: the
+; first sets the IR's PIC level, the second is what llc actually acts on.
+;
+; The sysroot carries only what this test needs — `libc.so.6`, the ld.so it
+; names, and the headers `stdio.h` reaches — so there is no `Scrt1.o` and the
+; startup stub is hand-written (glibcstart_riscv64.s), exactly as on aarch64.
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -D__riscv_xlen=64 -fPIC -O1 -emit-llvm -S -isystem %examples/sysroot-riscv64/usr/include -isystem %examples/sysroot-riscv64/usr/include/riscv64-linux-gnu %examples/hello_glibc.c -o %t.d/hello.ll
+; RUN: %llc -mtriple=riscv64-unknown-linux-gnu -target-abi lp64d -relocation-model=pic -filetype=obj -O1 %t.d/hello.ll -o %t.d/hello.o
+; RUN: %llvmmc -triple=riscv64-unknown-linux-gnu -mattr=+d -filetype=obj %examples/asm/glibcstart_riscv64.s -o %t.d/start.o
+; RUN: %ldlld -pie -o %t.d/hello_glibc %t.d/hello.o %t.d/start.o -L%examples/sysroot-riscv64/lib -lc
+; RUN: %cold inspect %t.d/hello_glibc | %FileCheck %s --check-prefix=GLIBC_HELLO_RISCV64_INSPECT
+; RUN: %coldok load --arch riscv64 --sysroot %examples/sysroot-riscv64 --run --verbose 1 %t.d/hello_glibc -- one two | %FileCheck %s --check-prefix=GLIBC_HELLO_RISCV64
+
+; And through `cold run`, with neither --arch nor --sysroot: the header says
+; riscv64, and the sysroot default follows the arch, so this is the whole
+; command line. A dynamic guest is the case where the sysroot default matters —
+; a static one never opens it.
+; RUN: %coldok run --verbose 1 %t.d/hello_glibc -- one two | %FileCheck %s --check-prefix=GLIBC_HELLO_RISCV64_RUNCMD
+; GLIBC_HELLO_RISCV64_RUNCMD: {{^}}hello from glibc, argc=3{{$}}
+; GLIBC_HELLO_RISCV64_RUNCMD: arch:            riscv64
+; GLIBC_HELLO_RISCV64_RUNCMD: dynamic: 3 image(s), 1462 relocs, 0 svc patched
+; GLIBC_HELLO_RISCV64_RUNCMD: guest exit code: 0
+
+; The link step on its own, so a linker problem does not surface as a mysterious
+; runtime failure. One dependency, three PLT slots (printf, __libc_start_main,
+; abort), and the version tables glibc needs.
+; GLIBC_HELLO_RISCV64_INSPECT: type:          DYN (pie/shared)  e_machine: 243
+; GLIBC_HELLO_RISCV64_INSPECT: DT_NEEDED    0x{{[0-9a-f]+}}  libc.so.6
+; GLIBC_HELLO_RISCV64_INSPECT: DT_VERSYM
+; GLIBC_HELLO_RISCV64_INSPECT: DT_VERNEEDNUM 0x1
+; GLIBC_HELLO_RISCV64_INSPECT: rela sec {{[0-9]+}} off 0x{{[0-9a-f]+}} type 5 sym {{[1-9][0-9]*}} addend 0x0
+; GLIBC_HELLO_RISCV64_INSPECT: rela sec {{[0-9]+}} off 0x{{[0-9a-f]+}} type 5 sym {{[1-9][0-9]*}} addend 0x0
+; GLIBC_HELLO_RISCV64_INSPECT: rela sec {{[0-9]+}} off 0x{{[0-9a-f]+}} type 5 sym {{[1-9][0-9]*}} addend 0x0
+
+; The program itself, with argv forwarded. The guest writes before the loader
+; prints its report, so these come first.
+; GLIBC_HELLO_RISCV64: {{^}}hello from glibc, argc=3{{$}}
+; GLIBC_HELLO_RISCV64: {{^}}argv[1]=one{{$}}
+; GLIBC_HELLO_RISCV64: {{^}}argv[2]=two{{$}}
+
+; Three images: the executable, libc, and the ld.so that libc needs. The reloc
+; count is exact — it is a property of the committed sysroot, so a change means
+; either the sysroot moved or the loader stopped counting something.
+; GLIBC_HELLO_RISCV64: dynamic: 3 image(s), 1462 relocs, 0 svc patched
+; GLIBC_HELLO_RISCV64: image <main> bias=0x{{[0-9a-f]+}}
+; GLIBC_HELLO_RISCV64: image libc.so.6 bias=0x{{[0-9a-f]+}}
+; GLIBC_HELLO_RISCV64: image ld-linux-riscv64-lp64d.so.1 bias=0x{{[0-9a-f]+}}
+
+; TLS and a shared library at once: the executable has no PT_TLS, so libc's
+; block is the only one, and it starts at TP itself because rv64 has no thread
+; control block.
+; GLIBC_HELLO_RISCV64: TLS: tp=0x{{[1-9a-f][0-9a-f]*}} blocks libc.so.6+0x0
+
+; libc's DT_INIT and DT_INIT_ARRAY, run from the entry stub before main.
+; GLIBC_HELLO_RISCV64: initialisers: 2
+
+; The link maps cold builds for glibc's startup. The number is the total
+; `l_info` fill across the three images, and 41 is what this sysroot carries; a
+; regression in the tag-to-slot mapping changes it.
+; GLIBC_HELLO_RISCV64: rtld: 41 l_info slot(s) filled
+; GLIBC_HELLO_RISCV64: guest exit code: 0
+
+; ---- musl-hello-rv64.test ----
+; The rv64 musl libc hello world: the same C source as the aarch64 fixture, the
+; same loader, a completely different execution engine.
+;
+; There is no rv64 hardware here, so the guest runs on the interpreter in
+; riscv64-sim/. That is the whole point of the Mem seam: cold parses the ELF,
+; places the PT_LOADs, applies the relocations and builds the stack exactly as
+; it does for aarch64 — it just writes into the interpreter's flat byte array
+; instead of into the process's own address space. The interpreter only
+; executes; it never learns what an ELF is.
+;
+; The binary is ET_EXEC, not ET_DYN. A natively executed guest has to be
+; position-independent because XNU rejects MAP_JIT|MAP_FIXED, so the kernel
+; must choose the base address. The interpreter has no such constraint: it
+; places the image at its link-time addresses, the way a kernel maps an
+; ET_EXEC.
+;
+; Built from examples/hello_musl.c in an alpine container:
+;   docker run --rm --platform linux/riscv64 -v "$PWD/examples:/e" alpine:3.20 \
+;     sh -c 'apk add gcc musl-dev && gcc -static -O1 -o /e/hello_musl_rv64.elf /e/hello_musl.c'
+; RUN: %coldok load --arch riscv64 --run --verbose 1 --clear-env --env FOO=bar %examples/hello_musl_rv64.elf one two 2>&1 | %FileCheck %s --check-prefix=MUSL_HELLO_RV64
+
+; printf goes through musl's stdio, which needs brk/mmap/ioctl/futex/... — all
+; of them reached through the interpreter's ecall hook, translated by the same
+; table the SIGTRAP handler uses. The lines are anchored: the loader's own
+; report follows on stdout, and an unanchored pattern would happily match a
+; substring of it.
+; MUSL_HELLO_RV64: {{^}}hello from musl printf, argc=3{{$}}
+; MUSL_HELLO_RV64-NEXT: {{^}}argv[0]=
+; MUSL_HELLO_RV64-NEXT: {{^}}argv[1]=one{{$}}
+; MUSL_HELLO_RV64-NEXT: {{^}}argv[2]=two{{$}}
+; MUSL_HELLO_RV64-NEXT: {{^}}env: FOO=bar{{$}}
+
+; An ET_EXEC is placed at its link-time addresses, so the bias is zero.
+; MUSL_HELLO_RV64: load bias:       0x0
+; MUSL_HELLO_RV64: entry (runtime): 0x101d4
+; MUSL_HELLO_RV64: guest exit code: 0
+
+; Without --run the loader must place the image and stop: no guest code runs, so
+; there is no exit code and none of the guest's output.
+; RUN: %cold load --arch riscv64 %examples/hello_musl_rv64.elf 2>&1 | %FileCheck %s --check-prefix=MUSL_HELLO_RV64_LOADONLY
+; MUSL_HELLO_RV64_LOADONLY: PT_LOAD count:   2
+; MUSL_HELLO_RV64_LOADONLY-NOT: hello from musl printf
+; MUSL_HELLO_RV64_LOADONLY-NOT: guest exit code

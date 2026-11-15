@@ -1,0 +1,187 @@
+; One file per mechanism, not one per assertion: the `; ---- name ----`
+; markers say which test each block came from, and each block keeps its own
+; FileCheck prefix so its RUN lines stay independent.
+
+; ---- syscalls-aarch64.test ----
+; The two syscalls glibc's startup path needs that cold answers itself: `rseq`
+; and `madvise`.
+;
+; `rseq` has to *succeed*. glibc 2.36 registers a restartable-sequence area from
+; every new thread and treats `ENOSYS` as fatal ("rseq registration failed"), not
+; as "not available", so a loader that does not implement it cannot start a
+; thread at all — which is why this is a startup test and not a curiosity.
+;
+; `madvise` is forwarded to the host, and the advice numbers differ between Linux
+; and Darwin (`MADV_FREE` is 8 on Linux, 5 on Darwin), so a pass-through would
+; silently turn one into the other. The fixture also pins the two `EINVAL` cases
+; (an advice cold does not know, and an unaligned address) and the `ENOMEM` one:
+; a range the guest never mapped, which is what keeps the advice away from cold's
+; own heap.
+; `mprotect` is where the two page sizes meet. The guest's page is 4 KiB and the
+; host's is 16 KiB, and Darwin refuses a range that is not a whole number of host
+; pages, so cold rounds out. That is a real difference from Linux — guest pages
+; the guest did not name take the protection too — so it is announced rather than
+; done silently. The fixture protects one 4 KiB page that is not on a 16 KiB
+; boundary, which is the smallest range that has to be widened.
+;
+; The warning is about the *rounded* range, because that is the range Linux
+; protects: a length that is not a whole number of guest pages is rounded up
+; first, so a 16383-byte range at a host-page boundary is exactly one host page
+; and must not warn. The fixture makes that call too, and the `CHECK-NOT` below
+; is what pins it — without the rounding the same call warns a second time.
+;
+; The two error cases are Linux's: a range that wraps the address space is
+; `ENOMEM` (not `EINVAL`), and a zero length is a no-op that returns 0.
+; RUN: mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/syscalls.elf 2>&1 | %FileCheck %s --check-prefix=SYSCALLS_AARCH64
+
+; The warning goes to stderr and the guest's own line to stdout, both before the
+; loader's report, so the order is fixed. The fixture widens exactly twice — the
+; same 4 KiB page, once read-only and once read-write — and the `CHECK-NOT` is
+; what says the rounded 16383-byte call did not widen a third time.
+; SYSCALLS_AARCH64: warning: guest mprotect({{0x[0-9a-f]+}}, {{0x[0-9a-f]+}}) widened to the host page [{{0x[0-9a-f]+}}, {{0x[0-9a-f]+}}): guest pages in that range take this protection too
+; SYSCALLS_AARCH64: warning: guest mprotect({{0x[0-9a-f]+}}, {{0x[0-9a-f]+}}) widened to the host page [{{0x[0-9a-f]+}}, {{0x[0-9a-f]+}}): guest pages in that range take this protection too
+; SYSCALLS_AARCH64-NOT: warning: guest mprotect(
+; SYSCALLS_AARCH64: {{^}}syscalls{{$}}
+; SYSCALLS_AARCH64: guest exit code: 0
+
+; ---- clocks-aarch64.test ----
+; `clock_gettime` and the clock ids.
+;
+; The ids are the guest's, not the host's: `CLOCK_MONOTONIC` is 1 on Linux and 6
+; on Darwin, `CLOCK_PROCESS_CPUTIME_ID` 2 and 12. A loader that passes the number
+; through answers the wrong clock, and the wrong clock is not a small error — a
+; monotonic deadline becomes a realtime one, which is decades away, so a timed
+; wait never expires.
+;
+; The fixture pins the difference directly (monotonic is uptime, realtime is the
+; epoch, thirty years apart), the clocks a libc asks for, the two error cases
+; (`EINVAL` for an id neither system has, `EFAULT` for a pointer the guest never
+; mapped), and the consequence: a `FUTEX_WAIT_BITSET` with an absolute monotonic
+; deadline 20 ms out has to wait 20 ms, not return at once.
+;
+; RUN: mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/clocks.elf 2>&1 | %FileCheck %s --check-prefix=CLOCKS_AARCH64
+
+; CLOCKS_AARCH64: {{^}}clocks{{$}}
+; CLOCKS_AARCH64: guest exit code: 0
+
+; ---- timesys.test ----
+; The time and process-info syscalls, each checked against a value the host
+; produced rather than a constant cold invented:
+;
+;   clock_getres        a non-zero resolution
+;   gettimeofday        the host's wall clock, past 2020 and moving forward
+;   nanosleep           a millisecond, and clock_nanosleep the same
+;   clock_nanosleep     TIMER_ABSTIME against a deadline one millisecond out
+;   times               a positive tick count
+;   getrusage           a non-zero ru_maxrss, in KiB
+;   sched_yield         returns zero
+;   sched_getaffinity   the host's online CPUs as a bitmask
+;   sysinfo             the host's uptime and memory, mem_unit 1
+;   prctl               PR_SET_NAME round-trips through PR_GET_NAME, and an
+;                       unknown operation is EINVAL
+;   getppid/getpgid     the host's, so positive
+;   membarrier          the query answers "no command supported"
+;
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/timesys.elf | %FileCheck %s --check-prefix=TIMESYS
+
+; TIMESYS: {{^}}timesys{{$}}
+; TIMESYS: guest exit code: 0
+
+; ---- sysinfo.test ----
+; The syscalls that used to be stubs. Each one now does the real thing, so the
+; guest checks a value the host produced rather than a constant cold invented:
+;
+;   getcwd      the host's working directory, not a hardcoded "/"
+;   readlinkat  a real symlink, and ENOENT for a missing one
+;   prlimit64   the host's RLIMIT_NOFILE, and EPERM when asked to change it
+;   getrandom   the host's entropy, so two calls differ
+;   uname       every field filled, with the machine matching the guest's arch
+;
+; RUN: mkdir -p %t.d
+; RUN: ln -sfn /tmp %t.d/link
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/sysinfo.elf -- %t.d/link | %FileCheck %s --check-prefix=SYSINFO
+
+; SYSINFO: {{^}}sysinfo{{$}}
+; SYSINFO: guest exit code: 0
+
+; ---- poll.test ----
+; `pipe2` and `ppoll`:
+;
+;   pipe2   both ends exist, O_CLOEXEC lands on both, O_NONBLOCK makes a read
+;           on an empty pipe EAGAIN, and an unknown flag is EINVAL
+;   ppoll   an empty pipe with a zero timeout returns 0, a byte in it reports
+;           POLLIN, the write end always reports POLLOUT, a timeout with nothing
+;           ready returns 0, and a null timeout still returns at once when the
+;           descriptor is ready
+;
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/poll.elf | %FileCheck %s --check-prefix=POLL
+
+; POLL: {{^}}poll{{$}}
+; POLL: guest exit code: 0
+
+; ---- ioctl.test ----
+; The guest's ioctl: the requests whose argument means the same thing on both
+; systems are forwarded to the host, and the rest are refused with ENOTTY.
+;
+; A blanket refusal would be simpler, but it is wrong: FIONBIO, FIOCLEX and
+; FIONCLEX all succeed on a regular file, so a guest that sets O_NONBLOCK or
+; close-on-exec through ioctl would be told its descriptor is not a device.
+;
+; RUN: mkdir -p %t.d
+; RUN: printf 'hello' > %t.d/input.txt
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/ioctl.elf -- %t.d/input.txt | %FileCheck %s --check-prefix=IOCTL
+
+; The three requests that take an int or nothing at all are forwarded, and the
+; host accepts them on a regular file.
+; IOCTL: {{^}}fionbio=0{{$}}
+; IOCTL: {{^}}fioclex=0{{$}}
+; IOCTL: {{^}}fionclex=0{{$}}
+
+; FIONREAD writes an int back through the guest's pointer, so the value has to
+; cross Mem. A host write into the guest address would corrupt the interpreter's
+; address space instead.
+; IOCTL: {{^}}fionread=0 avail=1{{$}}
+
+; A request cold does not implement is ENOTTY, the same answer Linux gives for a
+; request the device does not support.
+; IOCTL: {{^}}unknown=-1 enotty=1{{$}}
+
+; TIOCGWINSZ is forwarded, and the host's refusal on a regular file comes back
+; as the guest's errno rather than as a made-up one.
+; IOCTL: {{^}}winsize=-1 enotty=1{{$}}
+; IOCTL: guest exit code: 0
+
+; ---- unknown-syscall.test ----
+; Unknown Linux syscall numbers must exit the loader with an error.
+; RUN: mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/badsys.elf 2>&1 | %FileCheck %s --check-prefix=UNKNOWN_SYSCALL
+
+; UNKNOWN_SYSCALL: unsupported linux syscall 9999
+; UNKNOWN_SYSCALL: guest exit code: 127
+
+; ---- nosys.test ----
+; A syscall Linux has and Darwin does not answers ENOSYS with a warning, rather
+; than aborting the loader. The guest checks the return value; the warning is
+; what tells a user why the call failed.
+;
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/nosys.elf 2>&1 | %FileCheck %s --check-prefix=NOSYS
+
+; NOSYS: warning: eventfd2: no Darwin equivalent, returning ENOSYS
+; NOSYS: warning: epoll_create1: no Darwin equivalent, returning ENOSYS
+; NOSYS: warning: socket: no Darwin equivalent, returning ENOSYS
+; NOSYS: warning: inotify_init1: no Darwin equivalent, returning ENOSYS
+; NOSYS: {{^}}nosys{{$}}
+; NOSYS: guest exit code: 0
+
+; ---- bad-pointer-aarch64.test ----
+; A syscall with a pointer outside every guest mapping must return -EFAULT, not
+; fault inside the loader's SIGTRAP handler.
+; RUN: mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/badptr.elf | %FileCheck %s --check-prefix=BAD_POINTER_AARCH64
+
+; getrandom(0x1000, 16) returns exactly -EFAULT and the guest carries on to exit
+; 7. Any other errno, a positive return, or a SIGSEGV inside the handler would
+; show up as a different exit code.
+; BAD_POINTER_AARCH64: guest exit code: 7

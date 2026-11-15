@@ -1,0 +1,141 @@
+; One file per mechanism, not one per assertion: the `; ---- name ----`
+; markers say which test each block came from, and each block keeps its own
+; FileCheck prefix so its RUN lines stay independent.
+
+; ---- dynamic-aarch64.test ----
+; A dynamically linked executable: the loader plays ld.so, maps libfoo.so from
+; --sysroot, resolves `foo` into the global scope, and patches the JUMP_SLOT.
+; RUN: mkdir -p %t.d
+; RUN: %cold load --arch aarch64 --sysroot %fixtures %fixtures/dynmain.elf | %FileCheck %s --check-prefix=DYNAMIC_AARCH64_LOAD
+; RUN: %coldok load --arch aarch64 --run --verbose 1 --sysroot %fixtures %fixtures/dynmain.elf | %FileCheck %s --check-prefix=DYNAMIC_AARCH64_EXEC
+
+; DYNAMIC_AARCH64_LOAD: dynamic: 2 image(s), 1 relocs, {{[0-9]+}} svc patched
+; DYNAMIC_AARCH64_LOAD: image <main> bias=0x{{[0-9a-f]+}}
+; DYNAMIC_AARCH64_LOAD: image libfoo.so bias=0x{{[0-9a-f]+}}
+
+; foo() returns 42, which becomes the guest's exit code.
+; DYNAMIC_AARCH64_EXEC: guest exit code: 42
+
+; A missing DT_NEEDED library must be a clean error, not a crash.
+; RUN: mkdir -p %t.d/empty
+; RUN: %not %cold load --arch aarch64 --sysroot %t.d/empty %fixtures/dynmain.elf 2>&1 | %FileCheck %s --check-prefix=DYNAMIC_AARCH64_MISSING
+; DYNAMIC_AARCH64_MISSING: libfoo.so
+
+; ---- so-chain.test ----
+; A dependency chain deeper than one: the executable needs libfoo, libfoo needs
+; libbar, libbar needs nothing. `load_needed` walks that breadth-first, like
+; ld.so, so a library's own DT_NEEDED is followed before its relocations are
+; applied — libfoo's call to bar() has no address until libbar is placed.
+;
+; The exit code is the proof: foo() is bar() + 22, so 42 means both libraries
+; were loaded and both PLT slots filled.
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o %t.d/libbar.so %examples/chainbar.c
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o %t.d/libfoo.so %examples/chainfoo.c -L%t.d -lbar
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -nostdlib -pie -o %t.d/chainmain %examples/chainmain.c -L%t.d -lfoo
+; RUN: %cold inspect %t.d/libfoo.so | %FileCheck %s --check-prefix=SO_CHAIN_INSPECT
+; RUN: %coldok load --arch aarch64 --run --verbose 1 --sysroot %t.d %t.d/chainmain | %FileCheck %s --check-prefix=SO_CHAIN
+
+; The middle library names its own dependency, which is what makes this a chain
+; rather than a fan.
+; SO_CHAIN_INSPECT: DT_NEEDED    0x{{[0-9a-f]+}}  libbar.so
+
+; Three images, in load order: main, then its dependency, then that one's.
+; SO_CHAIN: dynamic: 3 image(s), 2 relocs, 1 svc patched
+; SO_CHAIN: image <main> bias=0x{{[0-9a-f]+}}
+; SO_CHAIN: image libfoo.so bias=0x{{[0-9a-f]+}}
+; SO_CHAIN: image libbar.so bias=0x{{[0-9a-f]+}}
+; SO_CHAIN: guest exit code: 42
+
+; ---- so-versions.test ----
+; Symbol versioning. A library can export one name at several versions, and a
+; reference has to bind to the one it was linked against — `foo@V1` and
+; `foo@@V2` are two entries in the same `.dynsym` with the same name, told
+; apart only by `DT_VERSYM`.
+;
+; The exit code is the whole test. vermain calls foo@V1() * 10 + foo@@V2() * 100
+; + bar(), so 217 means each reference found its own version. A loader that
+; matches on name alone collapses both onto whichever entry comes first and
+; exits 117 — which is what cold did before it read the version tables.
+; RUN: mkdir -p %t.d/old
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -Wl,--version-script=%examples/verlib.map -o %t.d/libver.so %examples/verlib.c
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -Wl,--version-script=%examples/verold.map -o %t.d/libverold.so %examples/verold.c
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -nostdlib -pie -o %t.d/vermain %examples/vermain.c -L%t.d -lver
+; RUN: %cold inspect %t.d/libver.so | %FileCheck %s --check-prefix=SO_VERSIONS_INSPECT
+; RUN: %coldok load --arch aarch64 --run --verbose 1 --sysroot %t.d %t.d/vermain | %FileCheck %s --check-prefix=SO_VERSIONS
+
+; The library carries all three tables: the per-symbol indices, and the
+; definitions they point at. Three definitions is the base version plus V1 and
+; V2 — the base one is what an unversioned symbol like bar() reads as.
+; SO_VERSIONS_INSPECT: DT_VERSYM
+; SO_VERSIONS_INSPECT: DT_VERDEF
+; SO_VERSIONS_INSPECT: DT_VERDEFNUM 0x3
+
+; Two images, three relocations: foo@V1, foo@@V2 and bar.
+; SO_VERSIONS: dynamic: 2 image(s), 3 relocs, 1 svc patched
+; SO_VERSIONS: guest exit code: 217
+
+; The same binary against a library that only has the old version. `foo@V1` is
+; hidden — a non-default version is not offered to anything that does not name
+; it — so the V2 reference has nowhere to go, and the error names the version
+; rather than just the symbol.
+; RUN: cp %t.d/libverold.so %t.d/old/libver.so
+; RUN: %not %cold load --arch aarch64 --run --verbose 1 --sysroot %t.d/old %t.d/vermain 2>&1 | %FileCheck %s --check-prefix=SO_VERSIONS_MISSING
+; SO_VERSIONS_MISSING: unresolved symbol 'foo@V2'
+
+; ---- library-path.test ----
+; `-L` / `--library-path` adds a directory searched as given, before the
+; sysroot. ld.so has the same two concepts: `LD_LIBRARY_PATH` entries are used
+; verbatim, while a sysroot is a prefix the standard subdirectories hang off.
+;
+; The library here lives in `plugins/`, which is neither the sysroot root nor
+; `lib/` nor `usr/lib/`, so the default sysroot cannot find it and only the
+; explicit directory can.
+; RUN: mkdir -p %t.d/plugins %t.d/old
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -Wl,--version-script=%examples/verlib.map -o %t.d/plugins/libver.so %examples/verlib.c
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -Wl,--version-script=%examples/verold.map -o %t.d/old/libver.so %examples/verold.c
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -nostdlib -pie -o %t.d/vermain %examples/vermain.c -L%t.d/plugins -lver
+
+; Found through -L, and the guest runs: 217 is the versioned answer.
+; RUN: %coldok load --arch aarch64 --run --verbose 1 -L %t.d/plugins %t.d/vermain | %FileCheck %s --check-prefix=LIBRARY_PATH_FOUND
+; LIBRARY_PATH_FOUND: dynamic: 2 image(s), 3 relocs, 1 svc patched
+; LIBRARY_PATH_FOUND: guest exit code: 217
+
+; Without it, the default sysroot has no libver.so and the error lists every
+; directory that was tried, so a wrong -L is diagnosable.
+; RUN: %not %cold load --arch aarch64 --run --verbose 1 %t.d/vermain 2>&1 | %FileCheck %s --check-prefix=LIBRARY_PATH_MISSING
+; LIBRARY_PATH_MISSING: libver.so: not found (tried
+
+; The explicit directory wins over the sysroot. Both hold a libver.so; the one
+; in -L is the old library, which has no foo@V2, so taking it is what makes this
+; fail. If the sysroot won, the guest would exit 217 instead.
+; RUN: %not %cold load --arch aarch64 --run --verbose 1 -L %t.d/old --sysroot %t.d/plugins %t.d/vermain 2>&1 | %FileCheck %s --check-prefix=LIBRARY_PATH_ORDER
+; LIBRARY_PATH_ORDER: unresolved symbol 'foo@V2'
+
+; ---- seal-overlap.test ----
+; The RX seal guard must fire for a *writable* segment and only for a writable
+; one.
+;
+; `mprotect` rounds a seal out to whole host pages (16 KiB on Apple Silicon), so
+; an executable segment can seal over the segment that follows it. The loader
+; refuses such an image up front (`check_seal_ranges`) instead of letting the
+; guest's first store fault with SIGBUS.
+;
+; The guard used to test `p_flags & PF_X == 0`, i.e. "not executable", which also
+; matched read-only segments. A read-only segment inside the seal is harmless —
+; it is already readable — so the guard rejected valid images. It now tests
+; `PF_W`, which is what the message always claimed.
+; RUN: mkdir -p %t.d
+; RUN: %cold link --arch aarch64 -o %t.d/bss.elf %fixtures/bss.o %fixtures/shims.o
+
+; A writable segment inside the seal: refused, and the message names the cause.
+; RUN: %python %S/sealoverlap.py %t.d/bss.elf %t.d/rw.elf
+; RUN: %not %cold load --arch aarch64 %t.d/rw.elf 2>&1 | %FileCheck %s --check-prefix=SEAL_OVERLAP_RW
+; SEAL_OVERLAP_RW: writable segment at
+; SEAL_OVERLAP_RW-SAME: overlaps the RX seal
+
+; The same layout with the second segment read-only: accepted, because sealing
+; it changes nothing. This is the half the old predicate got wrong.
+; RUN: %python %S/sealoverlap.py %t.d/bss.elf %t.d/ro.elf 4
+; RUN: %cold load --arch aarch64 %t.d/ro.elf | %FileCheck %s --check-prefix=SEAL_OVERLAP_RO
+; SEAL_OVERLAP_RO: PT_LOAD count: 2

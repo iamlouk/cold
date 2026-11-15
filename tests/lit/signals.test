@@ -1,0 +1,182 @@
+; One file per mechanism, not one per assertion: the `; ---- name ----`
+; markers say which test each block came from, and each block keeps its own
+; FileCheck prefix so its RUN lines stay independent.
+
+; ---- signal.test ----
+; A guest that installs its own signal handlers.
+;
+; The loader does not call the handler itself. It rewrites the interrupted
+; context so the guest resumes *at* the handler, which keeps the handler on the
+; guest's own stack running as ordinary guest code — and that is what lets the
+; handler return through `rt_sigreturn` as a plain syscall rather than a second
+; signal-handler trick.
+;
+; The sysroot has no <asm/sigcontext.h>, so <signal.h> will not compile; the
+; fixture declares the pieces it needs with the layouts measured from the
+; sysroot's own headers.
+;
+; RUN: mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/signal.elf | %FileCheck %s --check-prefix=SIGNAL
+
+; The handler runs and the guest carries on afterwards, which is the whole
+; `rt_sigreturn` path: the restorer stub traps, cold restores the machine from
+; the frame, and the guest resumes where it was interrupted.
+; SIGNAL: {{^}}usr1 hits=1 sig=10{{$}}
+
+; Twice, so the frame is rebuilt rather than consumed.
+; SIGNAL: {{^}}again hits=2{{$}}
+
+; A second signal gets its own handler, and the Linux number is what the guest
+; sees — not Darwin's 30/31.
+; SIGNAL: {{^}}usr2 hits=3 sig=12{{$}}
+
+; `oldact` reports the action that was installed, so a guest can save and
+; restore it.
+; SIGNAL: {{^}}oldact=0 same=1{{$}}
+
+; `kill(getpid(), sig)` is the same delivery as `raise`, through the other
+; syscall: `raise` is `tgkill`, `kill` names the process.
+; SIGNAL: {{^}}kill=0{{$}}
+; SIGNAL: {{^}}killed hits=4 sig=10{{$}}
+
+; Signal 0 is an existence check, not a delivery.
+; SIGNAL: {{^}}probe=0 hits=4{{$}}
+
+; `SA_RESETHAND` delivers once and puts the action back to `SIG_DFL`, which
+; `oldact` then reports as the null handler.
+; SIGNAL: {{^}}alrm hits=5 sig=14{{$}}
+; SIGNAL: {{^}}resethand=1{{$}}
+
+; The action's own `sa_mask` blocks a signal for the handler's duration: the
+; handler raises SIGUSR1, sees the count unchanged, and the held signal arrives
+; once it has returned.
+; SIGNAL: {{^}}masked nested=6 hits=7 sig=10{{$}}
+
+; `SA_SIGINFO` puts the `siginfo_t` in the handler's second argument, and its
+; first `int` is the signal that arrived.
+; SIGNAL: {{^}}siginfo hits=8 sig=12 info=12{{$}}
+
+; `SIG_IGN` discards the signal: no handler runs and the guest survives.
+; SIGNAL: {{^}}ignored hits=8{{$}}
+
+; `SIG_DFL` puts the host's default action back.
+; SIGNAL: {{^}}dfl=1{{$}}
+
+; A blocked signal is held rather than delivered, and arrives on unblock. The
+; count not moving on the first line is the assertion.
+; SIGNAL: {{^}}blocked hits=8{{$}}
+; SIGNAL: {{^}}unblocked hits=9{{$}}
+
+; `oldset` reports the mask from before the change, and `SIG_SETMASK` replaces
+; it outright.
+; SIGNAL: {{^}}oldset=1{{$}}
+; SIGNAL: {{^}}cleared hits=9{{$}}
+
+; The signals cold keeps for itself are refused with EINVAL rather than
+; accepted and silently never delivered: SIGTRAP is the syscall trap, SIGSEGV
+; and SIGBUS the crash handler, SIGKILL and SIGSTOP uncatchable.
+; SIGNAL: {{^}}trap=-1 errno=22{{$}}
+; SIGNAL: {{^}}segv=-1 errno=22{{$}}
+; SIGNAL: {{^}}bus=-1 errno=22{{$}}
+; SIGNAL: {{^}}kill=-1 errno=22{{$}}
+; SIGNAL: {{^}}stop=-1 errno=22{{$}}
+; SIGNAL: guest exit code: 0
+
+; ---- sigaltstack.test ----
+; A guest that sets an alternate signal stack.
+;
+; cold records the stack rather than using it: its own handlers already own the
+; process's alternate stack, and a guest handler that ran on it would share
+; 64 KiB with the SIGTRAP handler that has to run underneath it. So what this
+; checks is that the syscall round-trips.
+;
+; The sysroot has no <asm/sigcontext.h>, so <signal.h> will not compile; the
+; fixture declares `stack_t` with the layout measured from the sysroot's own
+; headers, where `ss_flags` sits between the pointer and the size.
+;
+; RUN: mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/sigaltstack.elf | %FileCheck %s --check-prefix=SIGALTSTACK
+
+; Nothing set yet, so the kernel reports a disabled stack.
+; SIGALTSTACK: {{^}}initial=0 flags=2{{$}}
+
+; Setting one reads back with the same pointer and size, and no flags.
+; SIGALTSTACK: {{^}}set=0{{$}}
+; SIGALTSTACK: {{^}}readback sp=1 size=1 flags=0{{$}}
+
+; `SS_DISABLE` takes it back out.
+; SIGALTSTACK: {{^}}disable=0{{$}}
+; SIGALTSTACK: {{^}}disabled flags=2{{$}}
+; SIGALTSTACK: guest exit code: 0
+
+; ---- sigfatal.test ----
+; A guest that dies from a signal it raised itself, with no handler installed.
+;
+; This pins the exit-code convention. cold reports `128 + the *Darwin* signal
+; number`, because it is a host process reporting to a host shell: SIGUSR1 is 10
+; on Linux and 30 on Darwin, so the status is 158, not 138. The guest never
+; installed a handler, so the signal takes its default action and cold dies with
+; it — which is why the status has to be read from the shell rather than from
+; cold's own report.
+;
+; RUN: mkdir -p %t.d
+; RUN: sh %S/sigfatal.sh %cold %fixtures/sigfatal.elf | %FileCheck %s --check-prefix=SIGFATAL
+
+; 128 + 30, Darwin's SIGUSR1.
+; SIGFATAL: {{^}}exit=158{{$}}
+
+; ---- signal-external.test ----
+; A guest that waits for a signal from outside the process.
+;
+; The two delivery paths differ. A signal that arrives while the guest is running
+; its own code is delivered straight away: cold rewrites the interrupted context
+; so the guest resumes at its handler. One that arrives while cold is emulating a
+; syscall interrupts cold's own code, where there is no guest stack to build a
+; handler frame on, so it is held until the trap returns.
+;
+; The driver sends SIGUSR1 while the guest spins in its own loop and SIGUSR2
+; while it is blocked in `read`, so both paths are exercised.
+;
+; RUN: mkdir -p %t.d
+; RUN: sh %S/signal-external.sh %cold %examples/sysroot %fixtures/signal-external.elf %t.d/out.txt %t.d/stdin.fifo
+; RUN: %FileCheck %s --check-prefix=SIGNAL_EXTERNAL < %t.d/out.txt
+
+; The handler ran for the signal that arrived in guest code, and the guest
+; carried on from where it was interrupted.
+; SIGNAL_EXTERNAL: {{^}}first hits=1 sig=10{{$}}
+; The second arrived mid-syscall, was held, and ran once the trap returned.
+; `errno=4` is `EINTR`: the host `read` was interrupted, which is what proves
+; the signal landed inside the syscall rather than before it.
+; SIGNAL_EXTERNAL: {{^}}second hits=2 sig=12 read=-1 errno=4{{$}}
+; SIGNAL_EXTERNAL: guest exit code: 0
+
+; ---- guest-crash.test ----
+; A guest that faults must not take the loader down with it.
+;
+; The SIGSEGV handler cannot return — that re-executes the faulting instruction
+; and faults again — so it jumps back to the frame that started the guest, which
+; then reports 128 + the signal number, the code a shell would. Before the jump
+; existed this needed a forked child and `waitpid`; now the loader survives in
+; its own process.
+;
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -pie -nostartfiles -nodefaultlibs -isystem %examples/sysroot/usr/include -isystem %examples/sysroot/usr/include/aarch64-linux-gnu -o %t.d/crash %examples/crash.c %examples/asm/glibcstart_aarch64.s -L%examples/sysroot/lib -lc
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %t.d/crash | %FileCheck %s --check-prefix=GUEST_CRASH
+
+; The guest ran and got as far as the fault.
+; GUEST_CRASH: {{^}}about to fault{{$}}
+
+; SIGSEGV is 11, so the code is 139 — and the loader is still alive to print it,
+; which is the whole point: the report comes after the guest, not instead of it.
+; GUEST_CRASH: guest exit code: 139
+
+; ---- guest-trap.test ----
+; A guest `brk #0` that is NOT one of our syscall traps must be
+; reported as a guest trap, not misread as a syscall. (musl's a_crash() is
+; literally `brk #0`, so this distinction matters.)
+; RUN: mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/brk.elf 2>&1 | %FileCheck %s --check-prefix=GUEST_TRAP
+
+; GUEST_TRAP: error: guest trapped at 0x
+; GUEST_TRAP-SAME: (brk #0)
+; GUEST_TRAP: guest exit code: 126

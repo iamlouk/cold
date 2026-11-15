@@ -1,5 +1,0 @@
-; FUTEX_WAIT's relative timeout returns ETIMEDOUT, a zero timeout returns
-; immediately, and a timespec with tv_nsec >= 1e9 is EINVAL. The timeout is the
-; one path `pthread_mutex_timedlock` and `pthread_cond_timedwait` use.
-; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/futextimeout.elf | %FileCheck %s
-; CHECK: guest exit code: 0

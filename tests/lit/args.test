@@ -1,0 +1,51 @@
+; One file per mechanism, not one per assertion: the `; ---- name ----`
+; markers say which test each block came from, and each block keeps its own
+; FileCheck prefix so its RUN lines stay independent.
+
+; ---- args-auxv-aarch64.test ----
+; Guest reads argc/argv from the initial stack the loader builds.
+; RUN: mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/args.elf hello 2>&1 | %FileCheck %s --check-prefix=ARGS_AUXV_AARCH64
+
+; ARGS_AUXV_AARCH64: hello
+; ARGS_AUXV_AARCH64: guest exit code: 2
+
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/args.elf 2>&1 | %FileCheck %s --check-prefix=ARGS_AUXV_AARCH64_NOARG
+; ARGS_AUXV_AARCH64_NOARG: guest exit code: 1
+
+; ---- big-env.test ----
+; The initial stack is a fixed size, so a huge environment must be rejected
+; with a clear error instead of writing below the stack mapping.
+; RUN: mkdir -p %t.d
+; RUN: %cold link --arch aarch64 -o %t.d/args.elf %fixtures/args.o %fixtures/shims.o
+
+; 8 KiB fits comfortably (the guest prints argc and exits with it).
+; RUN: %python %S/genenv.py 8192 %t.d/ok.sh %cold %t.d/args.elf
+; RUN: sh -c 'sh %t.d/ok.sh || true' | %FileCheck %s --check-prefix=BIG_ENV_OK
+; BIG_ENV_OK: guest exit code: 1
+
+; 200 KiB does not.
+; RUN: %python %S/genenv.py 200000 %t.d/toobig.sh %cold %t.d/args.elf
+; RUN: %not sh %t.d/toobig.sh 2>&1 | %FileCheck %s --check-prefix=BIG_ENV_TOOBIG
+; BIG_ENV_TOOBIG: initial stack needs
+
+; ---- identity.test ----
+; The guest is told the host process's identity, not a made-up one.
+;
+; The reason is the filesystem: `ls -l` prints a file's real owner, so a guest
+; that compares that against its own `getuid` must not see a mismatch that does
+; not exist. That comparison is what this test makes, which is why it is worth
+; more than printing the numbers and eyeballing them.
+;
+; RUN: mkdir -p %t.d
+; RUN: printf 'x' > %t.d/input.txt
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/identity.elf -- %t.d/input.txt | %FileCheck %s --check-prefix=IDENTITY
+
+; A real pid, not the stand-in 1 the loader used to report.
+; IDENTITY: {{^}}realpid=1{{$}}
+
+; The ids agree with the owner of a file the host created. A made-up number
+; would make the guest disagree with the filesystem it is reading.
+; IDENTITY: {{^}}owner=1{{$}}
+; IDENTITY: {{^}}group=1{{$}}
+; IDENTITY: guest exit code: 0

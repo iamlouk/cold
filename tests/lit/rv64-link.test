@@ -1,0 +1,175 @@
+; One file per mechanism, not one per assertion: the `; ---- name ----`
+; markers say which test each block came from, and each block keeps its own
+; FileCheck prefix so its RUN lines stay independent.
+
+; ---- rv64-multi-object.test ----
+; Cross-object symbol resolution on rv64: _start (main) calls answer (lib),
+; which is an R_RISCV_CALL pair resolved across two objects.
+;
+; The library half is a `lib` crate, not a `bin`: a `bin` crate emits its own
+; `rust_begin_unwind`, so two of them collide at link time.
+;
+; The two objects are inspected before they are linked, so a fixture that
+; stopped being cross-object (say, `answer` accidentally defined in main too)
+; fails here rather than passing on a resolved call.
+; RUN: mkdir -p %t.d
+; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/main_riscv64.rs -o %t.d/main.o
+; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type lib --emit=obj -O %examples/asm/lib_riscv64.rs -o %t.d/lib.o
+; RUN: %cold inspect %t.d/main.o | %FileCheck %s --check-prefix=RV64_MULTI_OBJECT_MAIN
+; RUN: %cold inspect %t.d/lib.o | %FileCheck %s --check-prefix=RV64_MULTI_OBJECT_LIB
+; RUN: %cold link --arch riscv64 -o %t.d/multi.elf %t.d/main.o %t.d/lib.o
+; RUN: %coldok load --arch riscv64 --run --verbose 1 %t.d/multi.elf | %FileCheck %s --check-prefix=RV64_MULTI_OBJECT
+
+; `answer` is undefined in main.o (shndx 0) and reached by R_RISCV_CALL_PLT (19).
+; RV64_MULTI_OBJECT_MAIN: GLOBAL answer                   shndx 0
+; RV64_MULTI_OBJECT_MAIN: rela sec {{[0-9]+}} off 0x{{[0-9a-f]+}} type 19 sym {{[1-9][0-9]*}} addend 0x0
+
+; ... and defined in lib.o.
+; RV64_MULTI_OBJECT_LIB: GLOBAL answer                   shndx {{[1-9][0-9]*}}
+
+; answer() returns 42, which becomes the guest's exit code.
+; RV64_MULTI_OBJECT: guest exit code: 42
+
+; ---- rv64-relax.test ----
+; Relaxation hints are not relocations.
+;
+; Every RISC-V assembler emits `R_RISCV_RELAX` after each relaxable sequence and
+; `R_RISCV_ALIGN` before an aligned section by default. They are *hints*: a
+; linker that does not relax must ignore them, not fail. cold used to reject
+; them with "unsupported relocation type 51", so it could not link ordinary
+; toolchain output — only rustc's `--emit=obj`, which happens not to emit them.
+;
+; The object is assembled here rather than committed as a fixture because the
+; point is the relocation records, not the code.
+; RUN: mkdir -p %t.d
+; RUN: %python -c "open('%t.d/relax.s','w').write('.text\n.globl _start\n_start:\n call foo\n li a7, 93\n ecall\nfoo:\n li a0, 0\n ret\n')"
+; RUN: %llvmmc -triple=riscv64 -mattr=+relax -filetype=obj -o %t.d/relax.o %t.d/relax.s
+
+; The object really does carry the hints, so the link below is not vacuous.
+; RUN: %objdump -r %t.d/relax.o | %FileCheck %s --check-prefix=RV64_RELAX_OBJ
+; RV64_RELAX_OBJ: R_RISCV_RELAX
+
+; Linking must succeed and the guest must run: `_start` calls `foo`, which
+; leaves 0 in a0, then exits with it.
+; RUN: %cold link --arch riscv64 -o %t.d/relax.elf %t.d/relax.o
+; RUN: %coldok load --arch riscv64 --run --verbose 1 %t.d/relax.elf | %FileCheck %s --check-prefix=RV64_RELAX_EXEC
+; RV64_RELAX_EXEC: guest exit code: 0
+
+; ---- rv64-reloc-encoding.test ----
+; rv64 splits a PC-relative address across `auipc` + `addi`, and the `addi`
+; half's relocation names the `auipc` instruction rather than the target. Get
+; that wrong and the destination register is clobbered, so check the actual
+; patched instructions rather than just the relocation count.
+;
+; Both halves matter: a linker that patches the register but leaves the
+; immediate at 0 produces a plausible-looking `addi t3, t3, 0` that reads from
+; the wrong address, so the immediates are checked too.
+; RUN: mkdir -p %t.d
+; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/sum_riscv64.rs -o %t.d/sum_rv.o
+; RUN: %cold link --arch riscv64 -o %t.d/sum_rv.elf %t.d/sum_rv.o
+; RUN: %objdump -d --no-show-raw-insn %t.d/sum_rv.elf | %FileCheck %s --check-prefix=RV64_RELOC_ENCODING
+
+; `call helper` is R_RISCV_CALL: `auipc ra` plus a `jalr` whose offset is the
+; low half. A zero offset would call the instruction after the `auipc`.
+; RV64_RELOC_ENCODING: jalr {{0x[1-9a-f][0-9a-f]*}}(ra)
+
+; `lla t3, ptr` and `lla a1, msg`: rd must stay t3 / a1, not become a0, and the
+; high half must have been patched away from 0. The CHECK-NOTs sit between the
+; `auipc` and its `addi`, which is exactly where a wrong rd would land — at the
+; end of the file they would scan nothing and could never fire.
+; RV64_RELOC_ENCODING: auipc t3, {{0x[1-9a-f][0-9a-f]*}}
+; RV64_RELOC_ENCODING-NOT: addi a0, t3,
+; RV64_RELOC_ENCODING: addi t3, t3, {{-?0x[1-9a-f][0-9a-f]*}}
+; RV64_RELOC_ENCODING: auipc a1, {{0x[1-9a-f][0-9a-f]*}}
+; RV64_RELOC_ENCODING-NOT: addi a0, a1,
+; RV64_RELOC_ENCODING: addi a1, a1, {{-?0x[1-9a-f][0-9a-f]*}}
+
+; ---- rv64-weak-symbol.test ----
+; A strong definition beats a weak one on rv64, regardless of link order.
+;
+; The fixture is checked first: if `.weak pick` were dropped from
+; weak_riscv64.rs, both definitions would be strong and the link would fail with
+; a duplicate-symbol error instead of testing anything — or, worse, a linker
+; that ignored the weak binding would still exit 2 and look correct.
+; RUN: mkdir -p %t.d
+; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/weak_riscv64.rs -o %t.d/weak.o
+; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type lib --emit=obj -O %examples/asm/weaklib_riscv64.rs -o %t.d/weaklib.o
+; RUN: %cold inspect %t.d/weak.o | %FileCheck %s --check-prefix=RV64_WEAK_SYMBOL_WEAK
+; RUN: %cold inspect %t.d/weaklib.o | %FileCheck %s --check-prefix=RV64_WEAK_SYMBOL_STRONGOBJ
+
+; RV64_WEAK_SYMBOL_WEAK: WEAK   pick                     shndx {{[1-9][0-9]*}}
+; RV64_WEAK_SYMBOL_STRONGOBJ: GLOBAL pick                     shndx {{[1-9][0-9]*}}
+
+; RUN: %cold link --arch riscv64 -o %t.d/a.elf %t.d/weak.o %t.d/weaklib.o
+; RUN: %coldok load --arch riscv64 --run --verbose 1 %t.d/a.elf | %FileCheck %s --check-prefix=RV64_WEAK_SYMBOL_STRONG
+; RUN: %cold link --arch riscv64 -o %t.d/b.elf %t.d/weaklib.o %t.d/weak.o
+; RUN: %coldok load --arch riscv64 --run --verbose 1 %t.d/b.elf | %FileCheck %s --check-prefix=RV64_WEAK_SYMBOL_STRONG
+
+; The strong definition returns 2; the weak one would return 1.
+; RV64_WEAK_SYMBOL_STRONG: guest exit code: 2
+
+; ---- rv64-inspect-object.test ----
+; `cold inspect` on an rv64 relocatable object: the tool a learner uses to see
+; what the compiler emitted, before the linker touches it. The relocation types
+; are the rv64 psABI numbers, and they are the input that
+; rv64-reloc-encoding.test then checks the linker turned into instructions.
+; RUN: mkdir -p %t.d
+; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/sum_riscv64.rs -o %t.d/sum_rv.o
+; RUN: %cold inspect %t.d/sum_rv.o | %FileCheck %s --check-prefix=RV64_INSPECT_OBJECT
+
+; RV64_INSPECT_OBJECT: type:          REL (object)  e_machine: 243
+
+; The symbols the relocations below point at.
+; RV64_INSPECT_OBJECT: LOCAL  helper
+; RV64_INSPECT_OBJECT: LOCAL  ptr
+; RV64_INSPECT_OBJECT: LOCAL  msg
+; RV64_INSPECT_OBJECT: GLOBAL _start
+
+; R_RISCV_PCREL_HI20 (23) and R_RISCV_PCREL_LO12_I (24) come in pairs, one pair
+; per `lla`; R_RISCV_64 (2) is the `.quad value` in .data that becomes a
+; RELATIVE at load time.
+; RV64_INSPECT_OBJECT-DAG: rela sec {{[0-9]+}} off 0x{{[0-9a-f]+}} type 23 sym {{[1-9][0-9]*}} addend 0x0
+; RV64_INSPECT_OBJECT-DAG: rela sec {{[0-9]+}} off 0x{{[0-9a-f]+}} type 24 sym {{[1-9][0-9]*}} addend 0x0
+; RV64_INSPECT_OBJECT-DAG: rela sec {{[0-9]+}} off 0x{{[0-9a-f]+}} type 2 sym {{[1-9][0-9]*}} addend 0x0
+
+; ---- link-load-rv64.test ----
+; The structural half of the rv64 story: `cold link` produces a static-PIE, and
+; `cold load` without --run places it and reports what it did. Nothing here
+; executes, so a failure names the linker or the loader rather than the guest.
+; RUN: mkdir -p %t.d
+; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/sum_riscv64.rs -o %t.d/sum_rv.o
+; RUN: %cold link --arch riscv64 -o %t.d/sum_rv.elf %t.d/sum_rv.o
+; RUN: %cold inspect %t.d/sum_rv.elf | %FileCheck %s --check-prefix=LINK_LOAD_RV64_INSPECT
+; RUN: %cold load --arch riscv64 %t.d/sum_rv.elf | %FileCheck %s --check-prefix=LINK_LOAD_RV64
+
+; The linker's output: two PT_LOADs 16 KiB apart (the host page size), and the
+; `.quad value` in .data turned into an R_RISCV_RELATIVE (3) the loader re-applies.
+; LINK_LOAD_RV64_INSPECT: type:          DYN (pie/shared)  e_machine: 243
+; LINK_LOAD_RV64_INSPECT: phdr LOAD      off 0x000000 vaddr 0x000000 filesz 0x{{[0-9a-f]+}} memsz 0x{{[0-9a-f]+}} flags 0x5 align 0x4000
+; LINK_LOAD_RV64_INSPECT: phdr LOAD      off 0x004000 vaddr 0x004000 filesz 0x{{[0-9a-f]+}} memsz 0x{{[0-9a-f]+}} flags 0x6 align 0x4000
+; LINK_LOAD_RV64_INSPECT: rela sec {{[0-9]+}} off 0x{{[0-9a-f]+}} type 3 sym 0 addend 0x{{[0-9a-f]+}}
+
+; The loader's report. The flat address space starts at MEMORY_BASE (0x10000),
+; so an ET_DYN image lands there and the bias is that base, not 0.
+; LINK_LOAD_RV64: arch:            riscv64
+; LINK_LOAD_RV64: load bias:       0x10000
+; LINK_LOAD_RV64: PT_LOAD count:   2
+; LINK_LOAD_RV64: relocs applied:  1
+
+; rv64 has no `svc` to rewrite and no thread pointer to patch: the interpreter
+; calls the syscall table directly and the guest's `tp` is set once.
+; LINK_LOAD_RV64: svc patched:     0
+
+; The loader read the guest's first instruction back through Mem. A zero here
+; would mean it read the wrong page.
+; LINK_LOAD_RV64: entry instruction: 0x{{[1-9a-f][0-9a-f]*}}
+
+; A TLS region is allocated even though this guest has no PT_TLS, because a
+; Linux process always has a thread pointer. rv64-tp.test owns the regression;
+; this only pins the shape of the report.
+; LINK_LOAD_RV64: TLS: tp=0x{{[1-9a-f][0-9a-f]*}} blocks {{$}}
+; LINK_LOAD_RV64: tp patched:      0
+
+; The two segments the loader mapped, at the addresses the linker chose.
+; LINK_LOAD_RV64: PT_LOAD vaddr 0x0 filesz 0x{{[0-9a-f]+}} memsz 0x{{[0-9a-f]+}} flags 0x5
+; LINK_LOAD_RV64: PT_LOAD vaddr 0x4000 filesz 0x{{[0-9a-f]+}} memsz 0x{{[0-9a-f]+}} flags 0x6

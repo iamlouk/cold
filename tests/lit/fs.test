@@ -1,0 +1,102 @@
+; One file per mechanism, not one per assertion: the `; ---- name ----`
+; markers say which test each block came from, and each block keeps its own
+; FileCheck prefix so its RUN lines stay independent.
+
+; ---- file-io.test ----
+; The guest's file descriptors: open, read, write, lseek, fstat, dup, close.
+;
+; Every one of these is a Linux syscall that cold translates to a Darwin one,
+; and the number the guest sees is an index into cold's own table, not a host
+; descriptor. That indirection is what lets the guest close 1 and reopen it as a
+; file without taking the loader's stdout with it.
+;
+; RUN: mkdir -p %t.d
+; RUN: printf 'hello from a file' > %t.d/input.txt
+; RUN: mkdir -p %t.d/list/sub
+; RUN: touch %t.d/list/a %t.d/list/b
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/fileio.elf -- %t.d/input.txt %t.d/list | %FileCheck %s --check-prefix=FILE_IO
+
+; `fstat` is Darwin's 144-byte `struct stat` rebuilt as Linux's 128-byte one, so
+; the size and the file type have to survive the translation.
+; FILE_IO: {{^}}size=17{{$}}
+; FILE_IO: {{^}}regular=1{{$}}
+
+; `stat` by path is the other half of `newfstatat`: glibc's `fstat` is
+; `newfstatat(fd, "", &st, AT_EMPTY_PATH)`, and this one resolves a name. Both
+; have to agree on the inode, which is a field the two `struct stat`s put in
+; different places.
+; FILE_IO: {{^}}same=1{{$}}
+
+; `read` fills a guest buffer through `Mem`, not through a host pointer.
+; FILE_IO: {{^}}read=hello from a file{{$}}
+
+; `lseek` moves the offset and the next `read` sees it.
+; FILE_IO: {{^}}reread=1{{$}}
+
+; `dup` hands out a new guest number for the same host descriptor.
+; FILE_IO: {{^}}dup=1{{$}}
+
+; A closed descriptor is gone, and the guest's own stdout still works: the two
+; number spaces are separate.
+; FILE_IO: {{^}}closed=1{{$}}
+
+; The number `close` freed is the number the next `open` gets back, which is
+; what makes the table a table rather than a counter.
+; FILE_IO: {{^}}reused=1{{$}}
+
+; `fcntl`. Darwin's command numbers agree with Linux up to `F_SETFL` and diverge
+; from `F_GETOWN` on, so each one is translated by name; `F_GETFL` also has to
+; answer with Linux `O_*` bits, which are not Darwin's.
+; FILE_IO: {{^}}getfd=0{{$}}
+; FILE_IO: {{^}}setfd=0{{$}}
+; FILE_IO: {{^}}getfd after=1{{$}}
+; FILE_IO: {{^}}getfl=1{{$}}
+; FILE_IO: {{^}}setfl=0{{$}}
+; FILE_IO: {{^}}getfl nonblock=1{{$}}
+; `F_DUPFD` puts the copy at the lowest free number at or above its argument,
+; and the copy shares the file offset with the original.
+; FILE_IO: {{^}}dupfd=1{{$}}
+; FILE_IO: {{^}}dupfd read=1{{$}}
+; FILE_IO: {{^}}dupfd_cloexec=1{{$}}
+; FILE_IO: {{^}}unknown=1{{$}}
+
+; `getdents64`. The listing is read once and handed out a record at a time, so
+; `d_type` and the names have to survive the translation from Darwin's
+; `struct dirent`, and `rewinddir` has to rewind the cache.
+; FILE_IO: {{^}}listed files=2 dirs=1{{$}}
+; FILE_IO: {{^}}rewound=1{{$}}
+
+; FILE_IO: guest exit code: 0
+
+; A path that does not exist is ENOENT, not a crash.
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/fileio.elf -- %t.d/missing.txt 2>&1 | %FileCheck %s --check-prefix=FILE_IO_MISSING
+; FILE_IO_MISSING: {{^}}open failed{{$}}
+; FILE_IO_MISSING: guest exit code: 1
+
+; ---- fsops.test ----
+; The file metadata and mutation syscalls, against a real directory:
+;
+;   mkdirat      creates, and EEXIST the second time
+;   pread64      reads at an offset without moving the descriptor's own
+;   pwrite64     writes at an offset, same rule
+;   ftruncate    shortens the file, and fstat agrees
+;   fsync        and fdatasync both succeed
+;   fchmod       changes the mode, and fstat agrees
+;   fchown       accepts -1 for "leave this one alone"
+;   fchmodat     and fchownat take a path
+;   statfs       and fstatfs report a block size and a block count
+;   faccessat    R_OK succeeds, X_OK is EACCES, a missing file is ENOENT
+;   symlinkat    creates a link readlinkat resolves
+;   linkat       creates a hard link
+;   renameat     moves it, and the source is gone
+;   renameat2    RENAME_NOREPLACE refuses an existing target
+;   utimensat    with a null times sets both stamps to now
+;   umask        returns the previous mask
+;   chdir        changes the working directory, fchdir changes it back
+;   unlinkat     removes a file, and a directory with AT_REMOVEDIR
+;
+; RUN: mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/fsops.elf -- %t.d | %FileCheck %s --check-prefix=FSOPS
+
+; FSOPS: {{^}}fsops{{$}}
+; FSOPS: guest exit code: 0

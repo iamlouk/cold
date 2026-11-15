@@ -1,7 +1,0 @@
-; FUTEX_CMP_REQUEUE moves a waiter from one word to another, which is what
-; `pthread_cond_broadcast` does so its waiters contend for the mutex instead of
-; all waking to find it taken. The fixture checks the count, that the source
-; word is empty afterwards, that the destination word has the waiter, and that a
-; CMP_REQUEUE whose expected value is wrong is a no-op.
-; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/futexrequeue.elf | %FileCheck %s
-; CHECK: guest exit code: 0

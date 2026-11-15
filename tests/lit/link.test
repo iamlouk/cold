@@ -1,0 +1,180 @@
+; One file per mechanism, not one per assertion: the `; ---- name ----`
+; markers say which test each block came from, and each block keeps its own
+; FileCheck prefix so its RUN lines stay independent.
+
+; ---- link-aarch64.test ----
+; RUN: mkdir -p %t.d
+; RUN: %cold link --arch aarch64 -o %t.d/sum.elf %fixtures/sum.o %fixtures/shims.o
+; RUN: %cold inspect %t.d/sum.elf | %FileCheck %s --check-prefix=LINK_AARCH64
+
+; LINK_AARCH64: type:          DYN (pie/shared)  e_machine: 183  entry: 0x{{[0-9a-f]+}}
+; Two PT_LOADs, not one RWX segment: R-X for code+metadata, RW- for .data/.bss.
+; LINK_AARCH64: phdr LOAD    off 0x{{[0-9a-f]+}} vaddr 0x{{[0-9a-f]+}} filesz 0x{{[0-9a-f]+}} memsz 0x{{[0-9a-f]+}} flags 0x5 align 0x4000
+; LINK_AARCH64: phdr LOAD    off 0x{{[0-9a-f]+}} vaddr 0x{{[0-9a-f]+}} filesz 0x{{[0-9a-f]+}} memsz 0x{{[0-9a-f]+}} flags 0x6 align 0x4000
+; LINK_AARCH64: phdr DYNAMIC
+; LINK_AARCH64: .text
+; LINK_AARCH64: .data
+; LINK_AARCH64: .rela.dyn
+; LINK_AARCH64: .dynamic
+
+; ---- multi-object-aarch64.test ----
+; Cross-object symbol resolution: `guest_main` (main.o) calls `answer` (lib.o),
+; which is undefined in main.o, so the linker has to resolve a CALL26 across
+; objects.
+; RUN: mkdir -p %t.d
+; RUN: %cold link --arch aarch64 -o %t.d/multi.elf %fixtures/main.o %fixtures/lib.o %fixtures/shims.o
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %t.d/multi.elf 2>&1 | %FileCheck %s --check-prefix=MULTI_OBJECT_AARCH64
+
+; MULTI_OBJECT_AARCH64: guest exit code: 42
+
+; ---- lld-crosscheck.test ----
+; Cross-check: link the same aarch64 object with the real lld (-pie), then run
+; lld's output through OUR loader. If both agree, the loader speaks real ELF.
+; RUN: mkdir -p %t.d
+; RUN: %ldlld -m aarch64elf -pie --entry _start -o %t.d/lld.elf %fixtures/sum.o %fixtures/shims.o
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %t.d/lld.elf 2>&1 | %FileCheck %s --check-prefix=LLD_CROSSCHECK
+
+; LLD_CROSSCHECK: ok
+; LLD_CROSSCHECK: guest exit code: 42
+
+; ---- relr.test ----
+; `DT_RELR` is relative relocations in a bitmap form. A PIE with many of them
+; would otherwise spend 24 bytes on an Elf64_Rela each, all saying the same
+; thing.
+;
+; The table is an array of 64-bit words. An even word is an address to relocate;
+; an odd word is a bitmap of the 63 words that follow the previous address. The
+; fixture has 70 adjacent pointers, which is more than one bitmap can describe,
+; so the table is an address word and *two* bitmaps — 24 bytes for 70
+; relocations. That is the case that catches a decoder which forgets to advance
+; past a full bitmap.
+;
+; The guest prints every string, so a pointer that was not relocated reads
+; garbage or faults rather than silently passing.
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -O1 -ffreestanding -fno-builtin -fuse-ld=lld -nostdlib -pie -Wl,--pack-dyn-relocs=relr -o %t.d/relr %examples/relr.c
+; RUN: %cold inspect %t.d/relr | %FileCheck %s --check-prefix=RELR_INSPECT
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %t.d/relr | %FileCheck %s --check-prefix=RELR
+
+; The link step on its own: a RELR table and no RELA table at all, which is the
+; point of packing them.
+; RELR_INSPECT: DT_RELR
+; RELR_INSPECT: DT_RELRSZ 0x18
+; RELR_INSPECT-NOT: DT_RELA
+
+; Every pointer resolved, in order. The guest writes before the loader prints
+; its report, so these come first. The first line proves the address word was
+; applied; the last proves the second bitmap was.
+; RELR: {{^}}alpha{{$}}
+; RELR: {{^}}zulu{{$}}
+
+; 70 relocations out of 24 bytes of table: one address word plus two bitmaps.
+; RELR: relocs applied:  70
+; RELR: guest exit code: 0
+
+; ---- weak-symbol.test ----
+; A strong definition beats a weak one, regardless of link order.
+; RUN: mkdir -p %t.d
+; RUN: %cold link --arch aarch64 -o %t.d/a.elf %fixtures/weak.o %fixtures/weaklib.o %fixtures/shims.o
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %t.d/a.elf | %FileCheck %s --check-prefix=WEAK_SYMBOL_STRONG
+; RUN: %cold link --arch aarch64 -o %t.d/b.elf %fixtures/weaklib.o %fixtures/weak.o %fixtures/shims.o
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %t.d/b.elf | %FileCheck %s --check-prefix=WEAK_SYMBOL_STRONG
+
+; The strong definition returns 2; the weak one would return 1.
+; WEAK_SYMBOL_STRONG: guest exit code: 2
+
+; An *undefined* weak symbol used as an absolute pointer must read 0, not the
+; image's load bias. The linker writes the 0 into the image, so the loader must
+; not also record an `R_AARCH64_RELATIVE` for it: a RELATIVE entry means "add
+; the load bias", which would turn the NULL into wherever the image landed.
+; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/weakabs_aarch64.s -o %t.d/weakabs.o
+; RUN: %cold link --arch aarch64 -o %t.d/c.elf %t.d/weakabs.o
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %t.d/c.elf | %FileCheck %s --check-prefix=WEAK_SYMBOL_ABS
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %t.d/c.elf | %FileCheck %s --check-prefix=WEAK_SYMBOL_NORELOC
+
+; The guest exits 0 only if the pointer was NULL.
+; WEAK_SYMBOL_ABS: guest exit code: 0
+
+; And the table really is empty, rather than holding an entry that happens to
+; resolve to 0.
+; WEAK_SYMBOL_NORELOC: relocs applied:  0
+
+; ---- ifunc.test ----
+; An ifunc: `foo`'s address is only known after a resolver function has been
+; called, so the R_AARCH64_IRELATIVE relocation cannot be applied while the
+; relocation tables are being walked — the resolver is guest code, and it may
+; read relocated data or execute `svc`. cold defers it, then calls the resolvers
+; once everything else is in place.
+;
+; The guest writes from the resolved implementation, so the output proves the
+; whole chain: resolver called, its return value stored in the IPLT slot, and
+; the call reaching that address.
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -nostdlib -pie -o %t.d/ifunc %examples/ifunc.c %examples/ifuncuser.c
+; RUN: %cold load --arch aarch64 %t.d/ifunc | %FileCheck %s --check-prefix=IFUNC_LOAD
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %t.d/ifunc | %FileCheck %s --check-prefix=IFUNC_EXEC
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -nostdlib -pie -o %t.d/ifuncnull %examples/ifuncnull.c %examples/ifuncuser.c
+; RUN: %not %cold load --arch aarch64 --run --verbose 1 %t.d/ifuncnull 2>&1 | %FileCheck %s --check-prefix=IFUNC_NULL
+
+; Without --run the loader must not execute anything, so the resolver is only
+; counted, and the relocation it would fill in is not counted as applied.
+; IFUNC_LOAD: relocs applied:  1
+; IFUNC_LOAD: ifunc: 1 resolver(s) deferred (no --run)
+
+; IFUNC_EXEC: ifunc
+; IFUNC_EXEC: relocs applied:  2
+; IFUNC_EXEC: ifunc: 1 resolver(s) called
+; IFUNC_EXEC: guest exit code: 0
+
+; A resolver that returns 0 is a broken guest, not a loadable program: storing
+; the 0 would leave a null pointer in the IPLT slot and turn the first call into
+; a jump to address zero. The loader names the resolver instead.
+; IFUNC_NULL: error: ifunc resolver at 0x{{[0-9a-f]+}} returned 0; the guest's resolver is broken
+
+; ---- ifunc-external.test ----
+; An ifunc in a *different* image. `ifunc.test` covers the IRELATIVE case, where
+; the relocation's addend is the resolver; here the relocation is an ordinary
+; symbol reference to an `STT_GNU_IFUNC` symbol, so the loader has to notice the
+; symbol type and call the resolver itself.
+;
+; Both ways a caller reaches it are covered: the PLT slot (`JUMP_SLOT`) and a
+; data pointer (`ABS64`). Storing the resolver's address in either would make the
+; call return that address instead of 7, and the guest exits 1.
+; RUN: %coldok load --arch aarch64 --run --verbose 1 -L %fixtures %fixtures/ifuncmain.elf | %FileCheck %s --check-prefix=IFUNC_EXTERNAL
+
+; IFUNC_EXTERNAL: dynamic: 2 image(s), 4 relocs, 6 svc patched
+; IFUNC_EXTERNAL: ifunc: 2 resolver(s) called [pick, pick]
+; IFUNC_EXTERNAL: guest exit code: 0
+
+; ---- bss-aarch64.test ----
+; .bss occupies memory but no file bytes, and both .data and .bss must be
+; writable at run time (the loader seals only the R-X segment).
+; RUN: mkdir -p %t.d
+; RUN: %cold inspect %fixtures/bss.elf | %FileCheck %s --check-prefix=BSS_AARCH64_INSPECT
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/bss.elf | %FileCheck %s --check-prefix=BSS_AARCH64_EXEC
+
+; The RW segment must be bigger in memory than in the file: that gap is .bss.
+; BSS_AARCH64_INSPECT: phdr LOAD      off 0x{{[0-9a-f]+}} vaddr 0x{{[0-9a-f]+}} filesz 0x8 memsz 0x1010 flags 0x6
+; BSS_AARCH64_INSPECT: .data        PROGBITS  addr 0x{{[0-9a-f]+}} off 0x{{[0-9a-f]+}} size 0x0008
+; BSS_AARCH64_INSPECT: .bss         NOBITS    addr 0x{{[0-9a-f]+}} off 0x{{[0-9a-f]+}} size 0x1008
+
+; The guest stores 5 into .data and 7 into .bss, reads both back, exits 12.
+; BSS_AARCH64_EXEC: guest exit code: 12
+
+; ---- align-aarch64.test ----
+; A section whose `sh_addralign` exceeds its bucket's base alignment.
+;
+; `layout` sizes each bucket by measuring from the bucket's start and then places
+; sections by measuring from the bucket's absolute address. Those two agree only
+; if the base is a multiple of every alignment inside the bucket. With a
+; `.balign 4096` in `.rodata` and a base that is merely 16-byte aligned, the
+; section was placed up to a page past the end of the range sized for it, so it
+; fell outside `PT_LOAD` #1 and the guest faulted reading its own string.
+;
+; The guest writes a 3-byte string out of that section, so a misplaced section
+; shows up as a fault rather than as a wrong byte.
+; RUN: mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/align.elf | %FileCheck %s --check-prefix=ALIGN_AARCH64
+
+; ALIGN_AARCH64: ok
+; ALIGN_AARCH64: guest exit code: 0

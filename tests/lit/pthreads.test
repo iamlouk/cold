@@ -1,3 +1,8 @@
+; One file per mechanism, not one per assertion: the `; ---- name ----`
+; markers say which test each block came from, and each block keeps its own
+; FileCheck prefix so its RUN lines stay independent.
+
+; ---- pthreads.test ----
 ; A real glibc pthread guest: `pthread_create` and `pthread_join` through libc's
 ; own implementation, not through cold's `clone` shims.
 ;
@@ -9,13 +14,91 @@
 ; The `__thread` variable is what makes it a TLS test rather than a thread test:
 ; each thread must see its own copy, and the main thread's must survive the
 ; worker's store.
-; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/pthreads.elf | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/pthreads.elf | %FileCheck %s --check-prefix=PTHREADS
 
 ; `self_ok` is `pthread_self()` against `mrs tpidr_el0`: cold intercepts the
 ; call and answers with its own thread pointer, so a wrong stub shows up here
 ; rather than as a silently different address.
-; CHECK: main tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=1 self_ok=1
-; CHECK: pthread_create rc=0
-; CHECK: worker 7 tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=700 self_ok=1
-; CHECK: pthread_join rc=0 ret=70
-; CHECK: main tls after=1
+; PTHREADS: main tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=1 self_ok=1
+; PTHREADS: pthread_create rc=0
+; PTHREADS: worker 7 tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=700 self_ok=1
+; PTHREADS: pthread_join rc=0 ret=70
+; PTHREADS: main tls after=1
+
+; ---- musl-pthreads-aarch64.test ----
+; A real musl pthread guest: `pthread_create` and `pthread_join` through musl's
+; own implementation, which shares no code with glibc's.
+;
+; This is the counterpart to pthreads.test, and it is not redundant. musl maps
+; the thread's stack and TCB in one `mmap`, puts the TCB at the *top* of that
+; mapping, and reaches every `__thread` variable as `TP - offset` with no DTV.
+; glibc builds a `struct pthread` with the TCB at the bottom and a DTV for the
+; dynamic model. Both end at `clone` with `CLONE_SETTLS`, but nothing between
+; `pthread_create` and that syscall is shared.
+;
+; Three loader bugs had to be fixed before this passed, and each one is a
+; different kind of mistake:
+;
+;   - `CLONE_DETACHED` was refused. Linux has ignored it since 2.6.16 and musl
+;     passes it on every create, so `clone` answered `EINVAL`.
+;   - `mprotect` forwarded a 4 KiB guest range to a 16 KiB host page, which
+;     Darwin refuses. musl's guard page is exactly one 4 KiB page.
+;   - `msr tpidr_el0` was dropped. glibc installs a pointer cold had already
+;     filled in, so dropping it was invisible; musl builds its `struct pthread`
+;     in the image's own `PT_TLS` block, so dropping it left `pthread_self()`
+;     pointing at cold's block while libc had filled in the image's.
+;
+; `pthread_self()` is the sharper check of the two libcs: musl's is literally
+; the thread pointer, so two threads reporting different `self` values *is* two
+; threads with different TPs.
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %examples/pthreads_musl.elf 2>&1 | %FileCheck %s --check-prefix=MUSL_PTHREADS_AARCH64
+
+; MUSL_PTHREADS_AARCH64: main tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=1
+; MUSL_PTHREADS_AARCH64: pthread_create rc=0
+; MUSL_PTHREADS_AARCH64: worker 7 tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=700
+; MUSL_PTHREADS_AARCH64: pthread_join rc=0 ret=70
+; MUSL_PTHREADS_AARCH64: main tls after=1
+; MUSL_PTHREADS_AARCH64: pthread_create rc=0
+; MUSL_PTHREADS_AARCH64: worker 9 tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=900
+; MUSL_PTHREADS_AARCH64: pthread_join rc=0 ret=90
+; MUSL_PTHREADS_AARCH64: main tls final=1
+; MUSL_PTHREADS_AARCH64: guest exit code: 0
+
+; The worker's `self` must differ from the main thread's, or every thread is
+; sharing one thread pointer and the `tls=` values above would be the only thing
+; telling them apart. Capture both and compare.
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %examples/pthreads_musl.elf 2>&1 \
+; RUN:   | %python -c 'import re,sys; s=sys.stdin.read(); m=re.search(r"main tid=\d+ self=(0x[0-9a-f]+)", s); w=re.search(r"worker 7 tid=\d+ self=(0x[0-9a-f]+)", s); assert m and w, s; assert m.group(1) != w.group(1), "worker shares the main thread pointer: " + m.group(1)'
+
+; ---- native-symbol-aarch64.test ----
+; cold's own implementations of guest symbols win over another image's.
+;
+; `libnative.so` defines `pthread_self`, `getpid` and `gettid` to return
+; 0xdead, 0xbeef and 0xcafe. The loader's `NATIVE_SYMBOLS` table overrides all
+; three at relocation time, so each call must return the real value instead —
+; the thread pointer, the host pid, the guest tid — which the guest also reads
+; directly through `mrs tpidr_el0` and the two syscalls.
+;
+; The comparison is what makes this a test: if the library's definition won, the
+; guest would print nothing and exit 1, 2 or 3.
+; RUN: mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --run --verbose 1 --sysroot %fixtures %fixtures/nativemain.elf 2>&1 | %FileCheck %s --check-prefix=NATIVE_SYMBOL_AARCH64
+
+; NATIVE_SYMBOL_AARCH64: {{^}}native{{$}}
+; NATIVE_SYMBOL_AARCH64: guest exit code: 0
+
+; ---- tramp-regs-aarch64.test ----
+; A syscall preserves the guest's register file, FP registers included.
+;
+; Every `svc` is rewritten to a `brk`, and the trap handler hands the call to a
+; trampoline that runs in ordinary context: it copies the interrupted register
+; file out, runs Rust code that clobbers every caller-saved register and the
+; whole NEON file, then copies the file back. A wrong copy in either direction
+; shows up here as a corrupted guest register.
+;
+; The fixture checks x19-x28 and d0-d7 after a value-returning syscall and after
+; a blocking one, so both arms of the trampoline are covered.
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/tramprefs.elf 2>&1 | %FileCheck %s --check-prefix=TRAMP_REGS_AARCH64
+
+; TRAMP_REGS_AARCH64: {{^}}ok{{$}}
+; TRAMP_REGS_AARCH64: guest exit code: 0
