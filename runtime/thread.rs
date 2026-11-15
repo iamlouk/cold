@@ -18,6 +18,33 @@ pub(crate) fn set_thread_tp(tp: u64) {
     with_thread(|thread| thread.tp = Some(tp));
 }
 
+/// Write the child's tid into the two words `clone` names, child first, and undo
+/// the ones it managed to write if either fails.
+///
+/// The order is the kernel's: `copy_process` writes `CLONE_CHILD_SETTID` and
+/// fails the whole call when it cannot, while `kernel_clone` writes
+/// `CLONE_PARENT_SETTID` afterwards. So a bad child pointer is `EFAULT` from
+/// `clone` with the parent's word untouched, which is what a guest that checks
+/// the return value sees.
+fn write_tid_words(child_tid: u64, parent_tid: u64, tid: u64) -> bool {
+    let words = [child_tid, parent_tid];
+    for (i, addr) in words.iter().enumerate() {
+        if *addr != 0 && HostMem.write_u32(*addr, tid as u32).is_err() {
+            clear_tid_words(&words[..i]);
+            return false;
+        }
+    }
+    true
+}
+
+/// Undo [`write_tid_words`]: a `clone` that failed must not leave a word naming
+/// a thread that does not exist.
+fn clear_tid_words(words: &[u64]) {
+    for addr in words.iter().filter(|addr| **addr != 0) {
+        let _ = HostMem.write_u32(*addr, 0);
+    }
+}
+
 /// Create the guest thread a `clone` jumped out of the trap handler for, and
 /// record the value the guest should see in x0.
 ///
@@ -50,16 +77,13 @@ pub(crate) fn create_thread() {
     // straight after the call sees the tid. A child that wrote its own would
     // race that read, and lose it whenever the parent got there first.
     //
-    // `CLONE_CHILD_SETTID` first, because that is the order the kernel fails in:
-    // a bad child pointer makes `copy_process` fail, so `clone` returns `EFAULT`
-    // and the parent's word is never touched. A bad pointer is `EFAULT` from
-    // `clone`, not a silent no-op.
-    for addr in [child_tid, parent_tid] {
-        if addr != 0 && HostMem.write_u32(addr, tid as u32).is_err() {
-            drop(unsafe { Box::from_raw(regs as *mut [u64; THREAD_REGS]) });
-            CLONE_RESULT.with(|r| r.set(errno(LINUX_EFAULT)));
-            return;
-        }
+    // Linux ignores a failed `put_user` on the parent's word and returns the tid
+    // anyway; cold reports `EFAULT` for either, because a guest that asked for a
+    // word to be written and did not get it should be told.
+    if !write_tid_words(child_tid, parent_tid, tid) {
+        drop(unsafe { Box::from_raw(regs as *mut [u64; THREAD_REGS]) });
+        CLONE_RESULT.with(|r| r.set(errno(LINUX_EFAULT)));
+        return;
     }
     let arg = Box::into_raw(start);
     // SAFETY: the box is leaked for the child, which takes ownership of it in
@@ -70,13 +94,11 @@ pub(crate) fn create_thread() {
             CLONE_RESULT.with(|r| r.set(tid));
         }
         Err(e) => {
-            // The box never reached the child, so reclaim it, and undo the tid
-            // the parent already saw.
+            // The box never reached the child, so reclaim it, and undo the tids
+            // the guest would otherwise read as a thread that never started.
             drop(unsafe { Box::from_raw(arg) });
             drop(unsafe { Box::from_raw(regs as *mut [u64; THREAD_REGS]) });
-            if parent_tid != 0 {
-                let _ = HostMem.write_u32(parent_tid, 0);
-            }
+            clear_tid_words(&[child_tid, parent_tid]);
             CLONE_RESULT.with(|r| r.set(guest_errno(e)));
         }
     }

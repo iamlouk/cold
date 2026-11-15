@@ -59,31 +59,73 @@ pub(crate) fn errno(e: u64) -> u64 {
     (-(e as i64)) as u64
 }
 
+/// Darwin's clock ids that `sys` does not name, because cold itself only ever
+/// reads the two it does. They belong beside `sys::CLOCK_MONOTONIC`.
+const DARWIN_CLOCK_MONOTONIC_RAW: i32 = 4;
+const DARWIN_CLOCK_PROCESS_CPUTIME_ID: i32 = 12;
+const DARWIN_CLOCK_THREAD_CPUTIME_ID: i32 = 16;
+
+/// The host clock behind the guest's `CLOCK_MONOTONIC` and `CLOCK_REALTIME`.
+///
+/// Named because two places need them and must not disagree: the table below,
+/// and `futex_timeout`, which measures an absolute deadline against the same
+/// clock the guest read its deadline from.
+const HOST_MONOTONIC: i32 = sys::CLOCK_MONOTONIC;
+const HOST_REALTIME: i32 = sys::CLOCK_REALTIME;
+
 /// Linux's `clockid` numbers are not Darwin's, and the two disagree for every
 /// clock a guest actually asks for: `CLOCK_MONOTONIC` is 1 on Linux and 6 here,
 /// `CLOCK_PROCESS_CPUTIME_ID` 2 and 12. Passing the guest's number straight
 /// through is not a small error — it turns a monotonic deadline into a realtime
 /// one, which is decades away, so a timed wait never expires.
 ///
-/// `None` is a clock neither system has, which Linux answers with `EINVAL`.
+/// The index is the guest's id, in `asm-generic`'s order, so the table is the
+/// whole mapping. Three of the entries are approximations:
+///
+/// - Darwin has no coarse clock, so `CLOCK_REALTIME_COARSE` and
+///   `CLOCK_MONOTONIC_COARSE` get the precise clock of the same name: the right
+///   clock, only more precise than asked for.
+/// - Reading an alarm clock is reading the clock it alarms on.
+/// - `CLOCK_BOOTTIME` is the one that can be observed as a different answer.
+///   Linux's `CLOCK_BOOTTIME` counts time spent asleep and its `CLOCK_MONOTONIC`
+///   does not; Darwin's `CLOCK_MONOTONIC` counts it and `CLOCK_UPTIME_RAW` does
+///   not. So the two Linux clocks collapse onto Darwin's `CLOCK_MONOTONIC`,
+///   which keeps `BOOTTIME >= MONOTONIC` true — the invariant a guest uses to
+///   measure how long the machine slept — and makes them differ only across a
+///   host sleep, which cold can neither cause nor prevent.
+///
+/// `None` is a clock cold has no host equivalent for. Linux's `CLOCK_TAI` and
+/// `CLOCK_SGI_CYCLE` are past the end of the table, and a guest asking for one
+/// gets `EINVAL` rather than a realtime value that is 37 seconds off.
+const CLOCK_MAP: [Option<i32>; 10] = [
+    Some(HOST_REALTIME),                    // CLOCK_REALTIME
+    Some(HOST_MONOTONIC),                   // CLOCK_MONOTONIC
+    Some(DARWIN_CLOCK_PROCESS_CPUTIME_ID),  // CLOCK_PROCESS_CPUTIME_ID
+    Some(DARWIN_CLOCK_THREAD_CPUTIME_ID),   // CLOCK_THREAD_CPUTIME_ID
+    Some(DARWIN_CLOCK_MONOTONIC_RAW),       // CLOCK_MONOTONIC_RAW
+    Some(HOST_REALTIME),                    // CLOCK_REALTIME_COARSE
+    Some(HOST_MONOTONIC),                   // CLOCK_MONOTONIC_COARSE
+    Some(HOST_MONOTONIC),                   // CLOCK_BOOTTIME
+    Some(HOST_REALTIME),                    // CLOCK_REALTIME_ALARM
+    Some(HOST_MONOTONIC),                   // CLOCK_BOOTTIME_ALARM
+];
+
+/// The host clock for a guest `clockid`, or `None` for one cold cannot answer.
 pub(crate) fn darwin_clock(linux: u64) -> Option<i32> {
-    Some(match linux {
-        0 => sys::CLOCK_REALTIME,
-        1 => sys::CLOCK_MONOTONIC,
-        2 => 12, // CLOCK_PROCESS_CPUTIME_ID
-        3 => 16, // CLOCK_THREAD_CPUTIME_ID
-        4 => 4,  // CLOCK_MONOTONIC_RAW
-        // No coarse clock here, so the real one is the closest answer: it is
-        // still the right clock, only more precise than asked for.
-        5 => sys::CLOCK_REALTIME, // CLOCK_REALTIME_COARSE
-        6 => sys::CLOCK_MONOTONIC, // CLOCK_MONOTONIC_COARSE
-        // Darwin's CLOCK_UPTIME_RAW is the same clock minus time spent asleep.
-        // Nothing cold runs can suspend the host, so the two agree here.
-        7 => 8, // CLOCK_BOOTTIME
-        8 => sys::CLOCK_REALTIME, // CLOCK_REALTIME_ALARM
-        9 => 8, // CLOCK_BOOTTIME_ALARM
-        _ => return None,
-    })
+    CLOCK_MAP.get(usize::try_from(linux).ok()?).copied().flatten()
+}
+
+/// Read a host clock.
+///
+/// Raw `clock_gettime`, not `SystemTime`: this runs inside the SIGTRAP handler,
+/// where `SystemTime::now` is not async-signal-safe.
+fn host_clock(clock: i32) -> Result<sys::Timespec, u64> {
+    let mut ts = sys::Timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a live local of the layout `clock_gettime` writes.
+    if unsafe { sys::clock_gettime(clock, &mut ts) } != 0 {
+        return Err(errno(sys::last_errno() as u64));
+    }
+    Ok(ts)
 }
 
 /// Refuse a guest request to make memory executable, and say so.
@@ -133,7 +175,11 @@ pub(crate) fn guest_errno(host: i32) -> u64 {
 /// longer one could not be opened anyway.
 pub(crate) fn guest_path<'b>(mem: &dyn Mem, addr: u64, buf: &'b mut [u8]) -> Result<&'b [u8], u64> {
     for i in 0..buf.len() {
-        let Ok(b) = mem.bytes(addr + i as u64, 1) else {
+        // Checked: `addr` is the guest's, and a path that starts near the top of
+        // the address space would otherwise wrap into a low page — or panic the
+        // add in a debug build.
+        let at = addr.checked_add(i as u64).ok_or(LINUX_EFAULT)?;
+        let Ok(b) = mem.bytes(at, 1) else {
             return Err(LINUX_EFAULT);
         };
         buf[i] = b[0];
@@ -170,6 +216,14 @@ pub(crate) fn host_open_flags(flags: u64) -> i32 {
 
 /// Linux aarch64's `struct stat`: 128 bytes, with `st_dev` and `st_ino` first.
 pub(crate) const LINUX_STAT_SIZE: usize = 128;
+
+/// `struct timespec`: two 64-bit fields on both systems, so only the values
+/// need translating, never the layout.
+pub(crate) const TIMESPEC_SIZE: usize = 16;
+
+/// The first signal number `sig_pending` has no bit for: the mask is one bit per
+/// number, so it holds 1..=63 and Linux's last signal (64) does not fit.
+pub(crate) const PENDING_SIG_MAX: u64 = 64;
 
 /// Rebuild the guest's `struct stat` from Darwin's. The two disagree on the
 /// order of every field and on the width of half of them, so this is a
@@ -442,7 +496,9 @@ impl Process {
                 // The atomic op on `uaddr2` is what makes this different from a
                 // plain wake: it is how glibc's condvar signals "the mutex is
                 // free" without a second syscall. `val3` packs the op, the
-                // comparison, the op's argument and the comparison's argument.
+                // comparison, the op's argument and the comparison's argument;
+                // `a[3]` — the timeout slot — is how many waiters to wake on
+                // `uaddr2`.
                 let op = ((val3 >> 28) & 0xf) as u32;
                 let cmp = ((val3 >> 24) & 0xf) as u32;
                 let mut op_arg = ((val3 >> 12) & 0xfff) as u32;
@@ -454,21 +510,24 @@ impl Process {
                     Ok(w) => w,
                     Err(_) => return SysResult::Value(errno(LINUX_EFAULT)),
                 };
-                // The comparison gates the *write*, not the wake: a waiter is
-                // woken either way, which is what makes the op a hint.
-                if futex_op_compare(current, cmp, cmp_arg) {
-                    let updated = match futex_op_apply(current, op & 7, op_arg) {
-                        Some(v) => v,
-                        None => return SysResult::Value(errno(LINUX_EINVAL)),
-                    };
-                    if mem.write_u32(uaddr2, updated).is_err() {
-                        return SysResult::Value(errno(LINUX_EFAULT));
-                    }
+                // The store is unconditional and the second wake is not: the
+                // comparison decides whether to wake `uaddr2`'s waiters, never
+                // whether to store. Gating the store instead leaves the word
+                // stale, which is the state the woken waiter then reads.
+                let updated = match futex_op_apply(current, op & 7, op_arg) {
+                    Some(v) => v,
+                    None => return SysResult::Value(errno(LINUX_EINVAL)),
+                };
+                if mem.write_u32(uaddr2, updated).is_err() {
+                    return SysResult::Value(errno(LINUX_EFAULT));
                 }
                 let woken = self.futex.wake(uaddr, val as u32, FUTEX_BITSET_MATCH_ANY);
-                let woken2 = self
-                    .futex
-                    .wake(uaddr2, (val3 & 0xfff) as u32, FUTEX_BITSET_MATCH_ANY);
+                let woken2 = if futex_op_compare(current, cmp, cmp_arg) {
+                    self.futex
+                        .wake(uaddr2, timeout_ptr as u32, FUTEX_BITSET_MATCH_ANY)
+                } else {
+                    0
+                };
                 SysResult::Value((woken + woken2) as u64)
             }
             _ => SysResult::Value(errno(LINUX_ENOSYS)),
@@ -500,18 +559,19 @@ impl Process {
         if cmd == FUTEX_WAIT {
             return Ok(Some(rel));
         }
-        // Absolute. `SystemTime` is not async-signal-safe, so the monotonic case
-        // goes through the raw clock instead.
+        // Absolute. The monotonic case goes through `HOST_MONOTONIC`, the same
+        // host clock `darwin_clock` answers for the guest's `CLOCK_MONOTONIC`:
+        // the deadline the guest computed and the reading it is compared against
+        // have to come from one clock, or a timed wait expires early or never.
+        // `SystemTime` is `CLOCK_REALTIME`, so the realtime case needs no
+        // mapping — and it is not async-signal-safe, which is why the monotonic
+        // case cannot use it.
         let now = if realtime {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
         } else {
-            let mut ts = sys::Timespec { tv_sec: 0, tv_nsec: 0 };
-            // SAFETY: `ts` is a live local of the layout `clock_gettime` writes.
-            if unsafe { sys::clock_gettime(sys::CLOCK_MONOTONIC, &mut ts) } != 0 {
-                return Err(errno(sys::last_errno() as u64));
-            }
+            let ts = host_clock(HOST_MONOTONIC)?;
             Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
         };
         Ok(Some(rel.saturating_sub(now)))
@@ -524,9 +584,10 @@ impl Process {
     /// The native path runs inside a signal handler, so this must stay
     /// async-signal-safe: raw writes and `_exit`, no allocation. `mem` is what
     /// makes that possible — it is the guest's address space, not the host's.
-    /// The two places that do allocate are the descriptor table's first use
-    /// (three `dup`s) and the mapping registry's `Vec`; both are safe for the
-    /// same reason the `dlfcn` path is, which `trap_handler` explains.
+    /// What still allocates is what a [`BlockingOp`] has to own (the bytes of a
+    /// `write`, a path), the descriptor table's first use (three `dup`s) and the
+    /// mapping registry's `Vec`; all are safe for the same reason the `dlfcn`
+    /// path is, which `trap_handler` explains.
     pub(crate) fn translate(
         &mut self,
         thread: &mut Thread,
@@ -575,10 +636,15 @@ impl Process {
                 // write followed by an error.
                 let mut chunks = Vec::with_capacity(count as usize);
                 for i in 0..count {
-                    let Ok(base) = mem.read_u64(iov + IOVEC_SIZE * i) else {
+                    // Checked: `iov` is the guest's, and a vector that starts
+                    // near the top of the address space would otherwise wrap.
+                    let Some(at) = iov.checked_add(IOVEC_SIZE * i) else {
                         return SysResult::Value(errno(LINUX_EFAULT));
                     };
-                    let Ok(len) = mem.read_u64(iov + IOVEC_SIZE * i + 8) else {
+                    let Ok(base) = mem.read_u64(at) else {
+                        return SysResult::Value(errno(LINUX_EFAULT));
+                    };
+                    let Ok(len) = mem.read_u64(at + 8) else {
                         return SysResult::Value(errno(LINUX_EFAULT));
                     };
                     let Ok(src) = mem.bytes(base, len as usize) else {
@@ -751,16 +817,22 @@ impl Process {
                     return SysResult::Value(errno(LINUX_EINVAL));
                 }
                 if flags & RSEQ_FLAG_UNREGISTER != 0 {
-                    // Unregistering names no area, and a call that names one is
-                    // malformed rather than a no-op.
-                    return SysResult::Value(if area == 0 && len == 0 {
+                    // Linux's unregister names the area it registered and that
+                    // area's length, and refuses anything else. cold tracks
+                    // neither, so the length is the half of the check it can
+                    // make: the struct's own length is the unregister glibc
+                    // would make, and anything else is malformed.
+                    return SysResult::Value(if len == RSEQ_SIZE {
                         0
                     } else {
                         errno(LINUX_EINVAL)
                     });
                 }
-                // The size and the alignment are the struct's own: 32 bytes,
-                // 32-byte aligned. A guest that gets either wrong is probing.
+                // The size and the alignment are both the struct's own: 32
+                // bytes, 32-byte aligned, because `struct rseq` is declared
+                // `aligned(32)`. Linux names them separately (`rseq_size`,
+                // `rseq_align`) because a later ABI can grow the length without
+                // moving the alignment; one constant is enough while they agree.
                 if area == 0 || len != RSEQ_SIZE || area % RSEQ_SIZE != 0 {
                     return SysResult::Value(errno(LINUX_EINVAL));
                 }
@@ -851,8 +923,13 @@ impl Process {
             }
             LINUX_SYS_MUNMAP => {
                 let (addr, len) = (a[0], a[1]);
-                if len == 0 || addr % PAGE_SIZE != 0 {
+                if addr % PAGE_SIZE != 0 {
                     return SysResult::Value(errno(LINUX_EINVAL));
+                }
+                // Linux's `do_munmap` returns 0 for a zero length rather than
+                // refusing it, and so does this.
+                if len == 0 {
+                    return SysResult::Value(0);
                 }
                 match mem.unmap_guest(addr, len as usize) {
                     Ok(()) => SysResult::Value(0),
@@ -893,7 +970,7 @@ impl Process {
                 // does not share a number.
                 match sys::madvise_range(addr, len as usize, host) {
                     Ok(()) => SysResult::Value(0),
-                    Err(e) => SysResult::Value(errno(guest_errno(e))),
+                    Err(e) => SysResult::Value(guest_errno(e)),
                 }
             }
             LINUX_SYS_MPROTECT => {
@@ -901,17 +978,26 @@ impl Process {
                 if addr % PAGE_SIZE != 0 {
                     return SysResult::Value(errno(LINUX_EINVAL));
                 }
-                // Linux rounds the length up to whole pages and then refuses a
-                // range that wraps the address space, which is `EINVAL` rather
-                // than a fault. Both steps are checked here because the length
-                // is the guest's: unchecked, a length near `u64::MAX` overflows
-                // the host range arithmetic and panics cold in a debug build.
+                // Linux's own order, from `do_mprotect_pkey`: a zero length is a
+                // no-op, then the length is rounded up to whole guest pages, and
+                // a range that wraps the address space is `ENOMEM` — not
+                // `EINVAL`, and not a fault.
+                //
+                // The rounding is not cosmetic. It is what the wrap check has to
+                // measure, and it is the range `protect_guest` compares the
+                // host's page-rounded range against when it decides whether to
+                // warn: a guest that asks for 16383 bytes at a host-page
+                // boundary gets exactly the host page, so there is nothing to
+                // warn about.
+                if len == 0 {
+                    return SysResult::Value(0);
+                }
                 let len = match len.checked_add(PAGE_SIZE - 1) {
                     Some(l) => l & !(PAGE_SIZE - 1),
-                    None => return SysResult::Value(errno(LINUX_EINVAL)),
+                    None => return SysResult::Value(errno(LINUX_ENOMEM)),
                 };
                 if addr.checked_add(len).is_none() {
-                    return SysResult::Value(errno(LINUX_EINVAL));
+                    return SysResult::Value(errno(LINUX_ENOMEM));
                 }
                 if prot & PROT_EXEC != 0 {
                     return SysResult::Value(refuse_exec("mprotect"));
@@ -969,6 +1055,14 @@ impl Process {
                     }
                     return SysResult::Value(0);
                 }
+                // TODO: `sig_pending` has one bit per signal number, so Linux's
+                // last signal (64) has no bit and cannot be delivered. Refuse it
+                // rather than shift by 64, which panics in a debug build and
+                // aliases onto signal 0's bit in a release one. Giving the mask
+                // a bit for it means renumbering it everywhere.
+                if sig >= PENDING_SIG_MAX {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                }
                 // Held rather than delivered here: entering a handler means
                 // rewriting the interrupted context, and only the engine has it.
                 thread.sig_pending |= 1 << sig;
@@ -981,14 +1075,16 @@ impl Process {
                 let Some(clock) = darwin_clock(a[0]) else {
                     return SysResult::Value(errno(LINUX_EINVAL));
                 };
-                // Fill a local `timespec` and copy it in: the guest's buffer is
-                // not a host address on the interpreter path.
-                let mut ts = sys::Timespec { tv_sec: 0, tv_nsec: 0 };
-                // Raw clock_gettime: SystemTime::now() is not async-signal-safe.
-                if unsafe { sys::clock_gettime(clock, &mut ts) } != 0 {
-                    return SysResult::Value(errno(sys::last_errno() as u64));
-                }
-                let bytes = [ts.tv_sec.to_le_bytes(), ts.tv_nsec.to_le_bytes()].concat();
+                let ts = match host_clock(clock) {
+                    Ok(ts) => ts,
+                    Err(e) => return SysResult::Value(e),
+                };
+                // A local buffer, not a `Vec`: the guest's buffer is not a host
+                // address on the interpreter path, and this runs in a signal
+                // handler.
+                let mut bytes = [0u8; TIMESPEC_SIZE];
+                bytes[..8].copy_from_slice(&ts.tv_sec.to_le_bytes());
+                bytes[8..].copy_from_slice(&ts.tv_nsec.to_le_bytes());
                 if mem.copy_to(a[1], &bytes).is_err() {
                     return SysResult::Value(errno(LINUX_EFAULT));
                 }

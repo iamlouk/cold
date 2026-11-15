@@ -9,6 +9,11 @@
 ; `clone` with `EFAULT`, because the write happens before the thread exists. A
 ; child-side write cannot fail the call at all, so that case cannot pass by luck.
 ;
+; The fixture also pins the order the two words are written in, which is
+; observable through the failure: the kernel writes the child's word first, so a
+; bad child pointer leaves the parent's word alone, and a bad parent pointer
+; leaves the child's word to be undone. cold reports `EFAULT` for both, where
+; Linux ignores the failed parent store and returns the tid.
 ; RUN: mkdir -p %t.d
 ; RUN: %cold load --arch aarch64 --run %fixtures/clonesettid.elf 2>&1 | %FileCheck %s
 

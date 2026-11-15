@@ -52,8 +52,27 @@ int guest_main(u64 *sp) {
     if (now(CLOCK_MONOTONIC_RAW).tv_sec > 1000000000) {
         fail("CLOCK_MONOTONIC_RAW is not monotonic\n", 5);
     }
-    if (now(CLOCK_BOOTTIME).tv_sec > 1000000000) {
+    // `CLOCK_BOOTTIME` counts time spent asleep and `CLOCK_MONOTONIC` does not,
+    // so boottime is never behind monotonic. Darwin's two clocks are the other
+    // way round — `CLOCK_UPTIME_RAW` is the one that stops while the machine
+    // sleeps — so mapping boottime onto it inverts the invariant. Only a host
+    // that has slept since boot can tell the two mappings apart, which is why
+    // this is an invariant rather than an equality.
+    struct timespec boot = now(CLOCK_BOOTTIME);
+    if (boot.tv_sec > 1000000000) {
         fail("CLOCK_BOOTTIME is not monotonic\n", 6);
+    }
+    if (boot.tv_sec < mono.tv_sec) {
+        fail("CLOCK_BOOTTIME is behind CLOCK_MONOTONIC\n", 13);
+    }
+    // The coarse clocks have no Darwin equivalent, so they answer the precise
+    // clock of the same name: still the right clock, only more precise than
+    // asked for. Nothing else in the suite asks for either of them.
+    if (now(CLOCK_REALTIME_COARSE).tv_sec < 1000000000) {
+        fail("CLOCK_REALTIME_COARSE is not the epoch\n", 14);
+    }
+    if (now(CLOCK_MONOTONIC_COARSE).tv_sec > 1000000000) {
+        fail("CLOCK_MONOTONIC_COARSE is not monotonic\n", 15);
     }
     // CPU time is small and non-negative; the point is that it is answered at
     // all, since Darwin numbers these 12 and 16 where Linux says 2 and 3.
