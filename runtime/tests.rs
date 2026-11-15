@@ -607,3 +607,20 @@ fn the_lock_depth_follows_the_guard() {
     }
     assert!(!lock_held(), "and released with it");
 }
+
+/// The crash policy's lock-held branch, which no guest can provoke: it needs a
+/// fault in cold's own code while the runtime lock is held.
+///
+/// Testing the decision rather than the handler is the honest way in. The
+/// handler's other two branches are covered end to end — `crash-thread-aarch64`
+/// for a worker, every other fixture for the report — but this one has no guest
+/// that can reach it, and a debug-only injection point would put a fault path
+/// into the production binary to test it.
+#[test]
+fn a_fault_while_holding_the_lock_is_not_reportable() {
+    assert_eq!(sys::crash_exit(), sys::CrashExit::Report);
+    let rt = runtime();
+    assert_eq!(sys::crash_exit(), sys::CrashExit::LockHeld);
+    drop(rt);
+    assert_eq!(sys::crash_exit(), sys::CrashExit::Report);
+}

@@ -14,4 +14,4 @@ guest=$2
 status=0
 out=$("$cold" load --arch aarch64 --run "$guest" 2>&1) || status=$?
 echo "exit=$status"
-echo "$out"
+printf '%s\n' "$out"

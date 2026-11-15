@@ -116,6 +116,7 @@ extern "C" {
     // with a directory descriptor, and `AT_FDCWD` is the common case.
     fn openat(dirfd: i32, path: *const u8, flags: i32, mode: i32) -> i32;
     fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
+    fn write(fd: i32, buf: *const u8, n: usize) -> isize;
     fn close(fd: i32) -> i32;
     fn lseek(fd: i32, off: i64, whence: i32) -> i64;
     fn dup(fd: i32) -> i32;
@@ -222,7 +223,7 @@ pub fn write_dec(fd: i32, v: u64) {
 pub fn write_hex(fd: i32, v: u64) {
     let mut buf = [0u8; 18];
     let mut n = 0;
-    unsafe { put_hex(&mut buf, &mut n, v) };
+    put_hex(&mut buf, &mut n, v);
     unsafe { write(fd, buf.as_ptr(), n) };
 }
 
@@ -400,7 +401,7 @@ pub fn raise_signal(sig: i32) -> i32 {
 }
 
 /// Append `s` to `buf` at `n` (truncating at the end).
-unsafe fn put_str(buf: &mut [u8], n: &mut usize, s: &str) {
+fn put_str(buf: &mut [u8], n: &mut usize, s: &str) {
     for &b in s.as_bytes() {
         if *n < buf.len() {
             buf[*n] = b;
@@ -410,7 +411,7 @@ unsafe fn put_str(buf: &mut [u8], n: &mut usize, s: &str) {
 }
 
 /// Append `v` as `0x`-prefixed lowercase hex.
-unsafe fn put_hex(buf: &mut [u8], n: &mut usize, v: u64) {
+fn put_hex(buf: &mut [u8], n: &mut usize, v: u64) {
     put_str(buf, n, "0x");
     let mut started = false;
     for i in (0..16).rev() {
@@ -426,14 +427,45 @@ unsafe fn put_hex(buf: &mut [u8], n: &mut usize, v: u64) {
     }
 }
 
+/// What the crash handler does about a fault on this thread.
+///
+/// Split out from the handler so the lock-held branch can be tested: it is only
+/// reachable through a fault in cold's own code, which no guest can provoke.
+#[derive(PartialEq, Eq, Debug)]
+pub(crate) enum CrashExit {
+    /// Jump back to the frame that called the guest, which prints the report.
+    /// [`jump_out`] exits instead if that frame is already gone.
+    Report,
+    /// Exit outright. A worker has no frame that leads back to the report, and
+    /// Linux kills the whole process on a fault in any thread: jumping would end
+    /// only this thread and leave the guest running with one fewer worker.
+    Worker,
+    /// Exit outright. A fault while this thread holds the runtime lock cannot be
+    /// reported: the guard dies with the frame the jump leaves behind, so the
+    /// lock is never released and the report would block on it forever.
+    LockHeld,
+}
+
+/// The crash policy, from the two facts that decide it.
+pub(crate) fn crash_exit() -> CrashExit {
+    if JUMP_TARGET.with(|t| t.get()) == Some(JumpTarget::Thread) {
+        CrashExit::Worker
+    } else if crate::runtime::lock_held() {
+        CrashExit::LockHeld
+    } else {
+        CrashExit::Report
+    }
+}
+
 /// Crash handler: dump the registers under `COLD_DEBUG=1`, then leave the guest
 /// the same way its own `_exit` does.
 ///
 /// Returning is not an option — that re-executes the faulting instruction and
-/// faults again — so the only way out is the jump. That is safe here because
-/// `HostMem` validates every guest pointer against the mapping registry before
-/// dereferencing it, so a fault arrives from the guest's own code, where the
-/// runtime lock is not held.
+/// faults again — so the handler always leaves through [`crash_exit`]: a jump
+/// back to the frame that called the guest, or an exit when there is no frame
+/// that leads to the report. The jump is safe because `HostMem` validates every
+/// guest pointer against the mapping registry before dereferencing it, so a
+/// fault arrives from the guest's own code, where the runtime lock is not held.
 ///
 /// Signal handlers must not allocate (a fault inside the allocator would
 /// deadlock), so the dump formats into a static buffer.
@@ -472,25 +504,16 @@ extern "C" fn segv_handler(sig: i32, _info: *mut c_void, uc: *mut c_void) {
             write(2, buf.as_ptr(), n);
         }
     }
-    // A worker has no frame that leads back to the report, and Linux kills the
-    // whole process on a fault in any thread. Jumping would end only this
-    // thread and leave the guest running with one fewer worker.
-    if !OWNS_PROCESS.with(|o| o.get()) {
-        exit_now(SIGNAL_BASE + sig);
+    match crash_exit() {
+        CrashExit::Report => jump_out(SIGNAL_BASE + sig),
+        CrashExit::Worker => exit_now(SIGNAL_BASE + sig),
+        // Say why there is no report: the exit code alone would look like an
+        // ordinary guest crash.
+        CrashExit::LockHeld => {
+            write_str(2, "error: fault while holding the runtime lock, so there is no report\n");
+            exit_now(SIGNAL_BASE + sig)
+        }
     }
-    // A fault while this thread holds the runtime lock cannot be reported: the
-    // guard died with the frame the jump leaves behind, so the lock is never
-    // released and the report would block on it forever. Say so and exit with
-    // the code the report would have produced, rather than hanging silently.
-    if crate::runtime::lock_held() {
-        write_str(2, "error: fault while holding the runtime lock, so there is no report\n");
-        exit_now(SIGNAL_BASE + sig);
-    }
-    jump_out(SIGNAL_BASE + sig);
-}
-extern "C" {
-    #[cfg(target_os = "macos")]
-    pub fn write(fd: i32, buf: *const u8, n: usize) -> isize;
 }
 
 /// Darwin's `struct sigaction`: 16 bytes, with `sa_flags` at 12. `sigset_t` is
@@ -554,9 +577,17 @@ thread_local! {
     /// and a stale flag is exactly the bug this shape cannot express.
     static JUMP_REASON: Cell<JumpReason> = const { Cell::new(JumpReason::Exit(0)) };
 
-    /// False until `run_guest_body` has a target to jump to. A fault during the
-    /// ifunc window has none, so it still ends the process.
-    static JUMP_ARMED: Cell<bool> = const { Cell::new(false) };
+    /// Where this thread's signal handler goes when the guest is finished, or
+    /// `None` when there is nowhere to go: the guest has not started, so a jump
+    /// would land on a frame that does not exist and the code becomes the
+    /// process's own exit status. A fault during the ifunc window is that case.
+    ///
+    /// One cell rather than an "armed" flag plus an "owns the process" flag: the
+    /// two answer the same question — a jump is only worth taking if its target
+    /// can report — and a pair of flags is a pair that can disagree.
+    ///
+    /// `const` init and no destructor, for the same reason as `JUMP`.
+    static JUMP_TARGET: Cell<Option<JumpTarget>> = const { Cell::new(None) };
 
     /// Where the trap handler saved its own frame, so a `clone` can leave the
     /// handler, create the thread in ordinary context, and come back.
@@ -565,24 +596,19 @@ thread_local! {
     /// called the guest, and a `clone` has to return into the handler, not past
     /// it. Same `const` init and no destructor, for the same reason.
     static JUMP_BACK: UnsafeCell<SigJmpBuf> = const { UnsafeCell::new([0; 49]) };
-
-    /// True on the thread whose `run_guest_body` frame leads back to the report.
-    ///
-    /// A guest thread is a host thread, and a crash on a worker has no frame
-    /// that returns to the loader: `siglongjmp` would end that thread and leave
-    /// the process running with one fewer worker, which is not what Linux does —
-    /// a fault in any thread kills the whole process. So a worker's crash exits
-    /// outright instead of jumping.
-    ///
-    /// Default true, and `child_entry` clears it, because the main thread is the
-    /// one that owns the report.
-    static OWNS_PROCESS: Cell<bool> = const { Cell::new(true) };
 }
 
-/// Mark this thread as a guest worker: a crash here ends the process rather than
-/// returning to a report it has no frame for.
-pub fn set_worker_thread() {
-    OWNS_PROCESS.with(|o| o.set(false));
+/// Where a jump out of a signal handler lands, which is what decides whether a
+/// crash can be reported at all.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum JumpTarget {
+    /// `run_guest`'s frame, which returns to the report.
+    Report,
+    /// A worker's `child_entry` frame, which ends the thread. A guest thread is
+    /// a host thread, and `siglongjmp` there would end only that thread and
+    /// leave the process running with one fewer worker — not what Linux does,
+    /// where a fault in any thread kills the whole process.
+    Thread,
 }
 
 /// Why the trap handler left `run_guest_body`'s frame.
@@ -607,7 +633,7 @@ pub fn jump_back_buffer() -> *mut c_void {
 /// Called from a signal handler, so it must be async-signal-safe: `siglongjmp`
 /// is, and nothing here allocates.
 fn jump_out_with(reason: JumpReason) -> ! {
-    if !JUMP_ARMED.with(|a| a.get()) {
+    if JUMP_TARGET.with(|t| t.get()).is_none() {
         // No target: the guest has not started yet, so there is nothing to
         // return to and the code becomes the process's own exit status.
         let code = match reason {
@@ -631,7 +657,7 @@ pub fn jump_out(code: i32) -> ! {
 /// Jump back to `run_guest_body` because a `clone` needs `pthread_create`, which
 /// is not async-signal-safe. Never returns.
 ///
-/// `JUMP_ARMED` is left set: the guest is not finished, it is waiting for a
+/// `JUMP_TARGET` is left set: the guest is not finished, it is waiting for a
 /// thread, and `run_guest_body` jumps forward into the handler again.
 pub fn jump_out_for_clone() -> ! {
     jump_out_with(JumpReason::Clone)
@@ -660,10 +686,19 @@ pub fn exit_now(code: i32) -> ! {
 /// host thread and records the value the guest should see in x0. It runs here
 /// because `pthread_create` is not async-signal-safe.
 ///
+/// `target` says what a jump out of a signal handler lands on, which is the
+/// caller's to know: `run_guest`'s frame leads to the report, a worker's
+/// `child_entry` frame does not. Passing it in rather than having the caller
+/// poke a flag afterwards is what keeps the two from disagreeing.
+///
 /// This is why the loader survives the guest at all: without the jump, the
 /// guest's `_exit` would take the process down and the report that follows it
 /// would never be printed.
-pub fn run_guest_body(f: extern "C" fn(), on_clone: fn()) -> Result<i32, String> {
+pub fn run_guest_body(
+    f: extern "C" fn(),
+    on_clone: fn(),
+    target: JumpTarget,
+) -> Result<i32, String> {
     install_crash_handlers()?;
     // The pointer comes out of the thread-local first: `sigsetjmp` has to be
     // called in *this* frame, because `siglongjmp` restores the stack pointer it
@@ -672,10 +707,10 @@ pub fn run_guest_body(f: extern "C" fn(), on_clone: fn()) -> Result<i32, String>
     // SAFETY: the buffer is thread-local, so it outlives the jump, and
     // `savemask` is 1 so the mask is restored on the way back.
     if unsafe { sigsetjmp(buf, 1) } == 0 {
-        JUMP_ARMED.with(|a| a.set(true));
+        JUMP_TARGET.with(|t| t.set(Some(target)));
         f();
         // The guest returned instead of exiting, which is a loader bug.
-        JUMP_ARMED.with(|a| a.set(false));
+        JUMP_TARGET.with(|t| t.set(None));
         Ok(EXIT_GUEST_RETURNED)
     } else {
         match JUMP_REASON.with(|r| r.get()) {
@@ -687,7 +722,7 @@ pub fn run_guest_body(f: extern "C" fn(), on_clone: fn()) -> Result<i32, String>
                 jump_back()
             }
             JumpReason::Exit(code) => {
-                JUMP_ARMED.with(|a| a.set(false));
+                JUMP_TARGET.with(|t| t.set(None));
                 Ok(code)
             }
         }
@@ -1043,8 +1078,10 @@ extern "C" {
 pub fn mprotect_exec(addr: usize, len: usize) -> Result<(), String> {
     unsafe { pthread_jit_write_protect_np(0) };
     if unsafe { mprotect(addr as *mut c_void, len, PROT_READ | PROT_EXEC) } != 0 {
-        let e = unsafe { *__error() };
-        return Err(format!("mprotect(RX) on JIT memory failed: errno {e} addr {addr:#x} len {len:#x}"));
+        return Err(format!(
+            "mprotect(RX) on JIT memory failed: errno {} addr {addr:#x} len {len:#x}",
+            last_errno()
+        ));
     }
     Ok(())
 }
