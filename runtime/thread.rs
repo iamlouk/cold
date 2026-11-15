@@ -43,12 +43,23 @@ pub(crate) fn create_thread() {
         }
     };
     start.stub = stub;
-    let (tid, parent_tid, regs) = (start.tid, start.op.parent_tid, start.regs);
-    // `CLONE_PARENT_SETTID`: the parent writes the child's tid, and this is the
-    // parent's thread. Written *before* the thread starts, or the child can run,
-    // exit and clear the word before this write resurrects it.
-    if parent_tid != 0 {
-        let _ = HostMem.write_u32(parent_tid, tid as u32);
+    let (tid, parent_tid, child_tid, regs) =
+        (start.tid, start.op.parent_tid, start.op.child_tid, start.regs);
+    // Both tid words are written here, in the parent, before the thread exists:
+    // Linux writes them before `clone` returns, so a guest that reads either one
+    // straight after the call sees the tid. A child that wrote its own would
+    // race that read, and lose it whenever the parent got there first.
+    //
+    // `CLONE_CHILD_SETTID` first, because that is the order the kernel fails in:
+    // a bad child pointer makes `copy_process` fail, so `clone` returns `EFAULT`
+    // and the parent's word is never touched. A bad pointer is `EFAULT` from
+    // `clone`, not a silent no-op.
+    for addr in [child_tid, parent_tid] {
+        if addr != 0 && HostMem.write_u32(addr, tid as u32).is_err() {
+            drop(unsafe { Box::from_raw(regs as *mut [u64; THREAD_REGS]) });
+            CLONE_RESULT.with(|r| r.set(errno(LINUX_EFAULT)));
+            return;
+        }
     }
     let arg = Box::into_raw(start);
     // SAFETY: the box is leaked for the child, which takes ownership of it in

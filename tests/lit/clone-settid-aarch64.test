@@ -1,0 +1,16 @@
+; `CLONE_CHILD_SETTID`: the child's tid is written by the *parent*, before
+; `clone` returns.
+;
+; Linux writes both tid words in the parent, and both before the child runs. A
+; loader that lets the child write its own word races the parent's first read of
+; it, and loses whenever the parent gets there first.
+;
+; The deterministic half of the check is the bad pointer: Linux fails the whole
+; `clone` with `EFAULT`, because the write happens before the thread exists. A
+; child-side write cannot fail the call at all, so that case cannot pass by luck.
+;
+; RUN: mkdir -p %t.d
+; RUN: %cold load --arch aarch64 --run %fixtures/clonesettid.elf 2>&1 | %FileCheck %s
+
+; CHECK: {{^}}clonesettid{{$}}
+; CHECK: guest exit code: 0

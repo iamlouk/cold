@@ -1,0 +1,19 @@
+; A crash on a worker thread kills the process, the way it does on Linux.
+;
+; A guest thread is a host thread, and cold's crash handler jumps back to the
+; frame that called the guest. On a worker there is no such frame that leads to
+; the report, so the jump would end only that thread and leave the process
+; running with one fewer worker — a guest that would have died on Linux keeps
+; going here.
+;
+; The crash is fatal, so there is no report to check: the status is the only
+; observable, and it is 128 + SIGSEGV. The fixture's main thread waits for the
+; crash with a bounded futex wait, so a loader that survives it prints a line and
+; exits 0 instead of hanging the suite.
+;
+; RUN: mkdir -p %t.d
+; RUN: sh %S/crashthread.sh %cold %fixtures/crashthread.elf | %FileCheck %s
+
+; 128 + 11.
+; CHECK: {{^}}exit=139{{$}}
+; CHECK-NOT: survived the crash

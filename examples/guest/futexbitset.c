@@ -13,8 +13,7 @@ static void child(void *arg) {
     (void)arg;
     publish(&slept, 1);
     // WAIT_BITSET takes an *absolute* timeout, so this is a deadline, not a
-    // duration. It is not the safety net here: cold's `clock_gettime` ignores
-    // the clock id, so a monotonic deadline never fires. The parent's bounded
+    // duration. It is not the safety net here: the parent's bounded
     // `wait_nonzero(&woke)` is what turns a broken wake into a named failure.
     struct timespec ts = futex_deadline_abs(WAIT_SECONDS);
     i64 r = futex_wait_bitset(&word, 0, &ts, 0x2);

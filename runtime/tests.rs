@@ -587,3 +587,23 @@ fn madvise_only_reaches_the_guests_own_mappings() {
         SysResult::Value(v) if v == errno(LINUX_ENOMEM)
     ));
 }
+
+/// The lock depth follows the guard, which is what the crash path reads to
+/// decide whether a report is possible at all.
+///
+/// A fault inside cold's own code while the lock is held `siglongjmp`s out of
+/// the frame that owns the guard, so the guard is never dropped. If the counter
+/// did not say so, `segv_handler` would jump out and the report would block on a
+/// lock that can never be released — a crash with no output instead of a crash
+/// with a code.
+#[test]
+fn the_lock_depth_follows_the_guard() {
+    assert!(!lock_held(), "nothing is held before the first guard");
+    {
+        let rt = runtime();
+        assert!(lock_held(), "the guard is held");
+        // Deref reaches the process, which is the point of the newtype.
+        let _ = rt.exiting;
+    }
+    assert!(!lock_held(), "and released with it");
+}

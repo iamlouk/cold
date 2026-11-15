@@ -59,6 +59,33 @@ pub(crate) fn errno(e: u64) -> u64 {
     (-(e as i64)) as u64
 }
 
+/// Linux's `clockid` numbers are not Darwin's, and the two disagree for every
+/// clock a guest actually asks for: `CLOCK_MONOTONIC` is 1 on Linux and 6 here,
+/// `CLOCK_PROCESS_CPUTIME_ID` 2 and 12. Passing the guest's number straight
+/// through is not a small error — it turns a monotonic deadline into a realtime
+/// one, which is decades away, so a timed wait never expires.
+///
+/// `None` is a clock neither system has, which Linux answers with `EINVAL`.
+pub(crate) fn darwin_clock(linux: u64) -> Option<i32> {
+    Some(match linux {
+        0 => sys::CLOCK_REALTIME,
+        1 => sys::CLOCK_MONOTONIC,
+        2 => 12, // CLOCK_PROCESS_CPUTIME_ID
+        3 => 16, // CLOCK_THREAD_CPUTIME_ID
+        4 => 4,  // CLOCK_MONOTONIC_RAW
+        // No coarse clock here, so the real one is the closest answer: it is
+        // still the right clock, only more precise than asked for.
+        5 => sys::CLOCK_REALTIME, // CLOCK_REALTIME_COARSE
+        6 => sys::CLOCK_MONOTONIC, // CLOCK_MONOTONIC_COARSE
+        // Darwin's CLOCK_UPTIME_RAW is the same clock minus time spent asleep.
+        // Nothing cold runs can suspend the host, so the two agree here.
+        7 => 8, // CLOCK_BOOTTIME
+        8 => sys::CLOCK_REALTIME, // CLOCK_REALTIME_ALARM
+        9 => 8, // CLOCK_BOOTTIME_ALARM
+        _ => return None,
+    })
+}
+
 /// Refuse a guest request to make memory executable, and say so.
 ///
 /// cold rewrites guest instructions at load time — `svc` -> `brk` and `mrs` ->
@@ -714,7 +741,34 @@ impl Process {
             // makes glibc take its non-rseq paths. Accepting the registration is
             // required, not optional — glibc treats a failure here as fatal
             // ("rseq registration failed") rather than falling back.
-            LINUX_SYS_RSEQ => SysResult::Value(0),
+            //
+            // The argument checks are Linux's, because a guest uses them to
+            // decide whether the kernel really has rseq: answering 0 to a
+            // malformed call would tell it yes.
+            LINUX_SYS_RSEQ => {
+                let (area, len, flags) = (a[0], a[1], a[2]);
+                if flags & !RSEQ_FLAG_UNREGISTER != 0 {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                }
+                if flags & RSEQ_FLAG_UNREGISTER != 0 {
+                    // Unregistering names no area, and a call that names one is
+                    // malformed rather than a no-op.
+                    return SysResult::Value(if area == 0 && len == 0 {
+                        0
+                    } else {
+                        errno(LINUX_EINVAL)
+                    });
+                }
+                // The size and the alignment are the struct's own: 32 bytes,
+                // 32-byte aligned. A guest that gets either wrong is probing.
+                if area == 0 || len != RSEQ_SIZE || area % RSEQ_SIZE != 0 {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                }
+                if !mem.contains(area, RSEQ_SIZE) {
+                    return SysResult::Value(errno(LINUX_EFAULT));
+                }
+                SysResult::Value(0)
+            }
             LINUX_SYS_GETPID => SysResult::Value(sys::pid()),
             LINUX_SYS_GETUID => SysResult::Value(sys::uid()),
             LINUX_SYS_GETEUID => SysResult::Value(sys::euid()),
@@ -847,6 +901,18 @@ impl Process {
                 if addr % PAGE_SIZE != 0 {
                     return SysResult::Value(errno(LINUX_EINVAL));
                 }
+                // Linux rounds the length up to whole pages and then refuses a
+                // range that wraps the address space, which is `EINVAL` rather
+                // than a fault. Both steps are checked here because the length
+                // is the guest's: unchecked, a length near `u64::MAX` overflows
+                // the host range arithmetic and panics cold in a debug build.
+                let len = match len.checked_add(PAGE_SIZE - 1) {
+                    Some(l) => l & !(PAGE_SIZE - 1),
+                    None => return SysResult::Value(errno(LINUX_EINVAL)),
+                };
+                if addr.checked_add(len).is_none() {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                }
                 if prot & PROT_EXEC != 0 {
                     return SysResult::Value(refuse_exec("mprotect"));
                 }
@@ -909,11 +975,17 @@ impl Process {
                 SysResult::Value(0)
             }
             LINUX_SYS_CLOCK_GETTIME => {
+                // The clock id is the guest's, not the host's; see
+                // `darwin_clock`. An unknown one is `EINVAL`, which is what
+                // Linux answers and what a guest probing for a clock expects.
+                let Some(clock) = darwin_clock(a[0]) else {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                };
                 // Fill a local `timespec` and copy it in: the guest's buffer is
                 // not a host address on the interpreter path.
                 let mut ts = sys::Timespec { tv_sec: 0, tv_nsec: 0 };
                 // Raw clock_gettime: SystemTime::now() is not async-signal-safe.
-                if unsafe { sys::clock_gettime(sys::CLOCK_REALTIME, &mut ts) } != 0 {
+                if unsafe { sys::clock_gettime(clock, &mut ts) } != 0 {
                     return SysResult::Value(errno(sys::last_errno() as u64));
                 }
                 let bytes = [ts.tv_sec.to_le_bytes(), ts.tv_nsec.to_le_bytes()].concat();

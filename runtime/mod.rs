@@ -115,6 +115,12 @@ pub(crate) const LINUX_SYS_GETRANDOM: u64 = 278;
 /// thread and treats a failed registration as fatal rather than falling back, so
 /// a loader that does not implement it cannot start a thread at all.
 pub(crate) const LINUX_SYS_RSEQ: u64 = 293;
+/// `struct rseq`'s size, which is also its required alignment. The kernel
+/// refuses any other length, and a guest uses that refusal to tell a real
+/// implementation from a stub.
+pub(crate) const RSEQ_SIZE: u64 = 32;
+/// `RSEQ_FLAG_UNREGISTER`: the only flag Linux defines.
+pub(crate) const RSEQ_FLAG_UNREGISTER: u64 = 1;
 pub(crate) const LINUX_SYS_CLONE3: u64 = 435;
 
 // Linux `madvise` advice numbers. They agree with Darwin's up to
@@ -741,7 +747,9 @@ pub(crate) struct CloneOp {
     sp: u64,
     /// Where the parent writes the child's tid (`CLONE_PARENT_SETTID`), or 0.
     parent_tid: u64,
-    /// Where the child writes its own tid (`CLONE_CHILD_SETTID`), or 0.
+    /// Where the child's own tid is written (`CLONE_CHILD_SETTID`), or 0. The
+    /// *parent* writes it, before the thread starts, which is what makes it
+    /// readable as soon as `clone` returns.
     child_tid: u64,
     /// Where the child clears its tid on exit (`CLONE_CHILD_CLEARTID`), or 0.
     clear_tid: u64,
@@ -1025,11 +1033,61 @@ pub(crate) static RUNTIME: OnceLock<Mutex<Process>> = OnceLock::new();
 /// diagnostic. Bind the result to a `let` before matching on it: a temporary
 /// guard in a `match` scrutinee lives until the end of the match, and an arm
 /// that calls `fail` would then lock a lock it already holds.
-pub(crate) fn runtime() -> MutexGuard<'static, Process> {
-    RUNTIME
+pub(crate) fn runtime() -> RuntimeGuard {
+    let guard = RUNTIME
         .get_or_init(|| Mutex::new(Process::seeded()))
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(|e| e.into_inner());
+    LOCK_DEPTH.with(|d| d.set(d.get() + 1));
+    RuntimeGuard(guard)
+}
+
+thread_local! {
+    /// How many runtime guards this thread holds. Zero or one in practice; a
+    /// counter rather than a flag because nothing here should be able to make
+    /// the two disagree.
+    ///
+    /// It exists for the crash path. A fault inside cold's own code while the
+    /// lock is held `siglongjmp`s out of the frame that owns the guard, so the
+    /// guard is never dropped and the lock is never released. The report that
+    /// follows would then block on it forever, turning a crash into a hang with
+    /// no output at all. `segv_handler` reads this and exits instead.
+    ///
+    /// `const` init and no destructor: it is read from inside a signal handler,
+    /// where a lazy initialiser would allocate.
+    static LOCK_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// True when this thread holds the runtime lock, which means a crash here
+/// cannot be reported: the lock is gone with the frame that owned it.
+pub(crate) fn lock_held() -> bool {
+    LOCK_DEPTH.with(|d| d.get() > 0)
+}
+
+/// The runtime lock, with the depth counter above attached to its lifetime.
+///
+/// A newtype rather than a bare `MutexGuard` so the counter cannot drift: the
+/// only way to get one is [`runtime`] or [`try_runtime`], and the only way to
+/// lose it is `Drop`.
+pub(crate) struct RuntimeGuard(MutexGuard<'static, Process>);
+
+impl std::ops::Deref for RuntimeGuard {
+    type Target = Process;
+    fn deref(&self) -> &Process {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for RuntimeGuard {
+    fn deref_mut(&mut self) -> &mut Process {
+        &mut self.0
+    }
+}
+
+impl Drop for RuntimeGuard {
+    fn drop(&mut self) {
+        LOCK_DEPTH.with(|d| d.set(d.get() - 1));
+    }
 }
 
 /// Set the process's thread pointer before any guest code runs.
@@ -1042,15 +1100,17 @@ pub(crate) fn set_tp(tp: u64) {
 }
 
 /// [`runtime`], but without waiting. `None` means cold is inside a trap.
-pub(crate) fn try_runtime() -> Option<MutexGuard<'static, Process>> {
-    match RUNTIME
+pub(crate) fn try_runtime() -> Option<RuntimeGuard> {
+    let guard = match RUNTIME
         .get_or_init(|| Mutex::new(Process::seeded()))
         .try_lock()
     {
-        Ok(guard) => Some(guard),
-        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
-        Err(TryLockError::WouldBlock) => None,
-    }
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => return None,
+    };
+    LOCK_DEPTH.with(|d| d.set(d.get() + 1));
+    Some(RuntimeGuard(guard))
 }
 
 thread_local! {
@@ -1162,6 +1222,9 @@ pub(crate) fn run_guest(
 extern "C" fn child_entry(arg: *mut c_void) -> *mut c_void {
     // SAFETY: `create_thread` leaked this box for exactly this thread.
     let start = unsafe { Box::from_raw(arg as *mut ChildStart) };
+    // A crash on this thread ends the process, the way it does on Linux: there
+    // is no frame here that leads back to the loader's report.
+    sys::set_worker_thread();
     THREAD.with(|t| {
         *t.borrow_mut() = Thread {
             tid: start.tid,
@@ -1173,7 +1236,13 @@ extern "C" fn child_entry(arg: *mut c_void) -> *mut c_void {
         }
     });
     if start.op.child_tid != 0 {
-        let _ = HostMem.write_u32(start.op.child_tid, start.tid as u32);
+        // Already written by the parent in `create_thread`, before this thread
+        // existed: `CLONE_CHILD_SETTID` is the parent's write, not the child's.
+        debug_assert_eq!(
+            HostMem.read_u32(start.op.child_tid).ok(),
+            Some(start.tid as u32),
+            "CLONE_CHILD_SETTID word was not written before the thread started"
+        );
     }
     CHILD_ENTRY.with(|c| {
         c.set(ChildEntry {

@@ -95,6 +95,9 @@ typedef unsigned char u8;
 #define FUTEX_CMP_REQUEUE 4
 #define FUTEX_WAIT_BITSET 9
 #define FUTEX_WAKE_BITSET 10
+// The bitset that matches every waiter, which is what a plain `FUTEX_WAIT`
+// implies.
+#define FUTEX_BITSET_MATCH_ANY 0xffffffff
 
 // Signals, and the two numbers cold reports differently from Linux.
 #define SIGUSR1 10
@@ -218,8 +221,15 @@ static inline void *mmap_anon(u64 len) {
 }
 
 // Linux's `CLOCK_MONOTONIC`, which is what the absolute futex deadlines and
-// `spin_until` measure against.
+// `spin_until` measure against. The rest are here because the ids are the
+// guest's, not the host's: `CLOCK_MONOTONIC` is 1 on Linux and 6 on Darwin, so a
+// fixture that checks the translation has to name the Linux numbers.
+#define CLOCK_REALTIME 0
 #define CLOCK_MONOTONIC 1
+#define CLOCK_PROCESS_CPUTIME_ID 2
+#define CLOCK_THREAD_CPUTIME_ID 3
+#define CLOCK_MONOTONIC_RAW 4
+#define CLOCK_BOOTTIME 7
 
 struct timespec {
     i64 tv_sec;
@@ -273,9 +283,9 @@ static inline struct timespec futex_deadline(i64 sec) {
 // Passing a relative value there is a deadline in 1970, so the wait returns
 // ETIMEDOUT immediately and the test proves nothing.
 //
-// TODO: this deadline does not currently fire — cold's `clock_gettime` ignores
-// the clock id, so a monotonic deadline is decades in the future to the loader.
-// See `wait_nonzero`, which uses a relative timeout for that reason.
+// This only works because `clock_gettime` honours the clock id: a monotonic
+// deadline measured against the realtime clock is decades in the future, and the
+// wait would never fire. `clocks.c` is the fixture that pins that.
 static inline struct timespec futex_deadline_abs(i64 sec) {
     struct timespec ts;
     sys2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, &ts);
@@ -375,11 +385,10 @@ static inline void publish(volatile u32 *word, u32 v) {
 // the wake takes, so a wake that lands between the check and the sleep is not
 // lost.
 //
-// A *relative* timeout, not `FUTEX_WAIT_BITSET`'s absolute one. cold's
-// `clock_gettime` ignores the clock id and always answers with the realtime
-// clock, so a deadline the guest computed from `CLOCK_MONOTONIC` is decades in
-// the future to the loader and the wait never times out. TODO: use an absolute
-// deadline once `clock_gettime` honours `clockid`.
+// A *relative* timeout, not `FUTEX_WAIT_BITSET`'s absolute one. Both work now
+// that `clock_gettime` honours the clock id, but a relative timeout is one
+// syscall fewer on the path every blocking fixture takes, and the absolute form
+// is covered where it matters: `clocks.c` and `futexbitset.c`.
 static inline int wait_nonzero(volatile u32 *word) {
     for (;;) {
         u32 seen = *word;

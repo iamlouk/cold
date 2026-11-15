@@ -27,7 +27,9 @@
 #define MADV_DONTNEED 4
 #define MADV_FREE 8
 
-// `struct rseq`: the kernel's 32-byte area, which cold never reads.
+// `struct rseq`: the kernel's 32-byte area, which cold never reads. The
+// alignment is part of the ABI — the kernel refuses an area that is not
+// 32-byte aligned — so the fixture's own area has to be aligned too.
 struct rseq_area {
     u32 cpu_id_start;
     u32 cpu_id;
@@ -36,7 +38,7 @@ struct rseq_area {
     u32 padding[3];
 };
 
-static struct rseq_area area;
+static struct rseq_area area __attribute__((aligned(32)));
 
 int guest_main(u64 *stack) {
     (void)stack;
@@ -46,6 +48,40 @@ int guest_main(u64 *stack) {
     i64 r = sys3(SYS_RSEQ, &area, sizeof area, 0);
     if (r != 0) {
         fail("rseq\n", 1);
+    }
+
+    // The argument checks are Linux's, and a guest uses them to decide whether
+    // the kernel really has rseq: answering 0 to a malformed call would tell it
+    // yes. A flag Linux does not define, a length that is not the struct's, an
+    // area that is not 32-byte aligned, and no area at all are all `EINVAL`.
+    if (sys3(SYS_RSEQ, &area, sizeof area, 2) != -EINVAL) {
+        fail("rseq bad flags\n", 14);
+    }
+    if (sys3(SYS_RSEQ, &area, 16, 0) != -EINVAL) {
+        fail("rseq bad size\n", 15);
+    }
+    if (sys3(SYS_RSEQ, (char *)&area + 8, sizeof area, 0) != -EINVAL) {
+        fail("rseq unaligned\n", 16);
+    }
+    if (sys3(SYS_RSEQ, 0, sizeof area, 0) != -EINVAL) {
+        fail("rseq no area\n", 17);
+    }
+    // An area the guest never mapped is `EFAULT`, not `EINVAL`: the arguments
+    // are well formed, the memory is not there.
+    if (sys3(SYS_RSEQ, 0x100000000000, sizeof area, 0) != -EFAULT) {
+        fail("rseq bad pointer\n", 18);
+    }
+    // Unregistering names no area, and a call that names one is malformed.
+    if (sys3(SYS_RSEQ, 0, 0, 1) != 0) {
+        fail("rseq unregister\n", 19);
+    }
+    if (sys3(SYS_RSEQ, &area, 0, 1) != -EINVAL) {
+        fail("rseq unregister with an area\n", 20);
+    }
+    // Registering again after unregistering, so the rest of the fixture runs
+    // with the area glibc would have.
+    if (sys3(SYS_RSEQ, &area, sizeof area, 0) != 0) {
+        fail("rseq re-register\n", 21);
     }
 
     // A page of our own, so `madvise` has something real to act on.
@@ -111,6 +147,12 @@ int guest_main(u64 *stack) {
     // the guest's page size rather than the host's.
     if (sys3(SYS_MPROTECT, half + 1, 4096, PROT_READ) != -EINVAL) {
         fail("mprotect unaligned\n", 13);
+    }
+    // A length that wraps the address space is `EINVAL` too, and this is the one
+    // that used to panic the loader: the host range arithmetic overflowed before
+    // the host ever saw the call.
+    if (sys3(SYS_MPROTECT, page, 0xFFFFFFFFFFFFF000, PROT_READ) != -EINVAL) {
+        fail("mprotect wrapping length\n", 22);
     }
 
     puts_raw("syscalls\n");

@@ -472,6 +472,20 @@ extern "C" fn segv_handler(sig: i32, _info: *mut c_void, uc: *mut c_void) {
             write(2, buf.as_ptr(), n);
         }
     }
+    // A worker has no frame that leads back to the report, and Linux kills the
+    // whole process on a fault in any thread. Jumping would end only this
+    // thread and leave the guest running with one fewer worker.
+    if !OWNS_PROCESS.with(|o| o.get()) {
+        exit_now(SIGNAL_BASE + sig);
+    }
+    // A fault while this thread holds the runtime lock cannot be reported: the
+    // guard died with the frame the jump leaves behind, so the lock is never
+    // released and the report would block on it forever. Say so and exit with
+    // the code the report would have produced, rather than hanging silently.
+    if crate::runtime::lock_held() {
+        write_str(2, "error: fault while holding the runtime lock, so there is no report\n");
+        exit_now(SIGNAL_BASE + sig);
+    }
     jump_out(SIGNAL_BASE + sig);
 }
 extern "C" {
@@ -551,6 +565,24 @@ thread_local! {
     /// called the guest, and a `clone` has to return into the handler, not past
     /// it. Same `const` init and no destructor, for the same reason.
     static JUMP_BACK: UnsafeCell<SigJmpBuf> = const { UnsafeCell::new([0; 49]) };
+
+    /// True on the thread whose `run_guest_body` frame leads back to the report.
+    ///
+    /// A guest thread is a host thread, and a crash on a worker has no frame
+    /// that returns to the loader: `siglongjmp` would end that thread and leave
+    /// the process running with one fewer worker, which is not what Linux does —
+    /// a fault in any thread kills the whole process. So a worker's crash exits
+    /// outright instead of jumping.
+    ///
+    /// Default true, and `child_entry` clears it, because the main thread is the
+    /// one that owns the report.
+    static OWNS_PROCESS: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Mark this thread as a guest worker: a crash here ends the process rather than
+/// returning to a report it has no frame for.
+pub fn set_worker_thread() {
+    OWNS_PROCESS.with(|o| o.set(false));
 }
 
 /// Why the trap handler left `run_guest_body`'s frame.
@@ -989,7 +1021,11 @@ pub const S_IFSOCK: u16 = 0o140000;
 /// smaller range than the seal really covers.
 pub fn seal_range(addr: u64, len: u64) -> (u64, u64) {
     let page = host_page_size() as u64;
-    (addr & !(page - 1), (addr + len + page - 1) & !(page - 1))
+    // Saturating, not wrapping: `len` can come from a guest, and a range that
+    // runs off the end of the address space has to round to the last page rather
+    // than wrap to a small one and protect memory nobody named.
+    let end = addr.saturating_add(len).saturating_add(page - 1) & !(page - 1);
+    (addr & !(page - 1), end)
 }
 
 /// Page-align a range to the host page size and flip it to RX.
