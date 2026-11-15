@@ -1,0 +1,464 @@
+//! `dlopen` and friends: the `struct dlfcn_hook` cold installs in ld.so's
+//! `_rtld_global_ro`, the stubs the guest calls through, and the lock boundary
+//! that lets a `dlopen` run guest code after the runtime lock is released.
+
+use super::*;
+
+/// `struct dlfcn_hook`: the table libc's `dlopen`/`dlsym`/`dlclose`/`dlerror`
+/// call through.
+///
+/// libc's versions are thin wrappers. Each loads `_rtld_global_ro._dlfcn_hook`
+/// and tail-calls one entry of it, and falls back to "dynamic loading not
+/// supported" when the field is NULL. ld.so's `_dl_start` fills the field in;
+/// cold replaces ld.so's startup, so it fills it in itself.
+///
+/// The offsets are libc's, read off the code that indexes the table: `dlopen`
+/// loads `[hook]`, `dlclose` `[hook+8]`, `dlsym` `[hook+0x10]`, `dlvsym`
+/// `[hook+0x18]`, `dlerror` `[hook+0x20]`, `dladdr` `[hook+0x28]`, `dladdr1`
+/// `[hook+0x30]`, `dlinfo` `[hook+0x38]`, `dlmopen` `[hook+0x40]`.
+pub(crate) mod dlfcn {
+    /// `_rtld_global_ro._dlfcn_hook`, glibc 2.36 aarch64. The struct is 0x2a0
+    /// bytes and this is one of its last pointers.
+    pub const HOOK_IN_RTLD_GLOBAL_RO: u64 = 0x288;
+    /// One pointer per entry.
+    pub const ENTRIES: usize = 9;
+}
+
+/// One entry of `struct dlfcn_hook`, in the order libc indexes it. The stub for
+/// entry `i` is `brk #(BRK_LOADER + i)`, so the trap immediate *is* the index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub(crate) enum DlCall {
+    Open = 0,
+    Close,
+    Sym,
+    VSym,
+    Error,
+    Addr,
+    Addr1,
+    Info,
+    MOpen,
+}
+
+impl DlCall {
+    pub(crate) const ALL: [DlCall; dlfcn::ENTRIES] = [
+        DlCall::Open,
+        DlCall::Close,
+        DlCall::Sym,
+        DlCall::VSym,
+        DlCall::Error,
+        DlCall::Addr,
+        DlCall::Addr1,
+        DlCall::Info,
+        DlCall::MOpen,
+    ];
+
+    pub(crate) fn imm(self) -> u16 {
+        aarch64::BRK_LOADER + self as u16
+    }
+
+    pub(crate) fn from_imm(imm: u16) -> Option<DlCall> {
+        DlCall::ALL.get(imm.checked_sub(aarch64::BRK_LOADER)? as usize).copied()
+    }
+}
+
+/// `dlsym`'s two pseudo-handles: the global scope, and everything loaded after
+/// the caller.
+pub(crate) const RTLD_DEFAULT: u64 = 0;
+pub(crate) const RTLD_NEXT: u64 = u64::MAX;
+/// `RTLD_GLOBAL` and `RTLD_NOLOAD`, the two mode bits cold refuses.
+pub(crate) const RTLD_GLOBAL: i32 = 0x100;
+pub(crate) const RTLD_NOLOAD: i32 = 0x4;
+
+/// A guest string is bounded: the guest owns the pointer, so a missing
+/// terminator has to be an error rather than a walk off the mapping.
+pub(crate) const MAX_GUEST_STRING: u64 = 4096;
+/// The one buffer `dlerror` copies into. A capacity choice, not a safety
+/// bound: a message longer than this is truncated.
+pub(crate) const DLERROR_BUF_LEN: u64 = 4096;
+
+// ---------------------------------------------------------------------------
+// The `dlfcn` hook: the guest's `dlopen` and friends, and the lock boundary.
+// ---------------------------------------------------------------------------
+
+/// Install cold's `struct dlfcn_hook` in ld.so's `_rtld_global_ro`.
+///
+/// The entries are stubs, not functions: the work a `dlopen` does — finding a
+/// file, mapping it, relocating it — is the loader's, not the guest's, so each
+/// stub traps back into the loader and the handler does the work. One page holds
+/// both the stubs and the table that points at them, sealed RX: the table is a
+/// constant once the guest starts.
+///
+/// Returns how many entries were installed, or 0 for a guest with no ld.so.
+pub(crate) fn install_dlfcn_hook(images: &[Image], scope: &Scope, mem: &mut dyn Mem) -> Result<usize, String> {
+    let Some(rtld_global_ro) = sym_addr(images, scope, "_rtld_global_ro") else {
+        return Ok(0);
+    };
+    let stub_size = (aarch64::LOADER_STUB_WORDS * 4) as u64;
+    let table_at = DlCall::ALL.len() as u64 * stub_size;
+    let page = sys::host_page_size() as u64;
+    if table_at + DlCall::ALL.len() as u64 * 8 > page {
+        return Err(format!("the dlfcn hook does not fit in one host page ({page:#x})"));
+    }
+    let base = mem.alloc_code(page as usize)?;
+    for (i, call) in DlCall::ALL.iter().enumerate() {
+        let at = base + i as u64 * stub_size;
+        let mut bytes = Vec::with_capacity(stub_size as usize);
+        for w in aarch64::loader_stub(call.imm()) {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        mem.copy_to(at, &bytes)?;
+        mem.write_u64(base + table_at + i as u64 * 8, at)?;
+    }
+    mem.seal_exec(base, page)?;
+    mem.write_u64(rtld_global_ro + dlfcn::HOOK_IN_RTLD_GLOBAL_RO, base + table_at)?;
+    Ok(DlCall::ALL.len())
+}
+
+/// A NUL-terminated string in guest memory.
+pub(crate) fn guest_str(mem: &dyn Mem, addr: u64) -> Result<String, String> {
+    let mut out = Vec::new();
+    for i in 0..MAX_GUEST_STRING {
+        let b = mem.bytes(addr + i, 1)?[0];
+        if b == 0 {
+            return Ok(String::from_utf8_lossy(&out).into_owned());
+        }
+        out.push(b);
+    }
+    Err(format!("the string at {addr:#x} is longer than {MAX_GUEST_STRING} bytes"))
+}
+
+/// Record a `dlerror` message and return the value the call fails with.
+pub(crate) fn fail(msg: String, value: u64) -> u64 {
+    runtime().error = Some(msg);
+    value
+}
+
+/// Run one `dlfcn` hook call and return what the guest sees in x0.
+///
+/// This is the lock boundary: each arm takes the runtime itself, because
+/// `dl_open` has to release it before the new images' initialisers run.
+pub(crate) fn dispatch(call: DlCall, args: &[u64; 6], mem: &mut dyn Mem) -> u64 {
+    match call {
+        DlCall::Open => dl_open(args[0], args[1] as i32, mem),
+        DlCall::Sym => dl_sym(args[0], args[1], args[2], mem),
+        DlCall::Close => dl_close(args[0]),
+        DlCall::Error => dl_error(mem),
+        // The rest are honest refusals rather than a NULL hook entry: a NULL
+        // entry sends libc down its "dynamic loading not supported" path, which
+        // reads ld.so state cold never built.
+        DlCall::VSym => fail("dlvsym is not implemented".into(), 0),
+        // "No object contains this address" is a real answer, not a failure.
+        DlCall::Addr | DlCall::Addr1 => 0,
+        DlCall::Info => fail("dlinfo is not implemented".into(), (-1i64) as u64),
+        DlCall::MOpen => fail("dlmopen is not implemented".into(), 0),
+    }
+}
+
+/// `dlopen(file, mode, caller)`: load `file` and return its handle.
+pub(crate) fn dl_open(file: u64, mode: i32, mem: &mut dyn Mem) -> u64 {
+    // `dlopen(NULL, ...)` names no library: it asks for a handle on everything
+    // already loaded, which is the main image's — its scope is the global one.
+    if file == 0 {
+        let handle = runtime().images.first().map(|i| i.map);
+        return match handle {
+            Some(handle) => handle,
+            None => fail("dlopen: no guest is running".into(), 0),
+        };
+    }
+    let name = match guest_str(mem, file) {
+        Ok(n) => n,
+        Err(e) => return fail(e, 0),
+    };
+    // The guard is a temporary, so the lock is released before the guest code
+    // below: a resolver or an initialiser may itself call `dlopen`.
+    let loaded = runtime().open(&name, mode, mem);
+    let (handle, pending) = match loaded {
+        Ok(v) => v,
+        Err(e) => return fail(e, 0),
+    };
+    if let Err(e) = run_pending(&pending, mem) {
+        return fail(e, 0);
+    }
+    handle
+}
+
+/// `dlsym(handle, name, caller)`: the address of `name` in `handle`'s scope.
+pub(crate) fn dl_sym(handle: u64, name: u64, caller: u64, mem: &mut dyn Mem) -> u64 {
+    let name = match guest_str(mem, name) {
+        Ok(n) => n,
+        Err(e) => return fail(e, 0),
+    };
+    let found = runtime().sym(handle, &name, caller);
+    match found {
+        Ok(addr) => addr,
+        Err(e) => fail(e, 0),
+    }
+}
+
+/// `dlclose(handle)`: cold never unloads, so this only checks the handle.
+pub(crate) fn dl_close(handle: u64) -> u64 {
+    let closed = runtime().close(handle);
+    match closed {
+        Ok(()) => 0,
+        Err(e) => fail(e, (-1i64) as u64),
+    }
+}
+
+/// `dlerror()`: the last message, once.
+pub(crate) fn dl_error(mem: &mut dyn Mem) -> u64 {
+    runtime().take_error(mem)
+}
+
+/// Run the guest code a `dlopen` deferred: ifunc resolvers first (an initialiser
+/// may call the resolved function), then the new images' initialisers.
+pub(crate) fn run_pending(pending: &Pending, mem: &mut dyn Mem) -> Result<(), String> {
+    apply_irelative(&pending.ifuncs, mem)?;
+    if pending.inits.is_empty() {
+        return Ok(());
+    }
+    let stack_top = runtime().stack_top;
+    let (argc, argv, envp) = initial_stack_args(stack_top, mem)?;
+    for f in &pending.inits {
+        let init: extern "C" fn(i32, *const *const u8, *const *const u8) =
+            unsafe { std::mem::transmute(*f as usize) };
+        init(argc, argv, envp);
+    }
+    Ok(())
+}
+
+/// `(argc, argv, envp)` as the initial stack holds them, which is what an
+/// initialiser is called with.
+pub(crate) fn initial_stack_args(
+    stack_top: u64,
+    mem: &dyn Mem,
+) -> Result<(i32, *const *const u8, *const *const u8), String> {
+    let argc = mem.read_u64(stack_top)? as i32;
+    let argv = stack_top + 8;
+    let envp = argv + 8 * (argc as u64 + 1);
+    Ok((argc, argv as *const *const u8, envp as *const *const u8))
+}
+
+/// The images `idx` depends on, breadth-first and including itself: the order
+/// ld.so searches a `dlopen`ed object's own scope in.
+pub(crate) fn dependency_closure(images: &[Image], idx: usize) -> Vec<usize> {
+    let mut out = vec![idx];
+    let mut i = 0;
+    while i < out.len() {
+        if let Some(d) = &images[out[i]].dyninfo {
+            for name in &d.needed {
+                if let Some(dep) = find_image(images, name) {
+                    if !out.contains(&dep) {
+                        out.push(dep);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+impl Process {
+    /// `dlopen`: load `name` and return its handle plus the guest code still to
+    /// run.
+    pub(crate) fn open(&mut self, name: &str, mode: i32, mem: &mut dyn Mem) -> Result<(u64, Pending), String> {
+        let arch = self.arch().ok_or("dlopen: no guest is running")?;
+        // The image keeps its name for the rest of the process, so it has to
+        // outlive this call. Leaked for the same reason the file bytes are.
+        let name: &'static str = leak_str(name);
+        if mode & RTLD_GLOBAL != 0 {
+            return Err(format!("dlopen({name}): RTLD_GLOBAL is not supported, only RTLD_LOCAL"));
+        }
+        if mode & RTLD_NOLOAD != 0 {
+            return Err(format!("dlopen({name}): RTLD_NOLOAD is not supported"));
+        }
+        // Already loaded: `dlopen` is idempotent, and cold never unloads, so
+        // there is nothing to do but hand back the same handle.
+        if let Some(idx) = find_image(&self.images, name) {
+            // A handle of 0 means the image is in the list but was never
+            // finished: `run_pending` failed after `load_group` had already
+            // linked it in. Reporting success would hand the guest a library
+            // whose initialisers never ran.
+            if self.images[idx].map == 0 {
+                return Err(format!(
+                    "dlopen({name}): a previous load of this library failed"
+                ));
+            }
+            return Ok((self.images[idx].map, Pending::default()));
+        }
+        let path = find_library(&self.dirs, &self.root, name)?;
+        let file = read_leaked(&path)?;
+        let mark = self.images.len();
+        let loaded = self.load_group(name, file, arch, mem);
+        if loaded.is_err() {
+            // The memory stays mapped — `Mem` has no unmap — but a half-loaded
+            // group must not stay in the list, or a later `dlopen` would find
+            // images that were never relocated.
+            self.images.truncate(mark);
+        }
+        loaded
+    }
+
+    /// The body of `open`, split out so a failure can roll the image list back.
+    pub(crate) fn load_group(
+        &mut self,
+        name: &'static str,
+        file: &'static [u8],
+        arch: ArchKind,
+        mem: &mut dyn Mem,
+    ) -> Result<(u64, Pending), String> {
+        let start = self.images.len();
+        self.images.push(Image::load(name, file, arch, mem)?);
+        load_needed(&mut self.images, start..start + 1, &self.dirs, &self.root, arch, mem)?;
+        let group = start..self.images.len();
+        let a = arch.make();
+        // `Image::load` leaves `tls` empty; only `describe_tls` fills it. Without
+        // this the refusal below never fires, and a `TPREL64` in the library
+        // resolves against a `tp_offset` of 0 — the thread control block.
+        for img in &mut self.images[group.clone()] {
+            img.describe_tls(&*a)?;
+        }
+        // A thread-local block would have to be placed relative to a thread
+        // pointer that is already fixed, and a library built for the
+        // general-dynamic model reaches it through a DTV cold does not build.
+        // Refuse rather than place a block the guest cannot reach.
+        if self.images[group.clone()].iter().any(|i| i.tls.is_some()) {
+            return Err(format!(
+                "{name}: thread-local storage in a dlopen'd library is not supported"
+            ));
+        }
+        let scope = self.group_scope(start);
+        let mut skipped = Vec::new();
+        let (_, ifuncs) = relocate(
+            &self.images,
+            group.clone(),
+            &scope,
+            &*a,
+            mem,
+            self.native_base,
+            self.tp,
+            &mut skipped,
+        )?;
+        if !skipped.is_empty() {
+            return Err(format!("{name}: unsupported relocation type(s) {skipped:?}"));
+        }
+        patch_and_seal(&self.images, group.clone(), arch, mem)?;
+        let inits = init_functions(&self.images, group, mem)?.run;
+        let (map, _) = build_link_map(&self.images[start], mem)?;
+        self.images[start].map = map;
+        self.link_into_namespace(map, mem)?;
+        Ok((map, Pending { ifuncs, inits }))
+    }
+
+    /// The scope a `dlopen`ed image is relocated and searched in: its own
+    /// dependency closure first, then the images the guest started with.
+    ///
+    /// `RTLD_LOCAL` is what makes this a *new* scope rather than an addition to
+    /// the global one: the library's symbols are visible to itself and its
+    /// dependencies, and to nobody else, so no already-resolved binding can
+    /// change.
+    pub(crate) fn group_scope(&self, start: usize) -> Scope {
+        let group = dependency_closure(&self.images, start);
+        Scope::build_over(&self.images, group.into_iter().chain(0..self.global_len))
+    }
+
+    /// Append `map` to `_dl_ns[0]`'s list, so the namespace describes what is
+    /// actually loaded. `_dl_nns` stays 0, so `_dl_fini` still walks nothing.
+    pub(crate) fn link_into_namespace(&self, map: u64, mem: &mut dyn Mem) -> Result<(), String> {
+        if self.rtld_global == 0 || map == 0 {
+            return Ok(());
+        }
+        let head = mem.read_u64(self.rtld_global + rtld::NS0_LOADED)?;
+        if head == 0 {
+            return Ok(());
+        }
+        let mut tail = head;
+        loop {
+            let next = mem.read_u64(tail + linkmap::L_NEXT)?;
+            if next == 0 {
+                break;
+            }
+            tail = next;
+        }
+        mem.write_u64(tail + linkmap::L_NEXT, map)?;
+        mem.write_u64(map + linkmap::L_PREV, tail)?;
+        let n = mem.read_u32(self.rtld_global + rtld::NS0_NLOADED)?;
+        mem.write_u32(self.rtld_global + rtld::NS0_NLOADED, n + 1)?;
+        Ok(())
+    }
+
+    /// The address `name` resolves to, as seen through `handle`.
+    pub(crate) fn sym(&self, handle: u64, name: &str, caller: u64) -> Result<u64, String> {
+        let found = match handle {
+            RTLD_DEFAULT => self.global.lookup(&self.images, None, name, None),
+            RTLD_NEXT => {
+                let from = self.image_containing(caller).ok_or_else(|| {
+                    format!("dlsym(RTLD_NEXT, {name}): the caller {caller:#x} is in no image")
+                })?;
+                // Everything loaded after the caller, in load order.
+                let scope = Scope::build_over(&self.images, from + 1..self.images.len());
+                scope.lookup(&self.images, None, name, None)
+            }
+            _ => {
+                let idx = self.image_of_handle(handle)?;
+                self.group_scope(idx).lookup(&self.images, None, name, None)
+            }
+        };
+        found
+            .map(|(owner, si)| self.images[owner].bias + self.images[owner].dynsyms()[si].value)
+            .ok_or_else(|| format!("dlsym: symbol '{name}' not found"))
+    }
+
+    pub(crate) fn image_of_handle(&self, handle: u64) -> Result<usize, String> {
+        self.images
+            .iter()
+            .position(|i| i.map != 0 && i.map == handle)
+            .ok_or_else(|| format!("{handle:#x} is not a handle cold handed out"))
+    }
+
+    /// The image whose segments contain `addr`, which is how `RTLD_NEXT` finds
+    /// the caller.
+    pub(crate) fn image_containing(&self, addr: u64) -> Option<usize> {
+        self.images.iter().position(|i| {
+            let start = i.bias + i.min_vaddr();
+            addr >= start && addr < start + i.span()
+        })
+    }
+
+    /// `dlclose(handle)`: cold never unloads, so this only checks the handle.
+    ///
+    /// Unloading means removing symbols other libraries may have bound to, which
+    /// is why real ld.so has `NODELETE` and per-object scope lists. cold takes
+    /// the `RTLD_NODELETE` answer for every library: the handle stays valid, the
+    /// library stays mapped, and the guest sees success.
+    pub(crate) fn close(&mut self, handle: u64) -> Result<(), String> {
+        if self.images.is_empty() {
+            return Err("dlclose: no guest is running".into());
+        }
+        self.image_of_handle(handle).map(|_| ())
+    }
+
+    /// `dlerror()`: the last message, once.
+    pub(crate) fn take_error(&mut self, mem: &mut dyn Mem) -> u64 {
+        if self.error.is_none() {
+            return 0;
+        }
+        if self.error_buf == 0 {
+            match mem.alloc(DLERROR_BUF_LEN as usize) {
+                Ok(at) => self.error_buf = at,
+                // The message stays for the next call: losing it would leave the
+                // guest with a failure and no explanation.
+                Err(_) => return 0,
+            }
+        }
+        let Some(msg) = self.error.take() else { return 0 };
+        let bytes = &msg.as_bytes()[..msg.len().min(DLERROR_BUF_LEN as usize - 1)];
+        if mem.copy_to(self.error_buf, bytes).is_err()
+            || mem.write_u8(self.error_buf + bytes.len() as u64, 0).is_err()
+        {
+            return 0;
+        }
+        self.error_buf
+    }
+}

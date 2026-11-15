@@ -51,11 +51,11 @@ pub const BRK_NATIVE: u16 = 0x300;
 /// register file it needs is already in the thread's own state.
 pub const BRK_THREAD_START: u16 = 0x400;
 /// The `brk` range a rewritten `mrs x<rt>, tpidr_el0` uses: `BRK_TPIDR + rt` is
-/// "put the current thread's thread pointer in x<rt>". One immediate per
+/// "put the current thread's thread pointer in `x<rt>`". One immediate per
 /// register, because the trap has to name the destination.
 pub const BRK_TPIDR: u16 = 0x500;
 /// The `brk` range a rewritten `msr tpidr_el0, x<rt>` uses: `BRK_TPIDR_SET + rt`
-/// is "make the current thread's thread pointer x<rt>". Same shape as
+/// is "make the current thread's thread pointer `x<rt>`". Same shape as
 /// [`BRK_TPIDR`], and for the same reason — the trap has to name the source.
 pub const BRK_TPIDR_SET: u16 = 0x600;
 

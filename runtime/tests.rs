@@ -1,0 +1,588 @@
+//! Unit tests for the runtime.
+//!
+//! They live in their own file so `mod.rs` stays the hub it is meant to be. The
+//! tests reach the submodules through `super::*`, which is why the items they
+//! touch are `pub(crate)`.
+
+use super::*;
+
+/// The trap immediate *is* the `dlfcn` table index, so the enum, `ALL` and
+/// the decoder have to agree. An entry added to the enum but not to `ALL`
+/// would make that hook call unreachable, and the guest would trap into the
+/// "not a brk" path instead.
+#[test]
+fn every_dlcall_round_trips_through_its_trap_immediate() {
+    assert_eq!(DlCall::ALL.len(), dlfcn::ENTRIES);
+    for (i, call) in DlCall::ALL.iter().enumerate() {
+        assert_eq!(call.imm(), aarch64::BRK_LOADER + i as u16);
+        assert_eq!(DlCall::from_imm(call.imm()), Some(*call));
+    }
+    // The two immediates either side of the range are not hook calls.
+    assert_eq!(DlCall::from_imm(aarch64::BRK_LOADER - 1), None);
+    assert_eq!(
+        DlCall::from_imm(aarch64::BRK_LOADER + dlfcn::ENTRIES as u16),
+        None
+    );
+    // And the syscall trap is not one either.
+    assert_eq!(DlCall::from_imm(aarch64::BRK_SYSCALL), None);
+}
+
+/// The global's constructor seeds the standard three, which is what lets the
+/// table have no "seeded yet" flag: every `Process` behind `RUNTIME` comes
+/// from here, so the table is always seeded.
+#[test]
+fn the_runtime_is_seeded_when_it_is_built() {
+    let rt = Process::seeded();
+    assert_eq!(rt.fds.len(), 3);
+    for guest in 0..3 {
+        assert!(rt.fds[guest].is_some(), "guest fd {guest} is unset");
+    }
+}
+
+/// The handover from the seeded runtime to the real one keeps what the guest
+/// already had. An ifunc resolver runs before `run_guest` and may have
+/// opened a descriptor or bumped the heap; replacing the runtime wholesale
+/// would hand the guest a number that no longer resolves, and re-seed the
+/// standard three on top of the copies it already made.
+#[test]
+fn starting_the_runtime_keeps_the_state_the_guest_already_had() {
+    let mut live = Process::seeded();
+    // A descriptor the guest opened, past the standard three.
+    live.fds.push(Some(HostFd { fd: 7, owned: false }));
+    live.heap_base = 0x1000;
+    live.heap_brk = 0x2000;
+
+    let fresh = Process::new(
+        Vec::new(),
+        Scope::default(),
+        Vec::new(),
+        PathBuf::new(),
+        0x40,
+        0,
+    );
+    live.start(fresh);
+
+    // The standard three and the guest's own descriptor both survive, and
+    // nothing was seeded a second time.
+    assert_eq!(live.fds.len(), 4);
+    assert_eq!(live.host_fd(3), Some(7));
+    assert_eq!(live.heap_base, 0x1000);
+    assert_eq!(live.heap_brk, 0x2000);
+    // And the loader's own state did come from `fresh`.
+    assert_eq!(live.tp, 0x40);
+}
+
+/// A zeroed buffer stands in for the interrupted context: `uc_get` and
+/// `uc_set` are plain pointer arithmetic, so nothing here needs a real
+/// signal to have arrived.
+fn fake_context() -> [u8; sys::UC_CPSR + 8] {
+    [0u8; sys::UC_CPSR + 8]
+}
+
+/// A runtime with a handler installed for `sig`, and a restorer stub.
+fn with_handler(sig: u64, flags: u64) -> Process {
+    let mut rt = Process::seeded();
+    rt.sig_restorer = 0x1234;
+    rt.sigactions[sig as usize] = Some(GuestSigaction {
+        handler: 0xbeef_0000,
+        flags,
+        restorer: 0,
+        mask: 0,
+    });
+    rt
+}
+
+/// The lowest waiting signal wins, and taking it clears only that bit.
+#[test]
+fn the_lowest_pending_signal_is_the_one_taken() {
+    // SIGUSR1 is 10 and SIGUSR2 is 12 on Linux aarch64.
+    let mut rt = Process::seeded();
+    let mut thread = Thread::new();
+    thread.sig_pending = (1 << 10) | (1 << 12);
+    assert_eq!(rt.take_pending(&mut thread), Some(10));
+    assert_eq!(rt.take_pending(&mut thread), Some(12));
+    assert_eq!(rt.take_pending(&mut thread), None);
+}
+
+/// A blocked signal stays pending rather than being taken or dropped: that
+/// is what makes `rt_sigprocmask` able to hand it back later.
+#[test]
+fn a_blocked_signal_is_held_rather_than_taken() {
+    let mut rt = Process::seeded();
+    let mut thread = Thread::new();
+    thread.sig_pending = (1 << 10) | (1 << 12);
+    thread.sig_blocked = 1 << 10;
+    assert_eq!(rt.take_pending(&mut thread), Some(12));
+    assert_eq!(rt.take_pending(&mut thread), None);
+    assert_eq!(thread.sig_pending, 1 << 10);
+}
+
+/// `SIG_BLOCK` adds, `SIG_UNBLOCK` removes, `SIG_SETMASK` replaces, and
+/// `SIGTRAP` never survives any of them: it is cold's syscall trap, so a
+/// guest that blocked it would hang on its own next `brk`.
+#[test]
+fn sigprocmask_arithmetic_keeps_the_trap_unblockable() {
+    let mut rt = Process::seeded();
+    let mut thread = Thread::new();
+    let mut mem = HostMem;
+    let set = mem.alloc(8).unwrap();
+    let old = mem.alloc(8).unwrap();
+
+    mem.write_u64(set, 1 << 10).unwrap();
+    assert!(matches!(
+        rt.sigprocmask(&mut thread, LINUX_SIG_BLOCK, set, old, 8, &mut mem),
+        SysResult::Value(0)
+    ));
+    assert_eq!(thread.sig_blocked, 1 << 10);
+    // `oldset` is the mask from before the change.
+    assert_eq!(mem.read_u64(old).unwrap(), 0);
+
+    assert!(matches!(
+        rt.sigprocmask(&mut thread, LINUX_SIG_UNBLOCK, set, 0, 8, &mut mem),
+        SysResult::Value(0)
+    ));
+    assert_eq!(thread.sig_blocked, 0);
+
+    // `SIG_SETMASK` replaces, and the trap is dropped from what it asked for.
+    mem.write_u64(set, (1 << 12) | (1 << LINUX_SIGTRAP)).unwrap();
+    assert!(matches!(
+        rt.sigprocmask(&mut thread, LINUX_SIG_SETMASK, set, 0, 8, &mut mem),
+        SysResult::Value(0)
+    ));
+    assert_eq!(thread.sig_blocked, 1 << 12);
+
+    // An unknown `how` is `EINVAL` and leaves the mask alone.
+    assert!(matches!(
+        rt.sigprocmask(&mut thread, 7, set, 0, 8, &mut mem),
+        SysResult::Value(v) if v == errno(LINUX_EINVAL)
+    ));
+    assert_eq!(thread.sig_blocked, 1 << 12);
+}
+
+/// The frame `deliver` builds is the frame `sigreturn` reads back, so the
+/// two have to agree on every offset. This pins the layout: a field moved
+/// without the other side moving fails here rather than in a guest.
+#[test]
+fn a_handler_frame_round_trips_through_sigreturn() {
+    let mut rt = with_handler(10, 0);
+    let mut thread = Thread::new();
+    let mut mem = HostMem;
+    let stack = mem.alloc(4096).unwrap();
+    let sp = stack + 4096;
+    let mut uc = fake_context();
+    let ucp = uc.as_mut_ptr() as *mut c_void;
+    for i in 0..31 {
+        sys::uc_set(ucp, sys::UC_X0 + 8 * i, 0x1000 + i as u64);
+    }
+    sys::uc_set(ucp, sys::UC_SP, sp);
+    sys::uc_set(ucp, sys::UC_PC, 0xdead_0000);
+    sys::uc_set(ucp, sys::UC_CPSR, 0x4000_0000);
+
+    assert!(rt.deliver(&mut thread, 10, ucp, &mut mem));
+
+    // The guest resumes *at* the handler, with the signal in x0 and the
+    // restorer in lr, on a frame below the interrupted sp.
+    assert_eq!(sys::uc_get(ucp, sys::UC_PC), 0xbeef_0000);
+    assert_eq!(sys::uc_get(ucp, sys::UC_X0), 10);
+    assert_eq!(sys::uc_get(ucp, sys::UC_LR), 0x1234);
+    let frame = sys::uc_get(ucp, sys::UC_SP);
+    assert_eq!(frame, (sp - SIGFRAME_SIZE) & !(SIGFRAME_ALIGN - 1));
+    // The signal is blocked for the handler's duration.
+    assert_eq!(thread.sig_blocked, 1 << 10);
+
+    // `rt_sigreturn` puts every register back, condition flags included.
+    assert!(rt.sigreturn(&mut thread, ucp, &mut mem));
+    for i in 0..31 {
+        assert_eq!(sys::uc_get(ucp, sys::UC_X0 + 8 * i), 0x1000 + i as u64);
+    }
+    assert_eq!(sys::uc_get(ucp, sys::UC_SP), sp);
+    assert_eq!(sys::uc_get(ucp, sys::UC_PC), 0xdead_0000);
+    assert_eq!(sys::uc_get(ucp, sys::UC_CPSR), 0x4000_0000);
+    assert_eq!(thread.sig_blocked, 0);
+    assert_eq!(thread.sig_frame, 0);
+}
+
+/// `SA_SIGINFO` puts the `siginfo_t` and the `ucontext` in x1 and x2, and
+/// the `siginfo_t` names the signal that arrived.
+#[test]
+fn a_siginfo_handler_gets_the_signal_in_x1() {
+    let mut rt = with_handler(12, LINUX_SA_SIGINFO);
+    let mut thread = Thread::new();
+    let mut mem = HostMem;
+    let stack = mem.alloc(4096).unwrap();
+    let mut uc = fake_context();
+    let ucp = uc.as_mut_ptr() as *mut c_void;
+    sys::uc_set(ucp, sys::UC_SP, stack + 4096);
+
+    assert!(rt.deliver(&mut thread, 12, ucp, &mut mem));
+
+    let info = sys::uc_get(ucp, sys::UC_X0 + 8);
+    let ucontext = sys::uc_get(ucp, sys::UC_X0 + 16);
+    assert_eq!(info, sys::uc_get(ucp, sys::UC_SP) + SIGFRAME_INFO);
+    assert_eq!(ucontext, sys::uc_get(ucp, sys::UC_SP) + SIGFRAME_UCONTEXT);
+    assert_eq!(mem.read_u32(info).unwrap(), 12);
+    assert_eq!(mem.read_u32(info + 4).unwrap(), LINUX_SI_USER);
+}
+
+/// `SA_NODEFER` leaves the signal unblocked inside its own handler, so a
+/// handler that re-raises itself recurses instead of being held.
+#[test]
+fn sa_nodefer_leaves_the_signal_unblocked_inside_the_handler() {
+    let mut rt = with_handler(10, LINUX_SA_NODEFER);
+    let mut thread = Thread::new();
+    let mut mem = HostMem;
+    let stack = mem.alloc(4096).unwrap();
+    let mut uc = fake_context();
+    let ucp = uc.as_mut_ptr() as *mut c_void;
+    sys::uc_set(ucp, sys::UC_SP, stack + 4096);
+
+    assert!(rt.deliver(&mut thread, 10, ucp, &mut mem));
+    assert_eq!(thread.sig_blocked, 0);
+}
+
+/// A guest that sets sp below the frame size gets a failed mapping check,
+/// not a panic on the subtraction: `deliver` runs inside a signal handler.
+#[test]
+fn a_frame_below_a_low_stack_pointer_fails_rather_than_panicking() {
+    let mut rt = with_handler(10, 0);
+    let mut thread = Thread::new();
+    let mut mem = HostMem;
+    let mut uc = fake_context();
+    let ucp = uc.as_mut_ptr() as *mut c_void;
+    sys::uc_set(ucp, sys::UC_SP, 0x100);
+
+    assert!(!rt.deliver(&mut thread, 10, ucp, &mut mem));
+}
+
+/// `rt_sigaction` takes the *kernel* `struct sigaction` — handler, flags,
+/// restorer, then the mask — not the one glibc's headers declare, which puts
+/// the mask second and the flags at 136. Reading the glibc layout here
+/// silently ignores every `sa_flags` bit, so the offsets are pinned with
+/// literals: a test that used the constants would move with them.
+#[test]
+fn sigaction_reads_the_kernel_layout_and_writes_it_back() {
+    // Measured from glibc's own `__libc_sigaction`, which builds this struct
+    // on its stack before trapping: handler at 0, flags at 8, restorer at
+    // 16, mask at 24.
+    const HANDLER: u64 = 0;
+    const FLAGS: u64 = 8;
+    const RESTORER: u64 = 16;
+    const MASK: u64 = 24;
+
+    let mut rt = Process::seeded();
+    let mut mem = HostMem;
+    let act = mem.alloc(SIGACTION_SIZE).unwrap();
+    let oldact = mem.alloc(SIGACTION_SIZE).unwrap();
+    let mut bytes = [0u8; SIGACTION_SIZE];
+    // `SIG_IGN`, because a real handler needs a native engine to enter it and
+    // this runtime has no image.
+    bytes[HANDLER as usize..][..8].copy_from_slice(&1u64.to_le_bytes());
+    bytes[FLAGS as usize..][..8].copy_from_slice(&LINUX_SA_SIGINFO.to_le_bytes());
+    bytes[RESTORER as usize..][..8].copy_from_slice(&0x1234u64.to_le_bytes());
+    bytes[MASK as usize..][..8].copy_from_slice(&(1u64 << 10).to_le_bytes());
+    mem.copy_to(act, &bytes).unwrap();
+
+    assert!(matches!(
+        rt.sigaction(12, act, oldact, 8, &mut mem),
+        SysResult::Value(0)
+    ));
+    let stored = rt.sigactions[12].unwrap();
+    assert_eq!(stored.handler, 1);
+    assert_eq!(stored.flags, LINUX_SA_SIGINFO);
+    assert_eq!(stored.restorer, 0x1234);
+    assert_eq!(stored.mask, 1 << 10);
+
+    // `oldact` comes back in the same layout, so a guest can save and
+    // restore an action.
+    assert_eq!(mem.read_u64(oldact + HANDLER).unwrap(), 0);
+    assert_eq!(mem.read_u64(oldact + FLAGS).unwrap(), 0);
+    assert!(matches!(
+        rt.sigaction(12, 0, oldact, 8, &mut mem),
+        SysResult::Value(0)
+    ));
+    assert_eq!(mem.read_u64(oldact + HANDLER).unwrap(), 1);
+    assert_eq!(mem.read_u64(oldact + FLAGS).unwrap(), LINUX_SA_SIGINFO);
+    assert_eq!(mem.read_u64(oldact + RESTORER).unwrap(), 0x1234);
+    assert_eq!(mem.read_u64(oldact + MASK).unwrap(), 1 << 10);
+}
+
+/// A blocking syscall hands back a description instead of performing it.
+///
+/// That is the whole point of `SysResult::Blocking`: the guard from
+/// `runtime()` is a temporary in the caller's statement, so it is gone by
+/// the time the caller has the op. A second guest thread can then make a
+/// syscall while this one is blocked in `read`; before this, it deadlocked
+/// on its first syscall because the lock was held for the read's duration.
+#[test]
+fn a_blocking_syscall_hands_back_an_op_instead_of_performing_it() {
+    let mut mem = HostMem;
+    let buf = mem.alloc(16).unwrap();
+    let op = with_thread(|thread| {
+        runtime().translate(thread, LINUX_SYS_READ, [0, buf, 16, 0, 0, 0], &mut mem)
+    });
+    let SysResult::Blocking(BlockingOp::Read { host, buf: got, len }) = op else {
+        panic!("read did not hand back a blocking op");
+    };
+    assert_eq!(got, buf, "the op names the guest buffer");
+    assert_eq!(len, 16);
+    assert!(host >= 0, "the op names a host descriptor");
+    // Nothing was read, and the lock is free. Both follow from `translate`
+    // having returned rather than performed.
+    assert!(try_runtime().is_some(), "the runtime lock is still held");
+}
+
+/// The restorer stub with no handler running is a guest bug, and the caller
+/// is told so rather than restoring from address 0.
+#[test]
+fn sigreturn_without_a_frame_is_refused() {
+    let mut rt = Process::seeded();
+    let mut thread = Thread::new();
+    let mut mem = HostMem;
+    let mut uc = fake_context();
+    let ucp = uc.as_mut_ptr() as *mut c_void;
+    assert!(!rt.sigreturn(&mut thread, ucp, &mut mem));
+}
+
+/// A thread-local starts as the main thread, because that is the thread that
+/// exists before any `clone`. `set_tid_address` has always reported 1, and
+/// `gettid` now agrees with it.
+#[test]
+fn a_fresh_thread_is_the_main_thread() {
+    let thread = Thread::new();
+    assert!(thread.is_main());
+    assert_eq!(thread.clear_tid, 0);
+    // Linux guarantees the main thread's tid *is* the process id, and guests
+    // use that equality to tell whether they are the main thread.
+    assert_eq!(thread.tid(), sys::pid());
+}
+
+/// Tids are handed out from 2, so `clone`'s return value, `gettid` and
+/// `tgkill`'s target all name the same thread — and none of them collides
+/// with the main thread's, which is the process id.
+#[test]
+fn guest_tids_start_after_the_main_thread() {
+    let mut rt = Process::empty();
+    assert_eq!(rt.take_tid(), FIRST_CLONE_TID);
+    assert_eq!(rt.take_tid(), FIRST_CLONE_TID + 1);
+    assert_ne!(FIRST_CLONE_TID, sys::pid());
+}
+
+/// `clone` refuses anything that is not a thread. A `fork` would need a
+/// second address space, which cold does not have, so it is `ENOSYS` rather
+/// than a half-implemented process.
+#[test]
+fn clone_refuses_anything_but_a_thread() {
+    /// A namespace flag cold does not implement.
+    const LINUX_CLONE_NEWPID: u64 = 0x2000_0000;
+    let thread_flags = LINUX_CLONE_VM | LINUX_CLONE_THREAD | LINUX_CLONE_SIGHAND;
+    assert!(clone_flags_ok(thread_flags));
+    // glibc's and musl's real `pthread_create` flags, which must pass.
+    assert!(clone_flags_ok(
+        thread_flags
+            | LINUX_CLONE_PARENT_SETTID
+            | LINUX_CLONE_CHILD_SETTID
+            | LINUX_CLONE_CHILD_CLEARTID
+    ));
+    // No `CLONE_VM`: that is `fork`.
+    assert!(!clone_flags_ok(LINUX_CLONE_THREAD | LINUX_CLONE_SIGHAND));
+    // No `CLONE_THREAD`: a separate process.
+    assert!(!clone_flags_ok(LINUX_CLONE_VM | LINUX_CLONE_SIGHAND));
+    // `CLONE_VFORK` suspends the parent until the child execs.
+    assert!(!clone_flags_ok(thread_flags | LINUX_CLONE_VFORK));
+    // A namespace or a tracer is not a thread, and must not be silently
+    // ignored: a guest asking for `CLONE_NEWPID` would believe it got one.
+    assert!(!clone_flags_ok(thread_flags | LINUX_CLONE_NEWPID));
+    // `CLONE_THREAD` without `CLONE_SIGHAND` is not a thread on Linux either.
+    assert!(!clone_flags_ok(LINUX_CLONE_VM | LINUX_CLONE_THREAD));
+
+    // A thread with no stack of its own would run on the parent's.
+    let rt = Process::empty();
+    let thread = Thread::new();
+    assert!(matches!(
+        rt.clone_thread(&thread, thread_flags, 0, 0, 0, 0),
+        SysResult::Value(v) if v == errno(LINUX_EINVAL)
+    ));
+    // A well-formed thread on a runtime with no guest: the interpreter has
+    // no handler to leave, so threads are the native engine's alone.
+    assert!(matches!(
+        rt.clone_thread(&thread, thread_flags, 0x1000, 0, 0, 0),
+        SysResult::Value(v) if v == errno(LINUX_ENOSYS)
+    ));
+}
+
+/// `clone3` takes a size so the kernel can grow `struct clone_args`. A size
+/// that does not cover the fields cold reads, or one larger than the struct
+/// it knows, is `EINVAL` rather than a silent misread.
+#[test]
+fn clone3_refuses_a_size_it_cannot_read() {
+    let rt = Process::empty();
+    let thread = Thread::new();
+    let mut mem = HostMem;
+    let args = mem.alloc(CLONE_ARGS_SIZE as usize).unwrap();
+    for size in [0, CLONE_ARGS_MIN - 1, CLONE_ARGS_SIZE + 1] {
+        assert!(
+            matches!(
+                rt.clone3_thread(&thread, args, size, &mut mem),
+                SysResult::Value(v) if v == errno(LINUX_EINVAL)
+            ),
+            "size {size} was accepted"
+        );
+    }
+    // The boundaries themselves are accepted, and get as far as the engine
+    // check — `ENOSYS` on an empty runtime, which is distinguishable from
+    // `EINVAL`. Without this, a range that became empty would still pass.
+    for size in [CLONE_ARGS_MIN, CLONE_ARGS_SIZE] {
+        assert!(
+            matches!(
+                rt.clone3_thread(&thread, args, size, &mut mem),
+                SysResult::Value(v) if v == errno(LINUX_ENOSYS)
+            ),
+            "size {size} was refused"
+        );
+    }
+}
+
+/// `stack + stack_size` comes from the guest, so it can wrap. Unchecked it
+/// would panic inside the trap handler.
+#[test]
+fn clone3_refuses_a_stack_that_wraps() {
+    let rt = Process::empty();
+    let thread = Thread::new();
+    let mut mem = HostMem;
+    let args = mem.alloc(CLONE_ARGS_SIZE as usize).unwrap();
+    mem.write_u64(args + CLONE_ARGS_FLAGS, LINUX_CLONE_VM | LINUX_CLONE_THREAD)
+        .unwrap();
+    mem.write_u64(args + CLONE_ARGS_STACK, u64::MAX - 8).unwrap();
+    mem.write_u64(args + CLONE_ARGS_STACK_SIZE, 0x1000).unwrap();
+    assert!(matches!(
+        rt.clone3_thread(&thread, args, CLONE_ARGS_SIZE, &mut mem),
+        SysResult::Value(v) if v == errno(LINUX_EINVAL)
+    ));
+}
+
+/// The trap immediate names the destination register, so the decoder has to
+/// agree with `patch_thread_pointer` about which immediates exist, and none
+/// of them may collide with another trap's range.
+///
+/// `rt == 31` is `xzr`, which the patcher turns into a `nop` instead of a
+/// trap — so a guest that executes `brk #(BRK_TPIDR + 31)` itself must be
+/// reported as a guest trap rather than answered with a thread pointer.
+#[test]
+fn every_tpidr_trap_names_a_real_register() {
+    for rt in 0..31u16 {
+        let imm = aarch64::BRK_TPIDR + rt;
+        assert_eq!(tpidr_reg(imm), Some(rt as u32));
+        assert_eq!(DlCall::from_imm(imm), None, "brk #{imm} is a dlfcn call");
+        assert_eq!(native_call_index(imm), None, "brk #{imm} is a native call");
+    }
+    for imm in [
+        aarch64::BRK_TPIDR - 1,
+        aarch64::BRK_TPIDR + 31,
+        aarch64::BRK_TPIDR + 32,
+        // glibc's `RSEQ_SIG`, which a guest's rseq abort handler contains.
+        RSEQ_SIG_BRK_IMM,
+    ] {
+        assert_eq!(tpidr_reg(imm), None, "brk #{imm} named a register");
+    }
+}
+
+/// The `msr` half of the thread-pointer trap. A static libc installs its own
+/// pointer once per thread, and the trap has to name the source register so
+/// the handler can read it — the same shape as the `mrs` half, one range
+/// further on.
+#[test]
+fn every_tpidr_set_trap_names_a_real_register() {
+    for rt in 0..31u16 {
+        let imm = aarch64::BRK_TPIDR_SET + rt;
+        assert_eq!(tpidr_set_reg(imm), Some(rt as u32));
+        assert_eq!(tpidr_reg(imm), None, "brk #{imm} is a read, not a write");
+        assert_eq!(DlCall::from_imm(imm), None, "brk #{imm} is a dlfcn call");
+        assert_eq!(native_call_index(imm), None, "brk #{imm} is a native call");
+    }
+    for imm in [
+        aarch64::BRK_TPIDR_SET - 1,
+        aarch64::BRK_TPIDR_SET + 31,
+        aarch64::BRK_TPIDR_SET + 32,
+        RSEQ_SIG_BRK_IMM,
+    ] {
+        assert_eq!(tpidr_set_reg(imm), None, "brk #{imm} named a register");
+    }
+}
+
+/// The main thread's `Thread` cannot hold the process's pointer — it is a
+/// `const` thread-local that cannot read the runtime — so it stores `None`.
+/// A `clone` child that asked for `CLONE_SETTLS` with `tls = 0` stores
+/// `Some(0)`, which is a real pointer of zero on Linux and must not fall
+/// back to the process's block.
+#[test]
+fn a_thread_pointer_of_zero_is_not_the_processs() {
+    let mut rt = Process::empty();
+    rt.tp = 0x7000;
+    assert_eq!(thread_tp(&rt, &Thread::new()), 0x7000);
+    let mut child = Thread::new();
+    child.tp = Some(0);
+    assert_eq!(thread_tp(&rt, &child), 0);
+    child.tp = Some(0x9000);
+    assert_eq!(thread_tp(&rt, &child), 0x9000);
+}
+
+/// `CLONE_SETTLS` is the only way a child gets a pointer of its own; without
+/// it the child inherits the parent's. The argument is honoured even when it
+/// is 0, which is the case a sentinel would get wrong.
+#[test]
+fn clone_settls_is_the_only_way_to_get_a_thread_pointer() {
+    assert_eq!(child_tls(0, 0x9000), None);
+    assert_eq!(child_tls(LINUX_CLONE_SETTLS, 0x9000), Some(0x9000));
+    assert_eq!(child_tls(LINUX_CLONE_SETTLS, 0), Some(0));
+}
+
+/// The native-symbol stubs are `BRK_NATIVE + i`, so the decoder has to stop
+/// at the table's end rather than reading past it.
+#[test]
+fn native_stub_immediates_stop_at_the_table() {
+    for i in 0..NATIVE_SYMBOLS.len() {
+        assert_eq!(native_call_index(aarch64::BRK_NATIVE + i as u16), Some(i));
+    }
+    assert_eq!(native_call_index(aarch64::BRK_NATIVE - 1), None);
+    assert_eq!(
+        native_call_index(aarch64::BRK_NATIVE + NATIVE_SYMBOLS.len() as u16),
+        None
+    );
+}
+
+/// `madvise` is the one syscall that reaches the host's VM system without
+/// going through `Mem`, so it is the one that has to be told what the guest
+/// owns. Without the check a guest could `MADV_FREE` cold's own heap and let
+/// the host reclaim pages the loader is still using.
+#[test]
+fn madvise_only_reaches_the_guests_own_mappings() {
+    let mut rt = Process::empty();
+    let mut thread = Thread::new();
+    let mut mem = HostMem;
+    let page = mem.alloc(PAGE_SIZE as usize).unwrap();
+    let args = |addr: u64, advice: u64| [addr, PAGE_SIZE, advice, 0, 0, 0];
+
+    assert!(matches!(
+        rt.translate(
+            &mut thread,
+            LINUX_SYS_MADVISE,
+            args(page, LINUX_MADV_NORMAL),
+            &mut mem
+        ),
+        SysResult::Value(0)
+    ));
+
+    // Unmapped again, so the registry no longer covers it: the advice must
+    // not reach the host, and Linux answers `ENOMEM` for a range it does not
+    // own.
+    mem.unmap_guest(page, PAGE_SIZE as usize).unwrap();
+    assert!(matches!(
+        rt.translate(
+            &mut thread,
+            LINUX_SYS_MADVISE,
+            args(page, LINUX_MADV_FREE),
+            &mut mem
+        ),
+        SysResult::Value(v) if v == errno(LINUX_ENOMEM)
+    ));
+}
