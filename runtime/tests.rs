@@ -712,9 +712,13 @@ fn the_statfs_layout_is_linuxs() {
 #[test]
 fn the_unsupported_table_is_disjoint_from_the_implemented_ones() {
     let mut seen = std::collections::HashSet::new();
+    let mut names = std::collections::HashSet::new();
     let mut last = None;
     for (nr, name) in UNSUPPORTED_SYSCALLS {
         assert!(seen.insert(*nr), "{name} ({nr}) is listed twice");
+        // A name at two numbers means one of them is wrong, and the numbers
+        // stay ascending either way, so this is the only check that sees it.
+        assert!(names.insert(*name), "{name} is listed at two numbers");
         assert!(!name.is_empty(), "{nr} has no name");
         // Ascending, so a number typed wrong is visible in the diff.
         assert!(
