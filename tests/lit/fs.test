@@ -58,6 +58,10 @@
 ; FILE_IO: {{^}}dupfd=1{{$}}
 ; FILE_IO: {{^}}dupfd read=1{{$}}
 ; FILE_IO: {{^}}dupfd_cloexec=1{{$}}
+; `dup3`'s `O_CLOEXEC` lands on the copy. The copy is a fresh host descriptor,
+; so `dup` does not carry `FD_CLOEXEC` over and cold has to set it.
+; FILE_IO: {{^}}dup3=1{{$}}
+; FILE_IO: {{^}}dup3 cloexec=1{{$}}
 ; FILE_IO: {{^}}unknown=1{{$}}
 
 ; `getdents64`. The listing is read once and handed out a record at a time, so

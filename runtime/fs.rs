@@ -3,7 +3,7 @@
 //! Three modes, chosen with `--fs-mode`: `passthrough` hands paths to the host unchanged, `chroot`
 //! re-roots every path under `--fs-root`, and `deny` refuses anything outside it. Both isolated
 //! modes resolve the path themselves, one component at a time, because a symlink is where a
-//! re-rooted path would escape. Nothing here allocates: it runs inside the SIGTRAP handler.
+//! re-rooted path would escape. `resolve` allocates nothing: it runs inside the SIGTRAP handler.
 
 use crate::runtime::{GUEST_PATH_MAX, LINUX_EACCES, LINUX_ELOOP, LINUX_ENAMETOOLONG};
 use crate::sys;
@@ -22,6 +22,9 @@ pub enum FsMode {
 
 /// Linux's `MAXSYMLINKS`.
 const MAX_SYMLINKS: usize = 40;
+
+/// Linux's `NAME_MAX`: the longest single path component.
+const NAME_MAX: usize = 255;
 
 /// The guest's filesystem view: the mode, the root, and the guest's working directory.
 pub struct FsRoot {
@@ -129,7 +132,8 @@ impl FsRoot {
         let mut at = 0usize;
         let mut links = 0usize;
         // Copied out of `todo` so the symlink splice below can rewrite it.
-        let mut name = [0u8; 256];
+        let mut name = [0u8; NAME_MAX];
+        let mut target = [0u8; GUEST_PATH_MAX];
         while let Some(comp) = next_component(&todo[..todo_len], &mut at) {
             if comp.len() > name.len() {
                 return Err(LINUX_ENAMETOOLONG);
@@ -165,7 +169,6 @@ impl FsRoot {
             if last {
                 continue;
             }
-            let mut target = [0u8; GUEST_PATH_MAX];
             let Ok(n) = sys::readlink_at(sys::AT_FDCWD, &out[..=done], &mut target) else {
                 continue;
             };
@@ -177,11 +180,10 @@ impl FsRoot {
             if n + 1 + rest > GUEST_PATH_MAX {
                 return Err(LINUX_ENAMETOOLONG);
             }
-            let mut spliced = [0u8; GUEST_PATH_MAX];
-            spliced[..n].copy_from_slice(&target[..n]);
-            spliced[n] = b'/';
-            spliced[n + 1..n + 1 + rest].copy_from_slice(&todo[at..todo_len]);
-            todo[..n + 1 + rest].copy_from_slice(&spliced[..n + 1 + rest]);
+            // The target goes in front of what is left, so the rest moves up by `n + 1`.
+            todo.copy_within(at..todo_len, n + 1);
+            todo[..n].copy_from_slice(&target[..n]);
+            todo[n] = b'/';
             todo_len = n + 1 + rest;
             at = 0;
             if target[0] == b'/' {
@@ -201,6 +203,7 @@ impl FsRoot {
             out[0] = b'/';
             done = 1;
         }
+        debug_assert!(done < out.len(), "the append check reserves the terminator");
         out[done] = 0;
         Ok(done)
     }
@@ -319,12 +322,11 @@ mod tests {
 
     #[test]
     fn a_path_that_does_not_fit_is_named_too_long() {
-        let mut fs = FsRoot::new(FsMode::Chroot, b"/r");
+        let fs = FsRoot::new(FsMode::Chroot, b"/r");
         let mut out = [0u8; 8];
         let mut input = b"/aaaaaaaaaaaaaaaaaaaa".to_vec();
         input.push(0);
         assert_eq!(fs.resolve(&input, true, &mut out), Err(LINUX_ENAMETOOLONG));
-        fs.set_cwd(b"/r");
     }
 
     #[test]
@@ -335,11 +337,30 @@ mod tests {
         assert_eq!(fs.cwd(), b"/a/b");
     }
 
-    /// A relative symlink target replaces the component it was found in and its slash, but not the
-    /// floor's. `/tmp` is a relative link to `private/tmp` on macOS: dropping the floor's slash
-    /// leaves the path relative and it escapes.
+    /// A relative symlink target replaces the component it was found in and its slash, and the
+    /// components after it follow the target rather than the link.
     #[test]
-    fn a_relative_symlink_target_keeps_the_path_absolute() {
+    fn a_relative_symlink_target_replaces_its_component() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!("cold-fs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::os::unix::fs::symlink("sub/target", dir.join("link")).expect("symlink");
+
+        let fs = FsRoot::new(FsMode::Chroot, dir.as_os_str().as_bytes());
+        let mut out = [0u8; GUEST_PATH_MAX];
+        let n = fs.resolve(b"/link/x\0", true, &mut out).expect("resolve");
+        let got = String::from_utf8(out[..n].to_vec()).unwrap();
+        let want = format!("{}/sub/target/x", String::from_utf8_lossy(&fs.root));
+        assert_eq!(got, want);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same, one level up: a relative target must not take the floor's slash with it, or the
+    /// path stops being absolute and escapes. Only a root of `/` puts a component at the floor,
+    /// and `/tmp` is the one relative symlink every macOS host has.
+    #[test]
+    fn a_relative_symlink_at_the_root_keeps_the_path_absolute() {
         let Ok(target) = std::fs::read_link("/tmp") else {
             return; // not a symlink on this host
         };

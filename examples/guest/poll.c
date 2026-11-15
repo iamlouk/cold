@@ -67,6 +67,12 @@ int guest_main(u64 *stack) {
         fail("ppoll timeout\n", 9);
     }
 
+    // A timeout pointer outside every mapping is `EFAULT`, not `EINVAL`: the
+    // guest asked a question about memory, and the answer names the memory.
+    if (sys5(SYS_PPOLL, &p, 1, (void *)0x1000, 0, 0) != -EFAULT) {
+        fail("ppoll bad timeout\n", 17);
+    }
+
     // A null timeout means "wait forever", which must still return at once when
     // the descriptor is ready.
     if (sys3(SYS_WRITE, fds[1], "y", 1) != 1) {
