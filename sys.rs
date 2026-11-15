@@ -244,10 +244,18 @@ pub fn host_page_size() -> usize {
 
 /// Environment variables that change the loader's own behaviour, not forwarded to the guest.
 pub const ENV_DEBUG: &str = "COLD_DEBUG";
+/// `COLD_DUMP=1` turns on the crash dump alone, without the `[dbg]` traces. The traces are slow
+/// enough to hide a timing-dependent fault, so the two are separate switches.
+pub const ENV_DUMP: &str = "COLD_DUMP";
 
 /// `COLD_DEBUG=1` turns on the `[dbg]` traces and the crash dump.
 pub fn debug_enabled() -> bool {
     std::env::var_os(ENV_DEBUG).is_some()
+}
+
+/// `COLD_DEBUG` or `COLD_DUMP`: whether a crash prints the register dump.
+pub fn dump_enabled() -> bool {
+    debug_enabled() || std::env::var_os(ENV_DUMP).is_some()
 }
 
 /// How much cold says about itself: 0 silent, 1 the load report, 2 a line per syscall.
@@ -457,7 +465,7 @@ static DEBUG_DUMP: AtomicBool = AtomicBool::new(false);
 /// This is also what gives each *new* guest thread its alternate stack — do not drop the call from
 /// `run_guest_body`.
 pub fn install_crash_handlers() -> Result<(), String> {
-    DEBUG_DUMP.store(debug_enabled(), Ordering::Relaxed);
+    DEBUG_DUMP.store(dump_enabled(), Ordering::Relaxed);
     install_handler(SIGSEGV, segv_handler, SA_ONSTACK | SA_SIGINFO)?;
     install_handler(SIGBUS, segv_handler, SA_ONSTACK | SA_SIGINFO)?;
     Ok(())
@@ -545,6 +553,27 @@ fn put_str(buf: &mut [u8], n: &mut usize, s: &str) {
     }
 }
 
+/// Append `v` as decimal. Only used for register numbers in the crash dump.
+fn put_dec(buf: &mut [u8], n: &mut usize, v: u64) {
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    let mut v = v;
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    for &b in &tmp[i..] {
+        if *n < buf.len() {
+            buf[*n] = b;
+            *n += 1;
+        }
+    }
+}
+
 /// Append `v` as `0x`-prefixed lowercase hex.
 fn put_hex(buf: &mut [u8], n: &mut usize, v: u64) {
     put_str(buf, n, "0x");
@@ -613,14 +642,14 @@ extern "C" fn segv_handler(sig: i32, _info: *mut c_void, uc: *mut c_void) {
             for i in 0..9 {
                 put_str(buf, &mut n, if i == 0 { "\n  x0=" } else { " x" });
                 if i > 0 {
-                    put_hex(buf, &mut n, i as u64);
+                    put_dec(buf, &mut n, i as u64);
                     put_str(buf, &mut n, "=");
                 }
                 put_hex(buf, &mut n, rd(UC_X0 + 8 * i));
             }
-            for i in [16usize, 17, 29] {
+            for i in [16usize, 17, 18, 29] {
                 put_str(buf, &mut n, " x");
-                put_hex(buf, &mut n, i as u64);
+                put_dec(buf, &mut n, i as u64);
                 put_str(buf, &mut n, "=");
                 put_hex(buf, &mut n, rd(UC_X0 + 8 * i));
             }
