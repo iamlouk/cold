@@ -60,6 +60,7 @@ fn starting_the_runtime_keeps_the_state_the_guest_already_had() {
         PathBuf::new(),
         0x40,
         0,
+        FsRoot::new(FsMode::Passthrough, b"/"),
     );
     live.start(fresh);
 

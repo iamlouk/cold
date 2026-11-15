@@ -16,7 +16,30 @@ use clap::{Parser, Subcommand};
 use cold::arch::ArchKind;
 use cold::elf::*;
 use cold::link::Input;
-use cold::load::{EnvSpec, SearchPath};
+use cold::load::{EnvSpec, FsSpec, SearchPath};
+use cold::runtime::FsMode;
+
+/// `--fs-mode`, as clap sees it.
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
+enum FsModeArg {
+    /// the guest sees the host's filesystem as it is
+    #[default]
+    Passthrough,
+    /// every path is resolved inside --fs-root, as chroot would
+    Chroot,
+    /// paths that resolve outside --fs-root are refused
+    Deny,
+}
+
+impl From<FsModeArg> for FsMode {
+    fn from(m: FsModeArg) -> FsMode {
+        match m {
+            FsModeArg::Passthrough => FsMode::Passthrough,
+            FsModeArg::Chroot => FsMode::Chroot,
+            FsModeArg::Deny => FsMode::Deny,
+        }
+    }
+}
 
 /// Educational multi-arch (aarch64/rv64) ELF linker and loader
 #[derive(Parser)]
@@ -59,6 +82,12 @@ enum Cmd {
         /// (repeatable)
         #[arg(short = 'L', long = "library-path", value_name = "DIR")]
         library_path: Vec<PathBuf>,
+        /// how the guest's paths map onto the host's
+        #[arg(long, value_enum, default_value = "passthrough")]
+        fs_mode: FsModeArg,
+        /// the directory the guest is confined to; default: the sysroot
+        #[arg(long, value_name = "DIR")]
+        fs_root: Option<PathBuf>,
         /// drop all host environment variables before applying --env
         #[arg(long)]
         clear_env: bool,
@@ -81,6 +110,12 @@ enum Cmd {
         /// (repeatable)
         #[arg(short = 'L', long = "library-path", value_name = "DIR")]
         library_path: Vec<PathBuf>,
+        /// how the guest's paths map onto the host's
+        #[arg(long, value_enum, default_value = "passthrough")]
+        fs_mode: FsModeArg,
+        /// the directory the guest is confined to; default: the sysroot
+        #[arg(long, value_name = "DIR")]
+        fs_root: Option<PathBuf>,
         /// drop all host environment variables before applying --env
         #[arg(long)]
         clear_env: bool,
@@ -114,13 +149,28 @@ fn main() -> ExitCode {
 fn run(cli: &Cli) -> Result<(), String> {
     match &cli.cmd {
         Cmd::Link { arch, output, entry, objects } => cmd_link(*arch, output, entry, objects),
-        Cmd::Load { arch, run, sysroot, library_path, clear_env, env, file, args } => {
+        Cmd::Load {
+            arch,
+            run,
+            sysroot,
+            library_path,
+            fs_mode,
+            fs_root,
+            clear_env,
+            env,
+            file,
+            args,
+        } => {
             let search = SearchPath::new(sysroot.clone(), library_path.clone());
-            cmd_load(*arch, *run, &search, *clear_env, env, file, args)
+            let fs = FsSpec { mode: (*fs_mode).into(), root: fs_root.clone() };
+            let opts = LoadOpts { arch: *arch, run: *run, search: &search, fs: &fs, clear_env: *clear_env, env };
+            cmd_load(&opts, file, args)
         }
-        Cmd::Run { sysroot, library_path, clear_env, env, file, args } => {
+        Cmd::Run { sysroot, library_path, fs_mode, fs_root, clear_env, env, file, args } => {
             let search = SearchPath::new(sysroot.clone(), library_path.clone());
-            cmd_load(None, true, &search, *clear_env, env, file, args)
+            let fs = FsSpec { mode: (*fs_mode).into(), root: fs_root.clone() };
+            let opts = LoadOpts { arch: None, run: true, search: &search, fs: &fs, clear_env: *clear_env, env };
+            cmd_load(&opts, file, args)
         }
         Cmd::Inspect { file } => cmd_inspect(file),
     }
@@ -155,25 +205,35 @@ fn cmd_link(arch: ArchKind, output: &Path, entry: &str, objects: &[PathBuf]) -> 
     Ok(())
 }
 
-fn cmd_load(
+/// Everything `load` needs that is not the guest's own command line.
+struct LoadOpts<'a> {
     arch: Option<ArchKind>,
     run: bool,
-    search: &SearchPath,
+    search: &'a SearchPath,
+    fs: &'a FsSpec,
     clear_env: bool,
-    env: &[String],
-    file: &Path,
-    args: &[String],
-) -> Result<(), String> {
+    env: &'a [String],
+}
+
+fn cmd_load(opts: &LoadOpts, file: &Path, args: &[String]) -> Result<(), String> {
     let mut vars = Vec::new();
-    for kv in env {
+    for kv in opts.env {
         let (k, v) = kv.split_once('=').ok_or_else(|| format!("--env {kv}: want KEY=VAL"))?;
         vars.push((k.to_string(), v.to_string()));
     }
     // The ELF path is the guest's argv[0]; anything after it is extra argv.
     let mut guest_args = vec![file.to_string_lossy().into_owned()];
     guest_args.extend(args.iter().cloned());
-    let env_spec = EnvSpec { clear: clear_env, vars };
-    let report = cold::load::load(file, arch, run, &guest_args, search, &env_spec)?;
+    let env_spec = EnvSpec { clear: opts.clear_env, vars };
+    let report = cold::load::load(
+        file,
+        opts.arch,
+        opts.run,
+        &guest_args,
+        opts.search,
+        &env_spec,
+        opts.fs,
+    )?;
     print!("{report}");
     // The guest's exit code is in the report, not in cold's exit status: cold
     // succeeded at loading and running it, and a guest that exits 42 is not a

@@ -59,7 +59,10 @@ use simrv64i::Memory;
 // five reach back through `super::*`, so what they define has to be visible
 // here; `pub(crate)` is the widest that needs to be.
 mod dlopen;
+mod fs;
 mod native;
+
+pub use fs::{FsMode, FsRoot};
 mod signal;
 mod syscall;
 mod thread;
@@ -184,6 +187,9 @@ pub(crate) const LINUX_MADV_FREE: u64 = 8;
 // every other Darwin number through unchanged, because the two systems agree on
 // it.
 pub(crate) const LINUX_EPERM: u64 = 1;
+pub(crate) const LINUX_EACCES: u64 = 13;
+pub(crate) const LINUX_ENOTDIR: u64 = 20;
+pub(crate) const LINUX_ERANGE: u64 = 34;
 pub(crate) const LINUX_ESRCH: u64 = 3;
 pub(crate) const LINUX_EBADF: u64 = 9;
 pub(crate) const LINUX_EAGAIN: u64 = 11;
@@ -240,6 +246,7 @@ pub(crate) const LINUX_O_TRUNC: u64 = 0o1000;
 pub(crate) const LINUX_O_APPEND: u64 = 0o2000;
 pub(crate) const LINUX_O_NONBLOCK: u64 = 0o4000;
 pub(crate) const LINUX_O_DIRECTORY: u64 = 0o40000;
+pub(crate) const LINUX_O_NOFOLLOW: u64 = 0o400000;
 pub(crate) const LINUX_O_CLOEXEC: u64 = 0o2000000;
 
 // Linux `fcntl` commands. Darwin agrees up to `F_SETFL` and diverges from
@@ -414,6 +421,8 @@ pub(crate) const GUEST_HEAP_SIZE: usize = 1 << 20;
 /// Darwin's `PATH_MAX`. A longer guest path could not be opened anyway, so this
 /// is also the point at which `openat` answers `ENAMETOOLONG`.
 pub(crate) const GUEST_PATH_MAX: usize = 1024;
+/// Room for a guest path plus the `--fs-root` prefix in front of it.
+pub(crate) const PATH_BUF: usize = GUEST_PATH_MAX * 2;
 /// Linux's default `RLIMIT_NOFILE`. A guest that asks for more descriptors than
 /// this gets `EMFILE` rather than an unbounded table.
 pub(crate) const MAX_GUEST_FDS: usize = 1024;
@@ -739,6 +748,9 @@ pub(crate) struct Process {
     /// The guest's `prctl(PR_SET_NAME)` string, 16 bytes NUL-padded. Nothing
     /// reads it but `PR_GET_NAME`: the host thread keeps its own name.
     comm: [u8; 16],
+    /// How the guest's paths map onto the host's, and the guest's cwd when they
+    /// do not map one to one.
+    fs: FsRoot,
 }
 
 /// The half of the loader's state that belongs to one thread.
@@ -1892,6 +1904,7 @@ impl Process {
             futex: FutexTable::default(),
             warned: std::collections::HashSet::new(),
             comm: *b"cold\0\0\0\0\0\0\0\0\0\0\0\0",
+            fs: FsRoot::new(FsMode::Passthrough, b"/"),
         }
     }
 
@@ -1924,6 +1937,7 @@ impl Process {
         root: PathBuf,
         tp: u64,
         native_base: u64,
+        fs: FsRoot,
     ) -> Process {
         Process {
             global_len: images.len(),
@@ -1933,8 +1947,36 @@ impl Process {
             root,
             tp,
             native_base,
+            fs,
             ..Process::empty()
         }
+    }
+
+    /// How the guest's paths map onto the host's.
+    pub(crate) fn fs(&self) -> &FsRoot {
+        &self.fs
+    }
+
+    /// The guest's `chdir`.
+    ///
+    /// In passthrough the host's cwd is the guest's, so the host does the work.
+    /// When the guest is isolated cold tracks the cwd and leaves the host's
+    /// alone: cold's own file access must not move with the guest.
+    pub(crate) fn chdir(&mut self, path: &[u8]) -> Result<(), u64> {
+        if self.fs.mode() == FsMode::Passthrough {
+            return sys::chdir_path(path).map_err(guest_errno);
+        }
+        // Already resolved, so this only has to check it is a directory.
+        let st = sys::fstatat_path(sys::AT_FDCWD, path).map_err(guest_errno)?;
+        if st.st_mode & sys::S_IFMT != sys::S_IFDIR {
+            return Err(LINUX_ENOTDIR);
+        }
+        let path = match path.iter().position(|&b| b == 0) {
+            Some(n) => &path[..n],
+            None => path,
+        };
+        self.fs.set_cwd(path);
+        Ok(())
     }
 
     /// Take over the state the loader built, keeping what the guest already

@@ -173,7 +173,11 @@ pub(crate) fn guest_errno(host: i32) -> u64 {
 /// The syscall path must not allocate, so the buffer is the caller's. A path
 /// longer than `GUEST_PATH_MAX` is `ENAMETOOLONG` — Darwin's own limit, so a
 /// longer one could not be opened anyway.
-pub(crate) fn guest_path<'b>(mem: &dyn Mem, addr: u64, buf: &'b mut [u8]) -> Result<&'b [u8], u64> {
+pub(crate) fn guest_path_raw<'b>(
+    mem: &dyn Mem,
+    addr: u64,
+    buf: &'b mut [u8],
+) -> Result<&'b [u8], u64> {
     for i in 0..buf.len() {
         // Checked: `addr` is the guest's, and a path that starts near the top of
         // the address space would otherwise wrap into a low page — or panic the
@@ -188,6 +192,25 @@ pub(crate) fn guest_path<'b>(mem: &dyn Mem, addr: u64, buf: &'b mut [u8]) -> Res
         }
     }
     Err(LINUX_ENAMETOOLONG)
+}
+
+/// The same, then rewritten into the host path the guest's filesystem view
+/// calls for. `buf` has to hold the guest path plus the `--fs-root` prefix.
+///
+/// `follow_last` is whether the syscall follows a symlink in the final
+/// component. It only matters when the guest is isolated; passthrough hands the
+/// path to the host, which applies the syscall's own rule.
+pub(crate) fn guest_path<'b>(
+    fs: &FsRoot,
+    mem: &dyn Mem,
+    addr: u64,
+    follow_last: bool,
+    buf: &'b mut [u8],
+) -> Result<&'b [u8], u64> {
+    let mut raw = [0u8; GUEST_PATH_MAX];
+    let raw = guest_path_raw(mem, addr, &mut raw)?;
+    let n = fs.resolve(raw, follow_last, buf)?;
+    Ok(&buf[..=n])
 }
 
 /// Linux `O_*` bits to Darwin's. The two agree on nothing but `O_RDONLY`, so
@@ -1077,8 +1100,8 @@ impl Process {
                 let Some(host_dir) = self.host_dirfd(dirfd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
-                let mut buf = [0u8; GUEST_PATH_MAX];
-                let path = match guest_path(mem, path, &mut buf) {
+                let mut buf = [0u8; PATH_BUF];
+                let path = match guest_path(self.fs(), mem, path, flags & LINUX_O_NOFOLLOW == 0, &mut buf) {
                     Ok(p) => p.to_vec(),
                     Err(e) => return SysResult::Value(errno(e)),
                 };
@@ -1264,8 +1287,8 @@ impl Process {
             }
             LINUX_SYS_NEWFSTATAT => {
                 let (dirfd, path, buf, flags) = (a[0], a[1], a[2], a[3]);
-                let mut pbuf = [0u8; GUEST_PATH_MAX];
-                let path = match guest_path(mem, path, &mut pbuf) {
+                let mut pbuf = [0u8; PATH_BUF];
+                let path = match guest_path(self.fs(), mem, path, flags & LINUX_AT_SYMLINK_NOFOLLOW == 0, &mut pbuf) {
                     Ok(p) => p,
                     Err(e) => return SysResult::Value(errno(e)),
                 };
@@ -1283,7 +1306,14 @@ impl Process {
                 let Some(host_dir) = self.host_dirfd(dirfd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
-                match sys::fstatat_path(host_dir, path) {
+                // `lstat` is `fstatat` with `AT_SYMLINK_NOFOLLOW`, and it is
+                // the only flag this call takes.
+                let host_flags =
+                    match host_at_flag(flags, LINUX_AT_SYMLINK_NOFOLLOW, sys::AT_SYMLINK_NOFOLLOW) {
+                        Ok(f) => f,
+                        Err(e) => return SysResult::Value(errno(e)),
+                    };
+                match sys::fstatat_path_flags(host_dir, path, host_flags) {
                     Ok(st) => write_stat(mem, buf, &st),
                     Err(e) => SysResult::Value(guest_errno(e)),
                 }
@@ -1297,8 +1327,8 @@ impl Process {
                 let Some(dir) = self.host_dirfd(dirfd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
-                let mut buf = [0u8; GUEST_PATH_MAX];
-                let path = match guest_path(mem, path, &mut buf) {
+                let mut buf = [0u8; PATH_BUF];
+                let path = match guest_path(self.fs(), mem, path, false, &mut buf) {
                     Ok(p) => p,
                     Err(e) => return SysResult::Value(errno(e)),
                 };
@@ -1312,8 +1342,8 @@ impl Process {
                 let Some(dir) = self.host_dirfd(dirfd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
-                let mut buf = [0u8; GUEST_PATH_MAX];
-                let path = match guest_path(mem, path, &mut buf) {
+                let mut buf = [0u8; PATH_BUF];
+                let path = match guest_path(self.fs(), mem, path, false, &mut buf) {
                     Ok(p) => p,
                     Err(e) => return SysResult::Value(errno(e)),
                 };
@@ -1331,13 +1361,15 @@ impl Process {
                 let Some(dir) = self.host_dirfd(dirfd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
+                // The target is stored verbatim: it is a guest path, and it is
+                // resolved when something follows it.
                 let mut tbuf = [0u8; GUEST_PATH_MAX];
-                let target = match guest_path(mem, target, &mut tbuf) {
+                let target = match guest_path_raw(mem, target, &mut tbuf) {
                     Ok(p) => p,
                     Err(e) => return SysResult::Value(errno(e)),
                 };
-                let mut pbuf = [0u8; GUEST_PATH_MAX];
-                let path = match guest_path(mem, path, &mut pbuf) {
+                let mut pbuf = [0u8; PATH_BUF];
+                let path = match guest_path(self.fs(), mem, path, false, &mut pbuf) {
                     Ok(p) => p,
                     Err(e) => return SysResult::Value(errno(e)),
                 };
@@ -1354,13 +1386,13 @@ impl Process {
                 else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
-                let mut obuf = [0u8; GUEST_PATH_MAX];
-                let oldpath = match guest_path(mem, oldpath, &mut obuf) {
+                let mut obuf = [0u8; PATH_BUF];
+                let oldpath = match guest_path(self.fs(), mem, oldpath, flags & LINUX_AT_SYMLINK_FOLLOW != 0, &mut obuf) {
                     Ok(p) => p,
                     Err(e) => return SysResult::Value(errno(e)),
                 };
-                let mut nbuf = [0u8; GUEST_PATH_MAX];
-                let newpath = match guest_path(mem, newpath, &mut nbuf) {
+                let mut nbuf = [0u8; PATH_BUF];
+                let newpath = match guest_path(self.fs(), mem, newpath, false, &mut nbuf) {
                     Ok(p) => p,
                     Err(e) => return SysResult::Value(errno(e)),
                 };
@@ -1388,13 +1420,13 @@ impl Process {
                 else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
-                let mut obuf = [0u8; GUEST_PATH_MAX];
-                let oldpath = match guest_path(mem, oldpath, &mut obuf) {
+                let mut obuf = [0u8; PATH_BUF];
+                let oldpath = match guest_path(self.fs(), mem, oldpath, false, &mut obuf) {
                     Ok(p) => p,
                     Err(e) => return SysResult::Value(errno(e)),
                 };
-                let mut nbuf = [0u8; GUEST_PATH_MAX];
-                let newpath = match guest_path(mem, newpath, &mut nbuf) {
+                let mut nbuf = [0u8; PATH_BUF];
+                let newpath = match guest_path(self.fs(), mem, newpath, false, &mut nbuf) {
                     Ok(p) => p,
                     Err(e) => return SysResult::Value(errno(e)),
                 };
@@ -1419,8 +1451,8 @@ impl Process {
                 if mode & !(LINUX_R_OK | LINUX_W_OK | LINUX_X_OK) != 0 {
                     return SysResult::Value(errno(LINUX_EINVAL));
                 }
-                let mut buf = [0u8; GUEST_PATH_MAX];
-                let path = match guest_path(mem, path, &mut buf) {
+                let mut buf = [0u8; PATH_BUF];
+                let path = match guest_path(self.fs(), mem, path, true, &mut buf) {
                     Ok(p) => p,
                     Err(e) => return SysResult::Value(errno(e)),
                 };
@@ -1430,20 +1462,26 @@ impl Process {
                 }
             }
             LINUX_SYS_CHDIR => {
-                let mut buf = [0u8; GUEST_PATH_MAX];
-                let path = match guest_path(mem, a[0], &mut buf) {
+                let mut buf = [0u8; PATH_BUF];
+                let path = match guest_path(self.fs(), mem, a[0], true, &mut buf) {
                     Ok(p) => p,
                     Err(e) => return SysResult::Value(errno(e)),
                 };
-                match sys::chdir_path(path) {
+                match self.chdir(path) {
                     Ok(()) => SysResult::Value(0),
-                    Err(e) => SysResult::Value(guest_errno(e)),
+                    Err(e) => SysResult::Value(errno(e)),
                 }
             }
             LINUX_SYS_FCHDIR => {
                 let Some(host) = self.host_fd(a[0]) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
+                // An isolated guest's cwd is cold's to track, and a descriptor
+                // does not say where it points: refuse rather than let the two
+                // views drift apart.
+                if self.fs().mode() != FsMode::Passthrough {
+                    return SysResult::Value(errno(LINUX_ENOSYS));
+                }
                 match sys::fchdir_fd(host) {
                     Ok(()) => SysResult::Value(0),
                     Err(e) => SysResult::Value(guest_errno(e)),
@@ -1463,8 +1501,8 @@ impl Process {
                 let Some(dir) = self.host_dirfd(dirfd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
-                let mut buf = [0u8; GUEST_PATH_MAX];
-                let path = match guest_path(mem, path, &mut buf) {
+                let mut buf = [0u8; PATH_BUF];
+                let path = match guest_path(self.fs(), mem, path, true, &mut buf) {
                     Ok(p) => p,
                     Err(e) => return SysResult::Value(errno(e)),
                 };
@@ -1487,8 +1525,8 @@ impl Process {
                 let Some(dir) = self.host_dirfd(dirfd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
-                let mut buf = [0u8; GUEST_PATH_MAX];
-                let path = match guest_path(mem, path, &mut buf) {
+                let mut buf = [0u8; PATH_BUF];
+                let path = match guest_path(self.fs(), mem, path, flags & LINUX_AT_SYMLINK_NOFOLLOW == 0, &mut buf) {
                     Ok(p) => p,
                     Err(e) => return SysResult::Value(errno(e)),
                 };
@@ -1506,8 +1544,8 @@ impl Process {
                 let Some(dir) = self.host_dirfd(dirfd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
-                let mut buf = [0u8; GUEST_PATH_MAX];
-                let path = match guest_path(mem, path, &mut buf) {
+                let mut buf = [0u8; PATH_BUF];
+                let path = match guest_path(self.fs(), mem, path, flags & LINUX_AT_SYMLINK_NOFOLLOW == 0, &mut buf) {
                     Ok(p) => p,
                     Err(e) => return SysResult::Value(errno(e)),
                 };
@@ -1561,8 +1599,8 @@ impl Process {
             }
             LINUX_SYS_STATFS => {
                 let (path, buf) = (a[0], a[1]);
-                let mut pbuf = [0u8; GUEST_PATH_MAX];
-                let path = match guest_path(mem, path, &mut pbuf) {
+                let mut pbuf = [0u8; PATH_BUF];
+                let path = match guest_path(self.fs(), mem, path, true, &mut pbuf) {
                     Ok(p) => p,
                     Err(e) => return SysResult::Value(errno(e)),
                 };
@@ -2263,8 +2301,8 @@ impl Process {
                 let Some(host_dir) = self.host_dirfd(dirfd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
-                let mut pbuf = [0u8; GUEST_PATH_MAX];
-                let path = match guest_path(mem, path, &mut pbuf) {
+                let mut pbuf = [0u8; PATH_BUF];
+                let path = match guest_path(self.fs(), mem, path, false, &mut pbuf) {
                     Ok(p) => p.to_vec(),
                     Err(e) => return SysResult::Value(errno(e)),
                 };
@@ -2288,17 +2326,29 @@ impl Process {
                     return SysResult::Value(errno(LINUX_EINVAL));
                 }
                 let mut out = vec![0u8; len as usize];
-                match sys::getcwd_host(&mut out) {
-                    Ok(n) => {
-                        // Linux returns the length including the NUL.
-                        let n = n + 1;
-                        if mem.copy_to(buf, &out[..n]).is_err() {
-                            return SysResult::Value(errno(LINUX_EFAULT));
+                let n = match self.fs().mode() {
+                    // The guest's cwd is the host's, so ask the host.
+                    FsMode::Passthrough => match sys::getcwd_host(&mut out) {
+                        Ok(n) => n,
+                        Err(e) => return SysResult::Value(guest_errno(e)),
+                    },
+                    // An isolated guest's cwd is cold's to track, and it is
+                    // already the path the guest should see.
+                    _ => {
+                        let cwd = self.fs().cwd();
+                        if cwd.len() + 1 > out.len() {
+                            return SysResult::Value(errno(LINUX_ERANGE));
                         }
-                        SysResult::Value(n as u64)
+                        out[..cwd.len()].copy_from_slice(cwd);
+                        cwd.len()
                     }
-                    Err(e) => SysResult::Value(guest_errno(e)),
+                };
+                // Linux returns the length including the NUL.
+                let n = n + 1;
+                if mem.copy_to(buf, &out[..n]).is_err() {
+                    return SysResult::Value(errno(LINUX_EFAULT));
                 }
+                SysResult::Value(n as u64)
             }
             LINUX_SYS_UNAME => {
                 let buf = a[0];

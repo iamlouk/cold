@@ -1097,8 +1097,15 @@ pub fn fstat_fd(fd: i32) -> Result<DarwinStat, i32> {
 }
 
 pub fn fstatat_path(dirfd: i32, path: &[u8]) -> Result<DarwinStat, i32> {
+    fstatat_path_flags(dirfd, path, 0)
+}
+
+/// The same, with Darwin's `AT_*` flags — `AT_SYMLINK_NOFOLLOW` is what makes
+/// it an `lstat`.
+pub fn fstatat_path_flags(dirfd: i32, path: &[u8], flags: i32) -> Result<DarwinStat, i32> {
     let mut st: DarwinStat = unsafe { std::mem::zeroed() };
-    if unsafe { fstatat(dirfd, path.as_ptr(), &mut st as *mut DarwinStat as *mut c_void, 0) } != 0 {
+    if unsafe { fstatat(dirfd, path.as_ptr(), &mut st as *mut DarwinStat as *mut c_void, flags) } != 0
+    {
         return Err(last_errno());
     }
     Ok(st)

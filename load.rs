@@ -31,6 +31,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::aarch64;
@@ -38,7 +39,7 @@ use crate::arch::{Arch, ArchKind, DynKind};
 use crate::elf::*;
 use crate::mem::{HostMem, Mem};
 use crate::rtld::{call_libc_early_init, install_rtld_hooks, install_tls_geometry};
-use crate::runtime::{self, Process};
+use crate::runtime::{self, FsMode, FsRoot, Process};
 use crate::sys;
 
 #[cfg(feature = "rv64")]
@@ -660,6 +661,23 @@ impl SearchPath {
     }
 }
 
+/// What the guest sees of the filesystem, from `--fs-mode` and `--fs-root`.
+#[derive(Clone, Debug, Default)]
+pub struct FsSpec {
+    pub mode: FsMode,
+    /// The directory the guest is confined to. `None` means the sysroot, which
+    /// is the directory the guest's own libraries came from.
+    pub root: Option<PathBuf>,
+}
+
+impl FsSpec {
+    /// The view to hand the runtime, once the sysroot is known.
+    fn resolve(&self, sysroot: &Path) -> FsRoot {
+        let root = self.root.as_deref().unwrap_or(sysroot);
+        FsRoot::new(self.mode, root.as_os_str().as_bytes())
+    }
+}
+
 /// Load `path`, and with `run` execute it.
 ///
 /// `arch` may be `None`, in which case the ELF header decides — that is what
@@ -673,6 +691,7 @@ pub fn load(
     guest_args: &[String],
     search: &SearchPath,
     env: &EnvSpec,
+    fs: &FsSpec,
 ) -> Result<LoadReport, String> {
     let file = read_leaked(path)?;
     let ehdr = parse_ehdr(file)?;
@@ -694,6 +713,7 @@ pub fn load(
         })?,
     };
     let root = search.root.clone().unwrap_or_else(|| default_sysroot(arch));
+    let fs = fs.resolve(&root);
     // A natively executed guest must be position-independent: XNU rejects
     // MAP_JIT|MAP_FIXED, so the kernel has to choose the base address. The
     // interpreter has no such constraint — it places the image itself.
@@ -882,7 +902,7 @@ pub fn load(
     if run {
         let (code, rtld_slots) = match arch {
             ArchKind::AArch64 => {
-                let rt = Process::new(images, scope, search.dirs.clone(), root, tp, native_base);
+                let rt = Process::new(images, scope, search.dirs.clone(), root, tp, native_base, fs);
                 runtime::run_guest(rt, entry, &inits.run, guest_args, env, mem)?
             }
             #[cfg(feature = "rv64")]
