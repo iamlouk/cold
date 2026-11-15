@@ -93,11 +93,29 @@ typedef unsigned char u8;
 #define FUTEX_WAIT 0
 #define FUTEX_WAKE 1
 #define FUTEX_CMP_REQUEUE 4
+#define FUTEX_WAKE_OP 5
 #define FUTEX_WAIT_BITSET 9
 #define FUTEX_WAKE_BITSET 10
 // The bitset that matches every waiter, which is what a plain `FUTEX_WAIT`
 // implies.
 #define FUTEX_BITSET_MATCH_ANY 0xffffffff
+
+// `FUTEX_WAKE_OP`'s `val3`: the op, the comparison, the op's argument and the
+// comparison's argument, packed into one word.
+#define FUTEX_OP_SET 0
+#define FUTEX_OP_ADD 1
+#define FUTEX_OP_OR 2
+#define FUTEX_OP_ANDN 3
+#define FUTEX_OP_XOR 4
+#define FUTEX_OP_CMP_EQ 0
+#define FUTEX_OP_CMP_NE 1
+#define FUTEX_OP_CMP_LT 2
+#define FUTEX_OP_CMP_LE 3
+#define FUTEX_OP_CMP_GT 4
+#define FUTEX_OP_CMP_GE 5
+#define FUTEX_OP(op, oparg, cmp, cmparg)                                       \
+    ((((op) & 0xf) << 28) | (((cmp) & 0xf) << 24) | (((oparg) & 0xfff) << 12) | \
+     ((cmparg) & 0xfff))
 
 // Signals, and the two numbers cold reports differently from Linux.
 #define SIGUSR1 10
@@ -229,6 +247,8 @@ static inline void *mmap_anon(u64 len) {
 #define CLOCK_PROCESS_CPUTIME_ID 2
 #define CLOCK_THREAD_CPUTIME_ID 3
 #define CLOCK_MONOTONIC_RAW 4
+#define CLOCK_REALTIME_COARSE 5
+#define CLOCK_MONOTONIC_COARSE 6
 #define CLOCK_BOOTTIME 7
 
 struct timespec {

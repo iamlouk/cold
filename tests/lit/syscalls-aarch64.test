@@ -18,11 +18,24 @@
 ; the guest did not name take the protection too — so it is announced rather than
 ; done silently. The fixture protects one 4 KiB page that is not on a 16 KiB
 ; boundary, which is the smallest range that has to be widened.
+;
+; The warning is about the *rounded* range, because that is the range Linux
+; protects: a length that is not a whole number of guest pages is rounded up
+; first, so a 16383-byte range at a host-page boundary is exactly one host page
+; and must not warn. The fixture makes that call too, and the `CHECK-NOT` below
+; is what pins it — without the rounding the same call warns a second time.
+;
+; The two error cases are Linux's: a range that wraps the address space is
+; `ENOMEM` (not `EINVAL`), and a zero length is a no-op that returns 0.
 ; RUN: mkdir -p %t.d
 ; RUN: %cold load --arch aarch64 --run %fixtures/syscalls.elf 2>&1 | %FileCheck %s
 
 ; The warning goes to stderr and the guest's own line to stdout, both before the
-; loader's report, so the order is fixed.
+; loader's report, so the order is fixed. The fixture widens exactly twice — the
+; same 4 KiB page, once read-only and once read-write — and the `CHECK-NOT` is
+; what says the rounded 16383-byte call did not widen a third time.
 ; CHECK: warning: guest mprotect({{0x[0-9a-f]+}}, {{0x[0-9a-f]+}}) widened to the host page [{{0x[0-9a-f]+}}, {{0x[0-9a-f]+}}): guest pages in that range take this protection too
+; CHECK: warning: guest mprotect({{0x[0-9a-f]+}}, {{0x[0-9a-f]+}}) widened to the host page [{{0x[0-9a-f]+}}, {{0x[0-9a-f]+}}): guest pages in that range take this protection too
+; CHECK-NOT: warning: guest mprotect(
 ; CHECK: {{^}}syscalls{{$}}
 ; CHECK: guest exit code: 0

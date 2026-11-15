@@ -18,6 +18,13 @@
 // 4 KiB page — which is exactly what a libc does for a thread's guard page —
 // would get `EINVAL` from a pass-through. cold rounds out to host pages, so the
 // sub-host-page range below has to succeed.
+//
+// The length is rounded up to whole guest pages first, which is Linux's own
+// order, so the range cold compares against the host's is the range Linux would
+// have protected. That is what decides whether the round-out is announced: a
+// 16383-byte range at a host-page boundary is exactly one host page and must not
+// warn. A zero length is a no-op and a wrapping one is `ENOMEM`, both as Linux
+// has them.
 #include "guest.h"
 
 #define SYS_RSEQ 293
@@ -71,12 +78,15 @@ int guest_main(u64 *stack) {
     if (sys3(SYS_RSEQ, 0x100000000000, sizeof area, 0) != -EFAULT) {
         fail("rseq bad pointer\n", 18);
     }
-    // Unregistering names no area, and a call that names one is malformed.
-    if (sys3(SYS_RSEQ, 0, 0, 1) != 0) {
+    // Unregistering names the area it registered and that area's length, and
+    // Linux refuses anything else. cold tracks neither, so the length is the
+    // half of the check it can make: the struct's own length is the unregister
+    // glibc would make, and a call that names no length is malformed.
+    if (sys3(SYS_RSEQ, &area, sizeof area, 1) != 0) {
         fail("rseq unregister\n", 19);
     }
-    if (sys3(SYS_RSEQ, &area, 0, 1) != -EINVAL) {
-        fail("rseq unregister with an area\n", 20);
+    if (sys3(SYS_RSEQ, 0, 0, 1) != -EINVAL) {
+        fail("rseq unregister without a length\n", 20);
     }
     // Registering again after unregistering, so the rest of the fixture runs
     // with the area glibc would have.
@@ -148,11 +158,27 @@ int guest_main(u64 *stack) {
     if (sys3(SYS_MPROTECT, half + 1, 4096, PROT_READ) != -EINVAL) {
         fail("mprotect unaligned\n", 13);
     }
-    // A length that wraps the address space is `EINVAL` too, and this is the one
-    // that used to panic the loader: the host range arithmetic overflowed before
-    // the host ever saw the call.
-    if (sys3(SYS_MPROTECT, page, 0xFFFFFFFFFFFFF000, PROT_READ) != -EINVAL) {
+    // A length that wraps the address space is `ENOMEM`, which is what Linux's
+    // `do_mprotect_pkey` answers once the rounded range wraps — not `EINVAL`.
+    // This is also the call that used to panic the loader: the host range
+    // arithmetic overflowed before the host ever saw it.
+    if (sys3(SYS_MPROTECT, page, 0xFFFFFFFFFFFFF000, PROT_READ) != -ENOMEM) {
         fail("mprotect wrapping length\n", 22);
+    }
+    // A length that is not a whole number of guest pages is rounded up to one,
+    // as Linux does, so the range cold compares against the host's is the
+    // rounded one. Here the rounded range is exactly one host page, so nothing
+    // is widened and there is no warning — the lit test asserts its absence.
+    if (sys3(SYS_MPROTECT, page, 16383, PROT_READ | PROT_WRITE) != 0) {
+        fail("mprotect rounded length\n", 23);
+    }
+    // A zero length is a no-op on Linux, not an error.
+    if (sys3(SYS_MPROTECT, page, 0, PROT_READ) != 0) {
+        fail("mprotect zero length\n", 24);
+    }
+    // And so is a zero-length `munmap`.
+    if (sys2(SYS_MUNMAP, page, 0) != 0) {
+        fail("munmap zero length\n", 25);
     }
 
     puts_raw("syscalls\n");
