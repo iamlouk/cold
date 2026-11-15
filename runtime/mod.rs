@@ -19,9 +19,9 @@ use crate::elf::PAGE_SIZE;
 use crate::load::{
     apply_ifuncs, build_initial_stack, find_image, find_library, init_functions, leak_str,
     load_needed, patch_and_seal, read_leaked, relocate, EnvSpec, ExecSpec, Image, PendingIfunc,
-    Scope, STACK_SIZE,
+    RelocCtx, Scope, STACK_SIZE,
 };
-use crate::rtld::{build_link_map, global, linkmap, setup_rtld_global, sym_addr};
+use crate::rtld::{build_link_map, global, linkmap, setup_rtld_global};
 use crate::mem::{HostMem, Mem, MAP_ANONYMOUS, PROT_EXEC, PROT_WRITE};
 use crate::sys;
 use crate::sys::HostThread;

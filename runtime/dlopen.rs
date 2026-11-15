@@ -1,12 +1,12 @@
-//! `dlopen` and friends: the `struct dlfcn_hook` cold installs in ld.so's `_rtld_global_ro`, the
-//! stubs the guest calls through, and the lock boundary.
+//! `dlopen` and friends: the `struct dlfcn_hook` cold installs in ld.so's
+//! `_rtld_global_ro`, the stubs the guest calls through, and the lock boundary.
 
 use std::ops::Range;
 
 use super::*;
 use crate::elf::STT_GNU_IFUNC;
 use crate::load::call_ifunc_resolver;
-use crate::rtld::dlfcn;
+use crate::rtld::{dlfcn, rtld_global_ro};
 
 /// One entry of `struct dlfcn_hook`, in libc's order. The stub for entry `i` is `brk #(BRK_LOADER +
 /// i)`, so the immediate *is* the index.
@@ -66,7 +66,9 @@ pub(crate) const DLERROR_BUF_LEN: u64 = 4096;
 /// functions: each traps back into the loader, which does the work. Returns how many entries were
 /// installed, or 0 for a guest with no ld.so.
 pub(crate) fn install_dlfcn_hook(images: &[Image], scope: &Scope, mem: &mut dyn Mem) -> Result<usize, String> {
-    let Some(rtld_global_ro) = sym_addr(images, scope, "_rtld_global_ro") else {
+    // The same offset check every other `_rtld_global_ro` write gets: this is the
+    // furthest field cold touches, so a glibc bump has to fail here too.
+    let Some(ro) = rtld_global_ro(images, scope)? else {
         return Ok(0);
     };
     let stub_size = (aarch64::LOADER_STUB_WORDS * 4) as u64;
@@ -86,7 +88,7 @@ pub(crate) fn install_dlfcn_hook(images: &[Image], scope: &Scope, mem: &mut dyn 
         mem.write_u64(base + table_at + i as u64 * 8, at)?;
     }
     mem.seal_exec(base, page)?;
-    mem.write_u64(rtld_global_ro + dlfcn::HOOK_IN_RTLD_GLOBAL_RO, base + table_at)?;
+    mem.write_u64(ro + dlfcn::HOOK_IN_RTLD_GLOBAL_RO, base + table_at)?;
     Ok(DlCall::ALL.len())
 }
 
@@ -94,7 +96,11 @@ pub(crate) fn install_dlfcn_hook(images: &[Image], scope: &Scope, mem: &mut dyn 
 pub(crate) fn guest_str(mem: &dyn Mem, addr: u64) -> Result<String, String> {
     let mut out = Vec::new();
     for i in 0..MAX_GUEST_STRING {
-        let b = mem.bytes(addr + i, 1)?[0];
+        // Checked: `addr` is the guest's, and a string near the top of the space would wrap.
+        let at = addr
+            .checked_add(i)
+            .ok_or_else(|| format!("the string at {addr:#x} wraps the address space"))?;
+        let b = mem.bytes(at, 1)?[0];
         if b == 0 {
             return Ok(String::from_utf8_lossy(&out).into_owned());
         }
@@ -131,10 +137,10 @@ pub(crate) fn dispatch(call: DlCall, args: &[u64; 6], mem: &mut dyn Mem) -> u64 
 pub(crate) fn dl_open(file: u64, mode: i32, mem: &mut dyn Mem) -> u64 {
     // `dlopen(NULL, ...)` names no library: it asks for a handle on everything loaded.
     if file == 0 {
-        let handle = runtime().images.first().map(|i| i.map);
+        let handle = runtime().images.first().map_or(0, |i| i.map);
         return match handle {
-            Some(handle) => handle,
-            None => fail("dlopen: no guest is running".into(), 0),
+            0 => fail("dlopen(NULL): no guest is running".into(), 0),
+            handle => handle,
         };
     }
     let name = match guest_str(mem, file) {
@@ -326,16 +332,14 @@ impl Process {
         }
         let scope = self.group_scope(start);
         let mut skipped = Vec::new();
-        let (_, ifuncs) = relocate(
-            &self.images,
-            group.clone(),
-            &scope,
-            &*a,
-            mem,
-            self.native_base,
-            self.tp,
-            &mut skipped,
-        )?;
+        let ctx = RelocCtx {
+            images: &self.images,
+            scope: &scope,
+            a: &*a,
+            native_base: self.native_base,
+            tp: self.tp,
+        };
+        let (_, ifuncs) = relocate(&ctx, group.clone(), mem, &mut skipped)?;
         if !skipped.is_empty() {
             return Err(format!("{name}: unsupported relocation type(s) {skipped:?}"));
         }
@@ -398,6 +402,10 @@ impl Process {
 
     /// The address `name` resolves to, as seen through `handle`, and its symbol type: an
     /// `STT_GNU_IFUNC` answer is the resolver, which the caller must call.
+    ///
+    /// TODO(perf): the two non-`RTLD_DEFAULT` arms rebuild a `Scope` from every dynsym of
+    /// every image in it, which is ~3700 hash inserts per `dlsym` against glibc. Cache one
+    /// per handle, invalidated by `dlopen`.
     pub(crate) fn sym(&self, handle: u64, name: &str, caller: u64) -> Result<(u64, u8), String> {
         let found = match handle {
             RTLD_DEFAULT => self.global.lookup(&self.images, None, name, None),
@@ -442,9 +450,6 @@ impl Process {
     /// removing symbols other libraries may have bound to, so cold takes the `RTLD_NODELETE` answer
     /// for every library.
     pub(crate) fn close(&mut self, handle: u64) -> Result<(), String> {
-        if self.images.is_empty() {
-            return Err("dlclose: no guest is running".into());
-        }
         self.image_of_handle(handle).map(|_| ())
     }
 

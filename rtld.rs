@@ -25,11 +25,19 @@ use crate::sys;
 /// `dlerror` `[hook+0x20]`, `dladdr` `[hook+0x28]`, `dladdr1` `[hook+0x30]`,
 /// `dlinfo` `[hook+0x38]`, `dlmopen` `[hook+0x40]`.
 pub(crate) mod dlfcn {
-    /// `_rtld_global_ro._dlfcn_hook`, glibc 2.36 aarch64; the struct is 0x2a0 bytes.
+    /// `_rtld_global_ro._dlfcn_hook`, glibc 2.36 aarch64.
     pub const HOOK_IN_RTLD_GLOBAL_RO: u64 = 0x288;
     /// One pointer per entry.
     pub const ENTRIES: usize = 9;
 }
+
+/// `sizeof(struct rtld_global_ro)` on glibc 2.36 aarch64. The last field cold writes is
+/// [`dlfcn::HOOK_IN_RTLD_GLOBAL_RO`], so this bounds every offset in the file.
+pub(crate) const RTLD_GLOBAL_RO_SIZE: u64 = 0x2a0;
+
+// Every field cold writes has to be inside the span `rtld_global_ro` validates.
+const _: () = assert!(tls_glibc::RTLD_GLOBAL_RO_TLS_STATIC_ALIGN + 8 <= RTLD_GLOBAL_RO_SIZE);
+const _: () = assert!(dlfcn::HOOK_IN_RTLD_GLOBAL_RO + 8 <= RTLD_GLOBAL_RO_SIZE);
 
 /// The `struct link_map` fields the loader has to fill in.
 ///
@@ -73,6 +81,8 @@ pub(crate) mod linkmap {
     /// The name string, placed after the struct; the real one ends at 0x4b0.
     pub const NAME: u64 = 0x500;
     pub const SIZE: usize = 0x600;
+    /// How many bytes the name field holds, NUL included.
+    pub const NAME_MAX: usize = SIZE - NAME as usize;
 }
 
 /// `struct dtv_slotinfo_list` / `struct dtv_slotinfo`: the modid table
@@ -194,14 +204,23 @@ pub(crate) fn install_rtld_hooks(
     Ok(n)
 }
 
-/// `_rtld_global_ro`, or `None` for a guest with no ld.so. Two of the tables cold
-/// fills are *before* it, so check the whole span against the image that holds it.
-fn rtld_global_ro(images: &[Image], scope: &Scope) -> Result<Option<u64>, String> {
+/// `_rtld_global_ro`, or `None` for a guest with no ld.so.
+///
+/// Every field cold writes is checked against the image that holds it, so a glibc bump
+/// fails loudly instead of writing into whatever follows the struct.
+pub(crate) fn rtld_global_ro(images: &[Image], scope: &Scope) -> Result<Option<u64>, String> {
     let Some(ro) = sym_addr(images, scope, "_rtld_global_ro") else {
         return Ok(None);
     };
-    let start = ro - rtld_hooks::MALLOC_FROM_RTLD_GLOBAL_RO;
-    let end = ro + tls_glibc::RTLD_GLOBAL_RO_TLS_STATIC_ALIGN + 8;
+    // The two hook tables sit before it and the `dlfcn` hook after it.
+    let (Some(start), Some(end)) = (
+        ro.checked_sub(rtld_hooks::MALLOC_FROM_RTLD_GLOBAL_RO),
+        ro.checked_add(dlfcn::HOOK_IN_RTLD_GLOBAL_RO + 8),
+    ) else {
+        return Err(format!(
+            "_rtld_global_ro at {ro:#x}: the fields cold fills wrap the address space"
+        ));
+    };
     if !images.iter().any(|i| i.covers(start, end - start)) {
         return Err(format!(
             "_rtld_global_ro at {ro:#x}: the fields cold fills ({start:#x}..{end:#x}) are not \
@@ -247,6 +266,15 @@ pub(crate) fn build_link_map(img: &Image, mem: &mut dyn Mem) -> Result<(u64, usi
     let Some(dynamic) = img.phdrs.iter().find(|p| p.p_type == PT_DYNAMIC) else {
         return Ok((0, 0));
     };
+    // The name is a guest string, so it can be longer than the field that holds it.
+    if img.name.len() >= linkmap::NAME_MAX {
+        return Err(format!(
+            "{}: the name is {} bytes, more than a `struct link_map` holds ({})",
+            img.name,
+            img.name.len(),
+            linkmap::NAME_MAX - 1
+        ));
+    }
     let map = mem.alloc(linkmap::SIZE)?;
 
     mem.write_u64(map + linkmap::L_ADDR, img.bias)?;
