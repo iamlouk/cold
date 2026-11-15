@@ -1,6 +1,5 @@
 ; RUN: mkdir -p %t.d
-; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/sum_aarch64.s -o %t.d/sum.o
-; RUN: %cold link --arch aarch64 -o %t.d/sum.elf %t.d/sum.o
+; RUN: %cold link --arch aarch64 -o %t.d/sum.elf %fixtures/sum.o %fixtures/shims.o
 ; RUN: %cold inspect %t.d/sum.elf | %FileCheck %s
 
 ; CHECK: type:          DYN (pie/shared)  e_machine: 183  entry: 0x{{[0-9a-f]+}}

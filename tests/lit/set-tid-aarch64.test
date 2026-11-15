@@ -12,8 +12,7 @@
 ; the main thread's tid.
 ;
 ; RUN: mkdir -p %t.d
-; RUN: %clang --target=aarch64-linux-gnu -fuse-ld=lld -nostdlib -pie -o %t.d/settid %examples/asm/settid_aarch64.s
-; RUN: %cold load --arch aarch64 --run %t.d/settid 2>&1 | %FileCheck %s
+; RUN: %cold load --arch aarch64 --run %fixtures/settid.elf 2>&1 | %FileCheck %s
 
 ; CHECK: {{^}}settid{{$}}
 ; CHECK: guest exit code: 0

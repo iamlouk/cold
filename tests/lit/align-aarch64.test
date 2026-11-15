@@ -10,9 +10,7 @@
 ; The guest writes a 3-byte string out of that section, so a misplaced section
 ; shows up as a fault rather than as a wrong byte.
 ; RUN: mkdir -p %t.d
-; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/align_aarch64.s -o %t.d/align.o
-; RUN: %cold link --arch aarch64 -o %t.d/align.elf %t.d/align.o
-; RUN: %cold load --arch aarch64 --run %t.d/align.elf | %FileCheck %s
+; RUN: %cold load --arch aarch64 --run %fixtures/align.elf | %FileCheck %s
 
 ; CHECK: ok
 ; CHECK: guest exit code: 0

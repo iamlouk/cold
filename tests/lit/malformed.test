@@ -1,37 +1,36 @@
 ; A linker and a loader must never panic on a hostile ELF: every one of these
 ; used to be an index-out-of-bounds or an arithmetic-overflow panic.
 ; RUN: mkdir -p %t.d
-; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/sum_aarch64.s -o %t.d/sum.o
 
 ; A .rela section whose sh_info is not a section index.
-; RUN: %python %S/malformed.py shinfo %t.d/sum.o %t.d/bad_shinfo.o
+; RUN: %python %S/malformed.py shinfo %fixtures/sum.o %t.d/bad_shinfo.o
 ; RUN: %not %cold link --arch aarch64 -o %t.d/x.elf %t.d/bad_shinfo.o 2>&1 | %FileCheck %s --check-prefix=SHINFO
 ; SHINFO: sh_info
 
 ; sh_addralign that is not a power of two.
-; RUN: %python %S/malformed.py addralign %t.d/sum.o %t.d/bad_align.o
+; RUN: %python %S/malformed.py addralign %fixtures/sum.o %t.d/bad_align.o
 ; RUN: %not %cold link --arch aarch64 -o %t.d/x.elf %t.d/bad_align.o 2>&1 | %FileCheck %s --check-prefix=ALIGN
 ; ALIGN: sh_addralign
 
 ; A relocation whose r_offset overflows when added to the section base.
-; RUN: %python %S/malformed.py reloff %t.d/sum.o %t.d/bad_reloff.o
+; RUN: %python %S/malformed.py reloff %fixtures/sum.o %t.d/bad_reloff.o
 ; RUN: %not %cold link --arch aarch64 -o %t.d/x.elf %t.d/bad_reloff.o 2>&1 | %FileCheck %s --check-prefix=RELOFF
 ; RELOFF: overflows
 
 ; A SHT_NOBITS section has no file bytes to bound its sh_size, so a hostile
 ; object can ask for more image than 64 bits can address.
-; RUN: %python %S/malformed.py nobits %t.d/sum.o %t.d/bad_nobits.o
+; RUN: %python %S/malformed.py nobits %fixtures/sum.o %t.d/bad_nobits.o
 ; RUN: %not %cold link --arch aarch64 -o %t.d/x.elf %t.d/bad_nobits.o 2>&1 | %FileCheck %s --check-prefix=NOBITS
 ; NOBITS: image layout overflows
 
 ; A defined symbol whose st_value is near the top of the address space, so
 ; adding it to its section base overflows.
-; RUN: %python %S/malformed.py symvalue %t.d/sum.o %t.d/bad_symvalue.o
-; RUN: %not %cold link --arch aarch64 -o %t.d/x.elf %t.d/bad_symvalue.o 2>&1 | %FileCheck %s --check-prefix=SYMVALUE
+; RUN: %python %S/malformed.py symvalue %fixtures/sum.o %t.d/bad_symvalue.o
+; RUN: %not %cold link --arch aarch64 -o %t.d/x.elf %t.d/bad_symvalue.o %fixtures/shims.o 2>&1 | %FileCheck %s --check-prefix=SYMVALUE
 ; SYMVALUE: overflows its section base
 
 ; A PT_LOAD whose filesz exceeds its memsz would copy past the mapping.
-; RUN: %cold link --arch aarch64 -o %t.d/sum.elf %t.d/sum.o
+; RUN: %cold link --arch aarch64 -o %t.d/sum.elf %fixtures/sum.o %fixtures/shims.o
 ; RUN: %python %S/malformed.py filesz %t.d/sum.elf %t.d/bad_filesz.elf
 ; RUN: %not %cold load --arch aarch64 %t.d/bad_filesz.elf 2>&1 | %FileCheck %s --check-prefix=FILESZ
 ; FILESZ: filesz
@@ -46,6 +45,6 @@
 ; POFFSET: dynamic:
 
 ; An ET_EXEC guest cannot run here: XNU rejects MAP_JIT|MAP_FIXED.
-; RUN: %ldlld -m aarch64elf -e _start -o %t.d/exec.elf %t.d/sum.o
+; RUN: %ldlld -m aarch64elf -e _start -o %t.d/exec.elf %fixtures/sum.o %fixtures/shims.o
 ; RUN: %not %cold load --arch aarch64 --run %t.d/exec.elf 2>&1 | %FileCheck %s --check-prefix=EXEC
 ; EXEC: only ET_DYN

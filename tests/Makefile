@@ -1,0 +1,118 @@
+# Builds every guest fixture the lit suite needs, into tests/build/.
+#
+# `cargo test` runs this first (see the `lit_suite` test in cli.rs), so it stays
+# the single entry point; `make -C tests` is for iterating on one fixture. Lit
+# reaches the output as `%fixtures/<name>.elf`.
+#
+# Three kinds of fixture:
+#
+#   freestanding  no libc, no start files. `examples/guest/*.c` plus the shared
+#                 `shims_aarch64.s` (the entry point and `clone`, the two things
+#                 C cannot express). This is the default for a new fixture.
+#   asm           the few that must be assembly: `cloneregs` observes *inherited*
+#                 registers across a `svc`, `weakabs` needs a weak absolute
+#                 symbol, `glibcstart` is libc's entry shim.
+#   libc          linked against the Debian aarch64 sysroot, with `glibcstart` as
+#                 the entry point so cold plays ld.so.
+#
+# rv64 fixtures are built by their lit tests: they need the llc/rustc pipeline
+# and the rv64 sysroot, and lit already carries those substitutions.
+#
+# The rules are static pattern rules over explicit name lists rather than plain
+# pattern rules. `sum`, `args` and `bss` have both a `.c` guest fixture and a `.s`
+# linker-input fixture, and a plain `%.elf` rule would silently pick whichever
+# prerequisite happened to exist.
+
+BUILD := build
+EXAMPLES := ../examples
+GUEST := $(EXAMPLES)/guest
+ASM := $(EXAMPLES)/asm
+SYSROOT := $(EXAMPLES)/sysroot
+
+CLANG := clang
+TARGET := --target=aarch64-linux-gnu
+LINK := $(CLANG) $(TARGET) -fuse-ld=lld
+
+# Freestanding: no libc, no start files, no builtins (a `-ffreestanding` compile
+# must not turn a byte loop into a `memcpy` call).
+FREE := -nostdlib -ffreestanding -fno-stack-protector -fno-asynchronous-unwind-tables -O1 -I $(GUEST)
+SHIMS := $(GUEST)/shims_aarch64.s
+
+# libc: the sysroot's headers and libc, with `glibcstart` as `_start`.
+SYSINC := -isystem $(SYSROOT)/usr/include -isystem $(SYSROOT)/usr/include/aarch64-linux-gnu
+LIBC := -O1 -fuse-ld=lld -pie -nostartfiles -nodefaultlibs $(SYSINC) -L$(SYSROOT)/lib -lc
+GLIBCSTART := $(ASM)/glibcstart_aarch64.s
+
+# Freestanding C fixtures that are complete programs: linked with the shims.
+FREE_EXE := sum args brk badsys badptr bss align tp \
+            threads threads3 threadsig tgkill settid \
+            clonerefuse clonenested wx sigfatal init dtinit
+# Freestanding C fixtures that are only ever linked into something else, so they
+# are built as objects and the test does the linking.
+FREE_OBJ := main lib weak weaklib
+# Executables that link against one of the shared libraries below.
+LIB_EXE := nativemain dynmain initmain
+# Freestanding fixtures that are still assembly.
+FREE_ASM := cloneregs weakabs
+# Freestanding shared libraries.
+FREE_SO := libnative libfoo libinit
+# libc fixtures.
+LIBC_C := hello_glibc identity fileio guestmmap signal signal-external \
+          sigaltstack ioctl crash dlopenmain dlopenrefuse
+
+OBJ := $(addprefix $(BUILD)/,$(addsuffix .o,$(FREE_EXE) $(FREE_OBJ) $(LIB_EXE)))
+ELF := $(addprefix $(BUILD)/,$(addsuffix .elf,$(FREE_EXE) $(FREE_ASM)))
+ELF += $(addprefix $(BUILD)/,$(addsuffix .elf,$(LIB_EXE)))
+ELF += $(addprefix $(BUILD)/,$(addsuffix .elf,$(LIBC_C)))
+SO := $(addprefix $(BUILD)/,$(addsuffix .so,$(FREE_SO)))
+
+.PHONY: all clean
+all: $(ELF) $(SO) $(OBJ) $(BUILD)/shims.o
+
+# --- freestanding C ---------------------------------------------------------
+$(BUILD)/shims.o: $(SHIMS)
+	@mkdir -p $(BUILD)
+	$(CLANG) $(TARGET) -c $< -o $@
+
+$(OBJ): $(BUILD)/%.o: $(GUEST)/%.c $(GUEST)/guest.h
+	@mkdir -p $(BUILD)
+	$(CLANG) $(TARGET) $(FREE) -c $< -o $@
+
+$(addprefix $(BUILD)/,$(addsuffix .elf,$(FREE_EXE))): $(BUILD)/%.elf: $(BUILD)/%.o $(BUILD)/shims.o
+	$(LINK) -nostdlib -pie -o $@ $^
+
+# --- freestanding assembly --------------------------------------------------
+$(addprefix $(BUILD)/,$(addsuffix .elf,$(FREE_ASM))): $(BUILD)/%.elf: $(ASM)/%_aarch64.s
+	@mkdir -p $(BUILD)
+	$(LINK) -nostdlib -pie -o $@ $<
+
+# --- freestanding shared libraries ------------------------------------------
+$(BUILD)/libnative.so: $(GUEST)/libnative.c
+	@mkdir -p $(BUILD)
+	$(CLANG) $(TARGET) -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o $@ $<
+
+$(BUILD)/libfoo.so: $(GUEST)/libfoo.c
+	@mkdir -p $(BUILD)
+	$(CLANG) $(TARGET) -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o $@ $<
+
+$(BUILD)/libinit.so: $(GUEST)/initlib.c
+	@mkdir -p $(BUILD)
+	$(CLANG) $(TARGET) -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o $@ $<
+
+# --- executables that use a shared library ----------------------------------
+$(BUILD)/nativemain.elf: $(BUILD)/nativemain.o $(BUILD)/shims.o $(BUILD)/libnative.so
+	$(LINK) -nostdlib -pie -o $@ $(BUILD)/nativemain.o $(BUILD)/shims.o -L$(BUILD) -lnative
+
+$(BUILD)/dynmain.elf: $(BUILD)/dynmain.o $(BUILD)/shims.o $(BUILD)/libfoo.so
+	$(LINK) -nostdlib -pie -o $@ $(BUILD)/dynmain.o $(BUILD)/shims.o -L$(BUILD) -lfoo
+
+$(BUILD)/initmain.elf: $(BUILD)/initmain.o $(BUILD)/shims.o $(BUILD)/libinit.so
+	$(LINK) -nostdlib -pie -o $@ $(BUILD)/initmain.o $(BUILD)/shims.o -L$(BUILD) -linit
+
+# --- libc -------------------------------------------------------------------
+$(addprefix $(BUILD)/,$(addsuffix .elf,$(LIBC_C))): $(BUILD)/%.elf: $(EXAMPLES)/%.c $(GLIBCSTART)
+	@mkdir -p $(BUILD)
+	$(CLANG) $(TARGET) $(LIBC) -o $@ $< $(GLIBCSTART)
+
+clean:
+	rm -rf $(BUILD)

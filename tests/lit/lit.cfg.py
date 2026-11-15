@@ -26,5 +26,8 @@ config.substitutions += [
     ("%llc", os.path.join(llvm_bin, "llc")),
     ("%llvmmc", os.path.join(llvm_bin, "llvm-mc")),
     ("%examples", os.path.join(repo, "examples")),
+    # The pre-built guest fixtures. `tests/Makefile` puts them here, and
+    # `cargo test` runs it before lit, so a test only names the artifact.
+    ("%fixtures", os.path.join(repo, "tests", "build")),
     ("%python", sys.executable),
 ]

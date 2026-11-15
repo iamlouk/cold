@@ -6,9 +6,8 @@
 ; close-on-exec through ioctl would be told its descriptor is not a device.
 ;
 ; RUN: mkdir -p %t.d
-; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -pie -nostartfiles -nodefaultlibs -isystem %examples/sysroot/usr/include -isystem %examples/sysroot/usr/include/aarch64-linux-gnu -o %t.d/ioctl %examples/ioctl.c %examples/asm/glibcstart_aarch64.s -L%examples/sysroot/lib -lc
 ; RUN: printf 'hello' > %t.d/input.txt
-; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %t.d/ioctl -- %t.d/input.txt | %FileCheck %s
+; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %fixtures/ioctl.elf -- %t.d/input.txt | %FileCheck %s
 
 ; The three requests that take an int or nothing at all are forwarded, and the
 ; host accepts them on a regular file.

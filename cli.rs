@@ -464,6 +464,16 @@ mod tests {
         });
         // arm64 macOS only executes MAP_JIT memory in signed processes.
         let _ = Command::new("codesign").args(["-s", "-", &cold]).status();
+        // The guest fixtures. `tests/Makefile` builds them into `tests/build/`,
+        // which lit reaches as `%fixtures`; building them here keeps `cargo test`
+        // the single entry point. `make` is incremental, so a second run is a
+        // no-op.
+        let make = Command::new("make")
+            .args(["-s", "-C", "tests"])
+            .current_dir(manifest)
+            .status()
+            .unwrap_or_else(|e| panic!("failed to run make for the fixtures: {e}"));
+        assert!(make.success(), "tests/Makefile failed");
         let lit = llvm_lit();
         let status = Command::new("python3")
             .arg(&lit)

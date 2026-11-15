@@ -171,7 +171,7 @@ mod tests {
     use super::*;
     use crate::aarch64::{
         R_AARCH64_ADD_ABS_LO12_NC, R_AARCH64_ADR_PREL_PG_HI21, R_AARCH64_CALL26,
-        R_AARCH64_JUMP26,
+        R_AARCH64_JUMP26, R_AARCH64_LDST32_ABS_LO12_NC, R_AARCH64_LDST64_ABS_LO12_NC,
     };
     use crate::riscv64::{
         R_RISCV_CALL, R_RISCV_PCREL_HI20, R_RISCV_PCREL_LO12_I, R_RISCV_PCREL_LO12_S,
@@ -231,6 +231,43 @@ mod tests {
         assert_eq!(got & 0x9f00_0000, 0x9000_0000, "op and discriminator");
         assert_eq!((got >> 5) & 0x7_ffff, 1, "immhi");
         assert_eq!((got >> 29) & 0x3, 0, "immlo");
+    }
+
+    /// The `ldr`/`str` forms of ADD_ABS_LO12_NC put the low 12 bits of the
+    /// symbol in the same bits 21:10, but *scaled* by the access size: the
+    /// instruction's immediate is a count of 8-byte words for `ldr x`, so the
+    /// address has to be divided by 8 first. Getting the shift wrong is silent
+    /// — the load just reads the wrong address.
+    #[test]
+    fn aarch64_ldst_abs_lo12_nc_scales_by_access_size() {
+        let a = crate::aarch64::AArch64;
+        // `ldr x9, [x8, #0]` is 0xf9400109; the relocation supplies 0x2d0.
+        let mut img = 0xf940_0109u32.to_le_bytes().to_vec();
+        a.apply(&reloc(R_AARCH64_LDST64_ABS_LO12_NC, 0x12d0, 0, 0), &mut img)
+            .unwrap();
+        let got = u32::from_le_bytes(img[0..4].try_into().unwrap());
+        assert_eq!(got, 0xf940_0109 | (0x2d0 >> 3) << 10, "ldr x9, [x8, #0x2d0]");
+        assert_eq!(got & 0x1f, 9, "Rt must survive");
+        assert_eq!((got >> 5) & 0x1f, 8, "Rn must survive");
+
+        // The same address through `ldr w9` is a count of 4-byte words.
+        let mut img = 0xb940_0109u32.to_le_bytes().to_vec();
+        a.apply(&reloc(R_AARCH64_LDST32_ABS_LO12_NC, 0x12d0, 0, 0), &mut img)
+            .unwrap();
+        let got = u32::from_le_bytes(img[0..4].try_into().unwrap());
+        assert_eq!(got, 0xb940_0109 | (0x2d0 >> 2) << 10, "ldr w9, [x8, #0x2d0]");
+    }
+
+    /// A scaled immediate cannot express an unaligned address, so the linker has
+    /// to say so rather than round and produce a load from somewhere else.
+    #[test]
+    fn aarch64_ldst_abs_lo12_nc_rejects_misalignment() {
+        let a = crate::aarch64::AArch64;
+        let mut img = 0xf940_0109u32.to_le_bytes().to_vec();
+        let e = a
+            .apply(&reloc(R_AARCH64_LDST64_ABS_LO12_NC, 0x12d4, 0, 0), &mut img)
+            .unwrap_err();
+        assert!(e.contains("misaligned 8-byte access"), "{e}");
     }
 
     #[test]

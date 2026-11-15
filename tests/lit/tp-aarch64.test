@@ -10,9 +10,7 @@
 ; 0, TP is page-aligned (the `adrp` rewrite reproduces it exactly only if it
 ; is), and the errno slot below TP is writable.
 ; RUN: mkdir -p %t.d
-; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/tp_aarch64.s -o %t.d/tp.o
-; RUN: %cold link --arch aarch64 -o %t.d/tp.elf %t.d/tp.o
-; RUN: %cold load --arch aarch64 --run %t.d/tp.elf | %FileCheck %s
+; RUN: %cold load --arch aarch64 --run %fixtures/tp.elf | %FileCheck %s
 
 ; The guest reads TPIDR_EL0 once, and that read is rewritten.
 ; CHECK: tp patched: 1

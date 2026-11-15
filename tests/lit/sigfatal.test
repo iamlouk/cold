@@ -8,9 +8,7 @@
 ; cold's own report.
 ;
 ; RUN: mkdir -p %t.d
-; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/sigfatal_aarch64.s -o %t.d/sigfatal.o
-; RUN: %cold link --arch aarch64 -o %t.d/sigfatal.elf %t.d/sigfatal.o
-; RUN: sh %S/sigfatal.sh %cold %t.d/sigfatal.elf | %FileCheck %s
+; RUN: sh %S/sigfatal.sh %cold %fixtures/sigfatal.elf | %FileCheck %s
 
 ; 128 + 30, Darwin's SIGUSR1.
 ; CHECK: {{^}}exit=158{{$}}

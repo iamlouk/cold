@@ -2,9 +2,8 @@
 ; directly instead of pointing at an array, and the loader must call it before
 ; `e_entry` too. Output "IS", not "SI".
 ; RUN: mkdir -p %t.d
-; RUN: %clang --target=aarch64-linux-gnu -fuse-ld=lld -nostdlib -pie -o %t.d/dtinit %examples/asm/dtinit_aarch64.s
-; RUN: %cold inspect %t.d/dtinit | %FileCheck %s --check-prefix=INSPECT
-; RUN: %cold load --arch aarch64 --run %t.d/dtinit | %FileCheck %s --check-prefix=EXEC
+; RUN: %cold inspect %fixtures/dtinit.elf | %FileCheck %s --check-prefix=INSPECT
+; RUN: %cold load --arch aarch64 --run %fixtures/dtinit.elf | %FileCheck %s --check-prefix=EXEC
 
 ; INSPECT: DT_INIT 0x{{[0-9a-f]+}}
 ; INSPECT-NOT: DT_INIT_ARRAY

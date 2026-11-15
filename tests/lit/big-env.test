@@ -1,8 +1,7 @@
 ; The initial stack is a fixed size, so a huge environment must be rejected
 ; with a clear error instead of writing below the stack mapping.
 ; RUN: mkdir -p %t.d
-; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/args_aarch64.s -o %t.d/args.o
-; RUN: %cold link --arch aarch64 -o %t.d/args.elf %t.d/args.o
+; RUN: %cold link --arch aarch64 -o %t.d/args.elf %fixtures/args.o %fixtures/shims.o
 
 ; 8 KiB fits comfortably (the guest prints argc and exits with it).
 ; RUN: %python %S/genenv.py 8192 %t.d/ok.sh %cold %t.d/args.elf

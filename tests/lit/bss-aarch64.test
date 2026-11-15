@@ -1,14 +1,13 @@
 ; .bss occupies memory but no file bytes, and both .data and .bss must be
 ; writable at run time (the loader seals only the R-X segment).
 ; RUN: mkdir -p %t.d
-; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/bss_aarch64.s -o %t.d/bss.o
-; RUN: %cold link --arch aarch64 -o %t.d/bss.elf %t.d/bss.o
-; RUN: %cold inspect %t.d/bss.elf | %FileCheck %s --check-prefix=INSPECT
-; RUN: %cold load --arch aarch64 --run %t.d/bss.elf | %FileCheck %s --check-prefix=EXEC
+; RUN: %cold inspect %fixtures/bss.elf | %FileCheck %s --check-prefix=INSPECT
+; RUN: %cold load --arch aarch64 --run %fixtures/bss.elf | %FileCheck %s --check-prefix=EXEC
 
 ; The RW segment must be bigger in memory than in the file: that gap is .bss.
-; INSPECT: phdr LOAD      off 0x{{[0-9a-f]+}} vaddr 0x{{[0-9a-f]+}} filesz 0x10 memsz 0x1010 flags 0x6
-; INSPECT: .bss         NOBITS    addr 0x{{[0-9a-f]+}} off 0x{{[0-9a-f]+}} size 0x1000
+; INSPECT: phdr LOAD      off 0x{{[0-9a-f]+}} vaddr 0x{{[0-9a-f]+}} filesz 0x8 memsz 0x1010 flags 0x6
+; INSPECT: .data        PROGBITS  addr 0x{{[0-9a-f]+}} off 0x{{[0-9a-f]+}} size 0x0008
+; INSPECT: .bss         NOBITS    addr 0x{{[0-9a-f]+}} off 0x{{[0-9a-f]+}} size 0x1008
 
 ; The guest stores 5 into .data and 7 into .bss, reads both back, exits 12.
 ; EXEC: guest exit code: 12

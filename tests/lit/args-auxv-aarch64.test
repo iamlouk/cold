@@ -1,11 +1,9 @@
 ; Guest reads argc/argv from the initial stack the loader builds.
 ; RUN: mkdir -p %t.d
-; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/args_aarch64.s -o %t.d/args.o
-; RUN: %cold link --arch aarch64 -o %t.d/args.elf %t.d/args.o
-; RUN: %cold load --arch aarch64 --run %t.d/args.elf hello 2>&1 | %FileCheck %s
+; RUN: %cold load --arch aarch64 --run %fixtures/args.elf hello 2>&1 | %FileCheck %s
 
 ; CHECK: hello
 ; CHECK: guest exit code: 2
 
-; RUN: %cold load --arch aarch64 --run %t.d/args.elf 2>&1 | %FileCheck %s --check-prefix=NOARG
+; RUN: %cold load --arch aarch64 --run %fixtures/args.elf 2>&1 | %FileCheck %s --check-prefix=NOARG
 ; NOARG: guest exit code: 1

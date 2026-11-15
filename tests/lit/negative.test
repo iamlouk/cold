@@ -1,15 +1,13 @@
 ; Negative tests: the linker/loader must fail cleanly on bad input.
 ; RUN: mkdir -p %t.d
-; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/main_aarch64.s -o %t.d/main.o
-; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/lib_aarch64.s -o %t.d/lib.o
 
 ; Undefined symbol: main.o without lib.o.
-; RUN: %not %cold link --arch aarch64 -o %t.d/x.elf %t.d/main.o 2>&1 | %FileCheck %s --check-prefix=UNDEF
+; RUN: %not %cold link --arch aarch64 -o %t.d/x.elf %fixtures/main.o 2>&1 | %FileCheck %s --check-prefix=UNDEF
 ; UNDEF: undefined symbol 'answer'
 
 ; Duplicate strong symbol: main.o + main.o.
-; RUN: %not %cold link --arch aarch64 -o %t.d/x.elf %t.d/main.o %t.d/main.o 2>&1 | %FileCheck %s --check-prefix=DUP
-; DUP: duplicate symbol '_start'
+; RUN: %not %cold link --arch aarch64 -o %t.d/x.elf %fixtures/main.o %fixtures/main.o 2>&1 | %FileCheck %s --check-prefix=DUP
+; DUP: duplicate symbol 'guest_main'
 
 ; Wrong arch: rv64 object linked as aarch64.
 ; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/sum_riscv64.rs -o %t.d/rv.o
@@ -28,7 +26,7 @@
 ; MAGIC: not an ELF file
 
 ; Truncated ELF: valid header, cut short.
-; RUN: %cold link --arch aarch64 -o %t.d/sum.elf %t.d/main.o %t.d/lib.o
+; RUN: %cold link --arch aarch64 -o %t.d/sum.elf %fixtures/main.o %fixtures/lib.o %fixtures/shims.o
 ; RUN: head -c 100 %t.d/sum.elf > %t.d/trunc.elf
 ; RUN: %not %cold load --arch aarch64 %t.d/trunc.elf 2>&1 | %FileCheck %s --check-prefix=TRUNC
 ; TRUNC: error:

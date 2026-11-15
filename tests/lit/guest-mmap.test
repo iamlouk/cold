@@ -7,9 +7,8 @@
 ; exactly what is mapped.
 ;
 ; RUN: mkdir -p %t.d
-; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -pie -nostartfiles -nodefaultlibs -isystem %examples/sysroot/usr/include -isystem %examples/sysroot/usr/include/aarch64-linux-gnu -o %t.d/guestmmap %examples/guestmmap.c %examples/asm/glibcstart_aarch64.s -L%examples/sysroot/lib -lc
 ; RUN: printf 'hello from a file' > %t.d/input.txt
-; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %t.d/guestmmap -- %t.d/input.txt | %FileCheck %s
+; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %fixtures/guestmmap.elf -- %t.d/input.txt | %FileCheck %s
 
 ; An anonymous RW mapping the guest can write to.
 ; CHECK: {{^}}mapped=written by the guest{{$}}
@@ -38,7 +37,7 @@
 
 ; Without a path the guest stops after the anonymous half, which is the part
 ; that runs on both engines.
-; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %t.d/guestmmap 2>&1 | %FileCheck %s --check-prefix=NOFILE
+; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %fixtures/guestmmap.elf 2>&1 | %FileCheck %s --check-prefix=NOFILE
 ; NOFILE: {{^}}protect_after_unmap=1{{$}}
 ; NOFILE-NOT: {{^}}file=
 ; NOFILE: guest exit code: 0

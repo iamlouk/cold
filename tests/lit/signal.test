@@ -11,8 +11,7 @@
 ; sysroot's own headers.
 ;
 ; RUN: mkdir -p %t.d
-; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -pie -nostartfiles -nodefaultlibs -isystem %examples/sysroot/usr/include -isystem %examples/sysroot/usr/include/aarch64-linux-gnu -o %t.d/signal %examples/signal.c %examples/asm/glibcstart_aarch64.s -L%examples/sysroot/lib -lc
-; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %t.d/signal | %FileCheck %s
+; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %fixtures/signal.elf | %FileCheck %s
 
 ; The handler runs and the guest carries on afterwards, which is the whole
 ; `rt_sigreturn` path: the restorer stub traps, cold restores the machine from

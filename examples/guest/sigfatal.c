@@ -8,20 +8,12 @@
 // process id. Passing `gettid` for the tgid as well would be `tgkill(1, 1, ...)`
 // on a real kernel, which is `EINVAL`; cold ignores the tgid, so the fixture has
 // to be right on its own.
-//   clang --target=aarch64-linux-gnu -c sigfatal_aarch64.s -o sigfatal_aarch64.o
-    .globl _start
-    .text
-_start:
-    mov  x8, #172           // SYS_getpid
-    svc  #0
-    mov  x19, x0            // tgid
-    mov  x8, #178           // SYS_gettid
-    svc  #0
-    mov  x1, x0             // tid
-    mov  x0, x19            // tgid
-    mov  x2, #10            // SIGUSR1
-    mov  x8, #131           // SYS_tgkill
-    svc  #0
-    mov  x0, #0             // not reached: the signal's default action is to die
-    mov  x8, #94            // SYS_exit_group
-    svc  #0
+#include "guest.h"
+
+int guest_main(u64 *stack) {
+    (void)stack;
+    tgkill(sys_getpid(), sys_gettid(), SIGUSR1);
+    // Not reached: the signal's default action is to die.
+    exit_group(0);
+    return 0;
+}

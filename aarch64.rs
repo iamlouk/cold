@@ -8,7 +8,12 @@ use super::arch::{read_u32, write_u32, write_u64, Arch, DynKind, Reloc};
 pub const R_AARCH64_ABS64: u32 = 257;
 pub const R_AARCH64_ADR_PREL_PG_HI21: u32 = 275;
 pub const R_AARCH64_ADD_ABS_LO12_NC: u32 = 277;
+pub const R_AARCH64_LDST8_ABS_LO12_NC: u32 = 278;
 pub const R_AARCH64_JUMP26: u32 = 282;
+pub const R_AARCH64_LDST16_ABS_LO12_NC: u32 = 284;
+pub const R_AARCH64_LDST32_ABS_LO12_NC: u32 = 285;
+pub const R_AARCH64_LDST64_ABS_LO12_NC: u32 = 286;
+pub const R_AARCH64_LDST128_ABS_LO12_NC: u32 = 299;
 pub const R_AARCH64_CALL26: u32 = 283;
 pub const R_AARCH64_COPY: u32 = 1024;
 pub const R_AARCH64_GLOB_DAT: u32 = 1025;
@@ -352,6 +357,31 @@ impl Arch for AArch64 {
             }
             R_AARCH64_ADD_ABS_LO12_NC => {
                 let imm12 = ((sa & 0xfff) << 10) as u32;
+                let old = read_u32(image, r.p)?;
+                write_u32(image, r.p, (old & 0xffc0_03ff) | imm12)
+            }
+            // The `ldr`/`str` forms of ADD_ABS_LO12_NC: the same low 12 bits, but
+            // the instruction's scaled immediate field holds them shifted right
+            // by the access size, so the address has to be naturally aligned.
+            R_AARCH64_LDST8_ABS_LO12_NC
+            | R_AARCH64_LDST16_ABS_LO12_NC
+            | R_AARCH64_LDST32_ABS_LO12_NC
+            | R_AARCH64_LDST64_ABS_LO12_NC
+            | R_AARCH64_LDST128_ABS_LO12_NC => {
+                let shift = match r.rtype {
+                    R_AARCH64_LDST8_ABS_LO12_NC => 0,
+                    R_AARCH64_LDST16_ABS_LO12_NC => 1,
+                    R_AARCH64_LDST32_ABS_LO12_NC => 2,
+                    R_AARCH64_LDST64_ABS_LO12_NC => 3,
+                    _ => 4,
+                };
+                if sa & ((1 << shift) - 1) != 0 {
+                    return Err(format!(
+                        "misaligned {}-byte access to {sa:#x}",
+                        1u64 << shift
+                    ));
+                }
+                let imm12 = (((sa & 0xfff) >> shift) << 10) as u32;
                 let old = read_u32(image, r.p)?;
                 write_u32(image, r.p, (old & 0xffc0_03ff) | imm12)
             }

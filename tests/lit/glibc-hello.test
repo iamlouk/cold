@@ -12,8 +12,7 @@
 ;
 ; The sysroot has no `Scrt1.o`, so the startup stub is hand-written.
 ; RUN: mkdir -p %t.d
-; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -pie -nostartfiles -nodefaultlibs -isystem %examples/sysroot/usr/include -isystem %examples/sysroot/usr/include/aarch64-linux-gnu -o %t.d/hello_glibc %examples/hello_glibc.c %examples/asm/glibcstart_aarch64.s -L%examples/sysroot/lib -lc
-; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %t.d/hello_glibc -- one two | %FileCheck %s
+; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %fixtures/hello_glibc.elf -- one two | %FileCheck %s
 
 ; The program itself, with argv forwarded. The guest writes before the loader
 ; prints its report, so these come first.

@@ -17,8 +17,7 @@
 ; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o %t.d/libdlopenplug.so %examples/dlopenplug.c
 ; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o %t.d/libdlopenchainlib.so %examples/dlopenchainlib.c
 ; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o %t.d/libdlopenchain.so %examples/dlopenchain.c -L%t.d -ldlopenchainlib
-; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -pie -nostartfiles -nodefaultlibs -isystem %examples/sysroot/usr/include -isystem %examples/sysroot/usr/include/aarch64-linux-gnu -o %t.d/dlopenmain %examples/dlopenmain.c %examples/asm/glibcstart_aarch64.s -L%examples/sysroot/lib -lc
-; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run -L %t.d %t.d/dlopenmain | %FileCheck %s
+; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run -L %t.d %fixtures/dlopenmain.elf | %FileCheck %s
 
 ; The plugin's own writes go straight to fd 1, so they land before the guest's
 ; buffered `printf` output. `plug init` exactly once is the point: an initialiser

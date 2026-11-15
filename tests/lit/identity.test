@@ -6,9 +6,8 @@
 ; more than printing the numbers and eyeballing them.
 ;
 ; RUN: mkdir -p %t.d
-; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -pie -nostartfiles -nodefaultlibs -isystem %examples/sysroot/usr/include -isystem %examples/sysroot/usr/include/aarch64-linux-gnu -o %t.d/identity %examples/identity.c %examples/asm/glibcstart_aarch64.s -L%examples/sysroot/lib -lc
 ; RUN: printf 'x' > %t.d/input.txt
-; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %t.d/identity -- %t.d/input.txt | %FileCheck %s
+; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %fixtures/identity.elf -- %t.d/input.txt | %FileCheck %s
 
 ; A real pid, not the stand-in 1 the loader used to report.
 ; CHECK: {{^}}realpid=1{{$}}

@@ -9,9 +9,7 @@
 ; The comparison is what makes this a test: if the library's definition won, the
 ; guest would print nothing and exit 1, 2 or 3.
 ; RUN: mkdir -p %t.d
-; RUN: %clang --target=aarch64-linux-gnu -fuse-ld=lld -shared -nostdlib -o %t.d/libnative.so %examples/asm/libnative_aarch64.s
-; RUN: %clang --target=aarch64-linux-gnu -fuse-ld=lld -nostdlib -pie -o %t.d/nativemain %examples/asm/nativemain_aarch64.s -L%t.d -lnative
-; RUN: %cold load --arch aarch64 --run --sysroot %t.d %t.d/nativemain 2>&1 | %FileCheck %s
+; RUN: %cold load --arch aarch64 --run --sysroot %fixtures %fixtures/nativemain.elf 2>&1 | %FileCheck %s
 
 ; CHECK: {{^}}native{{$}}
 ; CHECK: guest exit code: 0

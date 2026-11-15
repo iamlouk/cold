@@ -9,9 +9,7 @@
 ; tid `clone` returned, so a signal delivered to the parent instead of the child
 ; is reported as "wrong thread" rather than passing.
 ; RUN: mkdir -p %t.d
-; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/threadsig_aarch64.s -o %t.d/threadsig.o
-; RUN: %cold link --arch aarch64 -o %t.d/threadsig.elf %t.d/threadsig.o
-; RUN: %cold load --arch aarch64 --run %t.d/threadsig.elf 2>&1 | %FileCheck %s
+; RUN: %cold load --arch aarch64 --run %fixtures/threadsig.elf 2>&1 | %FileCheck %s
 
 ; CHECK-NOT: wrong thread
 ; CHECK-NOT: missed

@@ -2,8 +2,7 @@
 ; image, not just of a relocatable object — that is the tool a learner uses to
 ; see what the linker produced.
 ; RUN: mkdir -p %t.d
-; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/sum_aarch64.s -o %t.d/sum.o
-; RUN: %cold link --arch aarch64 -o %t.d/sum.elf %t.d/sum.o
+; RUN: %cold link --arch aarch64 -o %t.d/sum.elf %fixtures/sum.o %fixtures/shims.o
 ; RUN: %cold inspect %t.d/sum.elf | %FileCheck %s
 
 ; CHECK: program headers:

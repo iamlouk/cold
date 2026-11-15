@@ -1,9 +1,14 @@
 ; RUN: mkdir -p %t.d
-; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/sum_aarch64.s -o %t.d/sum.o
-; RUN: %cold inspect %t.d/sum.o | %FileCheck %s
+; RUN: %cold inspect %fixtures/sum.o | %FileCheck %s
+; RUN: %cold inspect %fixtures/main.o | %FileCheck %s --check-prefix=CALL
 
 ; CHECK: type:          REL (object)  e_machine: 183
-; CHECK: GLOBAL        _start
+; CHECK: GLOBAL        guest_main
 ; CHECK-DAG: rela sec {{[0-9]+}} off 0x{{[0-9a-f]+}} type 275 sym {{[0-9]+}} addend 0x{{[0-9a-f]+}}
 ; CHECK-DAG: rela sec {{[0-9]+}} off 0x{{[0-9a-f]+}} type 277 sym {{[0-9]+}} addend 0x{{[0-9a-f]+}}
 ; CHECK-DAG: rela sec {{[0-9]+}} off 0x{{[0-9a-f]+}} type 257 sym {{[0-9]+}} addend 0x{{[0-9a-f]+}}
+
+; A call to a symbol defined in another object is the only thing that needs a
+; CALL26 relocation; `answer` is undefined here, so it shows shndx 0.
+; CALL: GLOBAL        answer                   shndx 0
+; CALL: rela sec {{[0-9]+}} off 0x{{[0-9a-f]+}} type 283 sym {{[0-9]+}} addend 0x{{[0-9a-f]+}}

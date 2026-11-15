@@ -6,9 +6,8 @@
 ; file without taking the loader's stdout with it.
 ;
 ; RUN: mkdir -p %t.d
-; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -pie -nostartfiles -nodefaultlibs -isystem %examples/sysroot/usr/include -isystem %examples/sysroot/usr/include/aarch64-linux-gnu -o %t.d/fileio %examples/fileio.c %examples/asm/glibcstart_aarch64.s -L%examples/sysroot/lib -lc
 ; RUN: printf 'hello from a file' > %t.d/input.txt
-; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %t.d/fileio -- %t.d/input.txt | %FileCheck %s
+; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %fixtures/fileio.elf -- %t.d/input.txt | %FileCheck %s
 
 ; `fstat` is Darwin's 144-byte `struct stat` rebuilt as Linux's 128-byte one, so
 ; the size and the file type have to survive the translation.
@@ -40,6 +39,6 @@
 ; CHECK: guest exit code: 0
 
 ; A path that does not exist is ENOENT, not a crash.
-; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %t.d/fileio -- %t.d/missing.txt 2>&1 | %FileCheck %s --check-prefix=MISSING
+; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %fixtures/fileio.elf -- %t.d/missing.txt 2>&1 | %FileCheck %s --check-prefix=MISSING
 ; MISSING: {{^}}open failed{{$}}
 ; MISSING: guest exit code: 1

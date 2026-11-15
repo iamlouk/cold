@@ -1,8 +1,7 @@
 ; Cross-check: link the same aarch64 object with the real lld (-pie), then run
 ; lld's output through OUR loader. If both agree, the loader speaks real ELF.
 ; RUN: mkdir -p %t.d
-; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/sum_aarch64.s -o %t.d/sum.o
-; RUN: %ldlld -m aarch64elf -pie --entry _start -o %t.d/lld.elf %t.d/sum.o
+; RUN: %ldlld -m aarch64elf -pie --entry _start -o %t.d/lld.elf %fixtures/sum.o %fixtures/shims.o
 ; RUN: %cold load --arch aarch64 --run %t.d/lld.elf 2>&1 | %FileCheck %s
 
 ; CHECK: ok

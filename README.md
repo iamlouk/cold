@@ -472,8 +472,8 @@ to report `128 + signal` either way.
 
 ```sh
 ./test.sh                     # same as `cargo test`
-sh examples/build.sh          # builds examples/sum_{aarch64,riscv64}.o
-cold link  --arch aarch64 -o sum.elf examples/sum_aarch64.o
+make -C tests                 # builds every guest fixture into tests/build/
+cold link  --arch aarch64 -o sum.elf tests/build/sum.o tests/build/shims.o
 cold load  --arch aarch64 --run sum.elf     # prints "ok", reports exit 42
 cold link  --arch riscv64 -o sum_rv.elf examples/sum_riscv64.o
 cold load  --arch riscv64 --run sum_rv.elf  # interpreted, reports exit 42
@@ -518,12 +518,22 @@ runtime.rs    what runs after: dlopen, the fd table, the heap, the guest thread
 mem.rs        the Mem trait: the process's address space vs the interpreter's
 sys.rs        Darwin FFI: mmap/MAP_JIT/mprotect/signals/sigsetjmp/fd I/O
 tests/lit/    lit + FileCheck suite (run via `cargo test`)
-examples/asm/ guest programs: aarch64 in .s, rv64 in .rs (sum, args, brk,
-              badsys, badptr, bss, weak, weaklib, weakabs, lib, libfoo, main,
-              dynmain, init, dtinit, initlib, initmain, align, tp, trap, tls,
-              glibcstart, sigfatal, threads, threads3, threadsig, tgkill,
-              settid, cloneregs, clonerefuse, clonenested, nativemain, wx;
-              rv64 also has errno and ifunc)
+tests/Makefile builds every guest fixture into tests/build/; lit reaches them
+              as %fixtures/<name>.elf
+examples/guest/ freestanding C guest programs (sum, args, brk, badsys, badptr,
+              bss, align, tp, threads, threads3, threadsig, tgkill, settid,
+              clonerefuse, clonenested, wx, sigfatal, main, lib, weak, weaklib,
+              libfoo, libinit, init, dtinit, initmain, dynmain, nativemain,
+              libnative) plus guest.h, the syscall/constant header they share
+examples/guest/shims_aarch64.s
+              the two things C cannot express: `_start` (a C prologue moves sp
+              before argc/argv can be read) and `clone` (the child resumes in
+              the caller's frame on a different stack)
+examples/asm/ the fixtures that must stay assembly: cloneregs (observes
+              inherited registers across a svc), weakabs (a weak absolute
+              symbol), glibcstart (libc's entry shim); rv64 in .rs (sum, args,
+              bss, weak, weaklib, lib, libfoo, main, dynmain, trap, tls, errno,
+              ifunc)
 examples/tls.c + tlslib.c + tlsuser.c   thread-local storage, both models
 examples/tlsclobber.c + tlsspin.c       the TPIDR_EL0 rewrite, two ways
 examples/tlshidden.c + tlshiddenuser.c  a hidden __thread var (TPREL64, sym 0)
