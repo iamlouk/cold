@@ -30,6 +30,9 @@
 ; libc's two ifunc resolvers, called after relocation.
 ; CHECK: ifunc: 2 resolver(s) called
 
-; The link map cold builds for glibc's startup.
-; CHECK: rtld: {{[1-9][0-9]*}} l_info slot(s) filled
+; The link maps cold builds for glibc's startup. The number is the largest
+; `l_info` fill across the three images, and 15 is what this sysroot's ld.so
+; carries; a regression in the tag-to-slot mapping changes it. Pinned rather
+; than `{{[1-9][0-9]*}}`, which a loader that filled one slot would also pass.
+; CHECK: rtld: 15 l_info slot(s) filled
 ; CHECK: guest exit code: 0

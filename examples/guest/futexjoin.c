@@ -7,10 +7,8 @@
 // waits with a *timeout* and insists on being woken: a broken clear-on-exit wake
 // returns ETIMEDOUT and names itself.
 //
-// The child spins after `go` so the parent has time to get into `futex_wait`.
-// The spin has to be one the compiler cannot delete — an empty loop is removed
-// at -O1, and then the child exits before the parent ever sleeps and the test
-// proves nothing.
+// The child sleeps after `go` so the parent has time to get into `futex_wait`.
+// A sleep, not a spin: the parent needs the core more than the child does.
 #include "guest.h"
 
 static u32 child_tid;
@@ -20,12 +18,13 @@ static u64 stack[4096] __attribute__((aligned(16)));
 
 static void child(void *arg) {
     (void)arg;
-    child_ran = 1;
-    while (go == 0) {
+    publish(&child_ran, 1);
+    if (wait_nonzero(&go) != 0) {
+        fail("child never got go\n", 6);
     }
     // Long enough that the parent's syscall path finishes first by orders of
     // magnitude, short enough not to slow the suite down.
-    spin_delay(20000000);
+    sleep_ms(20);
     thread_exit(0);
 }
 
@@ -38,12 +37,14 @@ int guest_main(u64 *sp) {
     if (wait_nonzero(&child_ran) != 0) {
         fail("child never ran\n", 2);
     }
-    if (wait_nonzero(&child_tid) != 0) {
+    // `CLONE_CHILD_SETTID` is written by the kernel before `clone` returns, so
+    // this is a check rather than a wait.
+    if (child_tid == 0) {
         fail("tid was never published\n", 3);
     }
-    go = 1;
+    publish(&go, 1);
 
-    struct timespec ts = futex_deadline(5);
+    struct timespec ts = futex_deadline(WAIT_SECONDS);
     // The two-phase wait `pthread_join` does, with a deadline so a missing wake
     // is a failure rather than a hang.
     for (int attempt = 0; attempt < 8; attempt++) {

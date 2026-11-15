@@ -92,13 +92,9 @@ typedef unsigned char u8;
 // `futex` ops.
 #define FUTEX_WAIT 0
 #define FUTEX_WAKE 1
-#define FUTEX_REQUEUE 3
 #define FUTEX_CMP_REQUEUE 4
-#define FUTEX_WAKE_OP 5
 #define FUTEX_WAIT_BITSET 9
 #define FUTEX_WAKE_BITSET 10
-#define FUTEX_PRIVATE_FLAG 128
-#define FUTEX_CLOCK_REALTIME 256
 
 // Signals, and the two numbers cold reports differently from Linux.
 #define SIGUSR1 10
@@ -116,6 +112,7 @@ typedef unsigned char u8;
 #define ENOSYS 38
 #define ENOTTY 25
 #define EAGAIN 11
+#define ENOMEM 12
 #define ETIMEDOUT 110
 #define EBADF 9
 #define EFAULT 14
@@ -220,65 +217,14 @@ static inline void *mmap_anon(u64 len) {
                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 }
 
-// Spin until `*word` is nonzero, then until it is zero again — the two-phase
-// wait `pthread_join` does on a `CLONE_CHILD_CLEARTID` word. Bounded, so a
-// regression reports itself instead of hanging the suite.
-#define SPIN_LIMIT (0x1000UL << 16)
-
-// Linux's `CLOCK_MONOTONIC`, which is what `spin_ms` and the absolute futex
-// deadlines measure against.
+// Linux's `CLOCK_MONOTONIC`, which is what the absolute futex deadlines and
+// `spin_until` measure against.
 #define CLOCK_MONOTONIC 1
 
 struct timespec {
     i64 tv_sec;
     i64 tv_nsec;
 };
-
-// A delay the compiler cannot delete. An empty `for` loop is removed outright at
-// -O1, which turns "give the other thread time to fall asleep" into "no delay at
-// all" — and a test that meant to prove a wake happened then proves nothing.
-static inline void spin_delay(u64 n) {
-    static volatile u64 sink;
-    for (u64 i = 0; i < n; i++) {
-        sink = i;
-    }
-}
-
-// Spin for a wall-clock duration. `spin_delay` counts iterations, which says
-// nothing about how long that takes; a test that needs "longer than the other
-// thread's timeout" needs the clock.
-static inline void spin_ms(i64 ms) {
-    struct timespec start;
-    sys2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, &start);
-    for (;;) {
-        struct timespec now;
-        sys2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, &now);
-        i64 elapsed = (now.tv_sec - start.tv_sec) * 1000 +
-                      (now.tv_nsec - start.tv_nsec) / 1000000;
-        if (elapsed >= ms) {
-            return;
-        }
-    }
-}
-
-
-static inline int wait_nonzero(volatile u32 *word) {
-    for (u64 i = 0; i < SPIN_LIMIT; i++) {
-        if (*word != 0) {
-            return 0;
-        }
-    }
-    return -1;
-}
-
-static inline int wait_zero(volatile u32 *word) {
-    for (u64 i = 0; i < SPIN_LIMIT; i++) {
-        if (*word == 0) {
-            return 0;
-        }
-    }
-    return -1;
-}
 
 // `clone` and `clone3`. Both are assembly shims (see `shims_aarch64.s`): the
 // child resumes in the caller's frame on a *different* stack, so a C wrapper
@@ -296,6 +242,10 @@ i64 clone_thread_tls(void *stack, u32 *parent_tid, u32 *child_tid,
                      void (*fn)(void *), void *arg, u64 flags, void *tls);
 i64 clone3_thread_flags(void *stack, u64 size, u32 *parent_tid, u32 *child_tid,
                         void (*fn)(void *), void *arg, u64 flags);
+// The same, plus the child's thread pointer, which `clone3` names as a field of
+// `struct clone_args` rather than in a register.
+i64 clone3_thread_tls(void *stack, u64 size, u32 *parent_tid, u32 *child_tid,
+                      void (*fn)(void *), void *arg, u64 flags, void *tls);
 
 #define clone_thread(stack, parent, child, fn, arg)                             \
     clone_thread_flags((stack), (parent), (child), (fn), (arg),                 \
@@ -322,6 +272,10 @@ static inline struct timespec futex_deadline(i64 sec) {
 // The same deadline for `FUTEX_WAIT_BITSET`, which takes an *absolute* time.
 // Passing a relative value there is a deadline in 1970, so the wait returns
 // ETIMEDOUT immediately and the test proves nothing.
+//
+// TODO: this deadline does not currently fire — cold's `clock_gettime` ignores
+// the clock id, so a monotonic deadline is decades in the future to the loader.
+// See `wait_nonzero`, which uses a relative timeout for that reason.
 static inline struct timespec futex_deadline_abs(i64 sec) {
     struct timespec ts;
     sys2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, &ts);
@@ -329,22 +283,13 @@ static inline struct timespec futex_deadline_abs(i64 sec) {
     return ts;
 }
 
-
 static inline i64 futex6(u32 *addr, int op, u32 val, void *timeout, u32 *addr2,
                          u32 val3) {
     return sys6(SYS_FUTEX, (i64)addr, op, val, (i64)timeout, (i64)addr2, val3);
 }
 
-static inline i64 futex(u32 *addr, int op, u32 val) {
-    return futex6(addr, op, val, 0, 0, 0);
-}
-
-static inline i64 futex_wait(u32 *addr, u32 val) {
-    return futex(addr, FUTEX_WAIT, val);
-}
-
 static inline i64 futex_wake(u32 *addr, u32 n) {
-    return futex(addr, FUTEX_WAKE, n);
+    return futex6(addr, FUTEX_WAKE, n, 0, 0, 0);
 }
 
 // `FUTEX_WAIT` takes a *relative* timeout; `FUTEX_WAIT_BITSET` takes an absolute
@@ -362,19 +307,128 @@ static inline i64 futex_wake_bitset(u32 *addr, u32 n, u32 bitset) {
     return futex6(addr, FUTEX_WAKE_BITSET, n, 0, 0, bitset);
 }
 
+// How long any wait in these fixtures is willing to block before it calls the
+// wake it is waiting for lost. Every wait here is for a thread that is already
+// running, so the honest answer is microseconds; two seconds is a safety net
+// that fails by name instead of hanging the suite.
+#define WAIT_SECONDS 2
+
+// Sleep for `ms` without spinning.
+//
+// A `FUTEX_WAIT` on a word nothing ever wakes, with a timeout: the thread is
+// asleep for the whole duration instead of burning the core the thread it is
+// waiting for needs. `spin_until` is the opposite trade, for the one case where
+// the guest has to stay in guest code.
+static inline void sleep_ms(i64 ms) {
+    static u32 never_woken;
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (ms % 1000) * 1000000;
+    futex_wait_timeout(&never_woken, 0, &ts);
+}
+
+// Spin in guest code until `*word != 0`, or return -1 after `ms` of wall clock.
+//
+// A spin rather than a futex wait because the guest must stay in guest code: a
+// signal aimed at a thread that is inside a syscall is parked until that
+// thread's next trap, so a waiter would never see it. The clock is read once
+// every `SPIN_CLOCK_STRIDE` iterations — one `clock_gettime` per iteration
+// would turn the spin into a syscall loop, which is the thing this must not be.
+#define SPIN_CLOCK_STRIDE (1UL << 16)
+
+static inline int spin_until(volatile u32 *word, i64 ms) {
+    struct timespec start;
+    sys2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, &start);
+    for (u64 i = 0;; i++) {
+        if (*word != 0) {
+            return 0;
+        }
+        if ((i & (SPIN_CLOCK_STRIDE - 1)) != 0) {
+            continue;
+        }
+        struct timespec now;
+        sys2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, &now);
+        i64 elapsed = (now.tv_sec - start.tv_sec) * 1000 +
+                      (now.tv_nsec - start.tv_nsec) / 1000000;
+        if (elapsed >= ms) {
+            return -1;
+        }
+    }
+}
+
+// Store `v` and wake whoever is asleep on the word.
+//
+// The barrier is what makes the store visible before the wake: a waiter that
+// woke and read a stale value would sleep again and never be woken a second
+// time. Every guest-side publisher in these fixtures goes through this, because
+// `wait_nonzero` sleeps rather than spinning and a bare store would never wake
+// it.
+static inline void publish(volatile u32 *word, u32 v) {
+    *word = v;
+    __asm__ volatile("dmb ish" ::: "memory");
+    futex_wake((u32 *)word, 1);
+}
+
+// Sleep until `*word` is nonzero, or return -1 if the deadline passes first.
+//
+// A futex wait, not a spin: `FUTEX_WAIT` re-checks the value under the same lock
+// the wake takes, so a wake that lands between the check and the sleep is not
+// lost.
+//
+// A *relative* timeout, not `FUTEX_WAIT_BITSET`'s absolute one. cold's
+// `clock_gettime` ignores the clock id and always answers with the realtime
+// clock, so a deadline the guest computed from `CLOCK_MONOTONIC` is decades in
+// the future to the loader and the wait never times out. TODO: use an absolute
+// deadline once `clock_gettime` honours `clockid`.
+static inline int wait_nonzero(volatile u32 *word) {
+    for (;;) {
+        u32 seen = *word;
+        if (seen != 0) {
+            return 0;
+        }
+        struct timespec ts = futex_deadline(WAIT_SECONDS);
+        i64 r = futex_wait_timeout((u32 *)word, seen, &ts);
+        if (r == 0 || (failed(r) && err(r) == EAGAIN)) {
+            continue;
+        }
+        return -1;
+    }
+}
+
+// The same for the clear-on-exit word `CLONE_CHILD_CLEARTID` names, which the
+// kernel zeroes and futex-wakes when the thread exits.
+static inline int wait_zero(volatile u32 *word) {
+    for (;;) {
+        u32 seen = *word;
+        if (seen == 0) {
+            return 0;
+        }
+        struct timespec ts = futex_deadline(WAIT_SECONDS);
+        i64 r = futex_wait_timeout((u32 *)word, seen, &ts);
+        if (r == 0 || (failed(r) && err(r) == EAGAIN)) {
+            continue;
+        }
+        return -1;
+    }
+}
+
 // Wake `addr` until it reports `want` waiters, bounded.
 //
 // A waiter publishes "I am about to sleep" and then sleeps, so a wake that
 // arrives in between finds nothing. Real code re-checks the word and retries;
-// so does this, and the bound is what turns a broken wake into a named failure
-// instead of a hang.
+// so does this. The window is the handful of instructions between the waiter's
+// publish and its `FUTEX_WAIT`, so the first retry almost always succeeds — and
+// the delay between retries is a sleep, not a spin, because the thread being
+// waited for needs the core more than this one does.
+#define WAKE_RETRIES 100
+
 static inline i64 wake_until(u32 *addr, i64 want) {
-    for (int i = 0; i < 100000; i++) {
+    for (int i = 0; i < WAKE_RETRIES; i++) {
         i64 n = futex_wake(addr, 1);
         if (n == want) {
             return n;
         }
-        spin_delay(1000);
+        sleep_ms(1);
     }
     return -1;
 }

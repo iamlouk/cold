@@ -5,6 +5,12 @@
 // mechanism: the parent builds two blocks, hands one to each child, and each
 // child reads its own back through the trap. The main thread's pointer must not
 // move, which is what catches a runtime that keeps one pointer for the process.
+//
+// The two children are created differently on purpose. `clone` takes the thread
+// pointer in x3, *before* `child_tid` in x4 — the opposite of x86_64 — and
+// `clone3` takes it as a field of `struct clone_args`. Those are two separate
+// places to get it wrong, and getting either wrong hands the child the process's
+// pointer, so both are exercised.
 #include "guest.h"
 
 // A thread pointer has to point at something mapped, and the trap only hands the
@@ -43,12 +49,14 @@ static void child(void *arg) {
     // A store through the pointer must land in this thread's block only.
     *(volatile u64 *)(tp + MARK_OFF) = want + 0x200;
     if (want == (u64)block_a) {
-        seen_a = 1;
-        while (done_a == 0) {
+        publish(&seen_a, 1);
+        if (wait_nonzero(&done_a) != 0) {
+            fail("a never got done\n", 11);
         }
     } else {
-        seen_b = 1;
-        while (done_b == 0) {
+        publish(&seen_b, 1);
+        if (wait_nonzero(&done_b) != 0) {
+            fail("b never got done\n", 12);
         }
     }
     thread_exit(0);
@@ -75,8 +83,8 @@ int guest_main(u64 *stack) {
     if (failed(tid_a)) {
         fail("clone a\n", 5);
     }
-    i64 tid_b = clone_thread_tls((char *)stack_b + 65536, NULL, NULL, child,
-                                 (void *)block_b, CLONE_THREAD_FLAGS, block_b);
+    i64 tid_b = clone3_thread_tls(stack_b, 65536, NULL, NULL, child,
+                                  (void *)block_b, CLONE_THREAD_FLAGS, block_b);
     if (failed(tid_b)) {
         fail("clone b\n", 6);
     }
@@ -98,8 +106,8 @@ int guest_main(u64 *stack) {
         fail("main tp moved\n", 10);
     }
 
-    done_a = 1;
-    done_b = 1;
+    publish(&done_a, 1);
+    publish(&done_b, 1);
     puts_raw("clonesettls\n");
     exit_group(0);
     return 0;

@@ -336,7 +336,16 @@ impl Mem for HostMem {
     }
 
     fn protect_guest(&mut self, addr: u64, len: usize, prot: u64) -> Result<(), String> {
-        sys::mprotect_range(addr, len, host_prot(prot))
+        // The guest's page is 4 KiB and the host's is 16 KiB, and Darwin's
+        // `mprotect` refuses a range that is not a whole number of host pages
+        // (`ENOMEM`) or a start that is not host-page-aligned (`EINVAL`). Round
+        // out, exactly as the loader's own seal does. The host page is the
+        // smallest unit the kernel will protect, so a guest page that shares one
+        // with a neighbour takes the neighbour's protection too — only a guest
+        // that protects a sub-host-page range in the middle of a mapping can
+        // tell, and libc only does this for guard pages at a mapping's edge.
+        let (start, end) = sys::seal_range(addr, len as u64);
+        sys::mprotect_range(start, (end - start) as usize, host_prot(prot))
             .map_err(|e| format!("mprotect({addr:#x}, {len:#x}, {prot:#x}) failed: errno {e}"))
     }
 }

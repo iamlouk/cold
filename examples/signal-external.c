@@ -12,6 +12,7 @@
 // which is what lets the driver signal the process the guest runs in.
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define SIGUSR1 10
@@ -31,8 +32,20 @@ extern int getpid(void);
 extern int *__errno_location(void);
 #define errno (*__errno_location())
 
+// The first round spins in guest code, because that is the only place a signal
+// can be delivered to. Bounded by the clock so a driver that never sends it
+// fails this test instead of hanging the suite.
+#define SPIN_MS 5000
+#define CLOCK_STRIDE (1UL << 16)
+
 static volatile int hits;
 static volatile int last_sig;
+
+static long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
 static void handler(int sig) {
     hits++;
@@ -52,8 +65,17 @@ int main(void) {
     printf("pid=%d\n", getpid());
     fflush(stdout);
 
-    // Round one: a tight loop, so the signal interrupts guest code.
-    while (hits < 1) { }
+    // Round one: a tight loop, so the signal interrupts guest code. The clock is
+    // read once every `CLOCK_STRIDE` iterations — one `clock_gettime` per
+    // iteration would turn the spin into a syscall loop, and a syscall loop is
+    // not guest code the signal can interrupt.
+    long start = now_ms();
+    for (unsigned long i = 0; hits < 1; i++) {
+        if ((i & (CLOCK_STRIDE - 1)) == 0 && now_ms() - start >= SPIN_MS) {
+            printf("no signal after %d ms\n", SPIN_MS);
+            return 1;
+        }
+    }
     printf("first hits=%d sig=%d\n", hits, last_sig);
     fflush(stdout);
 

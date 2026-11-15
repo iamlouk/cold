@@ -5,7 +5,7 @@
 ; after the parent's `brk` with x0 == 0, both threads make syscalls, the child's
 ; `exit` ends only that thread, `CLONE_PARENT_SETTID` and `CLONE_CHILD_SETTID`
 ; write two different words, `CLONE_CHILD_CLEARTID` clears the word the parent
-; spins on (which is what `pthread_join` waits for), and `gettid` differs.
+; futex-waits on (which is what `pthread_join` waits for), and `gettid` differs.
 ;
 ; The output order is deterministic: the child writes before it exits, and the
 ; parent only writes once the child has cleared the word.

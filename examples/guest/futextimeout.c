@@ -13,7 +13,7 @@ static u64 stack[4096] __attribute__((aligned(16)));
 
 static void child(void *arg) {
     (void)arg;
-    spin_ms(300);
+    sleep_ms(300);
     futex_wake(&word, 1);
     thread_exit(0);
 }

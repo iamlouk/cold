@@ -10,7 +10,7 @@ static u32 word = 7;
 
 int guest_main(u64 *sp) {
     (void)sp;
-    struct timespec ts = futex_deadline(2);
+    struct timespec ts = futex_deadline(WAIT_SECONDS);
     i64 r = futex_wait_timeout(&word, 0, &ts);
     if (!failed(r) || err(r) != EAGAIN) {
         fail("expected EAGAIN\n", 1);

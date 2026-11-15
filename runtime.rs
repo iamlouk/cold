@@ -83,21 +83,26 @@ const LINUX_SYS_GETTID: u64 = 178;
 const LINUX_SYS_BRK: u64 = 214;
 const LINUX_SYS_MUNMAP: u64 = 215;
 const LINUX_SYS_MADVISE: u64 = 233;
+const LINUX_SYS_MMAP: u64 = 222;
+const LINUX_SYS_CLONE: u64 = 220;
+const LINUX_SYS_MPROTECT: u64 = 226;
+const LINUX_SYS_PRLIMIT64: u64 = 261;
+const LINUX_SYS_GETRANDOM: u64 = 278;
+/// `rseq`: register a restartable-sequences area. glibc calls it from every new
+/// thread and treats a failed registration as fatal rather than falling back, so
+/// a loader that does not implement it cannot start a thread at all.
+const LINUX_SYS_RSEQ: u64 = 293;
+const LINUX_SYS_CLONE3: u64 = 435;
+
+// Linux `madvise` advice numbers. They agree with Darwin's up to
+// `MADV_DONTNEED` and diverge after it (`MADV_FREE` is 8 here, 5 on Darwin), so
+// `translate` maps them by name rather than passing them through.
 const LINUX_MADV_NORMAL: u64 = 0;
 const LINUX_MADV_RANDOM: u64 = 1;
 const LINUX_MADV_SEQUENTIAL: u64 = 2;
 const LINUX_MADV_WILLNEED: u64 = 3;
 const LINUX_MADV_DONTNEED: u64 = 4;
 const LINUX_MADV_FREE: u64 = 8;
-const LINUX_SYS_MMAP: u64 = 222;
-const LINUX_SYS_CLONE: u64 = 220;
-const LINUX_SYS_MPROTECT: u64 = 226;
-const LINUX_SYS_PRLIMIT64: u64 = 261;
-const LINUX_SYS_GETRANDOM: u64 = 278;
-const LINUX_SYS_CLONE3: u64 = 435;
-/// `rseq`: register a restartable-sequences area. glibc calls it from every new
-/// thread and treats `ENOSYS` as "not available", disabling its use.
-const LINUX_SYS_RSEQ: u64 = 293;
 
 // Linux errno values. Only the ones cold names are here: `guest_errno` passes
 // every other Darwin number through unchanged, because the two systems agree on
@@ -293,6 +298,10 @@ const LINUX_CLONE_SETTLS: u64 = 0x8_0000;
 const LINUX_CLONE_PARENT_SETTID: u64 = 0x10_0000;
 const LINUX_CLONE_CHILD_CLEARTID: u64 = 0x20_0000;
 const LINUX_CLONE_CHILD_SETTID: u64 = 0x100_0000;
+/// `CLONE_DETACHED` has been a no-op since Linux 2.6.16 — the kernel accepts it
+/// and does nothing. musl passes it on every `pthread_create`, so refusing it
+/// would make musl report `EAGAIN` for a thread cold could have created.
+const LINUX_CLONE_DETACHED: u64 = 0x40_0000;
 
 /// The `clone` flags cold implements. Anything else names a namespace, a
 /// process or a tracer, none of which cold can provide, so it is refused rather
@@ -310,7 +319,8 @@ const CLONE_SUPPORTED: u64 = LINUX_CLONE_VM
     | LINUX_CLONE_SETTLS
     | LINUX_CLONE_PARENT_SETTID
     | LINUX_CLONE_CHILD_CLEARTID
-    | LINUX_CLONE_CHILD_SETTID;
+    | LINUX_CLONE_CHILD_SETTID
+    | LINUX_CLONE_DETACHED;
 
 /// `CLONE_VFORK` is absent from [`CLONE_SUPPORTED`] on purpose: it suspends the
 /// parent until the child `exec`s, and cold has no `exec`.
@@ -332,6 +342,11 @@ const CLONE_ARGS_TLS: u64 = 56;
 /// `CLONE_ARGS_SIZE_VER0`: the smallest `size` the kernel accepts, which covers
 /// every field cold reads. A smaller one is `EINVAL` on Linux too.
 const CLONE_ARGS_MIN: u64 = 64;
+
+/// Every field cold reads has to sit inside the smallest `size` it accepts, or a
+/// guest that passes exactly [`CLONE_ARGS_MIN`] would have cold read past the
+/// struct it described.
+const _: () = assert!(CLONE_ARGS_TLS + 8 <= CLONE_ARGS_MIN);
 
 /// Set by the loader before running: mirror COLD_DEBUG into a flag the signal
 /// handler can read (getenv is not async-signal-safe).
@@ -546,8 +561,11 @@ impl FutexTable {
 /// it already holds.
 ///
 /// What is *not* here is anything Linux keeps per thread — the signal mask, the
-/// pending set, the alternate stack, the handler frame. Those live in [`Thread`],
-/// because a guest with two threads has two of each and only one of this.
+/// pending set, the alternate stack, the handler frame, the thread pointer.
+/// Those live in [`Thread`], because a guest with two threads has two of each
+/// and only one of this. [`Process::tp`] is the exception that proves it: the
+/// main thread's pointer, which every thread that did not ask for its own
+/// shares.
 pub(crate) struct Process {
     images: Vec<Image>,
     /// The global scope: the images the guest started with. `RTLD_LOCAL` means
@@ -557,6 +575,10 @@ pub(crate) struct Process {
     global_len: usize,
     dirs: Vec<PathBuf>,
     root: PathBuf,
+    /// The main thread's thread pointer, which is the process's: the base of the
+    /// one TLS region `setup_tls_region` built. A `clone` child's is in its own
+    /// [`Thread::tp`]; this is what the main thread and every child that did not
+    /// ask for `CLONE_SETTLS` read.
     tp: u64,
     /// The initial `sp`, so an initialiser can be called with the same
     /// `(argc, argv, envp)` the entry stub passes.
@@ -635,9 +657,8 @@ pub(crate) struct Process {
 /// half. There is one of these per host thread, in a thread-local, so a guest
 /// thread's `rt_sigprocmask` cannot change another's.
 ///
-/// The thread pointer is deliberately *not* here yet. It is baked into the
-/// guest's code as an `adrp` immediate at load time, so it is one value for the
-/// whole process until the patching learns to be per-thread.
+/// The thread pointer is here, because it is per thread: every `mrs tpidr_el0`
+/// in the guest was rewritten into a trap that answers with this thread's value.
 pub(crate) struct Thread {
     /// This thread's guest tid, or [`MAIN_TID`] for the thread that started the
     /// guest. Read it through [`Thread::tid`], which resolves the main thread's.
@@ -657,13 +678,14 @@ pub(crate) struct Thread {
     /// The frame a running guest handler will `rt_sigreturn` from, or 0. One at
     /// a time: a signal that arrives inside a handler overwrites it.
     sig_frame: u64,
-    /// This thread's thread pointer, or 0 for the main thread, whose pointer is
-    /// the process's and lives in [`Process::tp`].
+    /// This thread's thread pointer, or `None` for the main thread, whose
+    /// pointer is the process's and lives in [`Process::tp`].
     ///
-    /// A `clone` child gets its own from `CLONE_SETTLS`; every `mrs tpidr_el0`
-    /// in the guest was rewritten to a trap that reads this, so a thread that
-    /// uses TLS from a second thread sees its own block.
-    tp: u64,
+    /// `None` rather than 0, because 0 is a thread pointer a guest can ask for:
+    /// `clone(CLONE_SETTLS, …, tls = 0)` gives its child a pointer of literally
+    /// zero on Linux, and a sentinel would hand it the main thread's block
+    /// instead.
+    tp: Option<u64>,
     /// The register file this thread starts with, or 0 once it has started.
     ///
     /// Linux gives a `clone` child a copy of the parent's registers, and glibc's
@@ -685,7 +707,7 @@ impl Thread {
             sig_pending: 0,
             sig_altstack: None,
             sig_frame: 0,
-            tp: 0,
+            tp: None,
             start_regs: 0,
         }
     }
@@ -779,9 +801,9 @@ pub(crate) struct CloneOp {
     clear_tid: u64,
     /// The signal mask the child inherits, which is the parent's.
     sig_blocked: u64,
-    /// The child's thread pointer (`CLONE_SETTLS`), or 0 to inherit the
-    /// process's.
-    tls: u64,
+    /// The child's thread pointer (`CLONE_SETTLS`), or `None` to inherit the
+    /// parent's. `Some(0)` is a real request for a pointer of zero.
+    tls: Option<u64>,
 }
 
 /// What a new guest thread needs to start, handed to it through
@@ -1104,6 +1126,16 @@ pub(crate) fn set_tp(tp: u64) {
     runtime().tp = tp;
 }
 
+/// Record a thread pointer the guest installed itself, through a rewritten
+/// `msr tpidr_el0`.
+///
+/// It goes in the thread's own slot, not [`Process::tp`]: a static libc installs
+/// a pointer per thread, and the main thread's slot is the one `thread_tp` reads
+/// first. `Process::tp` stays the loader's record of what it handed the guest.
+fn set_thread_tp(tp: u64) {
+    with_thread(|thread| thread.tp = Some(tp));
+}
+
 thread_local! {
     /// Signals that arrived from outside while cold was in the middle of a trap.
     ///
@@ -1251,6 +1283,17 @@ impl Process {
     /// Those belong to the guest, so they survive the handover.
     fn start(&mut self, rt: Process) {
         let carried = std::mem::replace(self, rt);
+        // The thread pointer has two writers — `set_tp`, which publishes it
+        // before the first ifunc resolver runs, and `Process::new`, which the
+        // loader calls with the same value — and only one value. If they ever
+        // disagreed, guest code that ran before `run_guest` would have read a
+        // different thread pointer than the guest does afterwards.
+        debug_assert!(
+            carried.tp == 0 || carried.tp == self.tp,
+            "thread pointer moved across the handover: {:#x} -> {:#x}",
+            carried.tp,
+            self.tp
+        );
         self.fds = carried.fds;
         self.heap_base = carried.heap_base;
         self.heap_brk = carried.heap_brk;
@@ -2360,7 +2403,7 @@ impl Process {
             // `cpu_id` on every context switch, which cold cannot do, so the
             // area stays as glibc initialised it: `cpu_id` is -1, which is what
             // makes glibc take its non-rseq paths. Accepting the registration is
-            // required, not optional — glibc 2.36 treats any error here as fatal
+            // required, not optional — glibc treats a failure here as fatal
             // ("rseq registration failed") rather than falling back.
             LINUX_SYS_RSEQ => SysResult::Value(0),
             LINUX_SYS_GETPID => SysResult::Value(sys::pid()),
@@ -2457,8 +2500,7 @@ impl Process {
             // the honest implementation is to pass it through. Zeroing the range
             // instead would be wrong twice over: `MADV_DONTNEED` is lazy, and a
             // guest range may include a `PROT_NONE` guard page that must not be
-            // touched. A host refusal is not the guest's error — the host's VM
-            // system is not the guest's — so the result is always success.
+            // touched.
             LINUX_SYS_MADVISE => {
                 let (addr, len, advice) = (a[0], a[1], a[2]);
                 if addr % PAGE_SIZE != 0 {
@@ -2473,9 +2515,19 @@ impl Process {
                     LINUX_MADV_FREE => sys::MADV_FREE,
                     _ => return SysResult::Value(errno(LINUX_EINVAL)),
                 };
-                // The host's answer is the guest's: a range that is not mapped
-                // is `ENOMEM` on Linux too, and swallowing it would make the
-                // advice number untestable.
+                // The one syscall that reaches the host's VM system without
+                // going through `Mem`, so it is the one that has to be told what
+                // the guest owns: `MADV_FREE` on cold's own heap would let the
+                // host reclaim pages the loader is still using. A range the
+                // guest never mapped is `ENOMEM` on Linux too.
+                if !mem.contains(addr, len) {
+                    return SysResult::Value(errno(LINUX_ENOMEM));
+                }
+                // The host's answer is the guest's: swallowing it would make the
+                // advice number untestable. Every errno `madvise` can return
+                // (`EINVAL`, `ENOMEM`, `EFAULT`, `EAGAIN`) means the same thing
+                // on both systems, and `guest_errno` translates the one that
+                // does not share a number.
                 match sys::madvise_range(addr, len as usize, host) {
                     Ok(()) => SysResult::Value(0),
                     Err(e) => SysResult::Value(errno(guest_errno(e))),
@@ -2663,9 +2715,7 @@ impl Process {
             child_tid: if flags & LINUX_CLONE_CHILD_SETTID != 0 { child_tid } else { 0 },
             clear_tid: if flags & LINUX_CLONE_CHILD_CLEARTID != 0 { child_tid } else { 0 },
             sig_blocked: thread.sig_blocked,
-            // Without `CLONE_SETTLS` the child shares the process's pointer,
-            // which is what a bare `clone` means.
-            tls: if flags & LINUX_CLONE_SETTLS != 0 { tls } else { 0 },
+            tls: child_tls(flags, tls),
         })
     }
 
@@ -2794,23 +2844,41 @@ pub(crate) const NATIVE_SYMBOLS: &[(&str, NativeFn)] = &[
     ("gettid", native_gettid),
 ];
 
+/// glibc's `RSEQ_SIG` on aarch64, as the `brk` immediate it encodes:
+/// `0xd428bc00` is `brk #0x45E0`. A guest's rseq abort handler is that
+/// instruction, so it must stay outside every range cold claims — otherwise a
+/// sequence abort would be read as a TLS load instead of reported as a trap.
+const RSEQ_SIG_BRK_IMM: u16 = 0x45E0;
+
+// The `brk` immediates cold claims have to be disjoint: the trap handler decodes
+// one immediate into exactly one meaning, so an overlap would silently turn one
+// trap into another. Each range must end below the next one's base.
+const _: () = assert!(aarch64::BRK_SYSCALL < aarch64::BRK_LOADER);
+const _: () = assert!(dlfcn::ENTRIES <= (aarch64::BRK_NATIVE - aarch64::BRK_LOADER) as usize);
+const _: () = assert!(
+    NATIVE_SYMBOLS.len() <= (aarch64::BRK_THREAD_START - aarch64::BRK_NATIVE) as usize
+);
+const _: () = assert!(aarch64::BRK_THREAD_START < aarch64::BRK_TPIDR);
+const _: () = assert!(aarch64::BRK_TPIDR < aarch64::BRK_TPIDR_SET);
+// `BRK_TPIDR_SET + rt` for `rt` in 0..31, and a `brk` immediate is 16 bits.
+const _: () = assert!(aarch64::BRK_TPIDR_SET as u32 + 31 <= u16::MAX as u32);
+const _: () = assert!(aarch64::BRK_TPIDR_SET as u32 + 31 < RSEQ_SIG_BRK_IMM as u32);
+
+/// This thread's thread pointer. The main thread stores `None` and means "the
+/// process's", because its `Thread` is a `const` thread-local that cannot read
+/// the runtime.
+///
+/// TODO(perf): this takes the runtime lock on every rewritten `mrs tpidr_el0`,
+/// which is the hottest trap in the guest — glibc reaches `errno` through it.
+/// Seeding the main thread's `Thread::tp` from `set_tp` would make the whole
+/// lookup lock-free and leave `Process::tp` as the loader's record only.
+fn thread_tp(rt: &Process, thread: &Thread) -> u64 {
+    thread.tp.unwrap_or(rt.tp)
+}
+
 /// `pthread_self()`: the thread descriptor, which in glibc is the thread
 /// pointer. Identical to what libc's own `mrs x0, tpidr_el0` returns once
 /// `patch_thread_pointer` has rewritten it, so this is a pure speedup.
-///
-/// TODO(tls): one value for the whole process until the thread pointer is
-/// per-thread.
-/// This thread's thread pointer. The main thread stores 0 and means "the
-/// process's", because its `Thread` is a `const` thread-local that cannot read
-/// the runtime.
-fn thread_tp(rt: &Process, thread: &Thread) -> u64 {
-    if thread.tp == 0 {
-        rt.tp
-    } else {
-        thread.tp
-    }
-}
-
 fn native_pthread_self(rt: &mut Process, thread: &mut Thread, _mem: &mut dyn Mem) -> u64 {
     thread_tp(rt, thread)
 }
@@ -2827,6 +2895,13 @@ fn native_gettid(_rt: &mut Process, thread: &mut Thread, _mem: &mut dyn Mem) -> 
 /// `rt == 31` is `xzr` and never traps, so it is not a register here.
 fn tpidr_reg(imm: u16) -> Option<u32> {
     let rt = imm.checked_sub(aarch64::BRK_TPIDR)? as u32;
+    (rt < 31).then_some(rt)
+}
+
+/// The source register a `brk #(BRK_TPIDR_SET + rt)` names, if it names one.
+/// As [`tpidr_reg`], `rt == 31` is `xzr` and never traps.
+fn tpidr_set_reg(imm: u16) -> Option<u32> {
+    let rt = imm.checked_sub(aarch64::BRK_TPIDR_SET)? as u32;
     (rt < 31).then_some(rt)
 }
 
@@ -3405,6 +3480,13 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
         let tp = with_thread(|thread| thread_tp(&runtime(), thread));
         sys::uc_set(uc, sys::UC_X0 + 8 * rt as usize, tp);
         sys::uc_set(uc, sys::UC_PC, pc + 4);
+    } else if let Some(rt) = imm.and_then(tpidr_set_reg) {
+        // A rewritten `msr tpidr_el0, x<rt>`: the guest is installing its own
+        // thread pointer, which a static libc does once per thread. Record it,
+        // so the `mrs` trap above hands the same value back.
+        let tp = sys::uc_get(uc, sys::UC_X0 + 8 * rt as usize);
+        set_thread_tp(tp);
+        sys::uc_set(uc, sys::UC_PC, pc + 4);
     } else if imm == Some(aarch64::BRK_THREAD_START) {
         // A new guest thread's first instruction. The register file the parent
         // had at `clone` is installed here, which is what Linux gives a child;
@@ -3692,6 +3774,15 @@ fn guest_errno(host: i32) -> u64 {
         other => other as u64,
     };
     errno(linux)
+}
+
+/// The child's thread pointer: `CLONE_SETTLS`'s argument, or `None` to inherit
+/// the parent's, which is what a bare `clone` means.
+///
+/// `Some(0)` is a real request for a pointer of zero — Linux honours it, and the
+/// child then faults on its first TLS access — so this cannot be a sentinel.
+fn child_tls(flags: u64, tls: u64) -> Option<u64> {
+    (flags & LINUX_CLONE_SETTLS != 0).then_some(tls)
 }
 
 /// Whether `clone`'s flags describe a thread cold can create.
@@ -4236,6 +4327,133 @@ mod tests {
         assert!(matches!(
             rt.clone3_thread(&thread, args, CLONE_ARGS_SIZE, &mut mem),
             SysResult::Value(v) if v == errno(LINUX_EINVAL)
+        ));
+    }
+
+    /// The trap immediate names the destination register, so the decoder has to
+    /// agree with `patch_thread_pointer` about which immediates exist, and none
+    /// of them may collide with another trap's range.
+    ///
+    /// `rt == 31` is `xzr`, which the patcher turns into a `nop` instead of a
+    /// trap — so a guest that executes `brk #(BRK_TPIDR + 31)` itself must be
+    /// reported as a guest trap rather than answered with a thread pointer.
+    #[test]
+    fn every_tpidr_trap_names_a_real_register() {
+        for rt in 0..31u16 {
+            let imm = aarch64::BRK_TPIDR + rt;
+            assert_eq!(tpidr_reg(imm), Some(rt as u32));
+            assert_eq!(DlCall::from_imm(imm), None, "brk #{imm} is a dlfcn call");
+            assert_eq!(native_call_index(imm), None, "brk #{imm} is a native call");
+        }
+        for imm in [
+            aarch64::BRK_TPIDR - 1,
+            aarch64::BRK_TPIDR + 31,
+            aarch64::BRK_TPIDR + 32,
+            // glibc's `RSEQ_SIG`, which a guest's rseq abort handler contains.
+            RSEQ_SIG_BRK_IMM,
+        ] {
+            assert_eq!(tpidr_reg(imm), None, "brk #{imm} named a register");
+        }
+    }
+
+    /// The `msr` half of the thread-pointer trap. A static libc installs its own
+    /// pointer once per thread, and the trap has to name the source register so
+    /// the handler can read it — the same shape as the `mrs` half, one range
+    /// further on.
+    #[test]
+    fn every_tpidr_set_trap_names_a_real_register() {
+        for rt in 0..31u16 {
+            let imm = aarch64::BRK_TPIDR_SET + rt;
+            assert_eq!(tpidr_set_reg(imm), Some(rt as u32));
+            assert_eq!(tpidr_reg(imm), None, "brk #{imm} is a read, not a write");
+            assert_eq!(DlCall::from_imm(imm), None, "brk #{imm} is a dlfcn call");
+            assert_eq!(native_call_index(imm), None, "brk #{imm} is a native call");
+        }
+        for imm in [
+            aarch64::BRK_TPIDR_SET - 1,
+            aarch64::BRK_TPIDR_SET + 31,
+            aarch64::BRK_TPIDR_SET + 32,
+            RSEQ_SIG_BRK_IMM,
+        ] {
+            assert_eq!(tpidr_set_reg(imm), None, "brk #{imm} named a register");
+        }
+    }
+
+    /// The main thread's `Thread` cannot hold the process's pointer — it is a
+    /// `const` thread-local that cannot read the runtime — so it stores `None`.
+    /// A `clone` child that asked for `CLONE_SETTLS` with `tls = 0` stores
+    /// `Some(0)`, which is a real pointer of zero on Linux and must not fall
+    /// back to the process's block.
+    #[test]
+    fn a_thread_pointer_of_zero_is_not_the_processs() {
+        let mut rt = Process::empty();
+        rt.tp = 0x7000;
+        assert_eq!(thread_tp(&rt, &Thread::new()), 0x7000);
+        let mut child = Thread::new();
+        child.tp = Some(0);
+        assert_eq!(thread_tp(&rt, &child), 0);
+        child.tp = Some(0x9000);
+        assert_eq!(thread_tp(&rt, &child), 0x9000);
+    }
+
+    /// `CLONE_SETTLS` is the only way a child gets a pointer of its own; without
+    /// it the child inherits the parent's. The argument is honoured even when it
+    /// is 0, which is the case a sentinel would get wrong.
+    #[test]
+    fn clone_settls_is_the_only_way_to_get_a_thread_pointer() {
+        assert_eq!(child_tls(0, 0x9000), None);
+        assert_eq!(child_tls(LINUX_CLONE_SETTLS, 0x9000), Some(0x9000));
+        assert_eq!(child_tls(LINUX_CLONE_SETTLS, 0), Some(0));
+    }
+
+    /// The native-symbol stubs are `BRK_NATIVE + i`, so the decoder has to stop
+    /// at the table's end rather than reading past it.
+    #[test]
+    fn native_stub_immediates_stop_at_the_table() {
+        for i in 0..NATIVE_SYMBOLS.len() {
+            assert_eq!(native_call_index(aarch64::BRK_NATIVE + i as u16), Some(i));
+        }
+        assert_eq!(native_call_index(aarch64::BRK_NATIVE - 1), None);
+        assert_eq!(
+            native_call_index(aarch64::BRK_NATIVE + NATIVE_SYMBOLS.len() as u16),
+            None
+        );
+    }
+
+    /// `madvise` is the one syscall that reaches the host's VM system without
+    /// going through `Mem`, so it is the one that has to be told what the guest
+    /// owns. Without the check a guest could `MADV_FREE` cold's own heap and let
+    /// the host reclaim pages the loader is still using.
+    #[test]
+    fn madvise_only_reaches_the_guests_own_mappings() {
+        let mut rt = Process::empty();
+        let mut thread = Thread::new();
+        let mut mem = HostMem;
+        let page = mem.alloc(PAGE_SIZE as usize).unwrap();
+        let args = |addr: u64, advice: u64| [addr, PAGE_SIZE, advice, 0, 0, 0];
+
+        assert!(matches!(
+            rt.translate(
+                &mut thread,
+                LINUX_SYS_MADVISE,
+                args(page, LINUX_MADV_NORMAL),
+                &mut mem
+            ),
+            SysResult::Value(0)
+        ));
+
+        // Unmapped again, so the registry no longer covers it: the advice must
+        // not reach the host, and Linux answers `ENOMEM` for a range it does not
+        // own.
+        mem.unmap_guest(page, PAGE_SIZE as usize).unwrap();
+        assert!(matches!(
+            rt.translate(
+                &mut thread,
+                LINUX_SYS_MADVISE,
+                args(page, LINUX_MADV_FREE),
+                &mut mem
+            ),
+            SysResult::Value(v) if v == errno(LINUX_ENOMEM)
         ));
     }
 }

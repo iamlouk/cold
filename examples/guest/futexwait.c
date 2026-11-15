@@ -15,13 +15,13 @@ static u64 stack[4096] __attribute__((aligned(16)));
 
 static void child(void *arg) {
     (void)arg;
-    slept = 1;
-    struct timespec ts = futex_deadline(5);
+    publish(&slept, 1);
+    struct timespec ts = futex_deadline(WAIT_SECONDS);
     i64 r = futex_wait_timeout(&word, 0, &ts);
     if (r != 0) {
         fail("wait was not woken\n", 1);
     }
-    woke = 1;
+    publish(&woke, 1);
     thread_exit(0);
 }
 

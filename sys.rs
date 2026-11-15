@@ -130,8 +130,9 @@ extern "C" {
 }
 
 /// The host's VM page size. On Apple Silicon this is 16 KiB, not the 4 KiB the
-/// ELF format assumes, and `mprotect` rounds every range up to it. That is why
-/// the linker starts the RW segment on a `SEGMENT_ALIGN` boundary: a 4 KiB gap
+/// ELF format assumes, and `mprotect` *requires* a range that is a whole number
+/// of host pages starting on one — it does not round for you. That is why the
+/// linker starts the RW segment on a `SEGMENT_ALIGN` boundary: a 4 KiB gap
 /// would let the RX seal swallow the start of `.data`.
 pub fn host_page_size() -> usize {
     unsafe { getpagesize() as usize }
@@ -275,8 +276,9 @@ pub fn install_trap_handler(
 static DEBUG_DUMP: AtomicBool = AtomicBool::new(false);
 
 /// Install the SIGSEGV/SIGBUS handlers that turn a guest crash into an exit
-/// code. Idempotent, and separate from `run_guest_body` because the loader runs
-/// guest code (ifunc resolvers) before the guest starts.
+/// code. Idempotent, and a separate function from `run_guest_body` so the loader
+/// can install it before the guest starts: it runs guest code (ifunc resolvers)
+/// first.
 ///
 /// Installed unconditionally, not only under `COLD_DEBUG=1`: a crash has to
 /// report `128 + signal` either way, and the dump is the only part that is
@@ -286,7 +288,7 @@ static DEBUG_DUMP: AtomicBool = AtomicBool::new(false);
 /// `install_trap_handler` runs once, on the main thread, but every worker calls
 /// this from its own `run_guest_body`. That is load-bearing — the SIGTRAP
 /// handler needs `SA_ONSTACK` so `deliver` can build a guest frame without
-/// overwriting its own — so do not move this call out of `run_guest_body`.
+/// overwriting its own — so do not drop the call from `run_guest_body`.
 pub fn install_crash_handlers() -> Result<(), String> {
     DEBUG_DUMP.store(debug_enabled(), Ordering::Relaxed);
     install_handler(SIGSEGV, segv_handler, SA_ONSTACK | SA_SIGINFO)?;
@@ -729,8 +731,10 @@ pub fn munmap_range(addr: u64, len: usize) -> Result<(), i32> {
     Ok(())
 }
 
-// Darwin's `madvise` advice numbers. They agree with Linux's up to
-// `MADV_WILLNEED` and diverge after it (`MADV_FREE` is 5 here, 8 on Linux).
+// Darwin's `madvise` advice numbers (XNU <sys/mman.h>). They agree with Linux's
+// through `MADV_DONTNEED` and diverge at `MADV_FREE`, which is 5 here and 8 on
+// Linux — and which means something else: Darwin discards the pages at once,
+// where Linux only marks them reclaimable.
 pub const MADV_NORMAL: i32 = 0;
 pub const MADV_RANDOM: i32 = 1;
 pub const MADV_SEQUENTIAL: i32 = 2;
@@ -739,8 +743,17 @@ pub const MADV_DONTNEED: i32 = 4;
 pub const MADV_FREE: i32 = 5;
 
 /// The host's `madvise`. The advice is already translated: Darwin's numbering
-/// differs from Linux's above `MADV_WILLNEED`.
+/// differs from Linux's above `MADV_DONTNEED`.
 pub fn madvise_range(addr: u64, len: usize, advice: i32) -> Result<(), i32> {
+    // A raw Linux number here would be silently wrong rather than refused:
+    // Linux's `MADV_FREE` (8) is Darwin's `MADV_FREE_REUSE`, a different call.
+    debug_assert!(
+        matches!(
+            advice,
+            MADV_NORMAL | MADV_RANDOM | MADV_SEQUENTIAL | MADV_WILLNEED | MADV_DONTNEED | MADV_FREE
+        ),
+        "madvise advice {advice} was not translated from Linux's numbering"
+    );
     if unsafe { madvise(addr as *mut c_void, len, advice) } != 0 {
         return Err(last_errno());
     }
@@ -1051,12 +1064,30 @@ mod tests {
         assert_eq!(linux_to_darwin_signal(17), Some(20));
     }
 
-    /// `sigsetjmp` writes this struct, so a short buffer is memory corruption
-    /// rather than a wrong answer. Measured with a C harness: `jmp_buf` is 192
-    /// bytes and `sigjmp_buf` 196, the extra word being the saved-mask flag.
+    /// `sigsetjmp` writes this buffer, so a short one is memory corruption
+    /// rather than a wrong answer — and `size_of` cannot catch that, because it
+    /// only restates the type. Darwin's `sigjmp_buf` is `int[_JBLEN + 1]` with
+    /// `_JBLEN` 48 on arm64, so 49 words; the guard words after the buffer are
+    /// what makes this a check.
     #[test]
-    fn darwin_sigjmp_buf_matches_the_platform() {
-        assert_eq!(size_of::<SigJmpBuf>(), 196);
+    fn sigsetjmp_fits_in_the_buffer() {
+        const GUARD_WORDS: usize = 8;
+        let words = size_of::<SigJmpBuf>() / size_of::<u32>();
+        let mut buf = vec![0u32; words + GUARD_WORDS];
+        let r = unsafe { sigsetjmp(buf.as_mut_ptr() as *mut c_void, 1) };
+        assert_eq!(r, 0, "sigsetjmp returned twice without a siglongjmp");
+        assert!(
+            buf[words..].iter().all(|&w| w == 0),
+            "sigsetjmp wrote past SigJmpBuf"
+        );
+    }
+
+    /// Darwin refuses advice on a range that is not mapped, and `madvise_range`
+    /// has to pass that on: swallowing it is what made a wrong advice number
+    /// unobservable. `0x1000` is inside arm64 macOS's `__PAGEZERO`.
+    #[test]
+    fn madvise_on_an_unmapped_range_is_refused() {
+        assert!(madvise_range(0x1000, 0x1000, MADV_NORMAL).is_err());
     }
 
     /// The guest is told the host's identity, so `pid` has to be this process's

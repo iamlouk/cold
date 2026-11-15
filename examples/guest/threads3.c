@@ -13,6 +13,9 @@
 static volatile u32 parent_tid;
 static volatile u32 child_tid;
 static volatile u32 child_seen;
+// Published by the child once it is running guest code, which is the first
+// moment `CLONE_CHILD_SETTID` is guaranteed to have been written.
+static volatile u32 started;
 static void *stack_base;
 // The child waits for this before exiting, so the parent can read the
 // `CLONE_CHILD_SETTID` word while the child is still alive.
@@ -31,7 +34,9 @@ static void child(void *arg) {
     child_seen = (u32)sys_gettid();
     puts_raw("child\n");
     __asm__ volatile("dmb ish" ::: "memory");
-    while (go == 0) {
+    publish(&started, 1);
+    if (wait_nonzero(&go) != 0) {
+        fail("child never got go\n", 9);
     }
     thread_exit(0);
 }
@@ -52,19 +57,19 @@ int guest_main(u64 *stack) {
     if (parent_tid != (u32)tid) {
         fail("parent tid\n", 4);
     }
-    if (wait_nonzero(&child_tid) != 0) {
+    if (wait_nonzero(&started) != 0) {
         fail("child never ran\n", 5);
     }
     if (child_tid != (u32)tid) {
         fail("child tid\n", 6);
     }
-    go = 1;
+    publish(&go, 1);
     if (wait_zero(&child_tid) != 0) {
         fail("child never exited\n", 7);
     }
     __asm__ volatile("dmb ishld" ::: "memory");
     if (child_seen == 0) {
-        fail("child never ran\n", 5);
+        fail("child store lost\n", 10);
     }
     if ((u32)sys_gettid() == child_seen) {
         fail("same tid\n", 8);

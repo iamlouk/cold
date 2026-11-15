@@ -84,15 +84,23 @@ clone_thread_flags:
     ldp  x29, x30, [sp], #16
     ret
 
-// i64 clone3_thread_flags(void *stack, u64 size, u32 *parent_tid,
-//                         u32 *child_tid, void (*fn)(void *), void *arg,
-//                         u64 flags)
+// i64 clone3_thread_tls(void *stack, u64 size, u32 *parent_tid,
+//                       u32 *child_tid, void (*fn)(void *), void *arg,
+//                       u64 flags, void *tls)
 //
-// The same through `clone3`, whose stack argument is a base plus a size. The
-// `struct clone_args` is built on the parent's stack, which is fine: the kernel
-// reads it before the child exists.
+// The same through `clone3`, whose stack argument is a base plus a size and
+// whose thread pointer is a *field* rather than a register. That is the whole
+// reason this is a separate entry point: a field is easy to leave zeroed, and a
+// zeroed one hands the child the process's thread pointer instead of its own.
+    .globl clone3_thread_tls
+clone3_thread_tls:
+    b    2f
+
+// i64 clone3_thread_flags(...) — the same, with no thread pointer of its own.
     .globl clone3_thread_flags
 clone3_thread_flags:
+    mov  x7, #0
+2:
     stp  x29, x30, [sp, #-16]!
     mov  x29, sp
     stp  x19, x20, [sp, #-16]!
@@ -105,7 +113,7 @@ clone3_thread_flags:
     stp  x6, xzr, [sp, #0]          // flags, pidfd
     stp  x22, x21, [sp, #16]        // child_tid, parent_tid
     stp  xzr, x0, [sp, #32]         // exit_signal, stack
-    stp  x1, xzr, [sp, #48]         // stack_size, tls
+    stp  x1, x7, [sp, #48]          // stack_size, tls
     stp  xzr, xzr, [sp, #64]        // set_tid, set_tid_size
     str  xzr, [sp, #80]             // cgroup
     mov  x0, sp

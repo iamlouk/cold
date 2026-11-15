@@ -7,6 +7,11 @@
 # signal is certain to arrive while cold is emulating that syscall rather than
 # while the guest is running its own code.
 #
+# The guest's output goes through a FIFO too, so the driver *blocks* on the line
+# it is waiting for instead of polling for it. A poll loop needs a sleep, and a
+# sleep is both slower than the thing it waits for and a source of flakiness on
+# a loaded machine.
+#
 # Usage: signal-external.sh <cold> <sysroot> <guest> <out> <fifo>
 set -e
 cold=$1
@@ -14,48 +19,52 @@ sysroot=$2
 guest=$3
 out=$4
 fifo=$5
+pipe=$out.pipe
 
-rm -f "$fifo"
-mkfifo "$fifo"
+rm -f "$fifo" "$pipe" "$out"
+mkfifo "$fifo" "$pipe"
 # Read-write, so opening it never blocks; the write end is then held open and
 # never written, which is what makes the guest's `read` block.
 exec 9<>"$fifo"
 
-"$cold" load --arch aarch64 --sysroot "$sysroot" --run "$guest" < "$fifo" > "$out" 2>&1 &
+"$cold" load --arch aarch64 --sysroot "$sysroot" --run "$guest" \
+    < "$fifo" > "$pipe" 2>&1 &
 pid=$!
-# `|| true`: by the time this runs the guest has usually exited, and a failing
-# `kill` would otherwise become the script's exit status.
-trap 'kill -9 $pid 2>/dev/null || true' EXIT
+# Opening the read end is what lets the guest's redirect above complete.
+exec 8< "$pipe"
 
-# Wait for a line to appear in the guest's output, giving up rather than hanging
-# the suite if it never does.
+# A watchdog, so a guest that hangs fails this test instead of the whole suite.
+# It costs nothing when the guest behaves: the script exits first, and the trap
+# kills the watchdog before its sleep is up. Its own stdio and the two FIFOs are
+# closed, or it would hold the driver's output pipe open for the whole sleep and
+# lit would wait for it.
+WATCHDOG_SECONDS=10
+( exec 8<&- 9<&-; sleep "$WATCHDOG_SECONDS"; kill -9 "$pid" 2>/dev/null ) \
+    >/dev/null 2>&1 &
+watchdog=$!
+trap 'kill -9 $pid $watchdog 2>/dev/null || true' EXIT
+
+# Copy the guest's output into `$out` until a line starts with `$1`. Blocks, so
+# there is no interval to tune and nothing to sleep on.
 wait_for() {
-    i=0
-    while ! grep -q "$1" "$out" 2>/dev/null; do
-        i=$((i + 1))
-        if [ "$i" -gt 200 ]; then
-            echo "guest never printed $1" >&2
-            exit 1
-        fi
-        sleep 0.05
+    while IFS= read -r line <&8; do
+        printf '%s\n' "$line" >> "$out"
+        case $line in
+        "$1"*) return 0 ;;
+        esac
     done
+    echo "guest never printed $1" >&2
+    exit 1
 }
 
-wait_for '^pid='
+wait_for 'pid='
 kill -USR1 "$(sed -n 's/^pid=//p' "$out" | head -1)"
-wait_for '^first hits='
+wait_for 'first hits='
 kill -USR2 "$(sed -n 's/^pid=//p' "$out" | head -1)"
 
-# Bounded, like `wait_for`: a signal that never arrives leaves the guest blocked
-# in `read` forever, and an unbounded `wait` would hang the whole suite instead
-# of failing this one test.
-i=0
-while kill -0 "$pid" 2>/dev/null; do
-    i=$((i + 1))
-    if [ "$i" -gt 200 ]; then
-        echo "guest did not exit after the second signal" >&2
-        exit 1
-    fi
-    sleep 0.05
+# Drain the rest, so `$out` holds the whole transcript for FileCheck. The loop
+# ends when the guest closes its stdout, which is when it exits.
+while IFS= read -r line <&8; do
+    printf '%s\n' "$line" >> "$out"
 done
 wait "$pid"

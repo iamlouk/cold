@@ -16,15 +16,21 @@ static volatile u32 b_parent;
 static volatile u32 b_child;
 static void *stack_a;
 static void *stack_b;
-// Each waiter sets its own `go` once it has read the child's SETTID word, so the
-// child cannot exit and clear it first.
+// Each waiter publishes its own `go` once it has read the child's SETTID word, so
+// the child cannot exit and clear it first.
 static volatile u32 go_a;
 static volatile u32 go_b;
+// Published by each child once it is running guest code, which is the first
+// moment `CLONE_CHILD_SETTID` is guaranteed to have been written.
+static volatile u32 b_started;
+static volatile u32 a_started;
 
 static void thread_b(void *arg) {
     (void)arg;
     puts_raw("b\n");
-    while (go_b == 0) {
+    publish(&b_started, 1);
+    if (wait_nonzero(&go_b) != 0) {
+        fail("b never got go\n", 10);
     }
     thread_exit(0);
 }
@@ -36,15 +42,20 @@ static void thread_a(void *arg) {
     if (failed(tid)) {
         fail("clone b\n", 3);
     }
-    if (wait_nonzero(&b_child) != 0) {
+    if (wait_nonzero(&b_started) != 0) {
         fail("b never ran\n", 4);
     }
-    go_b = 1;
+    if (b_child != (u32)tid) {
+        fail("b tid\n", 8);
+    }
+    publish(&go_b, 1);
     if (wait_zero(&b_child) != 0) {
-        fail("b stuck\n", 4);
+        fail("b stuck\n", 6);
     }
     puts_raw("a\n");
-    while (go_a == 0) {
+    publish(&a_started, 1);
+    if (wait_nonzero(&go_a) != 0) {
+        fail("a never got go\n", 11);
     }
     thread_exit(0);
 }
@@ -63,12 +74,15 @@ int guest_main(u64 *stack) {
     if (failed(tid)) {
         fail("clone a\n", 2);
     }
-    if (wait_nonzero(&a_child) != 0) {
+    if (wait_nonzero(&a_started) != 0) {
         fail("a never ran\n", 5);
     }
-    go_a = 1;
+    if (a_child != (u32)tid) {
+        fail("a tid\n", 9);
+    }
+    publish(&go_a, 1);
     if (wait_zero(&a_child) != 0) {
-        fail("a stuck\n", 5);
+        fail("a stuck\n", 7);
     }
     puts_raw("m\n");
     exit_group(0);

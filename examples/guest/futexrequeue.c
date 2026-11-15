@@ -12,15 +12,15 @@ static u64 stack[4096] __attribute__((aligned(16)));
 
 static void child(void *arg) {
     (void)arg;
-    slept = 1;
+    publish(&slept, 1);
     // Waits on `cond`, but is moved to `mutex` before it is woken. The timeout
     // makes a broken requeue a named failure rather than a hang.
-    struct timespec ts = futex_deadline(5);
+    struct timespec ts = futex_deadline(WAIT_SECONDS);
     i64 r = futex_wait_timeout(&cond, 0, &ts);
     if (r != 0) {
         fail("wait was not woken\n", 1);
     }
-    woke = 1;
+    publish(&woke, 1);
     thread_exit(0);
 }
 
@@ -40,12 +40,12 @@ int guest_main(u64 *sp) {
     // word and retries; the bound is what turns a broken requeue into a named
     // failure instead of a hang.
     i64 n = 0;
-    for (int i = 0; i < 100000; i++) {
+    for (int i = 0; i < WAKE_RETRIES; i++) {
         n = futex_cmp_requeue(&cond, 0, 1, &mutex, 0);
         if (n == 1) {
             break;
         }
-        spin_delay(1000);
+        sleep_ms(1);
     }
     if (n != 1) {
         fail("requeue moved the wrong count\n", 4);

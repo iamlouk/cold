@@ -3,5 +3,9 @@
 ; futex table existed the joiner spun on the word, which is why this test would
 ; have passed either way — what it pins down is that the clear and the wake are
 ; one step, so a joiner that saw the zero cannot then sleep forever.
+;
+; The child sleeps before exiting, so the parent is in `futex_wait` when the
+; clear lands. A sleep, not a spin: the parent needs the core more than the
+; child does.
 ; RUN: %cold load --arch aarch64 --run %fixtures/futexjoin.elf | %FileCheck %s
 ; CHECK: guest exit code: 0

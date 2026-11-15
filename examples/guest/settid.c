@@ -26,7 +26,7 @@ static void worker(void *arg) {
     if (tid != sys_gettid()) {
         fail("worker tid\n", 9);
     }
-    started = 1;
+    publish(&started, 1);
     thread_exit(0);
 }
 

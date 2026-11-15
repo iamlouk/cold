@@ -1,5 +1,5 @@
 // The syscalls glibc's startup path needs that cold answers itself rather than
-// forwarding: `rseq` and `madvise`.
+// forwarding: `rseq`, `madvise` and `mprotect`.
 //
 // `rseq` is the one that has to succeed. glibc 2.36 registers a restartable
 // sequence area from every new thread and treats `ENOSYS` as a fatal error
@@ -11,6 +11,13 @@
 // Linux and Darwin — `MADV_FREE` is 8 on Linux and 5 on Darwin — so a
 // pass-through would silently turn one into the other. The unknown-advice case
 // is checked too: Linux answers `EINVAL`, and so must cold.
+//
+// `mprotect` is where the two page sizes meet. The guest's page is 4 KiB and
+// this host's is 16 KiB, and Darwin's `mprotect` refuses a range that is not a
+// whole number of host pages starting on one. A guest that protects a single
+// 4 KiB page — which is exactly what a libc does for a thread's guard page —
+// would get `EINVAL` from a pass-through. cold rounds out to host pages, so the
+// sub-host-page range below has to succeed.
 #include "guest.h"
 
 #define SYS_RSEQ 293
@@ -56,13 +63,51 @@ int guest_main(u64 *stack) {
     if (sys3(SYS_MADVISE, page, 4096, MADV_FREE) != 0) {
         fail("madvise free\n", 4);
     }
+    // `MADV_DONTNEED` is the one that actually discards pages, so it is the one
+    // that would notice a mapping that was never made.
+    if (sys3(SYS_MADVISE, page, 4096, MADV_DONTNEED) != 0) {
+        fail("madvise dontneed\n", 5);
+    }
     // An advice cold does not know is `EINVAL`, not a silent success.
     if (sys3(SYS_MADVISE, page, 4096, 0x7fff) != -EINVAL) {
-        fail("madvise unknown\n", 5);
+        fail("madvise unknown\n", 6);
     }
     // An unaligned address is `EINVAL` on Linux too.
     if (sys3(SYS_MADVISE, (char *)page + 1, 4096, MADV_NORMAL) != -EINVAL) {
-        fail("madvise unaligned\n", 6);
+        fail("madvise unaligned\n", 7);
+    }
+    // A range the guest never mapped is `ENOMEM`, which is what stops the advice
+    // from reaching cold's own heap: `MADV_FREE` there would let the host
+    // reclaim pages the loader is still using.
+    if (sys3(SYS_MADVISE, (char *)page + 65536, 4096, MADV_FREE) != -ENOMEM) {
+        fail("madvise unmapped\n", 8);
+    }
+
+    // `mprotect` on one 4 KiB page that is not on a 16 KiB boundary. The host
+    // page is the smallest unit it will protect, so cold rounds the range out;
+    // forwarding it unchanged is `EINVAL` from Darwin and this is the check that
+    // notices. `page` itself is host-page-aligned, so `page + 4096` is the
+    // smallest misaligned-but-valid range there is.
+    char *half = (char *)page + 4096;
+    if (sys3(SYS_MPROTECT, half, 4096, PROT_READ) != 0) {
+        fail("mprotect read\n", 9);
+    }
+    // Still readable, which is the point of asking for `PROT_READ`.
+    if (*(volatile u64 *)half != 0) {
+        fail("mprotect read value\n", 10);
+    }
+    // And writable again, so the round-out did not leave the page read-only.
+    if (sys3(SYS_MPROTECT, half, 4096, PROT_READ | PROT_WRITE) != 0) {
+        fail("mprotect rw\n", 11);
+    }
+    *(volatile u64 *)half = 0x5678;
+    if (*(volatile u64 *)half != 0x5678) {
+        fail("mprotect rw value\n", 12);
+    }
+    // A start that is not 4 KiB-aligned is `EINVAL` on Linux, and cold checks
+    // the guest's page size rather than the host's.
+    if (sys3(SYS_MPROTECT, half + 1, 4096, PROT_READ) != -EINVAL) {
+        fail("mprotect unaligned\n", 13);
     }
 
     puts_raw("syscalls\n");

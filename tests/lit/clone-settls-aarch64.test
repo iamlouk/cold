@@ -10,6 +10,10 @@
 ; `(flags, stack, parent_tidptr, tls, child_tidptr)`, so `tls` is in x3 and
 ; `child_tid` in x4 — the opposite of x86_64. Swapping them hands the child the
 ; address of a tid word as its thread pointer, which is what this catches.
+;
+; The second child is created with `clone3` instead, where the thread pointer is a
+; field of `struct clone_args` rather than a register. That is a second, separate
+; place to drop it, and a dropped field hands the child the process's pointer.
 ; RUN: mkdir -p %t.d
 ; RUN: %cold load --arch aarch64 --run %fixtures/clonesettls.elf 2>&1 | %FileCheck %s
 

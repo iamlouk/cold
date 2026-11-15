@@ -8,8 +8,10 @@
 ;
 ; `madvise` is forwarded to the host, and the advice numbers differ between Linux
 ; and Darwin (`MADV_FREE` is 8 on Linux, 5 on Darwin), so a pass-through would
-; silently turn one into the other. The fixture also pins the two `EINVAL` cases:
-; an advice cold does not know, and an unaligned address.
+; silently turn one into the other. The fixture also pins the two `EINVAL` cases
+; (an advice cold does not know, and an unaligned address) and the `ENOMEM` one:
+; a range the guest never mapped, which is what keeps the advice away from cold's
+; own heap.
 ; RUN: mkdir -p %t.d
 ; RUN: %cold load --arch aarch64 --run %fixtures/syscalls.elf 2>&1 | %FileCheck %s
 

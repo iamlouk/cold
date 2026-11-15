@@ -9,14 +9,19 @@
 // `clone` returned. Without that the test would pass even if the signal were
 // delivered to the parent, which is the bug it exists to catch.
 //
-// The child sets `ready` before it waits, because a signal that arrives while the
-// target is still inside `pthread_create` has no guest context to rewrite and is
-// parked until that thread's next trap — which a thread spinning in guest code
-// never makes. A real guest synchronises the same way.
+// The child publishes `ready` before it spins, because a signal that arrives while
+// the target is still inside `pthread_create` has no guest context to rewrite and
+// is parked until that thread's next trap. The spin is what keeps the child in
+// guest code, where the signal *can* be delivered — a futex wait would be a
+// syscall, and the signal would wait for the trap to return. A real guest
+// synchronises the same way.
 #include "guest.h"
 
 #define CHILD_STACK_SIZE 65536
-#define CHILD_SPIN (0xFFFFUL << 16)
+// The child spins until the signal arrives. Long enough for the parent's
+// `tgkill` to be delivered on a loaded machine, short enough that a lost signal
+// is a named failure in half a second rather than a hang.
+#define CHILD_SPIN_MS 500
 
 static volatile u32 parent_tid;
 static volatile u32 child_tid;
@@ -35,15 +40,11 @@ static void handler(int sig) {
 
 static void child(void *arg) {
     (void)arg;
-    ready = 1;
-    // Wait for the handler. Bounded, so a regression reports itself instead of
-    // hanging the suite; the bound is longer than the parent's so the parent is
-    // the one that gives up.
-    for (u64 i = 0; i < CHILD_SPIN; i++) {
-        if (seen != 0) {
-            break;
-        }
-    }
+    publish(&ready, 1);
+    // The parent is the one that reports: it knows whether the handler ran and
+    // on which thread. The spin's own timeout only bounds how long the child
+    // waits before giving up and exiting.
+    (void)spin_until(&seen, CHILD_SPIN_MS);
     thread_exit(0);
 }
 

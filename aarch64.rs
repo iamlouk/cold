@@ -54,6 +54,29 @@ pub const BRK_THREAD_START: u16 = 0x400;
 /// "put the current thread's thread pointer in x<rt>". One immediate per
 /// register, because the trap has to name the destination.
 pub const BRK_TPIDR: u16 = 0x500;
+/// The `brk` range a rewritten `msr tpidr_el0, x<rt>` uses: `BRK_TPIDR_SET + rt`
+/// is "make the current thread's thread pointer x<rt>". Same shape as
+/// [`BRK_TPIDR`], and for the same reason — the trap has to name the source.
+pub const BRK_TPIDR_SET: u16 = 0x600;
+
+/// The width of one trap kind's slice of the `brk` immediate space. A table of
+/// up to this many entries fits in its kind's slice, so two kinds cannot share
+/// an immediate.
+const BRK_SLOT: u16 = 0x100;
+
+const _: () = {
+    // One slice per kind, in order, and `BRK_TPIDR`'s holds one immediate per
+    // register (0..=30). The tables that index the other slices must stay under
+    // `BRK_SLOT` entries, or two kinds would share an immediate.
+    assert!(BRK_SYSCALL / BRK_SLOT < BRK_LOADER / BRK_SLOT);
+    assert!(BRK_LOADER / BRK_SLOT < BRK_NATIVE / BRK_SLOT);
+    assert!(BRK_NATIVE / BRK_SLOT < BRK_THREAD_START / BRK_SLOT);
+    assert!(BRK_THREAD_START / BRK_SLOT < BRK_TPIDR / BRK_SLOT);
+    assert!(BRK_TPIDR / BRK_SLOT < BRK_TPIDR_SET / BRK_SLOT);
+    assert!(BRK_TPIDR.is_multiple_of(BRK_SLOT));
+    assert!(BRK_TPIDR_SET.is_multiple_of(BRK_SLOT));
+    assert!(31 <= BRK_SLOT);
+};
 
 /// `add sp, x<rn>, #0`, which is how a stub installs a stack pointer.
 const fn mov_sp_x(rn: u32) -> u32 {
@@ -165,8 +188,13 @@ pub fn entry_stub(entry: u64, sp: u64, inits: &[u64]) -> Vec<u8> {
     out
 }
 
-/// The thread control block: `TP[0]` points back at `TP`, `TP[8]` is the
-/// dynamic thread vector. Variant-1 TLS puts the first block after it.
+/// The thread control block: two pointers, `TP[0]` the dynamic thread vector and
+/// `TP[8]` reserved. Variant-1 TLS puts the static block after it, so the gap is
+/// this plus the padding that aligns the block.
+///
+/// `TP[0]` is the DTV, not a self-pointer — that is x86-64's variant-2 layout.
+/// glibc's aarch64 `__tls_get_addr` is `mrs x1, tpidr_el0; ldr x1, [x1]`, so a
+/// self-pointer there is read as a DTV array.
 pub const AARCH64_TCB_SIZE: u64 = 2 * 8;
 
 /// `mrs x<rt>, tpidr_el0` and `msr tpidr_el0, x<rt>`, with the register in the
@@ -203,7 +231,7 @@ fn page_delta(pc: u64, target: u64) -> Option<i64> {
 }
 
 /// Rewrite every `mrs x<rt>, tpidr_el0` in `code` into `brk #(BRK_TPIDR + rt)`,
-/// and every `msr tpidr_el0, x<rt>` into a `nop`.
+/// and every `msr tpidr_el0, x<rt>` into `brk #(BRK_TPIDR_SET + rt)`.
 ///
 /// macOS reserves `TPIDR_EL0`. EL0 can write it, but the kernel restores its own
 /// value whenever the thread is rescheduled — preemption included, not just
@@ -212,13 +240,23 @@ fn page_delta(pc: u64, target: u64) -> Option<i64> {
 ///
 /// The thread pointer is *per thread*, so it cannot be baked into the
 /// instruction the way an `adrp` immediate would be. The trap carries the
-/// destination register in its immediate and the handler writes the current
-/// thread's pointer into that register slot. `rt == 31` is `xzr`, which has no
-/// slot to write, so it becomes a `nop`.
+/// register in its immediate and the handler moves the pointer between that
+/// register and the current thread's state. `rt == 31` is `xzr`, which has no
+/// slot to write and no value to read, so both forms become a `nop`.
 ///
-/// `msr` becomes a `nop` because the loader owns the thread pointer; a guest that
-/// installs its own (glibc's `TLS_INIT_TP`) would otherwise point it at a block
-/// the loader never filled in.
+/// The `msr` trap is what makes a static libc work. musl's `__init_tp` builds
+/// its `struct pthread` in the image's own `PT_TLS` block and installs it with
+/// `msr tpidr_el0`; dropping that write would leave the guest reading cold's
+/// block while libc had filled in the image's, and the two would disagree about
+/// where `pthread_self()` points. Recording the write keeps them in step, and
+/// costs nothing: a libc installs its thread pointer once per thread.
+///
+/// `tpidrro_el0` is left alone: XNU keeps the CPU number there, and no Linux libc
+/// reads it for TLS.
+///
+/// TODO: every `mrs` is now a signal-handler round trip that takes the runtime
+/// lock, and glibc's `pthread_self` is one instruction. Only the main thread's
+/// pointer lives in the runtime; a thread-local copy would answer without it.
 pub fn patch_thread_pointer(code: &mut [u8]) -> usize {
     let mut patched = 0;
     let mut off = 0usize;
@@ -232,7 +270,11 @@ pub fn patch_thread_pointer(code: &mut [u8]) -> usize {
                 brk(BRK_TPIDR + rt as u16)
             }
         } else if word & 0xffff_ffe0 == AARCH64_MSR_TPIDR_EL0 {
-            AARCH64_NOP
+            if rt == 31 {
+                AARCH64_NOP
+            } else {
+                brk(BRK_TPIDR_SET + rt as u16)
+            }
         } else {
             off += INSN_SIZE;
             continue;
@@ -496,16 +538,17 @@ mod tests {
     #[test]
     fn patch_thread_pointer_rewrites_mrs_into_a_trap() {
         let mut code = Vec::new();
-        for w in [AARCH64_MRS_TPIDR_EL0 | 8, AARCH64_MSR_TPIDR_EL0 | 31, 0xd65f_03c0] {
+        for w in [AARCH64_MRS_TPIDR_EL0 | 8, AARCH64_MSR_TPIDR_EL0 | 9, 0xd65f_03c0] {
             code.extend_from_slice(&w.to_le_bytes());
         }
         assert_eq!(patch_thread_pointer(&mut code), 2);
         // The `mrs x8` became a trap that names x8, so the handler knows which
         // register slot to fill.
         assert_eq!(brk_imm(word(&code, 0)), Some(BRK_TPIDR + 8));
-        // The `msr` became a nop, and the `ret` survived.
-        assert_eq!(word(&code, 1), AARCH64_NOP);
-        assert_eq!(word(&code, 2), 0xd65f_03c0);
+        // The `msr tpidr_el0, x9` became a trap that names x9, so the handler
+        // knows which register slot to read the new pointer out of.
+        assert_eq!(brk_imm(word(&code, 1)), Some(BRK_TPIDR_SET + 9));
+        assert_eq!(word(&code, 2), 0xd65f_03c0, "ret must survive");
     }
 
     /// `mrs xzr, tpidr_el0` reads the pointer and throws it away. There is no
@@ -515,6 +558,52 @@ mod tests {
         let mut code = (AARCH64_MRS_TPIDR_EL0 | 31).to_le_bytes().to_vec();
         assert_eq!(patch_thread_pointer(&mut code), 1);
         assert_eq!(word(&code, 0), AARCH64_NOP);
+    }
+
+    /// `msr tpidr_el0, xzr` has no source register to read, and `UC_X0 + 8*31`
+    /// is `sp`, so it must not trap either. No libc writes a null thread
+    /// pointer, so dropping it costs nothing.
+    #[test]
+    fn patch_thread_pointer_turns_a_write_of_xzr_into_a_nop() {
+        let mut code = (AARCH64_MSR_TPIDR_EL0 | 31).to_le_bytes().to_vec();
+        assert_eq!(patch_thread_pointer(&mut code), 1);
+        assert_eq!(word(&code, 0), AARCH64_NOP);
+    }
+
+    /// The mask has to be exact: `tpidrro_el0` is one bit away from `tpidr_el0`
+    /// and holds XNU's CPU number, and rewriting it would hand the guest a
+    /// plausible-looking thread pointer that is not one.
+    #[test]
+    fn patch_thread_pointer_leaves_other_system_registers_alone() {
+        const MRS_TPIDRRO_EL0: u32 = 0xD53B_D060;
+        const MSR_TPIDRRO_EL0: u32 = 0xD51B_D060;
+        const MRS_CNTVCT_EL0: u32 = 0xD53B_E000;
+        let mut code = Vec::new();
+        for w in [MRS_TPIDRRO_EL0, MSR_TPIDRRO_EL0, MRS_CNTVCT_EL0] {
+            code.extend_from_slice(&w.to_le_bytes());
+        }
+        assert_eq!(patch_thread_pointer(&mut code), 0);
+        assert_eq!(word(&code, 0), MRS_TPIDRRO_EL0);
+        assert_eq!(word(&code, 1), MSR_TPIDRRO_EL0);
+        assert_eq!(word(&code, 2), MRS_CNTVCT_EL0);
+    }
+
+    /// The trap immediate is the only thing that says which kind of trap this
+    /// is, so the slices have to stay disjoint. `BRK_TPIDR`'s and
+    /// `BRK_TPIDR_SET`'s are the widest — one immediate per register — and the
+    /// tables that index the others must stay under `BRK_SLOT` entries.
+    #[test]
+    fn the_brk_slices_hold_their_tables() {
+        assert!(crate::runtime::NATIVE_SYMBOLS.len() < BRK_SLOT as usize);
+        for rt in 0..31u16 {
+            assert!(BRK_TPIDR + rt < BRK_TPIDR + BRK_SLOT);
+            assert_eq!(brk_imm(brk(BRK_TPIDR + rt)), Some(BRK_TPIDR + rt));
+            assert!(BRK_TPIDR_SET + rt < BRK_TPIDR_SET + BRK_SLOT);
+            assert_eq!(brk_imm(brk(BRK_TPIDR_SET + rt)), Some(BRK_TPIDR_SET + rt));
+        }
+        // The two per-register ranges must not overlap, or a `mrs` trap would
+        // be read as an `msr` trap and the guest would write its own pointer.
+        const { assert!(BRK_TPIDR + 30 < BRK_TPIDR_SET) };
     }
 
     /// The stub must not write `TPIDR_EL0`: while the guest runs, that register

@@ -11,6 +11,10 @@ config.name = "cold"
 config.test_source_root = os.path.dirname(__file__)
 config.test_format = lit.formats.ShTest(force_execute_external=True)
 config.suffixes = [".test"]
+# A guest that deadlocks would otherwise hang the whole run with no output. The
+# fixtures are written not to spin or sleep, so anything near this is a bug; the
+# number is generous only because a cold `cargo build` can be running alongside.
+config.test_timeout = 60
 
 repo = os.path.abspath(os.path.join(config.test_source_root, "..", ".."))
 llvm_bin = os.environ.get("COLD_LLVM_BIN", "/Users/lou/dev/llvm-project/build/rel+deb/bin")

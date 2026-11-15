@@ -6,7 +6,7 @@
 // parent's `brk` with x0 == 0, both threads can make syscalls, the child's `exit`
 // ends only that thread, `CLONE_PARENT_SETTID` and `CLONE_CHILD_SETTID` write two
 // *different* words (so neither can be dropped unnoticed), `CLONE_CHILD_CLEARTID`
-// clears the word the parent spins on (which is what `pthread_join` waits for),
+// clears the word the parent waits on (which is what `pthread_join` waits for),
 // and `gettid` differs between the two.
 #include "guest.h"
 
@@ -15,6 +15,9 @@
 static volatile u32 parent_tid;
 static volatile u32 child_tid;
 static volatile u32 child_seen;
+// Published by the child once it is running guest code, which is the first
+// moment `CLONE_CHILD_SETTID` is guaranteed to have been written.
+static volatile u32 started;
 // The child waits for this before exiting, so the parent can read the
 // `CLONE_CHILD_SETTID` word while the child is still alive. Without it the child
 // can exit — and clear the word — before the parent ever looks.
@@ -32,7 +35,9 @@ static void child(void *arg) {
     // Publish the store above before the tid word is cleared, or the parent can
     // see the clear first and read a stale 0.
     __asm__ volatile("dmb ish" ::: "memory");
-    while (go == 0) {
+    publish(&started, 1);
+    if (wait_nonzero(&go) != 0) {
+        fail("child never got go\n", 8);
     }
     // exit, not exit_group: this thread ends and the process must survive.
     thread_exit(0);
@@ -59,16 +64,15 @@ int guest_main(u64 *stack) {
         fail("parent tid\n", 3);
     }
 
-    // Wait for the child to publish its tid, then for it to clear it — that
-    // second wait is what `pthread_join` does. Both bounded, so a regression
-    // reports itself instead of hanging the suite.
-    if (wait_nonzero(&child_tid) != 0) {
+    // `CLONE_CHILD_SETTID` is the child's own write, so the parent has to wait
+    // for the child to be running before it can read it.
+    if (wait_nonzero(&started) != 0) {
         fail("child never ran\n", 4);
     }
     if (child_tid != (u32)tid) {
         fail("child tid\n", 5);
     }
-    go = 1;
+    publish(&go, 1);
     if (wait_zero(&child_tid) != 0) {
         fail("child never exited\n", 6);
     }
@@ -76,7 +80,7 @@ int guest_main(u64 *stack) {
 
     // The child's `child_seen` store must be visible now that it has exited.
     if (child_seen == 0) {
-        fail("child never ran\n", 4);
+        fail("child store lost\n", 9);
     }
     // The two threads must not share a tid.
     if (sys_gettid() == child_seen) {

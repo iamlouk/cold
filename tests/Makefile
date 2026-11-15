@@ -46,7 +46,7 @@ GLIBCSTART := $(ASM)/glibcstart_aarch64.s
 # Freestanding C fixtures that are complete programs: linked with the shims.
 FREE_EXE := sum args brk badsys badptr bss align tp \
             threads threads3 threadsig tgkill settid \
-            clonerefuse clonenested clonesettls wx sigfatal init dtinit \
+            clonerefuse clonenested clonesettls clonedetached wx sigfatal init dtinit \
             futexwait futexeagain futextimeout futexjoin futexrequeue \
             futexbitset syscalls
 # Freestanding C fixtures that are only ever linked into something else, so they

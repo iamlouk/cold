@@ -11,15 +11,17 @@ static u64 stack[4096] __attribute__((aligned(16)));
 
 static void child(void *arg) {
     (void)arg;
-    slept = 1;
+    publish(&slept, 1);
     // WAIT_BITSET takes an *absolute* timeout, so this is a deadline, not a
-    // duration: a broken wake returns ETIMEDOUT after five seconds.
-    struct timespec ts = futex_deadline_abs(5);
+    // duration. It is not the safety net here: cold's `clock_gettime` ignores
+    // the clock id, so a monotonic deadline never fires. The parent's bounded
+    // `wait_nonzero(&woke)` is what turns a broken wake into a named failure.
+    struct timespec ts = futex_deadline_abs(WAIT_SECONDS);
     i64 r = futex_wait_bitset(&word, 0, &ts, 0x2);
     if (r != 0) {
         fail("wait was not woken\n", 1);
     }
-    woke = 1;
+    publish(&woke, 1);
     thread_exit(0);
 }
 
@@ -39,15 +41,18 @@ int guest_main(u64 *sp) {
     if (woke != 0) {
         fail("waiter woke early\n", 5);
     }
-    // The matching bitset does.
-    for (int i = 0; i < 100000; i++) {
-        if (futex_wake_bitset(&word, 1, 0x2) == 1) {
+    // The matching bitset does. Retried, because the child publishes `slept` and
+    // *then* sleeps, so a wake that arrives in between finds nothing.
+    i64 n = 0;
+    for (int i = 0; i < WAKE_RETRIES; i++) {
+        n = futex_wake_bitset(&word, 1, 0x2);
+        if (n == 1) {
             break;
         }
-        spin_delay(1000);
-        if (i == 99999) {
-            fail("matching bitset did not wake\n", 6);
-        }
+        sleep_ms(1);
+    }
+    if (n != 1) {
+        fail("matching bitset did not wake\n", 6);
     }
     if (wait_nonzero(&woke) != 0) {
         fail("waiter was not woken\n", 7);
