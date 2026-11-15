@@ -1,5 +1,4 @@
 //! Minimal ELF64 little-endian types, parsing, and serialization.
-//! Only what the linker/loader needs; see the ELF spec for the full zoo.
 
 pub const EI_NIDENT: usize = 16;
 pub const ELF_MAGIC: [u8; 4] = *b"\x7fELF";
@@ -54,8 +53,7 @@ pub const STB_LOCAL: u8 = 0;
 pub const STB_GLOBAL: u8 = 1;
 pub const STB_WEAK: u8 = 2;
 
-/// A symbol whose value is a function returning the real implementation's
-/// address. Resolving one means *calling* it, which is why the loader refuses.
+/// A symbol whose value is a function returning the real implementation's address.
 pub const STT_GNU_IFUNC: u8 = 10;
 
 pub const DT_NULL: i64 = 0;
@@ -208,8 +206,7 @@ impl Writer {
     pub fn is_empty(&self) -> bool {
         self.buf.is_empty()
     }
-    /// Overwrite bytes at an existing offset (used to stamp ehdr/phdrs into
-    /// the image region, which the single PT_LOAD maps from file offset 0).
+    /// Overwrite bytes at an existing offset (used to stamp ehdr/phdrs into the image).
     pub fn write_at(&mut self, off: usize, v: &[u8]) {
         self.buf[off..off + v.len()].copy_from_slice(v);
     }
@@ -330,22 +327,15 @@ pub fn parse_shdrs(buf: &[u8], shoff: u64, shnum: u16) -> Result<Vec<Shdr>, Stri
 
 /// The smallest page the ELF format allows (`p_align`).
 pub const PAGE_SIZE: u64 = 0x1000;
-/// The largest section alignment we accept: 64 KiB, the biggest page size any
-/// supported target uses. Anything larger is a malformed object, and would
-/// overflow the layout arithmetic.
+/// The largest section alignment we accept: 64 KiB, the biggest page any target uses.
 pub const MAX_SECTION_ALIGN: u64 = 0x1_0000;
-/// Alignment between the R-X and RW segments. Must be at least the host's VM
-/// page size: the loader seals the R-X segment with `mprotect`, and on Apple
-/// Silicon that rounds up to 16 KiB, so a 4 KiB gap would let the seal swallow
-/// the start of `.data` and the guest would fault on its first store.
+/// Alignment between the R-X and RW segments. Must be at least the host's VM page
+/// size: the loader seals R-X with `mprotect`, which rounds up to 16 KiB on Apple
+/// Silicon, so a 4 KiB gap would let the seal swallow `.data`.
 pub const SEGMENT_ALIGN: u64 = 0x4000;
 
-/// The NUL-terminated string at `off` in `strtab`, borrowed from it.
-///
-/// A name that is not UTF-8 is an error rather than a lossy replacement: every
-/// caller either prints the name or compares it, and a silently mangled name
-/// would make two different symbols look equal. `cold inspect` is what you point
-/// at a file you do not trust, so this must not panic.
+/// The NUL-terminated string at `off` in `strtab`, borrowed from it. A name that is
+/// not UTF-8 is an error, not a lossy replacement: a mangled name compares equal.
 pub fn str_at(strtab: &[u8], off: u32) -> Result<&str, String> {
     if off as usize >= strtab.len() {
         return Err(format!("string offset {off:#x} out of range"));
@@ -378,9 +368,7 @@ pub struct Section<'a> {
     pub sh_type: u32,
     pub flags: u64,
     pub addralign: u64,
-    /// `sh_size`. For SHT_NOBITS this is the only size information there is:
-    /// `data` is empty because `.bss` occupies no file bytes, but it still
-    /// occupies `size` bytes of memory.
+    /// `sh_size`. For SHT_NOBITS this is the only size there is: `data` is empty.
     pub size: u64,
     /// The section's bytes, borrowed from the file. Empty for SHT_NOBITS.
     pub data: &'a [u8],
@@ -397,10 +385,8 @@ impl Section<'_> {
     }
 }
 
-/// A parsed relocatable object file (ET_REL).
-///
-/// Borrows its names and section bytes from the file it was parsed out of, so
-/// the caller has to keep that buffer alive for as long as the object.
+/// A parsed relocatable object file (ET_REL). Borrows its names and section bytes
+/// from the file, so the caller has to keep that buffer alive.
 pub struct Object<'a> {
     pub machine: u16,
     pub sections: Vec<Section<'a>>,
@@ -451,8 +437,7 @@ pub fn parse_object(buf: &[u8]) -> Result<Object<'_>, String> {
     })
 }
 
-/// Every SHT_SYMTAB in the file, concatenated. Works on any ELF, not just
-/// ET_REL, so `cold inspect` can show the symbols of a linked image too.
+/// Every SHT_SYMTAB in the file, concatenated; works on any ELF, not just ET_REL.
 pub fn parse_symtab<'a>(buf: &'a [u8], shdrs: &[Shdr]) -> Result<Vec<Symbol<'a>>, String> {
     let mut out = Vec::new();
     for (i, sh) in shdrs.iter().enumerate() {
@@ -610,9 +595,7 @@ mod tests {
         assert_eq!(str_at(b"\0abc\0", 1).unwrap(), "abc");
     }
 
-    /// A name that is not UTF-8 is a malformed file, not a name to mangle: two
-    /// different symbols must never compare equal because both were replaced
-    /// with the same lossy string.
+    /// A name that is not UTF-8 is a malformed file, not a name to mangle.
     #[test]
     fn str_at_rejects_a_non_utf8_name() {
         assert!(str_at(b"\0\xff\xfe\0", 1).is_err());

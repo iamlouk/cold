@@ -1,17 +1,9 @@
 //! The guest's view of the filesystem.
 //!
-//! Three modes, chosen with `--fs-mode`. `passthrough` hands the guest's paths
-//! to the host unchanged. `chroot` re-roots every path under `--fs-root`, so the
-//! guest sees that directory as `/`. `deny` leaves paths alone but refuses
-//! anything that resolves outside `--fs-root`.
-//!
-//! Both isolated modes resolve the path themselves, one component at a time,
-//! because a symlink is where a re-rooted path would otherwise escape: the host
-//! would follow an absolute target to the host's own `/`. Resolving here means
-//! an absolute target is re-rooted like any other absolute path, and `..` stops
-//! at the root instead of climbing out of it.
-//!
-//! Nothing here allocates: it runs inside the SIGTRAP handler.
+//! Three modes, chosen with `--fs-mode`: `passthrough` hands paths to the host unchanged, `chroot`
+//! re-roots every path under `--fs-root`, and `deny` refuses anything outside it. Both isolated
+//! modes resolve the path themselves, one component at a time, because a symlink is where a
+//! re-rooted path would escape. Nothing here allocates: it runs inside the SIGTRAP handler.
 
 use crate::runtime::{GUEST_PATH_MAX, LINUX_EACCES, LINUX_ELOOP, LINUX_ENAMETOOLONG};
 use crate::sys;
@@ -31,24 +23,19 @@ pub enum FsMode {
 /// Linux's `MAXSYMLINKS`.
 const MAX_SYMLINKS: usize = 40;
 
-/// The guest's filesystem view: the mode, the root, and the guest's working
-/// directory.
+/// The guest's filesystem view: the mode, the root, and the guest's working directory.
 pub struct FsRoot {
     mode: FsMode,
     /// Canonical, no trailing slash. Empty in passthrough.
     root: Vec<u8>,
-    /// The guest's working directory as an absolute *host* path. Only tracked
-    /// when the guest is isolated; in passthrough the host's own cwd is the
-    /// guest's, and `chdir`/`getcwd` go straight through.
+    /// The guest's working directory as an absolute *host* path, when isolated.
     cwd: Vec<u8>,
 }
 
 impl FsRoot {
-    /// `root` is the directory the guest is confined to.
-    ///
-    /// It is canonicalised here because the walk below resolves symlinks: on a
-    /// host where `/tmp` is a link to `/private/tmp`, a root given as `/tmp/x`
-    /// would never match a path the walk produced.
+    /// `root` is the directory the guest is confined to. Canonicalised here because the walk
+    /// resolves symlinks: on a host where `/tmp` links to `/private/tmp`, a root given as `/tmp/x`
+    /// would never match.
     pub fn new(mode: FsMode, root: &[u8]) -> FsRoot {
         let root = canonical(root);
         let cwd = match mode {
@@ -69,10 +56,8 @@ impl FsRoot {
         self.mode
     }
 
-    /// The guest's working directory, as the guest should see it.
-    ///
-    /// In chroot mode that is the path relative to the root; in deny mode it is
-    /// the host path, because that is what the guest's paths are.
+    /// The guest's working directory, as the guest should see it. In chroot mode that is the path
+    /// relative to the root; in deny mode it is the host path.
     pub fn cwd(&self) -> &[u8] {
         match self.mode {
             FsMode::Chroot => {
@@ -91,12 +76,9 @@ impl FsRoot {
         self.cwd = host.to_vec();
     }
 
-    /// Rewrite a NUL-terminated guest path into the NUL-terminated host path,
-    /// and return its length without the terminator.
-    ///
-    /// `follow_last` is whether the syscall follows a symlink in the final
-    /// component: `stat` does, `lstat` and `readlink` and `unlink` do not. A
-    /// trailing slash forces it, as POSIX says.
+    /// Rewrite a NUL-terminated guest path into the NUL-terminated host path, and return its length
+    /// without the terminator. `follow_last` is whether the syscall follows a symlink in the final
+    /// component: `stat` does, `lstat` not.
     pub fn resolve(&self, path: &[u8], follow_last: bool, out: &mut [u8]) -> Result<usize, u64> {
         let path = strip_nul(path);
         let follow_last = follow_last || path.last() == Some(&b'/');
@@ -122,9 +104,9 @@ impl FsRoot {
         }
     }
 
-    /// Resolve `path` against `base` (where absolute paths start) and `cwd`
-    /// (where relative ones do), following symlinks, and write the host path to
-    /// `out`. `floor` is the length of the prefix `..` cannot climb past.
+    /// Resolve `path` against `base` (where absolute paths start) and `cwd` (where relative ones
+    /// do), following symlinks, and write the host path to `out`. `floor` is the length of the
+    /// prefix `..` cannot climb past.
     fn walk(
         &self,
         path: &[u8],
@@ -140,8 +122,7 @@ impl FsRoot {
         }
         out[..start.len()].copy_from_slice(start);
         let mut done = start.len();
-        // The components still to walk. A symlink splices its target in front of
-        // whatever is left, so this is a queue rather than the original path.
+        // The components still to walk: a symlink splices its target in front, so this is a queue.
         let mut todo = [0u8; GUEST_PATH_MAX];
         todo[..path.len()].copy_from_slice(path);
         let mut todo_len = path.len();
@@ -160,8 +141,7 @@ impl FsRoot {
                 continue;
             }
             if comp == b".." {
-                // Clamped: `..` at the root stays at the root, which is what a
-                // chroot does and what keeps the guest inside it.
+                // Clamped: `..` at the root stays at the root, which keeps the guest inside.
                 while done > floor && out[done - 1] != b'/' {
                     done -= 1;
                 }
@@ -180,8 +160,7 @@ impl FsRoot {
             out[done..done + comp.len()].copy_from_slice(comp);
             done += comp.len();
             out[done] = 0;
-            // The last component is left alone when the syscall does not follow
-            // it: `lstat` has to see the link, not what it points at.
+            // The last component is left alone when the syscall does not follow it.
             let last = !follow_last && todo[at..todo_len].iter().all(|&b| b == b'/');
             if last {
                 continue;
@@ -210,8 +189,8 @@ impl FsRoot {
                 out[..base.len()].copy_from_slice(base);
                 done = base.len();
             } else {
-                // A relative one replaces the component just appended, and the
-                // slash in front of it — but not the floor's own slash.
+                // A relative one replaces the component just appended and its slash, not the
+                // floor's.
                 done -= comp.len();
                 if done > floor && out[done - 1] == b'/' {
                     done -= 1;
@@ -334,8 +313,7 @@ mod tests {
     fn deny_keeps_relative_paths_inside_the_root() {
         assert_eq!(resolve(FsMode::Deny, "/r", "/r/a", "b").unwrap(), "/r/a/b");
         assert_eq!(resolve(FsMode::Deny, "/r", "/r/a", "../b").unwrap(), "/r/b");
-        // `..` stops at the host's root, not at the guest's, so this lands
-        // outside and is refused.
+        // `..` stops at the host's root, not the guest's, so this lands outside.
         assert_eq!(resolve(FsMode::Deny, "/r", "/r/a", "../../etc"), Err(LINUX_EACCES));
     }
 
@@ -357,10 +335,9 @@ mod tests {
         assert_eq!(fs.cwd(), b"/a/b");
     }
 
-    /// A relative symlink target replaces the component it was found in, and
-    /// the slash in front of it — but not the floor's own slash. `/tmp` is a
-    /// relative link to `private/tmp` on macOS, which is the case that matters:
-    /// dropping the floor's slash leaves the path relative and it escapes.
+    /// A relative symlink target replaces the component it was found in and its slash, but not the
+    /// floor's. `/tmp` is a relative link to `private/tmp` on macOS: dropping the floor's slash
+    /// leaves the path relative and it escapes.
     #[test]
     fn a_relative_symlink_target_keeps_the_path_absolute() {
         let Ok(target) = std::fs::read_link("/tmp") else {

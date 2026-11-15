@@ -1,14 +1,9 @@
 //! The address space the loader writes into.
 //!
-//! The loader is the same on both architectures; what differs is *where* the
-//! guest's memory lives. On aarch64 the guest runs natively, so its address
-//! space is the process's own: segments come from `mmap` and are sealed with
-//! `mprotect`. On rv64 there is no native execution, so the guest's address
-//! space is the interpreter's flat byte array and "mapping" is a bump
-//! allocation inside it.
-//!
-//! Everything the loader does to guest memory goes through [`Mem`], so the
-//! relocation, TLS and stack code is written once.
+//! On aarch64 the guest runs natively, so its memory is the process's own (`mmap` + `mprotect`); on
+//! rv64 it is the interpreter's flat byte array and "mapping" is a bump allocation. Everything the
+//! loader does to guest memory goes through [`Mem`], so the relocation, TLS and stack code is
+//! written once.
 
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -19,9 +14,7 @@ use simrv64i::{Memory, MEMORY_BASE};
 use crate::elf::PAGE_SIZE;
 use crate::sys;
 
-// The guest's `PROT_*` and `MAP_*` bits (Linux aarch64, and the same on
-// riscv64). They live here because this is the module that has to honour them:
-// `translate` passes them straight through.
+// The guest's `PROT_*` and `MAP_*` bits; `translate` passes them straight through.
 pub const PROT_NONE: u64 = 0;
 pub const PROT_READ: u64 = 0x1;
 pub const PROT_WRITE: u64 = 0x2;
@@ -34,19 +27,14 @@ pub const MAP_NORESERVE: u64 = 0x4000;
 
 /// One address space the loader can place things in.
 ///
-/// Reads and writes are fallible because a flat address space is
-/// bounds-checked: a relocation target outside the image is a bug in the
-/// guest, and the loader should say so rather than fault.
+/// Reads and writes are fallible because a flat address space is bounds-checked.
 pub trait Mem {
     /// Reserve `len` zeroed bytes and return their address.
     fn alloc(&mut self, len: usize) -> Result<u64, String>;
     /// Like [`Mem::alloc`], but the result will be sealed executable later.
     fn alloc_code(&mut self, len: usize) -> Result<u64, String>;
-    /// Place `len` bytes at exactly `addr`.
-    ///
-    /// Only the flat address space can do this. A native `ET_EXEC` would need
-    /// `MAP_FIXED`, which XNU rejects for JIT memory, so the native path
-    /// refuses `ET_EXEC` before it gets here.
+    /// Place `len` bytes at exactly `addr`. Only the flat address space can: a native `ET_EXEC`
+    /// would need `MAP_FIXED`, which XNU rejects for JIT memory.
     fn reserve(&mut self, addr: u64, len: usize) -> Result<u64, String>;
     fn read_u32(&self, addr: u64) -> Result<u32, String>;
     fn read_u64(&self, addr: u64) -> Result<u64, String>;
@@ -57,24 +45,16 @@ pub trait Mem {
     fn copy_to(&mut self, addr: u64, src: &[u8]) -> Result<(), String>;
     fn bytes(&self, addr: u64, len: usize) -> Result<&[u8], String>;
     fn bytes_mut(&mut self, addr: u64, len: usize) -> Result<&mut [u8], String>;
-    /// Is `addr..addr+len` entirely inside something we handed out? Syscall
-    /// emulation uses this to answer a bad guest pointer with `EFAULT` instead
-    /// of faulting.
+    /// Is `addr..addr+len` entirely inside something we handed out? A bad guest pointer becomes
+    /// `EFAULT` rather than a fault.
     fn contains(&self, addr: u64, len: u64) -> bool;
-    /// Make `addr..addr+len` executable and no longer writable.
-    ///
-    /// An address space with no protection to enforce may implement this as a
-    /// no-op; nothing above the seam may rely on a write to sealed memory
-    /// failing.
+    /// Make `addr..addr+len` executable and no longer writable. May be a no-op; nothing above the
+    /// seam may rely on a write to sealed memory failing.
     fn seal_exec(&mut self, addr: u64, len: u64) -> Result<(), String>;
-    /// The guest's `mmap`: map `len` bytes at `addr` (0 for "anywhere") with the
-    /// guest's `PROT_*` and `MAP_*` bits.
-    ///
-    /// Always anonymous. A file-backed mapping is mapped here and then filled by
-    /// the caller, because a flat address space has no way to map a file.
+    /// The guest's `mmap`: map `len` bytes at `addr` (0 for "anywhere"). Always anonymous — a
+    /// file-backed mapping is filled in by the caller.
     fn map_guest(&mut self, addr: u64, len: usize, prot: u64, flags: u64) -> Result<u64, String>;
-    /// The guest's `munmap`. Unmapping a range that was never mapped is not an
-    /// error, which is what Linux does.
+    /// The guest's `munmap`. Unmapping a range that was never mapped is not an error, as on Linux.
     fn unmap_guest(&mut self, addr: u64, len: usize) -> Result<(), String>;
     /// The guest's `mprotect`.
     fn protect_guest(&mut self, addr: u64, len: usize, prot: u64) -> Result<(), String>;
@@ -84,55 +64,40 @@ pub trait Mem {
 // The process's own address space.
 // ---------------------------------------------------------------------------
 
-/// Guest memory that *is* the process's memory: what a natively executed guest
-/// sees. Every allocation is an `mmap`, so the guest's pointers are real
-/// pointers and the loader can hand them to the CPU directly.
+/// Guest memory that *is* the process's memory: every allocation is an `mmap`, so the guest's
+/// pointers are real pointers.
 pub struct HostMem;
 
-/// One guest mapping: what `contains` answers for, and what `munmap` takes back
-/// out.
+/// One guest mapping: what `contains` answers for, and what `munmap` takes back out.
 struct Mapping {
     start: u64,
     end: u64,
 }
 
-/// The guest's mappings, so syscall emulation can reject a bad pointer with
-/// `EFAULT` instead of faulting inside the signal handler.
+/// The guest's mappings, so syscall emulation can reject a bad pointer with `EFAULT` instead of
+/// faulting inside the signal handler.
 ///
-/// A `Vec` rather than a fixed array: `munmap` has to be able to take an entry
-/// back out, and the loader's own allocations (image, TLS region, stack, entry
-/// stub, `dlfcn` hook page, guest heap, `dlerror` buffer, one per `dlopen`ed
-/// image) plus the guest's own `mmap` calls would otherwise share a hard cap.
-///
-/// The lock is never held across guest code and never nested inside another
-/// lock: `translate` copies the host descriptor out of the fd table before it
-/// touches guest memory, precisely so the two locks cannot interleave.
-///
-/// An `RwLock` rather than a `Mutex` because every guest memory access reads it
-/// and only `mmap`/`munmap` write it. With one thread that distinction is
-/// invisible; with several it is the difference between the registry being a
-/// serialisation point on the hottest path in the loader and not.
+/// A `Vec` because `munmap` has to take entries back out. The lock is never held across guest code
+/// and never nested inside another lock. `RwLock` because every guest memory access reads it and
+/// only `mmap`/`munmap` write it.
 static MAPPINGS: RwLock<Vec<Mapping>> = RwLock::new(Vec::new());
 
-/// The registry for reading, or an empty one if a previous holder panicked. The
-/// loader returns errors rather than panicking, but recovering beats aborting
-/// inside a signal handler.
+/// The registry for reading, recovering from a poisoned lock: aborting inside a signal handler is
+/// worse.
 fn mappings() -> RwLockReadGuard<'static, Vec<Mapping>> {
     MAPPINGS.read().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The registry for writing. Exclusive, so a reader never sees a half-built
-/// list: `replace_range` rebuilds the whole `Vec`.
+/// The registry for writing. Exclusive, so a reader never sees a half-built list.
 fn mappings_mut() -> RwLockWriteGuard<'static, Vec<Mapping>> {
     MAPPINGS.write().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Punch `start..end` out of the registry, keeping the parts of any mapping that
-/// stick out on either side, then record `replacement` if there is one.
+/// Punch `start..end` out of the registry, keeping the parts of any mapping that stick out on
+/// either side, then record `replacement` if there is one.
 ///
-/// `MAP_FIXED` and `munmap` both replace what is already there. Dropping a whole
-/// entry on a partial overlap would make `contains` deny memory that is still
-/// mapped, which turns a working guest pointer into a spurious `EFAULT`.
+/// Dropping a whole entry on a partial overlap would make `contains` deny memory that is still
+/// mapped, turning a working guest pointer into a spurious `EFAULT`.
 fn replace_range(start: u64, end: u64, replacement: Option<(u64, u64)>) {
     let mut maps = mappings_mut();
     let old = std::mem::take(&mut *maps);
@@ -152,8 +117,8 @@ fn replace_range(start: u64, end: u64, replacement: Option<(u64, u64)>) {
     if let Some((s, e)) = replacement {
         kept.push(Mapping { start: s, end: e });
     }
-    // Sorted and disjoint, which is what lets `mapped_range_ok` walk a run of
-    // adjacent entries instead of searching the whole list for each one.
+    // Sorted and disjoint, which is what lets `mapped_range_ok` walk a run of adjacent entries
+    // instead of searching the whole list for each one.
     kept.sort_unstable_by_key(|m| m.start);
     *maps = kept;
 }
@@ -172,14 +137,11 @@ fn any_mapped(start: u64, end: u64) -> bool {
     mappings().iter().any(|m| m.start < end && m.end > start)
 }
 
-/// `MAP_FIXED` at the guest's page size, on a host whose page is larger.
+/// `MAP_FIXED` at the guest's 4 KiB page size, on a host whose page is 16 KiB.
 ///
-/// A guest page is 4 KiB and a host page is 16 KiB, so a request that does not
-/// cover whole host pages cannot be honoured as asked: the host would replace
-/// the neighbours the guest did not name. Only host pages the request fully
-/// covers are remapped. A partially covered one that is already mapped is left
-/// alone — contents and protection intact — and the guest is told, because the
-/// protection it asked for is then not in force.
+/// Only host pages the request fully covers are remapped: remapping a partially covered one would
+/// replace neighbours the guest did not name. Such a page is left alone and the guest is warned,
+/// because the protection it asked for is then not in force.
 fn map_fixed(addr: u64, len: u64, prot: u64, host_flags: i32) -> Result<u64, String> {
     let page = sys::host_page_size() as u64;
     let end = addr
@@ -195,8 +157,7 @@ fn map_fixed(addr: u64, len: u64, prot: u64, host_flags: i32) -> Result<u64, Str
             p += page;
             continue;
         }
-        // Only the parts of this host page the request does not name matter:
-        // if one of them is mapped, remapping the page would take it away.
+        // Remapping this page would take away the parts the request does not name.
         let whole = p >= addr && p + page <= end;
         if !whole && (any_mapped(p, covered.start) || any_mapped(covered.end, p + page)) {
             skipped = true;
@@ -215,21 +176,16 @@ fn map_fixed(addr: u64, len: u64, prot: u64, host_flags: i32) -> Result<u64, Str
 }
 
 fn mapped_range_ok(addr: u64, len: u64) -> bool {
-    // An empty range is inside anything, and Linux does not validate the
-    // pointer for a zero-length access: `read(fd, NULL, 0)` is 0, not `EFAULT`,
-    // and a zero-length `writev` iovec is skipped without being dereferenced.
-    // Without this, musl's `__stdio_write` — which always passes a second iovec
-    // of `{NULL, 0}` when nothing is pending — gets `EFAULT` on every flush.
+    // Linux does not validate the pointer for a zero-length access, and musl's `__stdio_write`
+    // passes a `{NULL, 0}` iovec on every flush.
     if len == 0 {
         return true;
     }
     let Some(end) = addr.checked_add(len) else {
         return false;
     };
-    // A run of adjacent entries covers the range just as well as one entry
-    // does, and adjacent entries are normal: unmapping the middle of a mapping
-    // leaves a head and a tail, and a later `mmap` can fill the hole back in.
-    // The guest's memory is contiguous either way, so `contains` has to say so.
+    // A run of adjacent entries covers the range too: unmapping the middle of a mapping leaves a
+    // head and a tail, and a later `mmap` can fill the hole.
     let mut covered = addr;
     for m in mappings().iter().filter(|m| m.end > addr) {
         if m.start > covered {
@@ -319,8 +275,7 @@ impl Mem for HostMem {
         if !self.contains(addr, len as u64) {
             return Err(format!("{addr:#x}..+{len:#x} is not guest memory"));
         }
-        // SAFETY: `contains` just proved the range is inside a mapping we made,
-        // and the loader owns the guest address space for the whole run.
+        // SAFETY: `contains` proved the range is inside a mapping we made.
         Ok(unsafe { std::slice::from_raw_parts(addr as *const u8, len) })
     }
 
@@ -329,9 +284,7 @@ impl Mem for HostMem {
         if len == 0 {
             return Ok(&mut []);
         }
-        // The flat address space bounds-checks every access, so this one has to
-        // as well: a safe method must not be able to build a slice over memory
-        // we never mapped.
+        // A safe method must not build a slice over memory we never mapped.
         if !self.contains(addr, len as u64) {
             return Err(format!("{addr:#x}..+{len:#x} is not guest memory"));
         }
@@ -369,32 +322,24 @@ impl Mem for HostMem {
     }
 
     fn unmap_guest(&mut self, addr: u64, len: usize) -> Result<(), String> {
-        // Checked: both come from the guest, and `addr + len` wrapping would
-        // panic here rather than fail the call.
+        // Checked: both come from the guest, and a wrap would panic rather than fail.
         let end = addr
             .checked_add(len as u64)
             .ok_or_else(|| format!("munmap({addr:#x}, {len:#x}) wraps"))?;
-        // A range that was never mapped is not an error, so the registry is
-        // updated even when the host refuses: `munmap` of a hole is a no-op on
-        // Linux, and the guest must not see a failure for it.
+        // `munmap` of a hole is a no-op on Linux, so the registry is updated even when the host
+        // refuses.
         let _ = sys::munmap_range(addr, len);
         replace_range(addr, end, None);
         Ok(())
     }
 
     fn protect_guest(&mut self, addr: u64, len: usize, prot: u64) -> Result<(), String> {
-        // The guest's page is 4 KiB and the host's is 16 KiB, and Darwin's
-        // `mprotect` refuses a range that is not a whole number of host pages
-        // (`ENOMEM`) or a start that is not host-page-aligned (`EINVAL`). Round
-        // out, exactly as the loader's own seal does.
+        // Darwin's `mprotect` refuses a range that is not whole host pages (`ENOMEM`) or a start
+        // that is not host-page-aligned (`EINVAL`).
         let (start, end) = sys::seal_range(addr, len as u64);
-        // Rounding out is the only option, but it is a real difference from
-        // Linux: the host page is the smallest unit the kernel will protect, so
-        // guest pages the guest did not name take this protection too. Measured:
-        // Darwin's `mmap` is host-page-aligned, so the extra range can only be
-        // the guest's *own* mapping or a hole (and `mprotect` over a hole
-        // returns 0), never a different mapping. Say so rather than silently
-        // protecting more than was asked for.
+        // Rounding out protects guest pages the guest did not name. Darwin's `mmap` is
+        // host-page-aligned, so the extra range can only be the guest's own mapping or a hole,
+        // never a different mapping — but say so.
         if start < addr || end > addr.saturating_add(len as u64) {
             warn_round_out(addr, len as u64, start, end);
         }
@@ -403,9 +348,7 @@ impl Mem for HostMem {
     }
 }
 
-/// Say that a `MAP_FIXED` request was not honoured for part of its range.
-///
-/// Async-signal-safe, like [`warn_round_out`].
+/// Say that a `MAP_FIXED` request was not honoured for part of its range. Async-signal-safe.
 fn warn_partial_fixed(addr: u64, len: u64) {
     sys::write_str(2, "warning: guest mmap(");
     sys::write_hex(2, addr);
@@ -414,10 +357,8 @@ fn warn_partial_fixed(addr: u64, len: u64) {
     sys::write_str(2, ", MAP_FIXED) does not cover whole host pages: the pages it shares with an existing mapping keep that mapping\n");
 }
 
-/// Say that `mprotect` had to be widened past the range the guest named.
-///
-/// Async-signal-safe: this runs inside the SIGTRAP handler, so no `format!` and
-/// no allocation.
+/// Say that `mprotect` had to be widened past the range the guest named. Async-signal-safe: this
+/// runs inside the SIGTRAP handler, so no allocation.
 fn warn_round_out(addr: u64, len: u64, start: u64, end: u64) {
     sys::write_str(2, "warning: guest mprotect(");
     sys::write_hex(2, addr);
@@ -434,10 +375,8 @@ fn warn_round_out(addr: u64, len: u64, start: u64, end: u64) {
 // The interpreter's flat address space.
 // ---------------------------------------------------------------------------
 
-/// Guest memory that is a plain byte array: what an interpreted guest sees.
-///
-/// There is no protection to enforce, so `seal_exec` is a no-op — the
-/// interpreter never writes to memory except where the guest told it to.
+/// Guest memory that is a plain byte array: what an interpreted guest sees. There is no protection
+/// to enforce, so `seal_exec` is a no-op.
 #[cfg(feature = "rv64")]
 impl Mem for Memory {
     fn alloc(&mut self, len: usize) -> Result<u64, String> {
@@ -500,11 +439,9 @@ impl Mem for Memory {
     }
 
     fn contains(&self, addr: u64, len: u64) -> bool {
-        // Nothing below MEMORY_BASE is guest memory: a guest NULL dereference
-        // must be an EFAULT, not a read of the interpreter's own low bytes.
-        // Above it, the whole array counts: the flat space has no per-mapping
-        // registry, so a pointer into a region the loader never handed out is
-        // accepted here and only rejected by the bounds check on the access.
+        // Nothing below MEMORY_BASE is guest memory, so a guest NULL dereference is an EFAULT.
+        // Above it the whole array counts: there is no per-mapping registry, so the bounds check on
+        // the access is what rejects a bad pointer.
         len == 0
             || (addr >= MEMORY_BASE
                 && addr.checked_add(len).is_some_and(|end| end <= self.size() as u64))
@@ -515,20 +452,17 @@ impl Mem for Memory {
     }
 
     fn map_guest(&mut self, _addr: u64, len: usize, _prot: u64, _flags: u64) -> Result<u64, String> {
-        // The flat space is a bump allocator: there is no address to honour and
-        // no protection to apply, so a guest `mmap` is an allocation.
+        // The flat space is a bump allocator: a guest `mmap` is just an allocation.
         Mem::alloc(self, len)
     }
 
     fn unmap_guest(&mut self, _addr: u64, _len: usize) -> Result<(), String> {
-        // Nothing to give back: the bump pointer only moves forward, and the
-        // flat space has no per-mapping registry to update.
+        // Nothing to give back: the bump pointer only moves forward.
         Ok(())
     }
 
     fn protect_guest(&mut self, _addr: u64, _len: usize, _prot: u64) -> Result<(), String> {
-        // The interpreter never writes to memory except where the guest told it
-        // to, so there is no protection to enforce.
+        // No protection to enforce: the interpreter only writes where the guest told it to.
         Ok(())
     }
 }
@@ -537,8 +471,7 @@ impl Mem for Memory {
 mod tests {
     use super::*;
 
-    /// The registry is process-global, so every case uses its own address range
-    /// and asserts only about that range: the tests run in parallel.
+    /// The registry is process-global, so every case uses its own address range.
     #[test]
     fn the_registry_answers_for_exactly_what_it_recorded() {
         let base = 0x1000_0000u64;
@@ -551,9 +484,7 @@ mod tests {
         assert!(!mapped_range_ok(base + 0x800, 0x801), "straddling the end");
         assert!(!mapped_range_ok(u64::MAX, 2), "an overflowing range");
 
-        // Two adjacent mappings are contiguous memory, so a range spanning the
-        // seam between them is mapped: `contains` must walk the run rather than
-        // require one entry to hold the whole range.
+        // Two adjacent mappings are contiguous, so `contains` must walk the run.
         let seam = 0x2000_0000u64;
         register_mapping(seam, 0x1000).unwrap();
         register_mapping(seam + 0x1000, 0x1000).unwrap();
@@ -561,10 +492,8 @@ mod tests {
         assert!(!mapped_range_ok(seam + 0x800, 0x1801), "runs past the seam");
     }
 
-    /// `munmap` and `MAP_FIXED` both punch a hole in what is already there. The
-    /// parts outside the hole are still mapped, and `contains` has to keep
-    /// answering for them — otherwise a guest pointer that was fine before the
-    /// call becomes a spurious `EFAULT` after it.
+    /// `munmap` and `MAP_FIXED` both punch a hole; the parts outside it stay mapped, or a pointer
+    /// that was fine becomes a spurious `EFAULT`.
     #[test]
     fn a_hole_keeps_the_parts_of_a_mapping_that_stick_out() {
         let base = 0x4000_0000u64;
@@ -577,8 +506,7 @@ mod tests {
         assert!(mapped_range_ok(base + 0x2000, 0x1000), "the tail");
         assert!(!mapped_range_ok(base, 0x3000), "the whole range is not one mapping");
 
-        // A MAP_FIXED mapping over the hole fills it back in without touching
-        // the neighbours.
+        // A MAP_FIXED mapping over the hole fills it back in.
         replace_range(base + 0x1000, base + 0x2000, Some((base + 0x1000, base + 0x2000)));
         assert!(mapped_range_ok(base, 0x3000), "the range is whole again");
 
@@ -588,24 +516,17 @@ mod tests {
         assert!(!mapped_range_ok(base + 0x2000, 1), "the tail is gone");
     }
 
-    /// A zero-length access does not validate the pointer.
-    ///
-    /// Linux returns 0 for `read(fd, NULL, 0)` and skips a zero-length `writev`
-    /// iovec without dereferencing it. musl's `__stdio_write` depends on this:
-    /// it always passes a second iovec of `{NULL, 0}` when nothing is pending,
-    /// so treating that as `EFAULT` breaks every flush.
+    /// A zero-length access does not validate the pointer: musl's `__stdio_write` passes a `{NULL,
+    /// 0}` iovec on every flush and would get `EFAULT`.
     #[test]
     fn a_zero_length_access_needs_no_mapping() {
-        // Registered first so the registry is definitely non-empty: with an
-        // empty one `mapped_range_ok` answers true for everything, and the test
-        // would pass without the rule it is meant to pin.
+        // Registered first: with an empty registry `mapped_range_ok` answers true for everything.
         register_mapping(0x4000_0000, 0x1000).unwrap();
         let mem = HostMem;
         assert!(mapped_range_ok(0, 0), "an empty range is inside anything");
         assert!(mem.contains(0, 0));
         assert!(mem.bytes(0, 0).is_ok_and(|s| s.is_empty()));
-        // One byte at NULL is still a fault: the rule is about the length, not
-        // about NULL being special.
+        // One byte at NULL is still a fault: the rule is about the length.
         assert!(!mem.contains(0, 1));
         assert!(mem.bytes(0, 1).is_err());
     }

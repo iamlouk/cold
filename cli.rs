@@ -5,8 +5,6 @@
 //!   cold load    [--arch ARCH] [--run] [--sysroot DIR] [-L DIR]... [--clear-env] [--env K=V]... FILE.elf [ARGS...]
 //!   cold run     [--sysroot DIR] [-L DIR]... [--clear-env] [--env K=V]... FILE.elf [ARGS...]
 //!   cold inspect FILE.elf
-//!
-//! `cold <cmd> --help` explains each flag.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -70,16 +68,13 @@ enum Cmd {
         /// ISA of the guest; default: read it from the ELF header
         #[arg(long, value_enum)]
         arch: Option<ArchKind>,
-        /// run the guest and exit with its status: aarch64 runs natively, rv64
-        /// runs on the interpreter
+        /// run the guest and exit with its status
         #[arg(long)]
         run: bool,
-        /// where to look for DT_NEEDED libraries; default: the sysroot for the
-        /// guest's arch under examples/
+        /// where to look for DT_NEEDED libraries; default: the sysroot under examples/
         #[arg(long)]
         sysroot: Option<PathBuf>,
-        /// extra directory to search for libraries, before the sysroot
-        /// (repeatable)
+        /// extra directory to search for libraries, before the sysroot (repeatable)
         #[arg(short = 'L', long = "library-path", value_name = "DIR")]
         library_path: Vec<PathBuf>,
         /// how the guest's paths map onto the host's
@@ -97,16 +92,13 @@ enum Cmd {
         /// the guest's argv[0]; default: the ELF path
         #[arg(long, value_name = "ARG")]
         argv0: Option<String>,
-        /// seed the guest's descriptor table from these host descriptors
-        /// instead of duping 0/1/2 (GUEST=HOST, repeatable); used by execve
+        /// seed the guest's descriptor table from these host descriptors (GUEST=HOST)
         #[arg(long = "inherit-fd", value_name = "GUEST=HOST")]
         inherit_fd: Vec<String>,
-        /// the guest's working directory, as the guest sees it; only meaningful
-        /// with --fs-mode chroot, where cold tracks it
+        /// the guest's working directory; only meaningful with --fs-mode chroot
         #[arg(long, value_name = "DIR")]
         guest_cwd: Option<PathBuf>,
-        /// how much to say: 0 nothing, 1 the load report, 2 a line per syscall;
-        /// default: 1 for a load that does not run, 0 for one that does
+        /// how much to say: 0 nothing, 1 the load report, 2 a line per syscall
         #[arg(long, value_name = "N")]
         verbose: Option<u8>,
         /// ELF file (also becomes the guest's argv[0])
@@ -117,12 +109,10 @@ enum Cmd {
     },
     /// Load and run an ELF image, taking its ISA from the header
     Run {
-        /// where to look for DT_NEEDED libraries; default: the sysroot for the
-        /// guest's arch under examples/
+        /// where to look for DT_NEEDED libraries; default: the sysroot under examples/
         #[arg(long)]
         sysroot: Option<PathBuf>,
-        /// extra directory to search for libraries, before the sysroot
-        /// (repeatable)
+        /// extra directory to search for libraries, before the sysroot (repeatable)
         #[arg(short = 'L', long = "library-path", value_name = "DIR")]
         library_path: Vec<PathBuf>,
         /// how the guest's paths map onto the host's
@@ -140,16 +130,13 @@ enum Cmd {
         /// the guest's argv[0]; default: the ELF path
         #[arg(long, value_name = "ARG")]
         argv0: Option<String>,
-        /// seed the guest's descriptor table from these host descriptors
-        /// instead of duping 0/1/2 (GUEST=HOST, repeatable); used by execve
+        /// seed the guest's descriptor table from these host descriptors (GUEST=HOST)
         #[arg(long = "inherit-fd", value_name = "GUEST=HOST")]
         inherit_fd: Vec<String>,
-        /// the guest's working directory, as the guest sees it; only meaningful
-        /// with --fs-mode chroot, where cold tracks it
+        /// the guest's working directory; only meaningful with --fs-mode chroot
         #[arg(long, value_name = "DIR")]
         guest_cwd: Option<PathBuf>,
-        /// how much to say: 0 nothing, 1 the load report, 2 a line per syscall;
-        /// default: 1 for a load that does not run, 0 for one that does
+        /// how much to say: 0 nothing, 1 the load report, 2 a line per syscall
         #[arg(long, value_name = "N")]
         verbose: Option<u8>,
         /// ELF file (also becomes the guest's argv[0])
@@ -255,8 +242,7 @@ fn cmd_link(
     if objects.is_empty() {
         return Err("no input objects".into());
     }
-    // Read every object up front: the linker borrows its names and section
-    // bodies from these buffers, so they have to outlive the call.
+    // Read every object up front: the linker borrows from these buffers.
     let files: Vec<Vec<u8>> = objects
         .iter()
         .map(|p| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display())))
@@ -300,15 +286,13 @@ fn cmd_load(opts: &LoadOpts, file: &Path, args: &[String]) -> Result<u8, String>
         let (k, v) = kv.split_once('=').ok_or_else(|| format!("--env {kv}: want KEY=VAL"))?;
         vars.push((k.to_string(), v.to_string()));
     }
-    // The ELF path is the guest's argv[0] unless `--argv0` says otherwise; an
-    // exec'd image keeps the argv[0] its caller passed.
+    // The ELF path is the guest's argv[0] unless `--argv0` says otherwise.
     let mut guest_args = vec![opts
         .argv0
         .map(str::to_owned)
         .unwrap_or_else(|| file.to_string_lossy().into_owned())];
     guest_args.extend(args.iter().cloned());
-    // The report is the whole output of a load that does not run, so it is on
-    // unless the caller asked for silence; running a guest is silent by default.
+    // The report is the whole output of a load that does not run, so it is on by default.
     let verbose = opts.verbose.unwrap_or(if opts.run { 0 } else { 1 });
     let env_spec = EnvSpec { clear: opts.clear_env, vars };
     let inherit = parse_inherit_fds(opts.inherit_fd)?;
@@ -327,8 +311,7 @@ fn cmd_load(opts: &LoadOpts, file: &Path, args: &[String]) -> Result<u8, String>
     if verbose >= 1 {
         print!("{report}");
     }
-    // Silent by default, and the guest's status is cold's: a guest that exits 42
-    // is not a loader failure, and a shell running cold wants the 42.
+    // The guest's status is cold's: a guest that exits 42 is not a loader failure.
     Ok(report.guest_exit.unwrap_or(0) as u8)
 }
 
@@ -351,11 +334,7 @@ fn parse_inherit_fds(specs: &[String]) -> Result<Vec<(u64, i32)>, String> {
         .collect()
 }
 
-/// How to re-exec cold, for a guest `execve`.
-///
-/// The flags are rebuilt from what this invocation was given, so the exec'd
-/// image is loaded exactly as this one was. `None` when cold cannot name its own
-/// binary, which makes `execve` answer `ENOSYS` rather than guess.
+/// How to re-exec cold, for a guest `execve`; the flags are rebuilt from this invocation.
 fn exec_spec(opts: &LoadOpts) -> Option<ExecSpec> {
     let exe = std::env::current_exe().ok()?;
     let mut flags = Vec::new();
@@ -484,21 +463,15 @@ fn bind_name(b: u8) -> &'static str {
     }
 }
 
-/// `off..off+len` as a slice of the file, or `None` if it overflows or runs past
-/// the end. Every offset here comes from the file, so `off + len` has to be
-/// checked: `cold inspect` is what you point at a file you do not trust.
+/// `off..off+len` as a slice of the file, or `None` if it overflows or runs past the end.
 fn file_range(buf: &[u8], off: u64, len: u64) -> Option<&[u8]> {
     let end = off.checked_add(len)?;
     buf.get(usize::try_from(off).ok()?..usize::try_from(end).ok()?)
 }
 
 /// The file offset of a link-time vaddr, through the `PT_LOAD` that holds it.
-/// `DT_STRTAB` and section addresses are vaddrs, not offsets; they only look
-/// like offsets because every fixture in the tree has its first `PT_LOAD` at
-/// `vaddr == offset == 0`.
-///
-/// Both sums are checked: `p_vaddr`, `p_filesz` and `p_offset` all come from the
-/// file, and `cold inspect` is what you point at a file you do not trust.
+/// `DT_STRTAB` and section addresses are vaddrs, not offsets; they only look like
+/// offsets because every fixture has its first `PT_LOAD` at `vaddr == offset == 0`.
 fn vaddr_to_offset(phdrs: &[Phdr], vaddr: u64) -> Option<u64> {
     phdrs
         .iter()
@@ -664,11 +637,9 @@ mod tests {
     #[test]
     fn lit_suite() {
         let manifest = env!("CARGO_MANIFEST_DIR");
-        // The binary under test. `CARGO_BIN_EXE_<name>` is only set for
-        // integration tests, so derive it from this test executable's own path
-        // (`<target>/debug/deps/cold-<hash>`), which follows CARGO_TARGET_DIR.
-        // An explicit COLD_BIN wins, so a caller can point the suite at another
-        // build — lit.cfg.py reads the same variable.
+        // The binary under test. `CARGO_BIN_EXE_<name>` is only set for integration
+        // tests, so derive it from this test executable's path. An explicit COLD_BIN
+        // wins; lit.cfg.py reads the same variable.
         let cold = std::env::var("COLD_BIN").unwrap_or_else(|_| {
             let mut path = std::env::current_exe().expect("test executable path");
             path.pop(); // the test binary
@@ -678,10 +649,7 @@ mod tests {
         });
         // arm64 macOS only executes MAP_JIT memory in signed processes.
         let _ = Command::new("codesign").args(["-s", "-", &cold]).status();
-        // The guest fixtures. `tests/Makefile` builds them into `tests/build/`,
-        // which lit reaches as `%fixtures`; building them here keeps `cargo test`
-        // the single entry point. `make` is incremental, so a second run is a
-        // no-op.
+        // The guest fixtures: `tests/Makefile` builds them into `tests/build/` for lit.
         let make = Command::new("make")
             .args(["-s", "-C", "tests"])
             .current_dir(manifest)
@@ -702,12 +670,9 @@ mod tests {
 
     /// The aarch64-only build: no `rv64` feature, no submodule, no interpreter.
     ///
-    /// This is the configuration an embedder uses, and it was broken for a whole
-    /// commit without anyone noticing, because nothing built it — the lit suite
-    /// only ever exercises the default build. It cannot live in lit either: it
-    /// needs a second cargo build, which would clobber `COLD_BIN` or fight the
-    /// cargo lock. So it lives here, with its own target dir — named after the
-    /// checkout, so two trees on one machine do not share a build.
+    /// This is the configuration an embedder uses, and nothing else builds it. It
+    /// cannot live in lit: it needs a second cargo build, which would clobber
+    /// `COLD_BIN` or fight the cargo lock.
     #[test]
     fn aarch64_only_build() {
         let manifest = env!("CARGO_MANIFEST_DIR");

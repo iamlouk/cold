@@ -1,10 +1,6 @@
-//! Guest signals: `rt_sigaction`, `rt_sigprocmask`, `sigaltstack`, and the
-//! delivery path that builds a Linux `rt_sigframe` on the guest's stack.
-//!
-//! Two handlers live here. `guest_signal_handler` is what the host calls when a
-//! signal arrives for the guest; it cannot take the runtime lock, so it parks the
-//! signal and lets `deliver_pending` fold it in once the trap that was running
-//! has finished.
+//! Guest signals: `rt_sigaction`, `rt_sigprocmask`, `sigaltstack`, and the delivery path that
+//! builds a Linux `rt_sigframe` on the guest's stack. `guest_signal_handler` cannot take the
+//! runtime lock, so it parks the signal.
 
 use super::*;
 
@@ -14,14 +10,12 @@ pub(crate) struct GuestSigaction {
     pub(crate) handler: u64,
     pub(crate) flags: u64,
     pub(crate) restorer: u64,
-    /// The first 64 bits of the 128-byte `sigset_t`, which covers every signal
-    /// number Linux has.
+    /// The first 64 bits of the 128-byte `sigset_t`, which covers every signal number.
     pub(crate) mask: u64,
 }
 
-/// A guest's `stack_t`. Recorded for `sigaltstack` fidelity; cold does not run
-/// the guest's handler on it, because cold's own handlers already own the
-/// alternate stack.
+/// A guest's `stack_t`. Recorded for `sigaltstack` fidelity; cold does not run the guest's handler
+/// on it, because cold's own handlers own the alternate stack.
 #[derive(Clone, Copy)]
 pub(crate) struct GuestAltStack {
     sp: u64,
@@ -31,16 +25,9 @@ pub(crate) struct GuestAltStack {
 
 thread_local! {
     /// Signals that arrived from outside while cold was in the middle of a trap.
-    ///
-    /// `guest_signal_handler` cannot wait for the runtime lock: it is held for
-    /// the whole of a syscall, including a blocking one, so waiting would
-    /// deadlock against the very thread the signal interrupted. It cannot build
-    /// a handler frame either, because the interrupted context then describes
-    /// cold's own code rather than the guest's. So the signal is parked here,
-    /// lock-free, and `deliver_pending` folds it in once the trap has returned.
-    ///
-    /// Per thread, because a signal is delivered to one thread: parking it in a
-    /// process-wide word would hand it to whichever thread next trapped.
+    /// `guest_signal_handler` cannot wait for the runtime lock, and cannot build a frame from a
+    /// context that describes cold's own code, so it parks here. Per thread: a process-wide word
+    /// would hand it to whichever thread next trapped.
     pub(crate) static HELD_SIGNALS: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -54,12 +41,8 @@ pub(crate) fn hold_signal(sig: u64) {
     HELD_SIGNALS.with(|h| h.set(h.get() | (1 << sig)));
 }
 
-/// Enter the guest's handler for the first signal that is waiting.
-///
-/// `deliver` cannot build a handler frame from a context that describes cold's
-/// own code: the interrupted sp is then on the alternate stack, not the guest's.
-/// So a signal that arrives mid-syscall waits in `sig_pending` until the trap
-/// that was running has finished and the guest is about to resume.
+/// Enter the guest's handler for the first signal that is waiting. A signal that arrives
+/// mid-syscall waits in `sig_pending` until the trap has finished.
 pub(crate) fn deliver_pending(uc: *mut c_void) {
     with_thread(|thread| {
         let mut rt = runtime();
@@ -68,9 +51,8 @@ pub(crate) fn deliver_pending(uc: *mut c_void) {
             return;
         };
         if !rt.deliver(thread, sig, uc, &mut HostMem) {
-            // No handler, so the default action for a signal the guest asked to
-            // catch is to die from it. The guard is dropped first, or the jump
-            // would leave the lock held.
+            // No handler, so the default action is to die from it. The guard is dropped first, or
+            // the jump would leave the lock held.
             drop(rt);
             let darwin = sys::linux_to_darwin_signal(sig).unwrap_or(sig as i32);
             sys::jump_out(sys::SIGNAL_BASE + darwin);
@@ -78,37 +60,27 @@ pub(crate) fn deliver_pending(uc: *mut c_void) {
     });
 }
 
-/// The host handler for a signal the guest asked to catch.
-///
-/// It does not call the guest's handler: it rewrites the interrupted context so
-/// the guest resumes *at* its handler, then returns. That keeps the handler on
-/// the guest's own stack running as ordinary guest code, which is what lets
-/// `rt_sigreturn` be a plain syscall instead of a second signal-handler trick.
-///
-/// Only signals that arrive from outside reach here. A signal the guest sends
-/// itself goes through `tgkill`, which `trap_handler` delivers directly — the
-/// context it has is the guest's, whereas one delivered here would describe the
-/// inside of `raise_signal`.
+/// The host handler for a signal the guest asked to catch. It does not call the guest's handler: it
+/// rewrites the interrupted context so the guest resumes *at* its handler, which keeps it on the
+/// guest's own stack as ordinary guest code. Only signals from outside reach here; one the guest
+/// sends itself goes through `tgkill`, which `trap_handler` delivers directly.
 extern "C" fn guest_signal_handler(sig: i32, _info: *mut c_void, uc: *mut c_void) {
     let Some(linux) = sys::darwin_to_linux_signal(sig) else {
         return;
     };
-    // Guest code is in the mapping registry; cold's own text is not. A context
-    // that is not the guest's means cold is mid-trap, and then there is no guest
-    // stack to build a handler frame on.
+    // Guest code is in the mapping registry; cold's own text is not. A context that is not the
+    // guest's means cold is mid-trap, with no stack to build on.
     let guest_code = HostMem.read_u32(sys::uc_get(uc, sys::UC_PC)).is_ok();
     if let Some(mut rt) = try_runtime().filter(|_| guest_code) {
         match try_with_thread(|thread| rt.deliver(thread, linux, uc, &mut HostMem)) {
             Some(true) => return,
             Some(false) => {
-                // Nothing to run: leave the way a crash does rather than
-                // returning into whatever was interrupted. The guard is dropped
-                // first, or the jump would leave the lock held.
+                // Nothing to run: leave the way a crash does. The guard is dropped first, or the
+                // jump would leave the lock held.
                 drop(rt);
                 sys::jump_out(sys::SIGNAL_BASE + sig);
             }
-            // The thread state is borrowed, so cold is mid-trap and there is no
-            // guest stack to build a frame on. Park it for `deliver_pending`.
+            // The thread state is borrowed, so cold is mid-trap: park it for `deliver_pending`.
             None => {}
         }
     }
@@ -118,8 +90,7 @@ extern "C" fn guest_signal_handler(sig: i32, _info: *mut c_void, uc: *mut c_void
 /// The host handler for a guest `SIG_IGN`: the signal is discarded.
 extern "C" fn ignore_signal(_sig: i32, _info: *mut c_void, _uc: *mut c_void) {}
 
-/// The guest's x0-x5, which is where both a syscall's arguments and a `dlfcn`
-/// hook call's arguments live.
+/// The guest's x0-x5, where both a syscall's and a `dlfcn` hook call's arguments live.
 pub(crate) fn guest_args(uc: *mut c_void) -> [u64; 6] {
     let mut a = [0u64; 6];
     for (i, slot) in a.iter_mut().enumerate() {
@@ -129,13 +100,9 @@ pub(crate) fn guest_args(uc: *mut c_void) -> [u64; 6] {
 }
 
 impl Process {
-    /// `rt_sigaction`: record the guest's handler and install cold's own for the
-    /// same signal, so delivery reaches `guest_signal_handler`.
-    ///
-    /// `SIGTRAP`, `SIGSEGV` and `SIGBUS` are refused with `EINVAL` rather than
-    /// accepted and never delivered. Cold owns all three — the syscall trap and
-    /// the crash handler — and a guest that believes it installed a fault
-    /// handler and silently never gets one is worse off than one that is told no.
+    /// `rt_sigaction`: record the guest's handler and install cold's own for the same signal, so
+    /// delivery reaches `guest_signal_handler`. `SIGTRAP`, `SIGSEGV` and `SIGBUS` are refused with
+    /// `EINVAL`: cold owns all three.
     pub(crate) fn sigaction(
         &mut self,
         sig: u64,
@@ -148,9 +115,8 @@ impl Process {
         if setsize != 8 || sig == 0 || sig >= LINUX_NSIG {
             return SysResult::Value(errno(LINUX_EINVAL));
         }
-        // Refused before `oldact` is written, which is what Linux does: a guest
-        // that asks about a signal cold keeps for itself gets `EINVAL` and an
-        // untouched buffer, not a success and a stale action.
+        // Refused before `oldact` is written, as Linux does: a guest that asks about a signal cold
+        // keeps for itself gets `EINVAL` and an untouched buffer.
         if matches!(
             sig,
             LINUX_SIGKILL | LINUX_SIGSTOP | LINUX_SIGTRAP | LINUX_SIGSEGV | LINUX_SIGBUS
@@ -194,9 +160,7 @@ impl Process {
             // `SIG_DFL` and `SIG_IGN` are 0 and 1, not addresses.
             0 => sys::reset_signal(host),
             1 => sys::install_guest_signal(host, ignore_signal),
-            // Only the native engine has an interrupted context to rewrite, so
-            // only it can enter a handler. The interpreter says so rather than
-            // accepting the action and silently never delivering it.
+            // Only the native engine has an interrupted context to rewrite.
             _ if !self.native() => return SysResult::Value(errno(LINUX_ENOSYS)),
             _ => self
                 .ensure_restorer(mem)
@@ -209,11 +173,9 @@ impl Process {
         SysResult::Value(0)
     }
 
-    /// `rt_sigprocmask`: track the guest's mask, and hand back anything that was
-    /// waiting on it.
-    ///
-    /// `SIGTRAP` is never blockable. It is cold's syscall trap, so a guest that
-    /// blocked it would stop its own next `brk` from being handled and hang.
+    /// `rt_sigprocmask`: track the guest's mask, and hand back anything that was waiting on it.
+    /// `SIGTRAP` is never blockable: it is cold's syscall trap, so a guest that blocked it would
+    /// hang.
     pub(crate) fn sigprocmask(
         &mut self,
         thread: &mut Thread,
@@ -248,16 +210,13 @@ impl Process {
             mask
         };
         thread.sig_blocked &= !(1 << LINUX_SIGTRAP);
-        // Whatever the new mask unblocked stays pending: the engine delivers it
-        // once this trap has finished, which is the same moment Linux would.
+        // Whatever the new mask unblocked stays pending: the engine delivers it after this trap.
         SysResult::Value(0)
     }
 
-    /// `sigaltstack`: record the guest's alternate stack.
-    ///
-    /// Recorded, not used. Cold's own handlers already own the process's
-    /// alternate stack, and a guest handler that ran on it would share 64 KiB
-    /// with the SIGTRAP handler that has to run underneath it.
+    /// `sigaltstack`: record the guest's alternate stack. Recorded, not used: cold's own handlers
+    /// own the process's alternate stack, and a guest handler on it would share 64 KiB with the
+    /// SIGTRAP handler underneath.
     pub(crate) fn sigaltstack(
         &mut self,
         thread: &mut Thread,
@@ -296,12 +255,9 @@ impl Process {
         SysResult::Value(0)
     }
 
-    /// Allocate the `rt_sigreturn` restorer stub, once.
-    ///
-    /// A guest handler returns by branching to `lr`, which cold points here:
-    /// `movz x8, #139; brk #0x100` is `rt_sigreturn` as a syscall. The stub is
-    /// built after loading, so it emits the `brk` directly rather than relying on
-    /// `patch_syscalls` having seen it.
+    /// Allocate the `rt_sigreturn` restorer stub, once. A guest handler returns by branching to
+    /// `lr`, which cold points here: `movz x8, #139; brk #0x100`. Built after loading, so it emits
+    /// the `brk` directly.
     pub(crate) fn ensure_restorer(&mut self, mem: &mut dyn Mem) -> Result<(), String> {
         if self.sig_restorer != 0 {
             return Ok(());
@@ -314,8 +270,7 @@ impl Process {
         Ok(())
     }
 
-    /// Whether the guest installed a real handler for `sig`, as opposed to
-    /// `SIG_DFL`, `SIG_IGN`, or never asking at all.
+    /// Whether the guest installed a real handler for `sig`, not `SIG_DFL` or `SIG_IGN`.
     pub(crate) fn handles(&self, sig: u64) -> bool {
         self.sigactions
             .get(sig as usize)
@@ -324,9 +279,8 @@ impl Process {
             .is_some_and(|action| action.handler > 1)
     }
 
-    /// Take the lowest signal that is waiting to be delivered: one the guest
-    /// raised itself, one it had blocked and has since unblocked, or one that
-    /// arrived from outside while cold was emulating a syscall.
+    /// Take the lowest signal waiting to be delivered: one the guest raised itself, one it has
+    /// since unblocked, or one that arrived from outside.
     pub(crate) fn take_pending(&mut self, thread: &mut Thread) -> Option<u64> {
         let ready = thread.sig_pending & !thread.sig_blocked;
         if ready == 0 {
@@ -337,27 +291,13 @@ impl Process {
         Some(sig)
     }
 
-    /// Build the frame a guest handler will run on, and point the interrupted
-    /// context at it.
+    /// Build the frame a guest handler will run on, and point the interrupted context at it. Called
+    /// from a signal handler, so it allocates nothing.
     ///
-    /// The handler is not called from here: the context is rewritten so the guest
-    /// resumes *at* the handler, which keeps it on the guest's own stack running
-    /// as ordinary guest code. That is what makes `rt_sigreturn` a plain syscall
-    /// rather than a second signal-handler trick.
+    /// The frame goes just below the *interrupted* sp, which is only safe because every caller runs
+    /// on cold's alternate stack (`SA_ONSTACK`).
     ///
-    /// Called from a signal handler, so it allocates nothing itself: every write
-    /// is a fixed-size copy into guest memory, and the failure is a `bool`
-    /// rather than a message. Its callers do take the runtime lock and the
-    /// mapping registry's, which `trap_handler` explains is sound.
-    ///
-    /// The frame goes just below the *interrupted* sp, which is only safe
-    /// because every caller runs on cold's alternate stack: `trap_handler` is
-    /// installed with `SA_ONSTACK`, and so is the shim for a guest handler. A
-    /// caller running on the guest's own stack would have its live frame
-    /// overwritten by the one built here.
-    ///
-    /// `false` means there is nothing to run, and the caller's only recourse is
-    /// to die from the signal.
+    /// `false` means there is nothing to run, and the caller's only recourse is to die.
     pub(crate) fn deliver(
         &mut self,
         thread: &mut Thread,
@@ -365,9 +305,8 @@ impl Process {
         uc: *mut c_void,
         mem: &mut dyn Mem,
     ) -> bool {
-        // Checked here rather than at each caller: a signal the guest blocked is
-        // held for `rt_sigprocmask` to hand back, whether it arrived from
-        // outside or from the guest's own `tgkill`.
+        // Checked here rather than at each caller: a blocked signal is held for `rt_sigprocmask` to
+        // hand back, whether it came from outside or `tgkill`.
         if thread.sig_blocked & (1 << sig) != 0 {
             thread.sig_pending |= 1 << sig;
             return true;
@@ -378,9 +317,8 @@ impl Process {
         if action.handler <= 1 {
             return false;
         }
-        // Saturating: `sp` is the guest's own register, and a guest that sets it
-        // below the frame size must get a failed mapping check, not a panic in a
-        // signal handler.
+        // Saturating: `sp` is the guest's own register, and a guest that sets it below the frame
+        // size must get a failed mapping check, not a panic.
         let sp = sys::uc_get(uc, sys::UC_SP);
         let frame = sp.saturating_sub(SIGFRAME_SIZE) & !(SIGFRAME_ALIGN - 1);
         let mut info = [0u8; SIGINFO_SIZE];
@@ -388,8 +326,7 @@ impl Process {
         info[4..8].copy_from_slice(&LINUX_SI_USER.to_le_bytes());
         let written = mem
             .copy_to(frame + SIGFRAME_INFO, &info)
-            // A placeholder, not Linux's `ucontext_t`: cold does not build one,
-            // and a handler that dereferences it gets zeroes rather than a fault.
+            // A placeholder, not Linux's `ucontext_t`: dereferencing it gets zeroes.
             .and_then(|()| mem.copy_to(frame + SIGFRAME_UCONTEXT, &[0u8; SIGINFO_SIZE]))
             .and_then(|()| {
                 for i in 0..31usize {
@@ -414,8 +351,7 @@ impl Process {
             sys::uc_set(uc, sys::UC_X0 + 16, frame + SIGFRAME_UCONTEXT);
         }
         sys::uc_set(uc, sys::UC_LR, self.sig_restorer);
-        // Linux blocks the signal for the handler's duration unless SA_NODEFER,
-        // and always blocks the action's own mask.
+        // Linux blocks the signal for the handler unless SA_NODEFER, plus the action's mask.
         if action.flags & LINUX_SA_NODEFER == 0 {
             thread.sig_blocked |= 1 << sig;
         }
@@ -423,9 +359,7 @@ impl Process {
         thread.sig_blocked &= !(1 << LINUX_SIGTRAP);
         if action.flags & LINUX_SA_RESETHAND != 0 {
             self.sigactions[sig as usize] = None;
-            // The host handler has to go with it, or the next one of these
-            // reaches `guest_signal_handler` with no action to run. Nothing to
-            // do if that fails: the shim then reports it the same way.
+            // The host handler has to go with it, or the next one has no action to run.
             if let Some(host) = sys::linux_to_darwin_signal(sig) {
                 let _ = sys::reset_signal(host);
             }
@@ -433,10 +367,8 @@ impl Process {
         true
     }
 
-    /// `rt_sigreturn`: put the machine back the way `deliver` found it.
-    ///
-    /// `false` means the guest executed the restorer stub with no handler
-    /// running, which is a guest bug rather than a loader one.
+    /// `rt_sigreturn`: put the machine back the way `deliver` found it. `false` means the guest
+    /// executed the restorer stub with no handler running.
     pub(crate) fn sigreturn(&mut self, thread: &mut Thread, uc: *mut c_void, mem: &mut dyn Mem) -> bool {
         let frame = thread.sig_frame;
         if frame == 0 {
@@ -468,15 +400,11 @@ impl Process {
         true
     }
 
-    /// `tgkill` for a thread that is not the caller: the host delivers the
-    /// signal to that thread, whose `guest_signal_handler` builds the frame or
-    /// parks it, exactly as it does for one from outside the process.
-    ///
-    /// Returned as a [`BlockingOp`] rather than performed here, because the
-    /// target needs the runtime lock to build the frame and `translate` holds it.
+    /// `tgkill` for a thread that is not the caller: the host delivers the signal to that thread,
+    /// whose `guest_signal_handler` builds the frame or parks it. Returned as a [`BlockingOp`]
+    /// because the target needs the runtime lock and `translate` holds it.
     pub(crate) fn signal_thread(&self, tid: u64, sig: u64) -> SysResult {
-        // The main thread is not in `threads` — `join_guest_threads` drains that
-        // map and a thread cannot join itself — so its handle is separate.
+        // The main thread is not in `threads` — `join_guest_threads` drains it.
         let handle = if tid == sys::pid() {
             self.main_handle
         } else {

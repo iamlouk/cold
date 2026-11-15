@@ -1,21 +1,10 @@
-//! The per-architecture seam: relocation encoding and TLS layout. ELF
-//! parameterizes both behind `e_machine` and the relocation type numbers, so
-//! the linker and the loader stay generic; each arch gets its own file
-//! (`aarch64.rs`, `riscv64.rs`).
+//! The per-architecture seam: relocation encoding and TLS layout, which ELF
+//! parameterizes behind `e_machine` and the relocation type numbers so the linker
+//! and the loader stay generic. Each arch gets its own file.
 //!
-//! What is deliberately *not* here is how the guest executes. That is not a
-//! property of the ISA but of the host: this host is arm64, so an aarch64 guest
-//! can run on the CPU and an rv64 guest cannot. The two paths differ in kind —
-//! a signal handler over a patched `svc` versus an interpreter calling a Rust
-//! function — so behind one trait they would be one impl that is a no-op and
-//! one that is the whole engine. They live in `load.rs` (`run_guest` /
-//! `run_guest_interp`), and the aarch64-only instruction work they need lives
-//! in `aarch64.rs`. The trait below is the part both arches genuinely share.
-//!
-//! `load.rs` currently spells "runs natively" as `arch == ArchKind::AArch64`.
-//! That is only true because this host is arm64; on an rv64 host the same code
-//! would run rv64 natively and interpret aarch64. Read those checks as "is this
-//! the host's own ISA", not as a fact about the ISA.
+//! How the guest *executes* is not here: that is a property of the host, not of the
+//! ISA. See `load.rs`, whose `arch == ArchKind::AArch64` checks mean "is this the
+//! host's own ISA", not a fact about the ISA.
 
 use crate::elf::{EM_AARCH64, EM_RISCV};
 
@@ -28,8 +17,6 @@ pub struct Reloc {
     /// Address of the place being relocated (P).
     pub p: u64,
     /// For paired relocations: `S_hi + A_hi - P_hi` of the paired high half.
-    /// rv64 splits a PC-relative address across `auipc` + `addi`/`ld`/`sd`, and
-    /// the low half's symbol names the `auipc` instruction, not the target.
     pub paired: Option<i64>,
 }
 
@@ -40,28 +27,20 @@ pub trait Arch {
     fn relative(&self) -> u32;
     /// What a dynamic-section relocation type means, arch-independently.
     ///
-    /// `apply` below encodes the *static* relocations a `.o` carries, where the
-    /// arch decides the bit layout. A dynamic relocation is different: the
-    /// loader has to do the same thing on both arches (add a bias, store a
-    /// symbol address, copy bytes), so the arch only classifies it and
-    /// `load.rs::relocate` applies it.
+    /// `apply` below encodes the *static* relocations a `.o` carries, where the arch
+    /// decides the bit layout. A dynamic relocation does the same thing on both
+    /// arches, so the arch only classifies it and `load.rs::relocate` applies it.
     fn dyn_kind(&self, rtype: u32) -> DynKind;
     /// The "high" half of a paired relocation, if `rtype` is the "low" half.
     fn paired_high(&self, _rtype: u32) -> Option<u32> {
         None
     }
-    /// How many bytes the thread control block occupies at `TP` itself. The
-    /// first TLS block starts after it, so the placement code has to know.
+    /// How many bytes the thread control block occupies at `TP` itself.
     fn tls_tcb_size(&self) -> u64;
-    /// Distance from the thread pointer to the first byte of the static TLS
-    /// block. ELF has two layouts: variant 1 puts the block *after* TP (with a
-    /// gap for the TCB), variant 2 puts it before. The gap also absorbs the
-    /// padding that makes `TP + gap` congruent to `p_vaddr` modulo `p_align`,
-    /// which is what lets a linker bake a TP-relative offset into an
-    /// instruction before the runtime address is known.
-    ///
-    /// The formula is the same on both arches — only `tls_tcb_size` differs —
-    /// so it is written once here rather than in each backend.
+    /// Distance from the thread pointer to the first byte of the static TLS block.
+    /// Variant 1 puts the block *after* TP (with a gap for the TCB), variant 2 before;
+    /// the gap also absorbs the padding that makes `TP + gap` congruent to `p_vaddr`
+    /// modulo `p_align`.
     fn tls_tp_gap(&self, tls_vaddr: u64, tls_align: u64) -> u64 {
         let tcb = self.tls_tcb_size();
         tcb + (tls_vaddr.wrapping_sub(tcb) & (tls_align - 1))
@@ -82,10 +61,7 @@ pub enum DynKind {
     Irelative,
     /// TP-relative offset of a TLS symbol: `st_value + addend + tp_gap`.
     TlsTprel,
-    /// Which module owns the TLS block. Only the general-dynamic model reads
-    /// this, and cold does not implement `__tls_get_addr`, so every block is
-    /// module 1. A guest that asks for a module id it did not get is a gap, not
-    /// a wrong answer cold hides.
+    /// Which module owns the TLS block; cold has no `__tls_get_addr`, so it is always 1.
     TlsDtpmod,
     /// Offset of a TLS symbol inside its module's block: `st_value + addend`.
     TlsDtprel,
@@ -115,8 +91,6 @@ impl ArchKind {
         }
     }
     /// The arch an `e_machine` names, or `None` if cold has no backend for it.
-    /// This is what lets a command work on either arch without being told
-    /// which: the ELF header already says.
     pub fn from_machine(machine: u16) -> Option<Self> {
         match machine {
             EM_AARCH64 => Some(Self::AArch64),
@@ -135,9 +109,8 @@ impl ArchKind {
 pub(crate) use helpers::{read_u32, write_u32, write_u64};
 
 mod helpers {
-    /// `off..off+len` as a range, or an error. `off` comes from the file, so
-    /// `off + len` has to be checked: a hostile `r_offset` near `u64::MAX`
-    /// overflows `usize` and panics instead of reporting a bad relocation.
+    /// `off..off+len` as a range, or an error. `off` comes from the file, so `off + len`
+    /// has to be checked: a hostile `r_offset` would panic.
     fn place(off: u64, len: u64) -> Result<std::ops::Range<usize>, String> {
         let bad = || format!("relocation place {off:#x} out of bounds");
         let start = usize::try_from(off).map_err(|_| bad())?;
@@ -190,8 +163,7 @@ mod tests {
         assert_eq!(u32::from_le_bytes(img[0..4].try_into().unwrap()), 0x9400_0040);
     }
 
-    /// `b` and `bl` share the immediate field and differ only in the opcode, so
-    /// the same delta has to land in the same place.
+    /// `b` and `bl` share the immediate field and differ only in the opcode.
     #[test]
     fn aarch64_jump26_encoding() {
         let a = crate::aarch64::AArch64;
@@ -200,8 +172,7 @@ mod tests {
         assert_eq!(u32::from_le_bytes(img[0..4].try_into().unwrap()), 0x1400_0040);
     }
 
-    /// `add x8, x8, #imm12` carries the low 12 bits of the symbol in bits 21:10
-    /// and nothing else: the opcode, Rn and Rd all have to survive.
+    /// `add x8, x8, #imm12` carries the low 12 bits in bits 21:10 and nothing else.
     #[test]
     fn aarch64_add_abs_lo12_nc_keeps_the_instruction() {
         let a = crate::aarch64::AArch64;
@@ -215,9 +186,7 @@ mod tests {
         assert_eq!((got >> 5) & 0x1f, 8, "Rn must survive");
     }
 
-    /// `adrp`'s immlo is bits 30:29 and immhi is 23:5, so a mask that keeps
-    /// bits 7:5 leaves three bits of the old immediate behind. Assembler output
-    /// has immhi == 0, which is why only a folded offset shows it.
+    /// `adrp`'s immlo is bits 30:29 and immhi is 23:5, so bits 7:5 must be cleared too.
     #[test]
     fn aarch64_adrp_clears_the_whole_immediate() {
         let a = crate::aarch64::AArch64;
@@ -233,11 +202,8 @@ mod tests {
         assert_eq!((got >> 29) & 0x3, 0, "immlo");
     }
 
-    /// The `ldr`/`str` forms of ADD_ABS_LO12_NC put the low 12 bits of the
-    /// symbol in the same bits 21:10, but *scaled* by the access size: the
-    /// instruction's immediate is a count of 8-byte words for `ldr x`, so the
-    /// address has to be divided by 8 first. Getting the shift wrong is silent
-    /// — the load just reads the wrong address.
+    /// The `ldr`/`str` forms put the low 12 bits in the same bits 21:10, but *scaled*
+    /// by the access size: `ldr x`'s immediate counts 8-byte words.
     #[test]
     fn aarch64_ldst_abs_lo12_nc_scales_by_access_size() {
         let a = crate::aarch64::AArch64;
@@ -258,8 +224,7 @@ mod tests {
         assert_eq!(got, 0xb940_0109 | (0x2d0 >> 2) << 10, "ldr w9, [x8, #0x2d0]");
     }
 
-    /// A scaled immediate cannot express an unaligned address, so the linker has
-    /// to say so rather than round and produce a load from somewhere else.
+    /// A scaled immediate cannot express an unaligned address, so the linker has to say so.
     #[test]
     fn aarch64_ldst_abs_lo12_nc_rejects_misalignment() {
         let a = crate::aarch64::AArch64;
@@ -312,10 +277,7 @@ mod tests {
         assert_eq!((got >> 25) & 0x7f, (0x36 >> 5) & 0x7f, "imm[11:5]");
     }
 
-    /// The aarch64 TP gap must match what lld bakes into a local-exec guest:
-    /// `st_value + 16 + ((p_vaddr - 16) & (p_align - 1))`. Verified against a
-    /// real lld link of `__thread int x = 5; __thread char buf[64];`, where
-    /// lld emitted `add x0, x8, #0x10` for `x` and `#0x14` for `buf`.
+    /// The aarch64 TP gap must match what lld bakes into a local-exec guest.
     #[test]
     fn aarch64_tls_tp_gap_matches_lld() {
         let a = crate::aarch64::AArch64;

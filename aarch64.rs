@@ -1,6 +1,4 @@
-//! aarch64 (EM_AARCH64) relocation implementation, plus the instruction
-//! sequences the loader needs: the `svc` -> `brk` rewrite, the entry stub, the
-//! thread stub and the call stubs.
+//! aarch64 (EM_AARCH64) relocations and the instruction sequences the loader needs.
 
 use super::arch::{read_u32, write_u32, write_u64, Arch, DynKind, Reloc};
 
@@ -26,47 +24,28 @@ pub const R_AARCH64_IRELATIVE: u32 = 1032;
 
 // Instruction encodings the loader patches (see load.rs).
 pub const AARCH64_SVC0: u32 = 0xD400_0001; // svc #0
-/// The `brk` immediate the loader rewrites every `svc #0` into, and emulates
-/// the syscall from a SIGTRAP handler. A register-based trampoline (`blr x16`)
-/// cannot work: x16/x17 are ordinary scratch registers that real guests
-/// (musl's `_start_c`, `__libc_start_main`) use for their own tail calls.
-///
-/// The immediate is what tells our traps apart from a guest's own `brk #0`
-/// (musl's `a_crash()` is literally that): it is part of the instruction the
-/// trap pc points at, so no table of patched sites is needed — which matters
-/// because `dlopen` patches more code after the guest has started.
+/// The `brk` immediate the loader rewrites every `svc #0` into, and emulates the
+/// syscall from a SIGTRAP handler. A register trampoline (`blr x16`) cannot work:
+/// x16/x17 are scratch registers real guests use for their own tail calls.
+/// The immediate tells our traps apart from a guest's own `brk #0` (`a_crash()`).
 pub const BRK_SYSCALL: u16 = 0x100;
-/// The `brk` immediate range the loader's own call stubs use: `BRK_LOADER + i`
-/// is the `i`-th entry of the `dlfcn` hook table (see `load.rs`). A stub is
-/// guest code the loader writes, so it reaches the loader the same way a
-/// syscall does — by trapping.
+/// The `brk` range the loader's own call stubs use: `BRK_LOADER + i` is `dlfcn` hook `i`.
 pub const BRK_LOADER: u16 = 0x200;
-/// The `brk` immediate a new guest thread's entry stub traps with. A single
-/// value rather than a table index: the stub has nothing to encode, because the
-/// register file it needs is already in the thread's own state.
+/// The `brk` immediate a new guest thread's entry stub traps with.
 pub const BRK_THREAD_START: u16 = 0x400;
-/// The `brk` range a rewritten `mrs x<rt>, tpidr_el0` uses: `BRK_TPIDR + rt` is
-/// "put the current thread's thread pointer in `x<rt>`". One immediate per
-/// register, because the trap has to name the destination.
+/// The `brk` range a rewritten `mrs x<rt>, tpidr_el0` uses: `BRK_TPIDR + rt` reads TP.
 pub const BRK_TPIDR: u16 = 0x500;
-/// The `brk` range a rewritten `msr tpidr_el0, x<rt>` uses: `BRK_TPIDR_SET + rt`
-/// is "make the current thread's thread pointer `x<rt>`". Same shape as
-/// [`BRK_TPIDR`], and for the same reason — the trap has to name the source.
+/// The `brk` range a rewritten `msr tpidr_el0, x<rt>` uses: `BRK_TPIDR_SET + rt` sets TP.
 pub const BRK_TPIDR_SET: u16 = 0x600;
-/// The `brk` the syscall trampoline traps with when it is finished, so the
-/// handler can put the guest back. Not a guest-visible immediate: only cold's
-/// own trampoline executes it.
+/// The `brk` the syscall trampoline traps with when it is finished.
 pub const BRK_RESUME: u16 = 0x700;
 
-/// The width of one trap kind's slice of the `brk` immediate space. A table of
-/// up to this many entries fits in its kind's slice, so two kinds cannot share
-/// an immediate.
+/// The width of one trap kind's slice of the `brk` immediate space.
 const BRK_SLOT: u16 = 0x100;
 
 const _: () = {
-    // One slice per kind, in order, and `BRK_TPIDR`'s holds one immediate per
-    // register (0..=30). The tables that index the other slices must stay under
-    // `BRK_SLOT` entries, or two kinds would share an immediate.
+    // One slice per kind, in order; `BRK_TPIDR`'s holds one immediate per
+    // register (0..=30).
     assert!(BRK_SYSCALL / BRK_SLOT < BRK_LOADER / BRK_SLOT);
     assert!(BRK_LOADER / BRK_SLOT < BRK_THREAD_START / BRK_SLOT);
     assert!(BRK_THREAD_START / BRK_SLOT < BRK_TPIDR / BRK_SLOT);
@@ -106,37 +85,24 @@ fn ldr_literal(rt: u32, byte_off: i64) -> u32 {
 /// The stub every new guest thread starts on.
 ///
 /// It traps, and the trap handler installs the register file the parent had at
-/// `clone`. That is what Linux gives a child: a *copy* of the parent's
-/// registers, with x0 zeroed and sp replaced by the stack the parent asked for.
-/// glibc's `clone` wrapper depends on it — it passes the thread's start routine
-/// and argument in x0/x1 across the `svc` and reads them back in the child.
-///
-/// A stub cannot do the copy itself: restoring 31 registers needs a scratch
-/// register to branch through, and every register is one the guest owns.
-/// Trapping hands the whole file to cold, which writes it into the child's
-/// `ucontext` before the guest resumes, so nothing is sacrificed.
-///
-/// The second `brk` is unreachable. It is there so a stub that somehow returns
-/// reports itself as a trap instead of running off the end of the page.
+/// `clone`: a *copy* of the parent's registers, with x0 zeroed and sp replaced by
+/// the stack the parent asked for. glibc's `clone` wrapper depends on it.
+/// The second `brk` is unreachable; it reports a returning stub as a trap.
 pub const THREAD_STUB_WORDS: [u32; 2] = [brk(BRK_THREAD_START), brk(0)];
 
-/// The entry stub: install the guest stack pointer, run the image's
-/// initialisers, then branch to `entry`.
+/// The entry stub: install the guest stack pointer, run the image's initialisers,
+/// then branch to `entry`.
 ///
-/// The initialisers have to run *here* rather than from the loader because they
-/// are guest code: they may execute `svc`, so the `svc` -> `brk` rewrite and the
-/// SIGTRAP handler must already be in place, and the guest must already have a
-/// stack. `blr` clobbers x30, which is fine — `_start` does not expect a return
-/// address.
+/// The initialisers run *here* rather than from the loader because they are guest
+/// code: they may execute `svc`, so the rewrite and the SIGTRAP handler must
+/// already be in place.
 ///
-/// The stub deliberately leaves `TPIDR_EL0` alone. The guest reads its thread
-/// pointer from the `adrp` that `patch_thread_pointer` substituted for `mrs`, so
-/// it never needs the register, and writing it would hand the guest's TLS block
-/// to any host code that runs while the guest is stopped — the SIGTRAP handler
-/// allocates, and the allocator's thread-locals would come from the guest.
+/// `TPIDR_EL0` is left alone: the guest reads its thread pointer from the `adrp`
+/// that `patch_thread_pointer` substituted for `mrs`, and writing it would hand
+/// the guest's TLS block to the SIGTRAP handler's allocator.
 pub fn entry_stub(entry: u64, sp: u64, inits: &[u64]) -> Vec<u8> {
-    /// `ldr` + `mov` for sp, `ldr` + `blr` per initialiser, then `mov x0, 0`
-    /// and `ldr` + `br` for the entry.
+    /// `ldr` + `mov` for sp, `ldr` + `blr` per initialiser, `mov x0, 0` and
+    /// `ldr` + `br` for the entry.
     const FIXED_WORDS: usize = 5;
     const WORDS_PER_INIT: usize = 2;
     /// `ldr x0, [sp]`, `add x1, sp, #8`, `add x2, x1, x0, lsl #3`,
@@ -157,8 +123,7 @@ pub fn entry_stub(entry: u64, sp: u64, inits: &[u64]) -> Vec<u8> {
     lits.push(sp);
     if !inits.is_empty() {
         // The ABI calls `DT_INIT`/`DT_INIT_ARRAY` functions as
-        // `(argc, argv, envp)`, exactly as `_dl_init` does. `envp` sits after
-        // `argv`'s NULL terminator: `sp + 8 + 8*(argc+1)`.
+        // `(argc, argv, envp)`, exactly as `_dl_init` does.
         code.push(AARCH64_LDR_X0_SP);
         code.push(AARCH64_ADD_X1_SP_8);
         code.push(AARCH64_ADD_X2_X1_X0_LSL3);
@@ -169,10 +134,9 @@ pub fn entry_stub(entry: u64, sp: u64, inits: &[u64]) -> Vec<u8> {
         code.push(AARCH64_BLR_X9);
         lits.push(*init);
     }
-    // x0 is `rtld_fini` at entry. cold registers no finaliser, and glibc's
-    // `_start` hands x0 straight to `__cxa_atexit`, so it must not be garbage.
-    // This has to come *after* the initialisers: they are arbitrary guest code
-    // and clobber x0 like any other caller-saved register.
+    // x0 is `rtld_fini` at entry, and glibc's `_start` hands it straight to
+    // `__cxa_atexit`, so it must not be garbage. After the initialisers, which
+    // clobber x0 like any other caller-saved register.
     code.push(AARCH64_MOV_X0_ZERO);
     ldr(&mut code, 9, 1 + inits.len());
     code.push(AARCH64_BR_X9);
@@ -189,16 +153,11 @@ pub fn entry_stub(entry: u64, sp: u64, inits: &[u64]) -> Vec<u8> {
 }
 
 /// The thread control block: two pointers, `TP[0]` the dynamic thread vector and
-/// `TP[8]` reserved. Variant-1 TLS puts the static block after it, so the gap is
-/// this plus the padding that aligns the block.
-///
+/// `TP[8]` reserved. Variant-1 TLS puts the static block after it.
 /// `TP[0]` is the DTV, not a self-pointer — that is x86-64's variant-2 layout.
-/// glibc's aarch64 `__tls_get_addr` is `mrs x1, tpidr_el0; ldr x1, [x1]`, so a
-/// self-pointer there is read as a DTV array.
 pub const AARCH64_TCB_SIZE: u64 = 2 * 8;
 
-/// `mrs x<rt>, tpidr_el0` and `msr tpidr_el0, x<rt>`, with the register in the
-/// low five bits.
+/// `mrs x<rt>, tpidr_el0` and `msr tpidr_el0, x<rt>`; the register is the low five bits.
 const AARCH64_MRS_TPIDR_EL0: u32 = 0xD53B_D040;
 const AARCH64_MSR_TPIDR_EL0: u32 = 0xD51B_D040;
 const AARCH64_NOP: u32 = 0xD503_201F;
@@ -212,18 +171,14 @@ const AARCH64_ADD_X2_X1_X0_LSL3: u32 = 0x8B00_0C22;
 /// `add x2, x2, #8` — envp.
 const AARCH64_ADD_X2_X2_8: u32 = 0x9100_2042;
 
-/// `adrp`'s page is 4 KiB whatever the ELF page size is: the instruction encodes
-/// a page number, and the ISA fixes its granularity.
+/// `adrp`'s page is 4 KiB whatever the ELF page size is: the ISA fixes it.
 const ADRP_PAGE: u64 = 0x1000;
 
 fn page(x: u64) -> u64 {
     x & !(ADRP_PAGE - 1)
 }
 
-/// `target`'s page minus `pc`'s page, in pages.
-///
-/// Checked: both come from the file, and a symbol value with the top bit set
-/// makes the subtraction overflow `i64`.
+/// `target`'s page minus `pc`'s page, in pages. Checked: both come from the file.
 fn page_delta(pc: u64, target: u64) -> Option<i64> {
     (page(target) as i64)
         .checked_sub(page(pc) as i64)
@@ -233,30 +188,12 @@ fn page_delta(pc: u64, target: u64) -> Option<i64> {
 /// Rewrite every `mrs x<rt>, tpidr_el0` in `code` into `brk #(BRK_TPIDR + rt)`,
 /// and every `msr tpidr_el0, x<rt>` into `brk #(BRK_TPIDR_SET + rt)`.
 ///
-/// macOS reserves `TPIDR_EL0`. EL0 can write it, but the kernel restores its own
-/// value whenever the thread is rescheduled — preemption included, not just
-/// blocking syscalls — so a guest that reads it after being descheduled gets a
-/// small integer instead of its thread pointer.
+/// macOS reserves `TPIDR_EL0`: the kernel restores its own value whenever the
+/// thread is rescheduled, so a guest reading it gets a small integer instead of
+/// its thread pointer. The pointer is per thread, so the trap carries the register
+/// in its immediate instead. `rt == 31` is `xzr`, so both forms become a `nop`.
 ///
-/// The thread pointer is *per thread*, so it cannot be baked into the
-/// instruction the way an `adrp` immediate would be. The trap carries the
-/// register in its immediate and the handler moves the pointer between that
-/// register and the current thread's state. `rt == 31` is `xzr`, which has no
-/// slot to write and no value to read, so both forms become a `nop`.
-///
-/// The `msr` trap is what makes a static libc work. musl's `__init_tp` builds
-/// its `struct pthread` in the image's own `PT_TLS` block and installs it with
-/// `msr tpidr_el0`; dropping that write would leave the guest reading cold's
-/// block while libc had filled in the image's, and the two would disagree about
-/// where `pthread_self()` points. Recording the write keeps them in step, and
-/// costs nothing: a libc installs its thread pointer once per thread.
-///
-/// `tpidrro_el0` is left alone: XNU keeps the CPU number there, and no Linux libc
-/// reads it for TLS.
-///
-/// TODO: every `mrs` is now a signal-handler round trip that takes the runtime
-/// lock, and glibc's `pthread_self` is one instruction. Only the main thread's
-/// pointer lives in the runtime; a thread-local copy would answer without it.
+/// TODO: every `mrs` is now a signal-handler round trip that takes the runtime lock.
 pub fn patch_thread_pointer(code: &mut [u8]) -> usize {
     let mut patched = 0;
     let mut off = 0usize;
@@ -291,8 +228,7 @@ pub const fn brk(imm: u16) -> u32 {
     0xD420_0000 | ((imm as u32) << 5)
 }
 
-/// `movz x<rd>, #<imm16>` — a small constant into a register with no literal
-/// pool, which is what a stub needs.
+/// `movz x<rd>, #<imm16>` — a small constant into a register with no literal pool.
 pub const fn movz_x(rd: u32, imm: u16) -> u32 {
     // `rd` is bits 4:0; an unmasked 32 would set bit 5, which is `imm16[0]`.
     debug_assert!(rd < 32, "movz rd is not a register");
@@ -304,9 +240,7 @@ pub fn brk_imm(word: u32) -> Option<u16> {
     (word & 0xFFE0_001F == 0xD420_0000).then_some(((word >> 5) & 0xffff) as u16)
 }
 
-/// A loader-call stub: trap into the loader, then return to the guest with
-/// whatever the loader left in x0. Two instructions, because the trap handler
-/// resumes at the instruction after the `brk`.
+/// A loader-call stub: trap into the loader, then return with whatever it left in x0.
 pub const LOADER_STUB_WORDS: usize = 2;
 
 pub fn loader_stub(imm: u16) -> [u32; LOADER_STUB_WORDS] {
@@ -315,15 +249,8 @@ pub fn loader_stub(imm: u16) -> [u32; LOADER_STUB_WORDS] {
 
 /// A native-symbol stub: load the host shim's address from the literal pool and
 /// tail-call it, so the shim's own `ret` returns straight to the guest.
-///
-/// `br`, not `blr`: `blr` would set x30 to the instruction after it, and the
-/// shim restores x30 on return, so a following `ret` would jump to itself. A
-/// tail call leaves x30 holding the guest's return address, which is exactly
-/// what a PLT entry does. x16 is IP0, linker scratch, so clobbering it is free.
-///
-/// The address is a literal rather than `adrp`+`add` because the stub page is a
-/// cold `mmap` and the shim lives in cold's own text: nothing puts them within
-/// `adrp`'s ±4 GiB.
+/// `br`, not `blr`: `blr` would set x30 to the instruction after it, and the shim
+/// restores x30, so a following `ret` would jump to itself.
 pub const NATIVE_STUB_WORDS: usize = 4;
 
 pub fn native_stub(shim: u64) -> [u32; NATIVE_STUB_WORDS] {
@@ -335,13 +262,10 @@ pub fn native_stub(shim: u64) -> [u32; NATIVE_STUB_WORDS] {
     ]
 }
 
-/// Rewrite every `svc #0` in `code` to `brk #BRK_SYSCALL`, returning how many
-/// there were.
+/// Rewrite every `svc #0` in `code` to `brk #BRK_SYSCALL`, returning the count.
 ///
-/// TODO: this scans every 4-byte word, so a literal pool or jump table that
-/// happens to encode `svc #0` is rewritten too. A real loader knows where the
-/// instructions are (it disassembles, or the compiler tells it); cold does not.
-/// The same caveat applies to `patch_thread_pointer`.
+/// TODO: this scans every 4-byte word, so a literal pool or jump table that happens
+/// to encode `svc #0` is rewritten too.
 pub fn patch_syscalls(code: &mut [u8]) -> usize {
     let mut patched = 0;
     let mut off = 0usize;
@@ -377,10 +301,9 @@ impl Arch for AArch64 {
             other => DynKind::Unsupported(other),
         }
     }
-    /// Variant 1: TP is followed by a two-pointer gap (the TCB), then padding
-    /// that makes `TP + gap` congruent to `p_vaddr` modulo `p_align`, then the
-    /// static TLS block. This is the same formula lld uses, so a guest linked
-    /// by lld and loaded by cold agrees with one linked and loaded by glibc.
+    /// Variant 1: TP is followed by a two-pointer gap (the TCB), then padding that
+    /// makes `TP + gap` congruent to `p_vaddr` modulo `p_align`. Same formula as
+    /// lld's.
     fn tls_tcb_size(&self) -> u64 {
         AARCH64_TCB_SIZE
     }
@@ -408,7 +331,7 @@ impl Arch for AArch64 {
                 let immhi = (imm21 >> 2) << 5;
                 let old = read_u32(image, r.p)?;
                 // Keep op, the 10000 discriminator and Rd; immlo is 30:29 and
-                // immhi is 23:5, so bits 7:5 are immhi and must be cleared too.
+                // immhi is 23:5, so bits 7:5 must be cleared too.
                 write_u32(image, r.p, (old & 0x9f00_001f) | immlo | immhi)
             }
             R_AARCH64_ADD_ABS_LO12_NC => {
@@ -416,9 +339,8 @@ impl Arch for AArch64 {
                 let old = read_u32(image, r.p)?;
                 write_u32(image, r.p, (old & 0xffc0_03ff) | imm12)
             }
-            // The `ldr`/`str` forms of ADD_ABS_LO12_NC: the same low 12 bits, but
-            // the instruction's scaled immediate field holds them shifted right
-            // by the access size, so the address has to be naturally aligned.
+            // The `ldr`/`str` forms: the same low 12 bits, scaled by the access
+            // size.
             R_AARCH64_LDST8_ABS_LO12_NC
             | R_AARCH64_LDST16_ABS_LO12_NC
             | R_AARCH64_LDST32_ABS_LO12_NC
@@ -505,28 +427,23 @@ mod tests {
         assert_eq!(quad(&stub, ldr_target(&stub, 3)), 0x1_0000);
     }
 
-    /// `page_delta` subtracts two page numbers as `i64`, and a symbol value with
-    /// the top bit set makes that overflow. It has to answer `None` rather than
-    /// panic: the value comes from the file.
+    /// `page_delta` subtracts two page numbers as `i64`; a top-bit-set value must
+    /// give `None`, not panic.
     #[test]
     fn page_delta_refuses_a_delta_that_does_not_fit() {
-        // A page near the top of the address space is a large negative `i64`,
-        // so subtracting a positive page from it underflows.
+        // A page near the top of the address space is a large negative `i64`.
         assert_eq!(page_delta(0x1000, 0x8000_0000_0000_0000), None);
-        // The ordinary case still works, in both directions.
         assert_eq!(page_delta(0x2000, 0x5000), Some(3));
         assert_eq!(page_delta(0x5000, 0x2000), Some(-3));
     }
 
-    /// `movz_x` is how the loader builds every stub it emits, so its encoding is
-    /// worth pinning against a hand-assembled word.
+    /// `movz_x` is how the loader builds every stub it emits, so pin its encoding.
     #[test]
     fn movz_x_encodes_the_register_and_the_immediate() {
         // `movz x8, #139`, which is `rt_sigreturn`'s syscall number.
         assert_eq!(movz_x(8, 139), 0xD280_1168);
         assert_eq!(movz_x(0, 0), AARCH64_MOV_X0_ZERO);
-        // The immediate starts at bit 5, so the register field has to stay below
-        // it: `movz_x(31, 0)` must not touch the immediate.
+        // The immediate starts at bit 5, so the register field must stay below it.
         assert_eq!(movz_x(31, 0), 0xD280_001F);
     }
 
@@ -543,10 +460,8 @@ mod tests {
         assert_eq!(word(&code, 3), 0xd65f_03c0, "ret must survive");
     }
 
-    /// The trap handler tells our syscall traps apart from a guest's own `brk`
-    /// by the immediate alone, so the decoder has to be exact: `brk #0` is
-    /// musl's `a_crash()`, and reading it as a syscall would turn a crash into
-    /// a nonsense syscall.
+    /// The trap handler tells our traps apart from a guest's own `brk` by the
+    /// immediate alone, so the decoder has to be exact: `brk #0` is `a_crash()`.
     #[test]
     fn brk_imm_decodes_only_brk() {
         assert_eq!(brk_imm(brk(0)), Some(0));
@@ -564,17 +479,17 @@ mod tests {
             code.extend_from_slice(&w.to_le_bytes());
         }
         assert_eq!(patch_thread_pointer(&mut code), 2);
-        // The `mrs x8` became a trap that names x8, so the handler knows which
-        // register slot to fill.
+        // The `mrs x8` became a trap naming x8, so the handler knows which slot to
+        // fill.
         assert_eq!(brk_imm(word(&code, 0)), Some(BRK_TPIDR + 8));
-        // The `msr tpidr_el0, x9` became a trap that names x9, so the handler
-        // knows which register slot to read the new pointer out of.
+        // The `msr tpidr_el0, x9` became a trap naming x9, so the handler knows
+        // where to read the new pointer.
         assert_eq!(brk_imm(word(&code, 1)), Some(BRK_TPIDR_SET + 9));
         assert_eq!(word(&code, 2), 0xd65f_03c0, "ret must survive");
     }
 
-    /// `mrs xzr, tpidr_el0` reads the pointer and throws it away. There is no
-    /// register slot to write, and `UC_X0 + 8*31` is `sp`, so it must not trap.
+    /// `mrs xzr, tpidr_el0` has no slot to write, and `UC_X0 + 8*31` is `sp`, so it
+    /// must not trap.
     #[test]
     fn patch_thread_pointer_turns_a_read_into_xzr_into_a_nop() {
         let mut code = (AARCH64_MRS_TPIDR_EL0 | 31).to_le_bytes().to_vec();
@@ -582,9 +497,8 @@ mod tests {
         assert_eq!(word(&code, 0), AARCH64_NOP);
     }
 
-    /// `msr tpidr_el0, xzr` has no source register to read, and `UC_X0 + 8*31`
-    /// is `sp`, so it must not trap either. No libc writes a null thread
-    /// pointer, so dropping it costs nothing.
+    /// `msr tpidr_el0, xzr` has no source register, and `UC_X0 + 8*31` is `sp`, so
+    /// it must not trap either.
     #[test]
     fn patch_thread_pointer_turns_a_write_of_xzr_into_a_nop() {
         let mut code = (AARCH64_MSR_TPIDR_EL0 | 31).to_le_bytes().to_vec();
@@ -592,9 +506,8 @@ mod tests {
         assert_eq!(word(&code, 0), AARCH64_NOP);
     }
 
-    /// The mask has to be exact: `tpidrro_el0` is one bit away from `tpidr_el0`
-    /// and holds XNU's CPU number, and rewriting it would hand the guest a
-    /// plausible-looking thread pointer that is not one.
+    /// The mask has to be exact: `tpidrro_el0` is one bit away and holds XNU's CPU
+    /// number.
     #[test]
     fn patch_thread_pointer_leaves_other_system_registers_alone() {
         const MRS_TPIDRRO_EL0: u32 = 0xD53B_D060;
@@ -610,10 +523,8 @@ mod tests {
         assert_eq!(word(&code, 2), MRS_CNTVCT_EL0);
     }
 
-    /// The trap immediate is the only thing that says which kind of trap this
-    /// is, so the slices have to stay disjoint. `BRK_TPIDR`'s and
-    /// `BRK_TPIDR_SET`'s are the widest — one immediate per register — and the
-    /// tables that index the others must stay under `BRK_SLOT` entries.
+    /// The trap immediate alone says which kind of trap this is, so the slices must
+    /// stay disjoint.
     #[test]
     fn the_brk_slices_hold_their_tables() {
         assert!(crate::rtld::dlfcn::ENTRIES < BRK_SLOT as usize);
@@ -623,14 +534,13 @@ mod tests {
             assert!(BRK_TPIDR_SET + rt < BRK_TPIDR_SET + BRK_SLOT);
             assert_eq!(brk_imm(brk(BRK_TPIDR_SET + rt)), Some(BRK_TPIDR_SET + rt));
         }
-        // The two per-register ranges must not overlap, or a `mrs` trap would
-        // be read as an `msr` trap and the guest would write its own pointer.
+        // The two per-register ranges must not overlap, or a `mrs` trap reads as an
+        // `msr` trap and the guest writes its own pointer.
         const { assert!(BRK_TPIDR + 30 < BRK_TPIDR_SET) };
     }
 
-    /// The stub must not write `TPIDR_EL0`: while the guest runs, that register
-    /// is the host's, and the SIGTRAP handler allocates. Writing it hands the
-    /// guest's TLS block to the allocator.
+    /// The stub must not write `TPIDR_EL0`: while the guest runs it is the host's,
+    /// and the SIGTRAP handler allocates.
     #[test]
     fn entry_stub_leaves_the_thread_pointer_alone() {
         let stub = entry_stub(0x1_0000, 0x2_0000, &[0x3_0000]);
@@ -643,8 +553,7 @@ mod tests {
         }
     }
 
-    /// The `dlfcn` hook derives its stub stride from `LOADER_STUB_WORDS` and
-    /// packs nine stubs plus a table into one page, so the shape matters.
+    /// The `dlfcn` hook derives its stub stride from `LOADER_STUB_WORDS`.
     #[test]
     fn loader_stub_traps_with_its_immediate_then_returns() {
         let stub = loader_stub(BRK_LOADER + 3);
@@ -654,12 +563,9 @@ mod tests {
         assert_eq!(stub[1], AARCH64_RET);
     }
 
-    /// A new guest thread enters through this stub, so the two instructions are
-    /// the whole contract: trap, and the trap handler installs the register file
-    /// the parent had at `clone`.
-    ///
-    /// Pinned against hand-assembled words rather than against the constants the
-    /// stub is built from: comparing the two would pass for any encoding.
+    /// A new guest thread enters through this stub: trap, and the trap handler
+    /// installs the register file the parent had at `clone`. Pinned against
+    /// hand-assembled words, since the constants would pass for any encoding.
     #[test]
     fn thread_stub_traps_with_the_thread_start_immediate() {
         assert_eq!(
@@ -672,8 +578,8 @@ mod tests {
         assert_eq!(brk_imm(THREAD_STUB_WORDS[0]), Some(BRK_THREAD_START));
     }
 
-    /// `mov_sp_x` and `br_x` are how the stubs name a register, so their
-    /// encodings are worth pinning against hand-assembled words.
+    /// `mov_sp_x` and `br_x` are how the stubs name a register, so pin their
+    /// encodings.
     #[test]
     fn mov_sp_x_and_br_x_encode_the_register() {
         assert_eq!(mov_sp_x(17), 0x9100_023F); // mov sp, x17

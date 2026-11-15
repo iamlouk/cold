@@ -1,27 +1,16 @@
 //! The linker: relocatable objects (ET_REL) in, one static-PIE executable
 //! (ET_DYN, linked at base 0) out.
 //!
-//! Pipeline: parse objects -> lay out allocatable sections into one image
-//! (vaddr == file offset, base 0) -> resolve symbols -> apply relocations ->
-//! emit ELF header, program headers, dynamic table, sections.
-//!
-//! The image we build, in file order:
+//! Image layout, in file order (`vaddr == file offset` throughout):
 //!
 //! ```text
-//!   0x0000  ehdr (64) + 3 phdrs (168)            \
-//!   0x00f0  .text      code                       |  PT_LOAD #1  R-X
-//!           .rodata    constants                  |  (the loader seals it RX)
-//!           .rela.dyn  R_*_RELATIVE table         |
-//!           .dynamic   DT_RELA / DT_RELASZ / ...  /
-//!   page    .data      initialised data          \  PT_LOAD #2  RW-
-//!           .bss       zeroed data, no file bytes /  (stays writable)
-//!           .symtab .strtab .shstrtab shdrs         not loaded at all
+//!   0x0000  ehdr + 3 phdrs, .text, .rodata, .rela.dyn, .dynamic   PT_LOAD #1 R-X
+//!   page    .data, .bss                                           PT_LOAD #2 RW-
+//!           .symtab, .strtab, .shstrtab, shdrs                    not loaded
 //! ```
 //!
 //! Two segments rather than one RWX segment because the loader seals every
-//! `PF_X` segment to RX: a single RWX segment would make the guest's own
-//! `.data` read-only. `vaddr == file offset` everywhere, so the loader's whole
-//! job is "mmap, copy, add the bias".
+//! `PF_X` segment to RX, which would make the guest's own `.data` read-only.
 
 use std::collections::HashMap;
 
@@ -38,10 +27,7 @@ pub const ENTRY_DEFAULT: &str = "_start";
 const OUT_NAMES: [&str; 9] = [
     ".text", ".rodata", ".data", ".bss", ".rela.dyn", ".dynamic", ".symtab", ".strtab", ".shstrtab",
 ];
-// Section header indices: 0 is SHT_NULL, then OUT_NAMES in order. These are
-// header indices, which is what `sh_link` wants; `shnames` is indexed by the
-// name array, which has no null entry, so `emit` maps one to the other with
-// `name_of`.
+// Header indices (what `sh_link` wants); `shnames` has no null entry.
 const SH_RELA_DYN: usize = 5;
 const SH_DYNAMIC: usize = 6;
 const SH_SYMTAB: usize = 7;
@@ -62,11 +48,8 @@ struct Region {
 }
 
 impl Region {
-    /// Reserve `size` bytes at `cursor`, aligned up to `align`.
-    ///
-    /// Checked: `size` can come from a `SHT_NOBITS` section's `sh_size`, which
-    /// has no file bytes to bound it, so a hostile object can ask for more than
-    /// 64 bits of image.
+    /// Reserve `size` bytes at `cursor`, aligned up to `align`. Checked: `SHT_NOBITS` has
+    /// no file bytes to bound it.
     fn at(cursor: &mut u64, size: u64, align: u64) -> Result<Region, String> {
         let offset = align_up(*cursor, align);
         *cursor = offset
@@ -104,8 +87,7 @@ impl Layout {
     }
 }
 
-/// The output symbol table, built so that locals come first: ELF requires
-/// `sh_info` to be the index of the first non-local symbol.
+/// The output symbol table, locals first: `sh_info` is the first non-local index.
 struct Symtab {
     /// (name offset, bind, shndx, value) per entry; index 0 is the null symbol.
     entries: Vec<(u32, u8, u16, u64)>,
@@ -113,21 +95,14 @@ struct Symtab {
     first_global: u32,
 }
 
-/// What `link` produced: the image, and the runtime address of the entry symbol
-/// it resolved. The caller needs the entry to report it, and re-parsing the
-/// image to recover it would fail with "not an ELF file" about a file cold just
-/// wrote.
+/// What `link` produced: the image, and the runtime address of its entry symbol.
 pub struct Linked {
     pub image: Vec<u8>,
     pub entry: u64,
 }
 
-/// One input object: the name to report it by, and its bytes.
-///
-/// The linker does no I/O. The caller reads the files and hands over slices, so
-/// every section name, symbol name and section body the linker works with is
-/// borrowed from a buffer it does not own — and the output image is the only
-/// thing it allocates.
+/// One input object: the name to report it by, and its bytes. The linker does no
+/// I/O, so every name and section body is borrowed from the caller's buffer.
 pub struct Input<'a> {
     pub name: &'a str,
     pub data: &'a [u8],
@@ -140,14 +115,7 @@ pub fn link(arch: ArchKind, inputs: &[Input<'_>], entry: &str) -> Result<Linked,
     let a = arch.make();
     let objects = parse_objects(arch, inputs)?;
     reject_tls(&objects)?;
-    // The R_*_RELATIVE table's size is part of the layout, so count the
-    // absolute-pointer relocations before placing anything.
-    //
-    // An upper bound, not the exact count: `apply_relocations` skips the ones
-    // whose symbol resolves to an absolute number, and which those are is only
-    // known once the globals are resolved — which needs the section addresses
-    // the layout produces. The slack is a few unused bytes in `.rela.dyn`, and
-    // `emit` reports the real size in `DT_RELASZ`.
+    // An upper bound, not the exact count: `apply_relocations` skips the absolute ones.
     let nrel = objects
         .iter()
         .flat_map(|o| o.relas.iter())
@@ -189,10 +157,8 @@ fn parse_objects<'a>(arch: ArchKind, inputs: &[Input<'a>]) -> Result<Vec<Object<
     Ok(objects)
 }
 
-/// Three passes: size each bucket, give each bucket one contiguous range, then
-/// place the sections inside their bucket. Grouping by bucket (rather than
-/// laying sections out in input order) is what makes the emitted `.text` /
-/// `.data` section headers describe contiguous, non-overlapping ranges.
+/// Three passes: size each bucket, give each bucket one contiguous range, then place
+/// sections inside it. Grouping by bucket keeps the emitted section headers contiguous.
 fn layout(objects: &[Object<'_>], nrel: usize) -> Result<(Layout, Vec<Vec<u64>>), String> {
     let alloc = || {
         objects
@@ -200,18 +166,14 @@ fn layout(objects: &[Object<'_>], nrel: usize) -> Result<(Layout, Vec<Vec<u64>>)
             .flat_map(|o| o.sections.iter())
             .filter(|s| s.flags & SHF_ALLOC != 0)
     };
-    // A bucket's base has to be a multiple of every alignment inside it. The
-    // sizing pass below measures from the bucket's start and the placing pass
-    // from its absolute address; those agree only if the base is a multiple of
-    // each section's `sh_addralign`, and otherwise a section can be placed past
-    // the end of the range sized for it.
+    // A bucket's base must be a multiple of every alignment inside it, or a section
+    // lands past the end of the range sized for it.
     let mut base_align = [SECTION_ALIGN; BUCKET_COUNT];
     for sec in alloc() {
         let bi = bucket_of(sec);
         base_align[bi] = base_align[bi].max(sec.addralign.max(1));
     }
-    // .data starts on a fresh segment boundary so PT_LOAD #2 can be mapped RW-
-    // on its own without the loader's RX seal reaching into it.
+    // .data starts on a fresh segment boundary so PT_LOAD #2 can be mapped RW- alone.
     base_align[BUCKET_DATA] = base_align[BUCKET_DATA].max(SEGMENT_ALIGN);
 
     let mut sizes = [0u64; BUCKET_COUNT];
@@ -247,16 +209,13 @@ fn layout(objects: &[Object<'_>], nrel: usize) -> Result<(Layout, Vec<Vec<u64>>)
             fill[bi] += sec.image_len();
         }
     }
-    // Every bucket, not just the two that were wrong once: the sizing pass and
-    // the placing pass have to agree for all four.
     for (bi, region) in [text, rodata, data, bss].iter().enumerate() {
         debug_assert!(fill[bi] <= region.end(), "bucket {bi} overran its region");
     }
     Ok((layout, placed))
 }
 
-/// `cold link` has no TLS model: it would have to emit a `PT_TLS` segment and
-/// rewrite every local-exec offset, which is exactly what lld already does.
+/// `cold link` has no TLS model: it would need a `PT_TLS` segment and rewritten offsets.
 fn reject_tls(objects: &[Object<'_>]) -> Result<(), String> {
     for obj in objects {
         for sec in &obj.sections {
@@ -284,10 +243,8 @@ fn bucket_of(sec: &Section<'_>) -> usize {
     }
 }
 
-/// Whether a symbol's value is an absolute number rather than an address in the
-/// image. An undefined weak symbol resolves to 0 and a mapping symbol names a
-/// section, so neither may become an `R_*_RELATIVE`: the loader would add the
-/// load bias to it.
+/// Whether a symbol's value is an absolute number rather than an image address. An
+/// undefined weak symbol is 0 and a mapping symbol names a section.
 fn is_absolute(sym: &Symbol<'_>) -> bool {
     sym.shndx == SHN_UNDEF || is_mapping_symbol(sym)
 }
@@ -321,8 +278,7 @@ fn local_sym_value(placed: &[u64], sym: &Symbol<'_>) -> Result<u64, String> {
     })
 }
 
-/// Globals across all objects: strong beats weak, two strong definitions are an
-/// error, and an undefined weak symbol resolves to 0 (the ELF rule).
+/// Globals across all objects: strong beats weak, two strong definitions are an error.
 fn resolve_globals<'a>(
     objects: &[Object<'a>],
     placed: &[Vec<u64>],
@@ -390,9 +346,7 @@ fn resolve(
     if is_mapping_symbol(sym) {
         return Ok(0);
     }
-    // A global or weak symbol resolves through the global table even when it is
-    // defined in this very object: a strong definition elsewhere overrides a
-    // weak one here, and the table already applied that rule.
+    // A global or weak symbol resolves through the global table even when defined here.
     if sym.bind != STB_LOCAL {
         if let Some((v, _)) = globals.get(&sym.name) {
             return Ok(*v);
@@ -408,9 +362,7 @@ fn resolve(
     local_sym_value(placed, sym)
 }
 
-/// Apply every relocation, returning the `R_*_RELATIVE` entries the loader has
-/// to re-apply at run time (one per absolute pointer, since the image is
-/// position-independent and the load bias is not known at link time).
+/// Apply every relocation, returning the `R_*_RELATIVE` entries the loader re-applies.
 fn apply_relocations(
     a: &dyn Arch,
     objects: &[Object<'_>],
@@ -428,8 +380,7 @@ fn apply_relocations(
                     obj.sections[*target_si].name
                 ));
             }
-            // Resolve the whole section first: rv64 pairs an `auipc` with an
-            // `addi`/`ld`/`sd`, and the low half needs the high half's delta.
+            // Resolve the whole section first: rv64's low half needs the high half's delta.
             let mut resolved = Vec::with_capacity(relas.len());
             for r in relas {
                 let place = base
@@ -445,8 +396,8 @@ fn apply_relocations(
             for &(place, rtype, s, addend, absolute) in &resolved {
                 let paired = match a.paired_high(rtype) {
                     Some(high) => {
-                        // The low half's symbol value is the address of the
-                        // high half's instruction, not of the target.
+                        // The low half's symbol value is the address of the high half's
+                        // instruction, not of the target.
                         let hi = resolved
                             .iter()
                             .find(|(p, t, _, _, _)| *p == s && *t == high)
@@ -460,8 +411,8 @@ fn apply_relocations(
                     None => None,
                 };
                 let reloc = Reloc { rtype, s, addend, p: place, paired };
-                // Name the site: the arch only knows the encoding, so without
-                // this a "branch out of range" gives no way to find it.
+                // Name the site: the arch only knows the encoding, so a range error is
+                // otherwise unfindable.
                 a.apply(&reloc, image).map_err(|e| {
                     format!(
                         "section '{}' +{:#x} (type {rtype}): {e}",
@@ -469,9 +420,8 @@ fn apply_relocations(
                         place - base
                     )
                 })?;
-                // Only a real address gets a RELATIVE entry. An absolute value
-                // would come back as `bias + 0`, which is the load base, not the
-                // NULL the ABI promises.
+                // Only a real address gets a RELATIVE entry: an absolute value would come
+                // back as `bias + 0`, not the NULL the ABI promises.
                 if rtype == a.abs64() && !absolute {
                     relative.push((place, s.wrapping_add(addend as u64) as i64));
                 }
@@ -539,8 +489,8 @@ fn null_shdr() -> Shdr {
     }
 }
 
-/// Assemble the final file: ehdr, phdrs, image, .rela.dyn, .dynamic,
-/// .symtab, .strtab, .shstrtab, shdr table.
+/// Assemble the final file: ehdr, phdrs, image, .rela.dyn, .dynamic, .symtab, .strtab,
+/// .shstrtab, shdr table.
 fn emit(
     arch: ArchKind,
     a: &dyn Arch,
@@ -565,8 +515,7 @@ fn emit(
         shstrtab.bytes(n.as_bytes());
         shstrtab.u8(0);
     }
-    // A section header index to its name offset. The two differ by the null
-    // header, which has no name.
+    // Section header index to name offset; they differ by the null header.
     let name_of = |sh: usize| shnames[sh - 1];
     cursor += shstrtab.len() as u64;
     let shoff = align_up(cursor, 8);
@@ -625,9 +574,7 @@ fn emit(
     }
     w.write_at(layout.rela.offset as usize, &rela.buf);
 
-    // The real table size, not the region's: the layout reserves room for every
-    // absolute-pointer relocation and `apply_relocations` skips the ones that
-    // resolve to an absolute number.
+    // The real table size, not the region's: some absolute-pointer relocations are skipped.
     let relasz = (relative.len() * RELA_SIZE) as u64;
     let mut dynamic = Writer::new();
     serialize_dyn(&mut dynamic, DT_RELA, layout.rela.offset);
@@ -702,8 +649,7 @@ mod tests {
         addralign: u64,
         size: u64,
     ) -> Section<'a> {
-        // Leaked on purpose: a fixture's bytes have to outlive the `Section`
-        // that borrows them, and a test process is short-lived.
+        // Leaked on purpose: the bytes must outlive the `Section` that borrows them.
         let data: &'static [u8] = if sh_type == SHT_NOBITS {
             &[]
         } else {
@@ -720,8 +666,7 @@ mod tests {
         Symbol { name, bind, shndx, value }
     }
 
-    /// `.bss` is NOBITS *and* writable, so the NOBITS test has to come first or
-    /// it lands in the data bucket and gets file bytes it does not have.
+    /// `.bss` is NOBITS *and* writable, so the NOBITS test has to come first.
     #[test]
     fn bucket_of_prefers_nobits_over_write() {
         let bss = section(".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, 8, 16);
@@ -749,8 +694,8 @@ mod tests {
         assert_eq!(local_sym_value(&placed, &sym("k", STB_LOCAL, SHN_ABS, 0x99)).unwrap(), 0x99);
     }
 
-    /// A symbol in a section that was not placed has no address, and silently
-    /// returning 0 would make it point at the ELF header.
+    /// A symbol in a section that was not placed has no address; 0 would point at the
+    /// ELF header.
     #[test]
     fn local_sym_value_rejects_unplaced_and_out_of_range() {
         let placed = [0x1000, u64::MAX];
@@ -778,8 +723,7 @@ mod tests {
         assert!(err.contains("duplicate symbol 'f'"), "{err}");
     }
 
-    /// An undefined weak symbol is 0, not an error: that is the ELF rule, and
-    /// it is what lets a library test for an optional symbol.
+    /// An undefined weak symbol is 0, not an error: that is the ELF rule.
     #[test]
     fn undefined_weak_is_skipped_not_an_error() {
         let objs = vec![object(vec![], vec![sym("maybe", STB_WEAK, SHN_UNDEF, 0)])];
@@ -798,10 +742,7 @@ mod tests {
         assert!(err.contains("link TLS guests with lld"), "{err}");
     }
 
-    /// The invariant that cost a bug: a bucket's base must be a multiple of
-    /// every alignment inside it, or the placing pass measures from a different
-    /// origin than the sizing pass and a section lands past the end of the range
-    /// sized for it.
+    /// A bucket's base must be a multiple of every alignment inside it.
     #[test]
     fn layout_places_every_section_inside_its_bucket() {
         let objs = vec![object(
