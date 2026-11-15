@@ -50,7 +50,7 @@ FREE_EXE := sum args brk badsys badptr bss align tp \
             crashthread wx sigfatal init dtinit \
             futexwait futexeagain futextimeout futexjoin futexrequeue \
             futexbitset futexwakeop syscalls clocks sysinfo \
-            fsops timesys poll nosys
+            fsops timesys poll nosys fork
 # Freestanding C fixtures that are only ever linked into something else, so they
 # are built as objects and the test does the linking.
 FREE_OBJ := main lib weak weaklib

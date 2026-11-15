@@ -897,6 +897,9 @@ pub(crate) enum SysResult {
     /// `clone`: a new guest thread. The caller creates it outside the trap
     /// handler, because `pthread_create` is not async-signal-safe.
     Clone(CloneOp),
+    /// `fork`/`vfork`: a second process. The caller performs it with no lock
+    /// held, so the child inherits an unlocked runtime.
+    Fork,
 }
 
 /// A `clone` that needs a host thread.
@@ -1526,6 +1529,11 @@ pub(crate) fn try_runtime() -> Option<RuntimeGuard> {
 }
 
 thread_local! {
+    /// True in a process this one forked. A forked child is a real process: it
+    /// exits with the guest's code and prints no loader report, because it did
+    /// not load anything.
+    static FORKED_CHILD: Cell<bool> = const { Cell::new(false) };
+
     /// The stub and its two arguments, for `enter_child`.
     ///
     /// HACK: a thread-local because `run_guest_body` takes a plain
@@ -1612,6 +1620,11 @@ pub(crate) fn run_guest(
     runtime().start(rt);
     let f: extern "C" fn() = unsafe { std::mem::transmute(stub_addr as usize) };
     let code = sys::run_guest_body(f, sys::JumpTarget::Report)?;
+    if FORKED_CHILD.with(|f| f.get()) {
+        // A forked child is a real process: exit with the guest's code, and
+        // print no report, because it did not load anything.
+        sys::exit_now(code);
+    }
     clear_tid_on_exit();
     // The main thread is done. If it left through `exit_group` the process is
     // over; otherwise the guest's other threads are still running, and the
@@ -1692,8 +1705,9 @@ impl SyscallHandler for InterpHost {
             // lock is free either way; going through the same two steps keeps
             // one implementation of each syscall.
             SysResult::Blocking(op) => EcallOutcome::Return(commit(op.perform(), mem)),
-            // `clone_thread` refuses on the interpreter, so this is unreachable.
-            SysResult::Clone(_) => EcallOutcome::Return(errno(LINUX_ENOSYS)),
+            // `clone_thread` and `fork_guest` both refuse on the interpreter, so
+            // these are unreachable.
+            SysResult::Clone(_) | SysResult::Fork => EcallOutcome::Return(errno(LINUX_ENOSYS)),
         }
     }
 }
@@ -1931,6 +1945,28 @@ extern "C" fn syscall_trampoline() -> ! {
                 regs: regs as u64,
             });
             let value = create_thread(start);
+            sys::uc_set(saved, sys::UC_X0, value);
+            sys::uc_set(saved, sys::UC_PC, pc + 4);
+        }
+        // `fork` returns twice: the parent resumes after the `brk` with the
+        // child's pid, the child with 0. The lock is not held here, so the child
+        // inherits it unlocked.
+        SysResult::Fork => {
+            let pid = sys::fork_host();
+            if pid == 0 {
+                // The child's main thread is this one, not the parent's, and it
+                // has no joiner waiting on a `clear_child_tid` word.
+                let mut rt = runtime();
+                rt.main_handle = sys::current_host_thread();
+                drop(rt);
+                with_thread(|thread| thread.clear_tid = 0);
+                FORKED_CHILD.with(|f| f.set(true));
+            }
+            let value = if pid < 0 {
+                guest_errno(sys::last_errno())
+            } else {
+                pid as u64
+            };
             sys::uc_set(saved, sys::UC_X0, value);
             sys::uc_set(saved, sys::UC_PC, pc + 4);
         }

@@ -150,13 +150,28 @@ pub(crate) fn clone_flags_ok(flags: u64) -> bool {
 }
 
 impl Process {
-    /// `clone`: a new guest thread.
+    /// `fork`/`vfork`: a second process.
     ///
-    /// Only the thread case is supported. A `fork` would need a second address
-    /// space, which cold does not have, so anything without `CLONE_VM` and
-    /// `CLONE_THREAD` is refused rather than half-implemented.
+    /// Refused for a multithreaded guest: `fork` copies only the calling thread,
+    /// so the child would inherit a runtime lock another thread held and
+    /// deadlock on its first syscall. Linux answers this with `pthread_atfork`.
+    pub(crate) fn fork_guest(&mut self) -> SysResult {
+        if !self.native() {
+            return SysResult::Value(errno(LINUX_ENOSYS));
+        }
+        if !self.threads.is_empty() {
+            self.warn_once(
+                LINUX_SYS_CLONE,
+                "fork from a multithreaded guest is refused: the child would inherit a runtime lock another thread held",
+            );
+            return SysResult::Value(errno(LINUX_ENOSYS));
+        }
+        SysResult::Fork
+    }
+
+    /// `clone`: a new guest thread, or a new process when the flags say so.
     pub(crate) fn clone_thread(
-        &self,
+        &mut self,
         thread: &Thread,
         flags: u64,
         sp: u64,
@@ -164,6 +179,20 @@ impl Process {
         child_tid: u64,
         tls: u64,
     ) -> SysResult {
+        // `CLONE_THREAD` and `CLONE_SIGHAND` both imply a shared address space,
+        // so asking for either without `CLONE_VM` is a contradiction rather than
+        // a process. Linux answers `EINVAL`; so does cold.
+        if flags & (LINUX_CLONE_THREAD | LINUX_CLONE_SIGHAND) != 0 && flags & LINUX_CLONE_VM == 0 {
+            return SysResult::Value(errno(LINUX_EINVAL));
+        }
+        // aarch64 has no `fork` syscall: glibc's `_Fork` is `clone(SIGCHLD, 0)`,
+        // so a `clone` without `CLONE_VM` is a new process. `vfork` sets
+        // `CLONE_VM` but also `CLONE_VFORK`, and is answered as `fork` too —
+        // POSIX requires its child to `_exit` or `exec` before touching memory,
+        // so a private copy is a superset of what it asked for.
+        if flags & LINUX_CLONE_VM == 0 || flags & LINUX_CLONE_VFORK != 0 {
+            return self.fork_guest();
+        }
         if !clone_flags_ok(flags) {
             return SysResult::Value(errno(LINUX_ENOSYS));
         }
@@ -190,7 +219,7 @@ impl Process {
     ///
     /// glibc prefers this over `clone` when the kernel has it, so refusing it
     /// would mean relying on the guest's `ENOSYS` fallback.
-    pub(crate) fn clone3_thread(&self, thread: &Thread, args: u64, size: u64, mem: &mut dyn Mem) -> SysResult {
+    pub(crate) fn clone3_thread(&mut self, thread: &Thread, args: u64, size: u64, mem: &mut dyn Mem) -> SysResult {
         // Linux accepts 64..=PAGE_SIZE and returns `E2BIG` above that; cold
         // refuses anything past the struct it knows, because a larger one may
         // carry a field it would silently ignore.
@@ -217,7 +246,7 @@ impl Process {
         };
         if exit_signal != 0 {
             // A non-zero exit signal means a process, not a thread.
-            return SysResult::Value(errno(LINUX_ENOSYS));
+            return self.fork_guest();
         }
         // `clone3` names the base of the stack and its size; `clone` names the
         // top, so the child's sp is base + size.

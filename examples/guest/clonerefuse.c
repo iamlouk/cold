@@ -1,14 +1,11 @@
 // A guest that asks `clone`/`clone3` for things cold cannot provide, and checks
 // that each one is refused with the errno Linux would use.
 //
-// This is the other half of `threads.c`: that one proves a thread works, this one
-// proves a *process* does not. Without it, a `clone` that quietly created a thread
-// for `CLONE_NEWPID` would look like success.
+// The other half of `threads.c`: that one proves a thread works, this one proves
+// a request cold cannot honour is refused rather than quietly approximated.
 #include "guest.h"
 
-#define CLONE_VFORK 0x00004000
 #define CLONE_NEWPID 0x20000000
-#define SIGCHLD 17
 
 struct clone_case {
     u64 flags;
@@ -17,12 +14,10 @@ struct clone_case {
 };
 
 static const struct clone_case cases[] = {
-    // No CLONE_THREAD: a separate process.
+    // A shared address space but no CLONE_THREAD: neither a thread nor a fork.
     {CLONE_VM, 0x1000, -ENOSYS},
-    // No CLONE_VM: a separate address space.
-    {CLONE_THREAD, 0x1000, -ENOSYS},
-    // CLONE_VFORK suspends the parent until the child execs, and cold has no exec.
-    {CLONE_VM | CLONE_THREAD | CLONE_SIGHAND | CLONE_VFORK, 0x1000, -ENOSYS},
+    // CLONE_THREAD implies a shared address space, so this is a contradiction.
+    {CLONE_THREAD, 0x1000, -EINVAL},
     // A namespace is not a thread, and must not be silently ignored.
     {CLONE_VM | CLONE_THREAD | CLONE_SIGHAND | CLONE_NEWPID, 0x1000, -ENOSYS},
     // A thread with no stack of its own would run on the parent's.
@@ -49,11 +44,8 @@ int guest_main(u64 *stack) {
     if (sys2(SYS_CLONE3, &args, 96) != -EINVAL) {
         fail("clone3 size 96\n", 3);
     }
-    // A non-zero exit signal means a process, not a thread.
-    args.exit_signal = SIGCHLD;
-    if (sys2(SYS_CLONE3, &args, sizeof(args)) != -ENOSYS) {
-        fail("clone3 exit_signal\n", 4);
-    }
+    // A non-zero exit signal means a process, not a thread, and cold forks for
+    // it — so it is not a refusal, and `fork.c` covers it.
 
     puts_raw("refused\n");
     exit_group(0);

@@ -398,7 +398,7 @@ fn clone_refuses_anything_but_a_thread() {
     assert!(!clone_flags_ok(LINUX_CLONE_VM | LINUX_CLONE_THREAD));
 
     // A thread with no stack of its own would run on the parent's.
-    let rt = Process::empty();
+    let mut rt = Process::empty();
     let thread = Thread::new();
     assert!(matches!(
         rt.clone_thread(&thread, thread_flags, 0, 0, 0, 0),
@@ -417,7 +417,7 @@ fn clone_refuses_anything_but_a_thread() {
 /// it knows, is `EINVAL` rather than a silent misread.
 #[test]
 fn clone3_refuses_a_size_it_cannot_read() {
-    let rt = Process::empty();
+    let mut rt = Process::empty();
     let thread = Thread::new();
     let mut mem = HostMem;
     let args = mem.alloc(CLONE_ARGS_SIZE as usize).unwrap();
@@ -448,7 +448,7 @@ fn clone3_refuses_a_size_it_cannot_read() {
 /// would panic inside the trap handler.
 #[test]
 fn clone3_refuses_a_stack_that_wraps() {
-    let rt = Process::empty();
+    let mut rt = Process::empty();
     let thread = Thread::new();
     let mut mem = HostMem;
     let args = mem.alloc(CLONE_ARGS_SIZE as usize).unwrap();

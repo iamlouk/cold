@@ -211,6 +211,7 @@ extern "C" {
     fn ioctl(fd: i32, request: u64, ...) -> i32;
     fn getpid() -> i32;
     fn getppid() -> i32;
+    fn fork() -> i32;
     fn getuid() -> u32;
     fn geteuid() -> u32;
     fn getgid() -> u32;
@@ -1548,6 +1549,14 @@ pub fn ioctl_fd(fd: i32, request: u64, arg: Option<&mut [u8]>) -> Result<i32, i3
 /// are async-signal-safe, so `translate` can call them from the trap handler.
 pub fn pid() -> u64 {
     unsafe { getpid() as u64 }
+}
+
+/// `fork(2)`. The child gets a copy of the whole address space, which is what
+/// the guest asked for: cold's runtime state is ordinary memory.
+///
+/// Called with the runtime lock dropped, so the child inherits it unlocked.
+pub fn fork_host() -> i32 {
+    unsafe { fork() }
 }
 
 pub fn uid() -> u64 {
