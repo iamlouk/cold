@@ -5,10 +5,7 @@
 //   make -C tests build/sysinfo.elf
 #include "guest.h"
 
-#define SYS_PRLIMIT64 261
-#define SYS_GETRANDOM 278
 #define RLIMIT_NOFILE 7
-#define AT_FDCWD (-100)
 
 struct rlimit {
     u64 cur;

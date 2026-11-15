@@ -386,7 +386,7 @@ mod tests {
         assert_eq!(w & 0xff00_0000, 0x5800_0000, "word {i} is not an ldr literal");
         let imm19 = ((w >> 5) & 0x7_ffff) as i64;
         let imm19 = (imm19 << 45) >> 45; // sign-extend from bit 18
-        (i * 4) as i64 as usize + (imm19 * 4) as usize
+        ((i * 4) as i64 + imm19 * 4) as usize
     }
 
     #[test]

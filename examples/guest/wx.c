@@ -1,10 +1,10 @@
 // A guest that asks for executable memory, which cold refuses.
 //
-// cold rewrites guest instructions at load time — `svc` -> `brk` and `mrs` ->
-// `adrp` — and the `brk` immediate is the only thing that tells a syscall trap
-// from a guest's own `brk`. Code that appears after the loader has run would
-// escape both rewrites, so `mmap` and `mprotect` answer `EPERM` and print a
-// warning instead of half-supporting a JIT.
+// cold rewrites guest instructions at load time — `svc` and `mrs`/`msr tpidr_el0`
+// both become `brk` — and the `brk` immediate is the only thing that tells one
+// trap from another. Code that appears after the loader has run would escape
+// both rewrites, so `mmap` and `mprotect` answer `EPERM` and print a warning
+// instead of half-supporting a JIT.
 //
 // The last two cases are the control: a mapping without `PROT_EXEC` still works,
 // so the test cannot pass by refusing everything.

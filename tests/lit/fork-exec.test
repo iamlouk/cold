@@ -47,6 +47,14 @@
 ; EXEC_PIPE_AARCH64: {{^}}parent read: through the pipe{{$}}
 ; EXEC_PIPE_AARCH64: guest exit code: 0
 
+; ---- inherit-fd.test ----
+; `--inherit-fd GUEST=HOST` seeds the guest's descriptor table from a host one.
+; That is how a re-exec'd cold hands the guest back the descriptors it already
+; had; here fd 7 is the host's stdout, so the guest's write reaches it.
+; RUN: %coldok load --arch aarch64 --run --inherit-fd 7=1 %fixtures/execwriter.elf 2>&1 | %FileCheck %s --check-prefix=INHERIT_FD
+
+; INHERIT_FD: {{^}}through the pipe{{$}}
+
 ; ---- exec-fail-aarch64.test ----
 ; `execve` reports a bad image to the guest instead of ending the process.
 ;

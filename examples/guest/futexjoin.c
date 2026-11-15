@@ -14,7 +14,7 @@
 static u32 child_tid;
 static volatile u32 child_ran;
 static volatile u32 go;
-static u64 stack[4096] __attribute__((aligned(16)));
+static u64 stack[GUEST_STACK_WORDS] __attribute__((aligned(16)));
 
 static void child(void *arg) {
     (void)arg;
@@ -30,7 +30,7 @@ static void child(void *arg) {
 
 int guest_main(u64 *sp) {
     (void)sp;
-    i64 tid = clone_thread(stack + 4096, &child_tid, &child_tid, child, 0);
+    i64 tid = clone_thread(stack + GUEST_STACK_WORDS, &child_tid, &child_tid, child, 0);
     if (tid < 0) {
         fail("clone failed\n", 1);
     }

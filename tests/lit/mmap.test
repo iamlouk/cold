@@ -50,10 +50,10 @@
 ; ---- wx-aarch64.test ----
 ; A guest that asks for executable memory is refused, with a warning.
 ;
-; cold rewrites guest instructions at load time (`svc` -> `brk`, `mrs` ->
-; `adrp`), and the `brk` immediate is the only thing that tells a syscall trap
-; from a guest's own `brk`. Code that appears after the loader has run would
-; escape both, so `mmap` and `mprotect` answer `EPERM`.
+; cold rewrites guest instructions at load time (`svc` and `mrs`/`msr tpidr_el0`
+; all become `brk`), and the `brk` immediate is the only thing that tells one
+; trap from another. Code that appears after the loader has run would escape
+; both, so `mmap` and `mprotect` answer `EPERM`.
 ;
 ; The guest also checks the control case — a mapping without `PROT_EXEC` still
 ; works — so the test cannot pass by refusing everything.

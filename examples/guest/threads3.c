@@ -8,8 +8,6 @@
 // may well land in something else that is mapped.
 #include "guest.h"
 
-#define CHILD_STACK_SIZE 65536
-
 static volatile u32 parent_tid;
 static volatile u32 child_tid;
 static volatile u32 child_seen;
@@ -25,7 +23,7 @@ static void child(void *arg) {
     (void)arg;
     // `clone3` names the base and the size, so sp must be base + size. Checked
     // rather than assumed: a store just below the mapping would not fault.
-    if (guest_child_sp != (u64)stack_base + CHILD_STACK_SIZE) {
+    if (guest_child_sp != (u64)stack_base + GUEST_STACK_SIZE) {
         fail("wrong sp\n", 2);
     }
     volatile u64 probe = 1;
@@ -44,12 +42,12 @@ static void child(void *arg) {
 int guest_main(u64 *stack) {
     (void)stack;
 
-    stack_base = mmap_anon(CHILD_STACK_SIZE);
+    stack_base = mmap_anon(GUEST_STACK_SIZE);
     if (failed((i64)stack_base)) {
         fail("mmap\n", 1);
     }
 
-    i64 tid = clone3_thread(stack_base, CHILD_STACK_SIZE, (u32 *)&parent_tid,
+    i64 tid = clone3_thread(stack_base, GUEST_STACK_SIZE, (u32 *)&parent_tid,
                             (u32 *)&child_tid, child, NULL);
     if (failed(tid)) {
         fail("clone3\n", 3);

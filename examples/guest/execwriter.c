@@ -4,11 +4,9 @@
 // 0/1/2.
 #include "guest.h"
 
-#define PIPE_FD 7
-
 int guest_main(u64 *stack) {
     (void)stack;
-    write_fd(PIPE_FD, "through the pipe\n", 17);
+    write_fd(EXEC_PIPE_FD, "through the pipe\n", 17);
     exit_group(0);
     return 0;
 }

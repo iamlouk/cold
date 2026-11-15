@@ -13,7 +13,7 @@ extern unsigned long pthread_self(void);
 
 static u64 now_ns(void) {
     struct timespec ts;
-    sys2(SYS_CLOCK_GETTIME, 1, (i64)&ts);
+    sys2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, (i64)&ts);
     return (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
 }
 

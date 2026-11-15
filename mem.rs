@@ -521,7 +521,8 @@ mod tests {
     #[test]
     fn a_zero_length_access_needs_no_mapping() {
         // Registered first: with an empty registry `mapped_range_ok` answers true for everything.
-        register_mapping(0x4000_0000, 0x1000).unwrap();
+        // Its own range, since the registry is shared with the tests running alongside.
+        register_mapping(0x5000_0000, 0x1000).unwrap();
         let mem = HostMem;
         assert!(mapped_range_ok(0, 0), "an empty range is inside anything");
         assert!(mem.contains(0, 0));

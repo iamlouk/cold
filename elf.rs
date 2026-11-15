@@ -589,6 +589,44 @@ mod tests {
         assert_eq!(align_up(123, 1), 123);
     }
 
+    /// The alignment comes out of the file, so `x + a - 1` can wrap: `align_up`
+    /// would panic on that in a debug build and wrap silently in a release one.
+    #[test]
+    fn checked_align_up_refuses_a_sum_that_wraps() {
+        assert_eq!(checked_align_up(0, 16), Some(0));
+        assert_eq!(checked_align_up(17, 16), Some(32));
+        assert_eq!(checked_align_up(123, 1), Some(123));
+        assert_eq!(checked_align_up(123, 0), Some(123));
+        assert_eq!(checked_align_up(u64::MAX, 16), None);
+        assert_eq!(checked_align_up(u64::MAX - 14, 16), None);
+        // The last value whose `x + a - 1` still fits, so the boundary is pinned
+        // rather than "somewhere near the top".
+        assert_eq!(checked_align_up(u64::MAX - 15, 16), Some(u64::MAX - 15));
+    }
+
+    /// A header that is cut short must be an error, not a panic: this is the
+    /// first thing that touches a file cold did not produce.
+    #[test]
+    fn parse_ehdr_refuses_a_truncated_header() {
+        let mut w = Writer::new();
+        serialize_ehdr(&mut w, &Ehdr {
+            e_type: ET_DYN, machine: EM_AARCH64, entry: 0, phoff: 64, shoff: 0,
+            phnum: 1, shnum: 0, shstrndx: 0,
+        });
+        assert!(parse_ehdr(&w.buf).is_ok());
+        for cut in [0, 4, EI_NIDENT, EHDR_SIZE - 1] {
+            assert!(parse_ehdr(&w.buf[..cut]).is_err(), "{cut} bytes was accepted");
+        }
+        // The magic alone is not enough: the class and the byte order are checked
+        // before anything is read at an offset.
+        let mut bad = w.buf.clone();
+        bad[4] = 1; // ELFCLASS32
+        assert!(parse_ehdr(&bad).is_err());
+        let mut bad = w.buf.clone();
+        bad[5] = 2; // ELFDATA2MSB
+        assert!(parse_ehdr(&bad).is_err());
+    }
+
     #[test]
     fn str_at_out_of_range_errors() {
         assert!(str_at(b"\0abc", 99).is_err());

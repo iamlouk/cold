@@ -38,6 +38,9 @@ LINK := $(CLANG) $(TARGET) -fuse-ld=lld
 FREE := -nostdlib -ffreestanding -fno-stack-protector -fno-asynchronous-unwind-tables -O1 -I $(GUEST)
 SHIMS := $(GUEST)/shims_aarch64.s
 
+# A freestanding shared library: PIC, no libc, no start files.
+SO_FLAGS := -O1 -fPIC -fuse-ld=lld -shared -nostdlib
+
 # libc: the sysroot's headers and libc, with `glibcstart` as `_start`.
 SYSINC := -isystem $(SYSROOT)/usr/include -isystem $(SYSROOT)/usr/include/aarch64-linux-gnu
 LIBC := -O1 -fuse-ld=lld -pie -nostartfiles -nodefaultlibs $(SYSINC) -L$(SYSROOT)/lib -lc
@@ -93,37 +96,36 @@ $(addprefix $(BUILD)/,$(addsuffix .elf,$(FREE_ASM))): $(BUILD)/%.elf: $(ASM)/%_a
 	$(LINK) -nostdlib -pie -o $@ $<
 
 # --- freestanding shared libraries ------------------------------------------
+# The prerequisites are listed one per line because `libinit.so` comes from
+# `initlib.c`: the library name is not always the source name, so the recipe
+# cannot derive one from the other.
 $(BUILD)/libnative.so: $(GUEST)/libnative.c
-	@mkdir -p $(BUILD)
-	$(CLANG) $(TARGET) -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o $@ $<
-
 $(BUILD)/libfoo.so: $(GUEST)/libfoo.c
-	@mkdir -p $(BUILD)
-	$(CLANG) $(TARGET) -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o $@ $<
-
 $(BUILD)/libinit.so: $(GUEST)/initlib.c
-	@mkdir -p $(BUILD)
-	$(CLANG) $(TARGET) -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o $@ $<
-
 $(BUILD)/libifunc.so: $(GUEST)/libifunc.c
+$(SO): $(BUILD)/%.so:
 	@mkdir -p $(BUILD)
-	$(CLANG) $(TARGET) -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o $@ $<
+	$(CLANG) $(TARGET) $(SO_FLAGS) -o $@ $<
 
 # --- executables that use a shared library ----------------------------------
+# `$(call link_against,<exe>,<lib>)`: the exe's own object, the shims, and one
+# library. The two names differ (`dynmain` links `libfoo`), so both are given.
+link_against = $(LINK) -nostdlib -pie -o $@ $(BUILD)/$(1).o $(BUILD)/shims.o -L$(BUILD) -l$(2)
+
 $(BUILD)/nativemain.elf: $(BUILD)/nativemain.o $(BUILD)/shims.o $(BUILD)/libnative.so
-	$(LINK) -nostdlib -pie -o $@ $(BUILD)/nativemain.o $(BUILD)/shims.o -L$(BUILD) -lnative
+	$(call link_against,nativemain,native)
 
 $(BUILD)/dynmain.elf: $(BUILD)/dynmain.o $(BUILD)/shims.o $(BUILD)/libfoo.so
-	$(LINK) -nostdlib -pie -o $@ $(BUILD)/dynmain.o $(BUILD)/shims.o -L$(BUILD) -lfoo
+	$(call link_against,dynmain,foo)
 
 $(BUILD)/initmain.elf: $(BUILD)/initmain.o $(BUILD)/shims.o $(BUILD)/libinit.so
-	$(LINK) -nostdlib -pie -o $@ $(BUILD)/initmain.o $(BUILD)/shims.o -L$(BUILD) -linit
+	$(call link_against,initmain,init)
 
 $(BUILD)/ifuncmain.elf: $(BUILD)/ifuncmain.o $(BUILD)/shims.o $(BUILD)/libifunc.so
-	$(LINK) -nostdlib -pie -o $@ $(BUILD)/ifuncmain.o $(BUILD)/shims.o -L$(BUILD) -lifunc
+	$(call link_against,ifuncmain,ifunc)
 
 $(BUILD)/nativebench.elf: $(BUILD)/nativebench.o $(BUILD)/shims.o $(BUILD)/libnative.so
-	$(LINK) -nostdlib -pie -o $@ $(BUILD)/nativebench.o $(BUILD)/shims.o -L$(BUILD) -lnative
+	$(call link_against,nativebench,native)
 
 # --- libc -------------------------------------------------------------------
 $(addprefix $(BUILD)/,$(addsuffix .elf,$(LIBC_C))): $(BUILD)/%.elf: $(EXAMPLES)/%.c $(GLIBCSTART)

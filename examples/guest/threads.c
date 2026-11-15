@@ -10,8 +10,6 @@
 // and `gettid` differs between the two.
 #include "guest.h"
 
-#define CHILD_STACK_SIZE 65536
-
 static volatile u32 parent_tid;
 static volatile u32 child_tid;
 static volatile u32 child_seen;
@@ -46,12 +44,12 @@ static void child(void *arg) {
 int guest_main(u64 *stack) {
     (void)stack;
 
-    void *base = mmap_anon(CHILD_STACK_SIZE);
+    void *base = mmap_anon(GUEST_STACK_SIZE);
     if (failed((i64)base)) {
         fail("mmap\n", 1);
     }
 
-    i64 tid = clone_thread((char *)base + CHILD_STACK_SIZE, (u32 *)&parent_tid,
+    i64 tid = clone_thread((char *)base + GUEST_STACK_SIZE, (u32 *)&parent_tid,
                            (u32 *)&child_tid, child, NULL);
     if (failed(tid)) {
         fail("clone\n", 2);

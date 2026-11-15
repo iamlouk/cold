@@ -55,7 +55,7 @@
 ; RUN: %bb ln -s /tmp/c /tmp/l 2>&1 | %FileCheck %s --check-prefix=QUIET
 ; RUN: %bb cat /tmp/l 2>&1 | %FileCheck %s --check-prefix=THROUGH
 ; RUN: %bb readlink /tmp/l 2>&1 | %FileCheck %s --check-prefix=READLINK
-; RUN: %bb rm /tmp/a /tmp/c /tmp/l 2>&1 | %FileCheck %s --check-prefix=QUIET
+; RUN: %bb rm /tmp/a /tmp/c /tmp/l /tmp/t 2>&1 | %FileCheck %s --check-prefix=QUIET
 ; RUN: %bb ls /tmp 2>&1 | %FileCheck %s --check-prefix=EMPTY
 
 ; `mkdir` and `rmdir` are the directory half of the same calls.
@@ -140,8 +140,14 @@
 ; READLINK: {{^}}/tmp/c{{$}}
 ; READLINK: guest exit code: 0
 
+; The `-NOT` lines have to come *before* the last positive check, or they scan
+; only the tail of the output and can never fire. The names are spelled out
+; because a pattern that is nothing but `{{^}}[a-z]{{$}}` never matches at all.
+; EMPTY-NOT: {{^}}a{{$}}
+; EMPTY-NOT: {{^}}c{{$}}
+; EMPTY-NOT: {{^}}l{{$}}
+; EMPTY-NOT: {{^}}t{{$}}
 ; EMPTY: guest exit code: 0
-; EMPTY-NOT: {{^}}[a-z]{{$}}
 
 ; MODE644: {{^}}-rw-r--r--{{.*}}/tmp/t{{$}}
 ; MODE644: guest exit code: 0

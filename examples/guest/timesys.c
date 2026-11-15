@@ -6,8 +6,6 @@
 //   make -C tests build/timesys.elf
 #include "guest.h"
 
-#define CLOCK_REALTIME 0
-#define CLOCK_MONOTONIC 1
 #define TIMER_ABSTIME 1
 #define RUSAGE_SELF 0
 #define PR_SET_PDEATHSIG 1

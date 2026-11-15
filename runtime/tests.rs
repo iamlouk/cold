@@ -792,7 +792,8 @@ fn every_unsupported_syscall_is_named_the_kernels_way() {
 /// bites, because dropping it makes the host follow a link the guest asked it
 /// not to.
 #[test]
-fn the_open_flags_are_aarch64s_not_asm_generics() {    assert_eq!(LINUX_O_DIRECTORY, 0o40000);
+fn the_open_flags_are_aarch64s_not_asm_generics() {
+    assert_eq!(LINUX_O_DIRECTORY, 0o40000);
     assert_eq!(LINUX_O_NOFOLLOW, 0o100000);
     // `O_LARGEFILE` is the value asm-generic gives `O_NOFOLLOW`, and confusing
     // the two is exactly the bug this pins down.

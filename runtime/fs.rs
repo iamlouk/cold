@@ -76,6 +76,30 @@ impl FsRoot {
         self.cwd = host.to_vec();
     }
 
+    /// Record the guest's working directory, given as the guest sees it. Joined onto the canonical
+    /// root, so `cwd` can strip it back off; `..` stops at the root.
+    pub fn set_guest_cwd(&mut self, guest: &[u8]) {
+        let mut host = self.root.clone();
+        for part in guest.split(|&b| b == b'/') {
+            match part {
+                b"" | b"." => {}
+                b".." => {
+                    if host.len() > self.root.len() {
+                        let cut = host.iter().rposition(|&b| b == b'/').unwrap_or(0);
+                        host.truncate(cut.max(self.root.len()));
+                    }
+                }
+                _ => {
+                    if host.last() != Some(&b'/') {
+                        host.push(b'/');
+                    }
+                    host.extend_from_slice(part);
+                }
+            }
+        }
+        self.cwd = host;
+    }
+
     /// Rewrite a NUL-terminated guest path into the NUL-terminated host path, and return its length
     /// without the terminator. `follow_last` is whether the syscall follows a symlink in the final
     /// component: `stat` does, `lstat` not.
@@ -319,12 +343,11 @@ mod tests {
 
     #[test]
     fn a_path_that_does_not_fit_is_named_too_long() {
-        let mut fs = FsRoot::new(FsMode::Chroot, b"/r");
+        let fs = FsRoot::new(FsMode::Chroot, b"/r");
         let mut out = [0u8; 8];
         let mut input = b"/aaaaaaaaaaaaaaaaaaaa".to_vec();
         input.push(0);
         assert_eq!(fs.resolve(&input, true, &mut out), Err(LINUX_ENAMETOOLONG));
-        fs.set_cwd(b"/r");
     }
 
     #[test]

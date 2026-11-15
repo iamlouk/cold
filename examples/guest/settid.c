@@ -13,8 +13,6 @@
 // is only ever touched by the clear.
 #include "guest.h"
 
-#define STACK_SIZE 65536
-
 static volatile u32 main_word = 0x123;
 static volatile u32 clone_word = 0xbee;
 static volatile u32 worker_word = 0xdea;
@@ -42,13 +40,13 @@ int guest_main(u64 *stack) {
         fail("main word\n", 2);
     }
 
-    void *base = mmap_anon(STACK_SIZE);
+    void *base = mmap_anon(GUEST_STACK_SIZE);
     if (failed((i64)base)) {
         fail("mmap\n", 3);
     }
     // `CLONE_CHILD_CLEARTID` without `CLONE_CHILD_SETTID`, so the word `clone`
     // names is only ever touched by the clear.
-    i64 tid = clone_thread_flags((char *)base + STACK_SIZE, NULL,
+    i64 tid = clone_thread_flags((char *)base + GUEST_STACK_SIZE, NULL,
                                  (u32 *)&clone_word, worker, NULL,
                                  CLONE_THREAD_FLAGS & ~CLONE_CHILD_SETTID);
     if (failed(tid)) {
@@ -66,8 +64,9 @@ int guest_main(u64 *stack) {
     if (clone_word != 0xbee) {
         fail("clone word cleared\n", 7);
     }
+    // The worker's `set_tid_address` must not have cleared the main thread's word.
     if (main_word != 0x123) {
-        fail("main word\n", 2);
+        fail("main word cleared by the worker\n", 8);
     }
 
     puts_raw("settid\n");
