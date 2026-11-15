@@ -187,6 +187,9 @@ typedef unsigned char u8;
 
 // errno values the fixtures assert on.
 #define EPERM 1
+#define ENOENT 2
+#define ENOEXEC 8
+#define EACCES 13
 #define ESRCH 3
 #define EINVAL 22
 #define ENOSYS 38

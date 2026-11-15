@@ -16,7 +16,7 @@ use clap::{Parser, Subcommand};
 use cold::arch::ArchKind;
 use cold::elf::*;
 use cold::link::Input;
-use cold::load::{EnvSpec, FsSpec, SearchPath};
+use cold::load::{EnvSpec, ExecSpec, FsSpec, LoadConfig, SearchPath};
 use cold::runtime::FsMode;
 
 /// `--fs-mode`, as clap sees it.
@@ -94,6 +94,17 @@ enum Cmd {
         /// set/override one guest env var (KEY=VAL, repeatable)
         #[arg(long = "env", value_name = "KEY=VAL")]
         env: Vec<String>,
+        /// the guest's argv[0]; default: the ELF path
+        #[arg(long, value_name = "ARG")]
+        argv0: Option<String>,
+        /// seed the guest's descriptor table from these host descriptors
+        /// instead of duping 0/1/2 (GUEST=HOST, repeatable); used by execve
+        #[arg(long = "inherit-fd", value_name = "GUEST=HOST")]
+        inherit_fd: Vec<String>,
+        /// the guest's working directory, as the guest sees it; only meaningful
+        /// with --fs-mode chroot, where cold tracks it
+        #[arg(long, value_name = "DIR")]
+        guest_cwd: Option<PathBuf>,
         /// ELF file (also becomes the guest's argv[0])
         file: PathBuf,
         /// extra guest command-line arguments
@@ -122,6 +133,17 @@ enum Cmd {
         /// set/override one guest env var (KEY=VAL, repeatable)
         #[arg(long = "env", value_name = "KEY=VAL")]
         env: Vec<String>,
+        /// the guest's argv[0]; default: the ELF path
+        #[arg(long, value_name = "ARG")]
+        argv0: Option<String>,
+        /// seed the guest's descriptor table from these host descriptors
+        /// instead of duping 0/1/2 (GUEST=HOST, repeatable); used by execve
+        #[arg(long = "inherit-fd", value_name = "GUEST=HOST")]
+        inherit_fd: Vec<String>,
+        /// the guest's working directory, as the guest sees it; only meaningful
+        /// with --fs-mode chroot, where cold tracks it
+        #[arg(long, value_name = "DIR")]
+        guest_cwd: Option<PathBuf>,
         /// ELF file (also becomes the guest's argv[0])
         file: PathBuf,
         /// guest command-line arguments
@@ -158,18 +180,53 @@ fn run(cli: &Cli) -> Result<(), String> {
             fs_root,
             clear_env,
             env,
+            argv0,
+            inherit_fd,
+            guest_cwd,
             file,
             args,
         } => {
             let search = SearchPath::new(sysroot.clone(), library_path.clone());
-            let fs = FsSpec { mode: (*fs_mode).into(), root: fs_root.clone() };
-            let opts = LoadOpts { arch: *arch, run: *run, search: &search, fs: &fs, clear_env: *clear_env, env };
+            let fs = FsSpec { mode: (*fs_mode).into(), root: fs_root.clone(), guest_cwd: guest_cwd.clone() };
+            let opts = LoadOpts {
+                arch: *arch,
+                run: *run,
+                search: &search,
+                fs: &fs,
+                clear_env: *clear_env,
+                env,
+                argv0: argv0.as_deref(),
+                inherit_fd,
+                guest_cwd: guest_cwd.as_deref(),
+            };
             cmd_load(&opts, file, args)
         }
-        Cmd::Run { sysroot, library_path, fs_mode, fs_root, clear_env, env, file, args } => {
+        Cmd::Run {
+            sysroot,
+            library_path,
+            fs_mode,
+            fs_root,
+            clear_env,
+            env,
+            argv0,
+            inherit_fd,
+            guest_cwd,
+            file,
+            args,
+        } => {
             let search = SearchPath::new(sysroot.clone(), library_path.clone());
-            let fs = FsSpec { mode: (*fs_mode).into(), root: fs_root.clone() };
-            let opts = LoadOpts { arch: None, run: true, search: &search, fs: &fs, clear_env: *clear_env, env };
+            let fs = FsSpec { mode: (*fs_mode).into(), root: fs_root.clone(), guest_cwd: guest_cwd.clone() };
+            let opts = LoadOpts {
+                arch: None,
+                run: true,
+                search: &search,
+                fs: &fs,
+                clear_env: *clear_env,
+                env,
+                argv0: argv0.as_deref(),
+                inherit_fd,
+                guest_cwd: guest_cwd.as_deref(),
+            };
             cmd_load(&opts, file, args)
         }
         Cmd::Inspect { file } => cmd_inspect(file),
@@ -213,6 +270,9 @@ struct LoadOpts<'a> {
     fs: &'a FsSpec,
     clear_env: bool,
     env: &'a [String],
+    argv0: Option<&'a str>,
+    inherit_fd: &'a [String],
+    guest_cwd: Option<&'a Path>,
 }
 
 fn cmd_load(opts: &LoadOpts, file: &Path, args: &[String]) -> Result<(), String> {
@@ -221,24 +281,90 @@ fn cmd_load(opts: &LoadOpts, file: &Path, args: &[String]) -> Result<(), String>
         let (k, v) = kv.split_once('=').ok_or_else(|| format!("--env {kv}: want KEY=VAL"))?;
         vars.push((k.to_string(), v.to_string()));
     }
-    // The ELF path is the guest's argv[0]; anything after it is extra argv.
-    let mut guest_args = vec![file.to_string_lossy().into_owned()];
+    // The ELF path is the guest's argv[0] unless `--argv0` says otherwise; an
+    // exec'd image keeps the argv[0] its caller passed.
+    let mut guest_args = vec![opts
+        .argv0
+        .map(str::to_owned)
+        .unwrap_or_else(|| file.to_string_lossy().into_owned())];
     guest_args.extend(args.iter().cloned());
     let env_spec = EnvSpec { clear: opts.clear_env, vars };
-    let report = cold::load::load(
-        file,
-        opts.arch,
-        opts.run,
-        &guest_args,
-        opts.search,
-        &env_spec,
-        opts.fs,
-    )?;
+    let inherit = parse_inherit_fds(opts.inherit_fd)?;
+    let exec = exec_spec(opts);
+    let cfg = LoadConfig {
+        arch: opts.arch,
+        run: opts.run,
+        search: opts.search,
+        env: &env_spec,
+        fs: opts.fs,
+        exec: exec.as_ref(),
+        inherit_fds: &inherit,
+    };
+    let report = cold::load::load(file, &guest_args, &cfg)?;
     print!("{report}");
     // The guest's exit code is in the report, not in cold's exit status: cold
     // succeeded at loading and running it, and a guest that exits 42 is not a
     // loader failure.
     Ok(())
+}
+
+/// `--inherit-fd GUEST=HOST`, parsed.
+fn parse_inherit_fds(specs: &[String]) -> Result<Vec<(u64, i32)>, String> {
+    specs
+        .iter()
+        .map(|s| {
+            let (guest, host) = s
+                .split_once('=')
+                .ok_or_else(|| format!("--inherit-fd {s}: want GUEST=HOST"))?;
+            let guest: u64 = guest
+                .parse()
+                .map_err(|_| format!("--inherit-fd {s}: guest fd is not a number"))?;
+            let host: i32 = host
+                .parse()
+                .map_err(|_| format!("--inherit-fd {s}: host fd is not a number"))?;
+            Ok((guest, host))
+        })
+        .collect()
+}
+
+/// How to re-exec cold, for a guest `execve`.
+///
+/// The flags are rebuilt from what this invocation was given, so the exec'd
+/// image is loaded exactly as this one was. `None` when cold cannot name its own
+/// binary, which makes `execve` answer `ENOSYS` rather than guess.
+fn exec_spec(opts: &LoadOpts) -> Option<ExecSpec> {
+    let exe = std::env::current_exe().ok()?;
+    let mut flags = Vec::new();
+    if let Some(arch) = opts.arch {
+        flags.push("--arch".to_string());
+        flags.push(arch.name().to_string());
+    }
+    if let Some(root) = &opts.search.root {
+        flags.push("--sysroot".to_string());
+        flags.push(root.display().to_string());
+    }
+    for dir in &opts.search.dirs {
+        flags.push("-L".to_string());
+        flags.push(dir.display().to_string());
+    }
+    flags.push("--fs-mode".to_string());
+    flags.push(
+        match opts.fs.mode {
+            FsMode::Passthrough => "passthrough",
+            FsMode::Chroot => "chroot",
+            FsMode::Deny => "deny",
+        }
+        .to_string(),
+    );
+    if let Some(root) = &opts.fs.root {
+        flags.push("--fs-root".to_string());
+        flags.push(root.display().to_string());
+    }
+    if let Some(cwd) = opts.guest_cwd {
+        flags.push("--guest-cwd".to_string());
+        flags.push(cwd.display().to_string());
+    }
+    Some(ExecSpec { exe, flags })
 }
 
 fn phdr_name(t: u32) -> &'static str {

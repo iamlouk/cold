@@ -153,7 +153,13 @@ pub(crate) fn refuse_exec(what: &str) -> u64 {
 /// syscall can return are translated; the rest are the same number on both, and
 /// the default arm says so.
 pub(crate) fn guest_errno(host: i32) -> u64 {
-    let linux = match host {
+    errno(linux_errno(host))
+}
+
+/// The same mapping, as the positive Linux number rather than the value a0
+/// takes. Callers that build their own `SysResult` want this one.
+pub(crate) fn linux_errno(host: i32) -> u64 {
+    match host {
         DARWIN_EAGAIN => LINUX_EAGAIN,
         DARWIN_ELOOP => LINUX_ELOOP,
         DARWIN_ENAMETOOLONG => LINUX_ENAMETOOLONG,
@@ -163,8 +169,7 @@ pub(crate) fn guest_errno(host: i32) -> u64 {
         DARWIN_EDQUOT => LINUX_EDQUOT,
         DARWIN_ESTALE => LINUX_ESTALE,
         other => other as u64,
-    };
-    errno(linux)
+    }
 }
 
 /// Copy a NUL-terminated guest path into `buf`, terminator included, and return
@@ -192,6 +197,36 @@ pub(crate) fn guest_path_raw<'b>(
         }
     }
     Err(LINUX_ENAMETOOLONG)
+}
+
+/// A NUL-terminated guest string as a `String`.
+///
+/// Non-UTF-8 is `ENOEXEC`: cold's own command line is UTF-8, so it cannot carry
+/// arbitrary bytes through an `execv`.
+pub(crate) fn guest_string(mem: &dyn Mem, addr: u64) -> Result<String, u64> {
+    let mut buf = [0u8; GUEST_PATH_MAX];
+    let raw = guest_path_raw(mem, addr, &mut buf)?;
+    let text = std::str::from_utf8(&raw[..raw.len() - 1]).map_err(|_| LINUX_ENOEXEC)?;
+    Ok(text.to_string())
+}
+
+/// A NULL-terminated guest array of string pointers, as `execve` takes them.
+pub(crate) fn guest_string_array(mem: &dyn Mem, addr: u64) -> Result<Vec<String>, u64> {
+    let mut out = Vec::new();
+    if addr == 0 {
+        return Ok(out);
+    }
+    for i in 0..MAX_EXEC_ARGS {
+        // Checked: `addr` is the guest's, and an array that starts near the top
+        // of the address space would otherwise wrap.
+        let at = addr.checked_add(8 * i).ok_or(LINUX_EFAULT)?;
+        let p = mem.read_u64(at).map_err(|_| LINUX_EFAULT)?;
+        if p == 0 {
+            return Ok(out);
+        }
+        out.push(guest_string(mem, p)?);
+    }
+    Err(LINUX_E2BIG)
 }
 
 /// The same, then rewritten into the host path the guest's filesystem view
@@ -646,6 +681,95 @@ pub(crate) fn write_stat(mem: &mut dyn Mem, addr: u64, st: &sys::DarwinStat) -> 
 }
 
 impl Process {
+    /// `execve`: re-exec cold with the guest's new image.
+    ///
+    /// Everything the host call needs is copied out here, under the lock, so the
+    /// trampoline can run `execv` with nothing held.
+    pub(crate) fn exec_op(&mut self, mem: &mut dyn Mem, path: u64, argv: u64, envp: u64) -> SysResult {
+        let Some(spec) = self.exec.clone() else {
+            self.warn_once(
+                LINUX_SYS_EXECVE,
+                "execve: cold cannot name its own binary, returning ENOSYS",
+            );
+            return SysResult::Value(errno(LINUX_ENOSYS));
+        };
+        // A real `execve` reports a missing or unexecutable image to the guest,
+        // which then carries on — `sh` prints "not found" and keeps going. Cold
+        // re-execs itself instead, so without this check the whole process would
+        // end with a loader error.
+        //
+        // The new cold is given the *host* path, because that is what `load`
+        // reads: it does not resolve its argument through the guest's view, and
+        // a guest path like `/bin/ls` would otherwise open the host's own.
+        let image = match self.resolve_executable(mem, path) {
+            Ok(p) => String::from_utf8_lossy(&p).into_owned(),
+            Err(e) => return SysResult::Value(errno(e)),
+        };
+        let guest_argv = match guest_string_array(mem, argv) {
+            Ok(v) => v,
+            Err(e) => return SysResult::Value(errno(e)),
+        };
+        let envp = match guest_string_array(mem, envp) {
+            Ok(v) => v,
+            Err(e) => return SysResult::Value(errno(e)),
+        };
+        // The guest's argv[0] is its own; the image path is only the fallback
+        // for a guest that passed an empty vector.
+        let argv0 = guest_argv.first().cloned().unwrap_or_else(|| image.clone());
+        let mut cold_argv = vec![spec.exe.display().to_string(), "load".to_string()];
+        cold_argv.extend(spec.flags.iter().cloned());
+        cold_argv.push("--run".to_string());
+        cold_argv.push("--argv0".to_string());
+        cold_argv.push(argv0);
+        // The descriptor table travels as guest=host pairs. `O_CLOEXEC` needs no
+        // bookkeeping: cold already set `FD_CLOEXEC` on the host descriptor, so
+        // the kernel closes it during `execv` and the new cold skips it.
+        for (guest, host) in self.exec_fds() {
+            cold_argv.push("--inherit-fd".to_string());
+            cold_argv.push(format!("{guest}={host}"));
+        }
+        // Only chroot mode tracks the cwd; the other two follow the host's,
+        // which `execv` preserves.
+        if self.fs().mode() == FsMode::Chroot {
+            cold_argv.push("--guest-cwd".to_string());
+            cold_argv.push(String::from_utf8_lossy(self.fs().cwd()).into_owned());
+        }
+        cold_argv.push(image);
+        cold_argv.extend(guest_argv.into_iter().skip(1));
+        SysResult::Exec(ExecOp { exe: spec.exe, argv: cold_argv, envp })
+    }
+
+    /// The host path `path` names, if `execve` could run it, or the errno Linux
+    /// would answer with.
+    fn resolve_executable(&self, mem: &dyn Mem, path: u64) -> Result<Vec<u8>, u64> {
+        let mut buf = [0u8; PATH_BUF];
+        let host = guest_path(self.fs(), mem, path, true, &mut buf)?;
+        let st = sys::fstatat_path(sys::AT_FDCWD, host).map_err(linux_errno)?;
+        if st.st_mode & sys::S_IFMT != sys::S_IFREG {
+            return Err(LINUX_EACCES);
+        }
+        if st.st_mode & 0o111 == 0 {
+            return Err(LINUX_EACCES);
+        }
+        // The new cold would refuse a non-ELF with a loader error, which is not
+        // something the guest can recover from.
+        let mut magic = [0u8; 4];
+        if sys::read_at_path(host, &mut magic).is_err() || magic != *b"\x7fELF" {
+            return Err(LINUX_ENOEXEC);
+        }
+        // Drop the terminator: the new cold takes a path, not a C string.
+        Ok(host[..host.len() - 1].to_vec())
+    }
+
+    /// The guest's descriptor table as guest=host pairs, for an exec'd image.
+    fn exec_fds(&self) -> Vec<(u64, i32)> {
+        self.fds
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| e.as_ref().map(|e| (i as u64, e.fd)))
+            .collect()
+    }
+
     /// The host descriptor behind a guest one, or `None` if the guest never
     /// opened it.
     pub(crate) fn host_fd(&mut self, guest: u64) -> Option<i32> {
@@ -2080,6 +2204,27 @@ impl Process {
                 self.clone_thread(thread, flags, stack, parent_tid, child_tid, tls)
             }
             LINUX_SYS_CLONE3 => self.clone3_thread(thread, a[0], a[1], mem),
+            LINUX_SYS_EXECVE => self.exec_op(mem, a[0], a[1], a[2]),
+            // `execveat` names the image relative to a directory descriptor.
+            // `AT_FDCWD` is the only case cold can express as a plain path, and
+            // it is the one glibc's `fexecve` uses when it has no descriptor.
+            LINUX_SYS_EXECVEAT => {
+                if a[0] as i64 != AT_FDCWD {
+                    self.warn_once(
+                        LINUX_SYS_EXECVEAT,
+                        "execveat: only AT_FDCWD is supported, returning ENOSYS",
+                    );
+                    return SysResult::Value(errno(LINUX_ENOSYS));
+                }
+                if a[4] != 0 {
+                    self.warn_once(
+                        LINUX_SYS_EXECVEAT,
+                        "execveat: AT_EMPTY_PATH and AT_SYMLINK_NOFOLLOW are not supported, returning ENOSYS",
+                    );
+                    return SysResult::Value(errno(LINUX_ENOSYS));
+                }
+                self.exec_op(mem, a[1], a[2], a[3])
+            }
             // brk(): hand out a lazily-allocated heap region and bump it. The
             // bound is measured from the heap base, not from the current break,
             // or repeated calls (which is what malloc does) would walk past the

@@ -1,0 +1,14 @@
+; `execve` reports a bad image to the guest instead of ending the process.
+;
+; cold re-execs itself, so without an explicit check a missing or unexecutable
+; image would kill the whole process with a loader error. `sh` depends on the
+; errno: it prints "not found" and carries on.
+; RUN: mkdir -p %t.d
+; RUN: printf 'not an elf\n' > %t.d/notelf
+; RUN: chmod +x %t.d/notelf
+; RUN: printf 'x\n' > %t.d/noexec
+; RUN: chmod -x %t.d/noexec
+; RUN: %cold load --arch aarch64 --run %fixtures/execfail.elf -- %t.d/missing %t.d/noexec %t.d/notelf | %FileCheck %s
+
+; CHECK: {{^}}execfail{{$}}
+; CHECK: guest exit code: 0

@@ -40,8 +40,8 @@ use crate::arch::ArchKind;
 use crate::elf::PAGE_SIZE;
 use crate::load::{
     apply_ifuncs, build_initial_stack, find_image, find_library, init_functions, leak_str,
-    load_needed, patch_and_seal, read_leaked, relocate, EnvSpec, Image, PendingIfunc, Scope,
-    STACK_SIZE,
+    load_needed, patch_and_seal, read_leaked, relocate, EnvSpec, ExecSpec, Image, PendingIfunc,
+    Scope, STACK_SIZE,
 };
 use crate::rtld::{build_link_map, global, linkmap, setup_rtld_global, sym_addr};
 use crate::mem::{HostMem, Mem, MAP_ANONYMOUS, PROT_EXEC, PROT_WRITE};
@@ -154,10 +154,12 @@ pub(crate) const LINUX_SYS_SYSINFO: u64 = 179;
 pub(crate) const LINUX_SYS_BRK: u64 = 214;
 pub(crate) const LINUX_SYS_MUNMAP: u64 = 215;
 pub(crate) const LINUX_SYS_CLONE: u64 = 220;
+pub(crate) const LINUX_SYS_EXECVE: u64 = 221;
 pub(crate) const LINUX_SYS_MMAP: u64 = 222;
 pub(crate) const LINUX_SYS_MPROTECT: u64 = 226;
 pub(crate) const LINUX_SYS_MADVISE: u64 = 233;
 pub(crate) const LINUX_SYS_WAIT4: u64 = 260;
+pub(crate) const LINUX_SYS_EXECVEAT: u64 = 281;
 
 // Linux `wait4` option bits. `WNOHANG` and `WUNTRACED` agree with Darwin's;
 // `WCONTINUED` is 8 here and 0x10 there, so the flags are mapped by name.
@@ -194,6 +196,8 @@ pub(crate) const LINUX_MADV_FREE: u64 = 8;
 // every other Darwin number through unchanged, because the two systems agree on
 // it.
 pub(crate) const LINUX_EPERM: u64 = 1;
+pub(crate) const LINUX_E2BIG: u64 = 7;
+pub(crate) const LINUX_ENOEXEC: u64 = 8;
 pub(crate) const LINUX_EACCES: u64 = 13;
 pub(crate) const LINUX_ENOTDIR: u64 = 20;
 pub(crate) const LINUX_ERANGE: u64 = 34;
@@ -421,6 +425,9 @@ pub(crate) const WINSIZE_SIZE: usize = 8;
 pub(crate) const INT_SIZE: usize = 4;
 /// A guest cannot make us walk an unbounded iovec array.
 pub(crate) const MAX_IOV_COUNT: u64 = 1024;
+/// The most entries `execve` will read from an argv or envp array. Linux's own
+/// limit is `ARG_MAX` bytes, which this bounds from above.
+pub(crate) const MAX_EXEC_ARGS: u64 = 4096;
 /// `struct utsname` is six 65-byte fields.
 pub(crate) const UTSNAME_FIELD_LEN: usize = 65;
 pub(crate) const UTSNAME_FIELDS: usize = 6;
@@ -761,6 +768,12 @@ pub(crate) struct Process {
     /// How the guest's paths map onto the host's, and the guest's cwd when they
     /// do not map one to one.
     fs: FsRoot,
+    /// How to re-exec cold for a guest `execve`, or `None` when cold was not
+    /// told enough about its own invocation to repeat it.
+    exec: Option<ExecSpec>,
+    /// The descriptor table an exec'd image inherits, as guest fd -> host fd.
+    /// `None` for a fresh load, which seeds 0/1/2 from the host's own.
+    inherit_fds: Option<Vec<(u64, i32)>>,
 }
 
 /// The half of the loader's state that belongs to one thread.
@@ -900,6 +913,25 @@ pub(crate) enum SysResult {
     /// `fork`/`vfork`: a second process. The caller performs it with no lock
     /// held, so the child inherits an unlocked runtime.
     Fork,
+    /// `execve`: re-exec cold with a new image. The caller performs it with no
+    /// lock held, because `execv` never returns on success.
+    Exec(ExecOp),
+}
+
+/// An `execve`, with everything the host call needs copied out of the guest.
+///
+/// cold re-execs *itself* rather than replacing itself with the guest's image,
+/// so the execed process is also running under cold. That means the new image's
+/// argv, environment and descriptors all have to travel as command-line
+/// arguments to the new cold.
+pub(crate) struct ExecOp {
+    /// cold's own binary.
+    exe: PathBuf,
+    /// The new cold's argument vector, `argv[0]` included.
+    argv: Vec<String>,
+    /// The guest's environment, which becomes the new cold's own — cold's
+    /// default is to inherit the host environment, so it arrives unchanged.
+    envp: Vec<String>,
 }
 
 /// A `clone` that needs a host thread.
@@ -1705,9 +1737,11 @@ impl SyscallHandler for InterpHost {
             // lock is free either way; going through the same two steps keeps
             // one implementation of each syscall.
             SysResult::Blocking(op) => EcallOutcome::Return(commit(op.perform(), mem)),
-            // `clone_thread` and `fork_guest` both refuse on the interpreter, so
-            // these are unreachable.
-            SysResult::Clone(_) | SysResult::Fork => EcallOutcome::Return(errno(LINUX_ENOSYS)),
+            // `clone_thread`, `fork_guest` and `exec_op` all refuse on the
+            // interpreter, so these are unreachable.
+            SysResult::Clone(_) | SysResult::Fork | SysResult::Exec(_) => {
+                EcallOutcome::Return(errno(LINUX_ENOSYS))
+            }
         }
     }
 }
@@ -1970,6 +2004,14 @@ extern "C" fn syscall_trampoline() -> ! {
             sys::uc_set(saved, sys::UC_X0, value);
             sys::uc_set(saved, sys::UC_PC, pc + 4);
         }
+        // `execve` replaces the process image, so it never returns on success.
+        // No lock is held here, which is what lets `execv` run at all.
+        SysResult::Exec(op) => {
+            let err = sys::execv(&op.exe, &op.argv, &op.envp);
+            // Only reached on failure.
+            sys::uc_set(saved, sys::UC_X0, guest_errno(err));
+            sys::uc_set(saved, sys::UC_PC, pc + 4);
+        }
     }
     sys::brk_resume()
 }
@@ -2030,6 +2072,8 @@ impl Process {
             warned: std::collections::HashSet::new(),
             comm: *b"cold\0\0\0\0\0\0\0\0\0\0\0\0",
             fs: FsRoot::new(FsMode::Passthrough, b"/"),
+            exec: None,
+            inherit_fds: None,
         }
     }
 
@@ -2051,6 +2095,46 @@ impl Process {
             rt.fds.push(Some(entry));
         }
         rt
+    }
+
+    /// The descriptor table an exec'd image inherits.
+    ///
+    /// The host descriptors are already open in this process — `execv` keeps
+    /// everything the guest did not mark `O_CLOEXEC` — so this only has to
+    /// rebuild the guest's numbering. A descriptor the kernel closed is skipped
+    /// rather than mapped to a number that would fail on first use.
+    ///
+    /// Each one is `dup`ed, for the same reason [`Process::seeded`] dups the
+    /// standard three: a guest fd must not be a host fd, or `close(1)` in the
+    /// guest would take cold's own stdout with it. The inherited original is
+    /// then closed, so the guest's `close` still reaches the last reference —
+    /// otherwise a pipe's write end would stay open and the reader would never
+    /// see EOF. The standard three are the exception: cold writes its own
+    /// diagnostics to them.
+    fn fds_from(inherit: &[(u64, i32)]) -> Vec<Option<HostFd>> {
+        let mut fds: Vec<Option<HostFd>> = Vec::new();
+        for &(guest, host) in inherit {
+            let Ok(idx) = usize::try_from(guest) else {
+                continue;
+            };
+            if idx >= MAX_GUEST_FDS || sys::fcntl_fd(host, sys::F_GETFD, 0).is_err() {
+                continue;
+            }
+            let copy = match sys::dup_fd(host) {
+                Ok(copy) => copy,
+                // No descriptor to spare: point at the inherited one and leave
+                // it open, which is better than a guest with no descriptor.
+                Err(_) => host,
+            };
+            if copy != host && !(0..=2).contains(&host) {
+                let _ = sys::close_fd(host);
+            }
+            while fds.len() <= idx {
+                fds.push(None);
+            }
+            fds[idx] = Some(HostFd::new(copy, true));
+        }
+        fds
     }
 
     /// The runtime for a guest that is about to start: the images and scope the
@@ -2080,6 +2164,18 @@ impl Process {
     /// How the guest's paths map onto the host's.
     pub(crate) fn fs(&self) -> &FsRoot {
         &self.fs
+    }
+
+    /// Record how to re-exec cold, for a guest `execve`.
+    pub(crate) fn set_exec(&mut self, exec: Option<ExecSpec>) {
+        self.exec = exec;
+    }
+
+    /// Seed the descriptor table from an exec'd image's, instead of `dup`ing
+    /// 0/1/2. A mapping whose host descriptor is gone is skipped: the kernel
+    /// closed it during `execv` because the guest asked for `O_CLOEXEC`.
+    pub(crate) fn set_inherit_fds(&mut self, fds: Vec<(u64, i32)>) {
+        self.inherit_fds = Some(fds);
     }
 
     /// The guest's `chdir`.
@@ -2124,7 +2220,12 @@ impl Process {
             carried.tp,
             self.tp
         );
-        self.fds = carried.fds;
+        // An exec'd image brings its own table; a fresh load keeps the one the
+        // guest already has.
+        self.fds = match self.inherit_fds.take() {
+            Some(inherit) => Process::fds_from(&inherit),
+            None => carried.fds,
+        };
         self.heap_base = carried.heap_base;
         self.heap_brk = carried.heap_brk;
         // The previous guest's handlers are still installed on the host while

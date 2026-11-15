@@ -4,6 +4,7 @@
 
 use std::cell::{Cell, UnsafeCell};
 use std::ffi::c_void;
+use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 // Darwin VM protection/flags (XNU <sys/mman.h>).
@@ -212,6 +213,7 @@ extern "C" {
     fn getpid() -> i32;
     fn getppid() -> i32;
     fn fork() -> i32;
+    fn execve(path: *const u8, argv: *const *const u8, envp: *const *const u8) -> i32;
     fn getuid() -> u32;
     fn geteuid() -> u32;
     fn getgid() -> u32;
@@ -1003,6 +1005,18 @@ pub fn open_at(dirfd: i32, path: &[u8], flags: i32, mode: i32) -> Result<i32, i3
     Ok(fd)
 }
 
+/// The first `buf.len()` bytes of a file, for a magic-number check.
+pub fn read_at_path(path: &[u8], buf: &mut [u8]) -> Result<(), i32> {
+    let fd = open_at(AT_FDCWD, path, O_RDONLY, 0)?;
+    let got = read_fd(fd, buf);
+    let _ = close_fd(fd);
+    match got {
+        Ok(n) if n == buf.len() => Ok(()),
+        Ok(_) => Err(22),
+        Err(e) => Err(e),
+    }
+}
+
 pub fn read_fd(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
     let n = unsafe { read(fd, buf.as_mut_ptr(), buf.len()) };
     if n < 0 {
@@ -1557,6 +1571,36 @@ pub fn pid() -> u64 {
 /// Called with the runtime lock dropped, so the child inherits it unlocked.
 pub fn fork_host() -> i32 {
     unsafe { fork() }
+}
+
+/// `execve(2)` with an explicit environment. Returns the errno; on success it
+/// does not return at all.
+///
+/// A string with an interior NUL cannot be passed to the kernel, and the guest
+/// cannot produce one — its strings are NUL-terminated — so a failure here is
+/// cold's own bug rather than the guest's.
+pub fn execv(path: &std::path::Path, argv: &[String], envp: &[String]) -> i32 {
+    use std::ffi::CString;
+    let c_path = match CString::new(path.as_os_str().as_bytes()) {
+        Ok(c) => c,
+        // Darwin's EINVAL. Unreachable: a path with an interior NUL is not a
+        // path.
+        Err(_) => return 22,
+    };
+    let c_argv: Vec<CString> = argv
+        .iter()
+        .map(|s| CString::new(s.as_str()).unwrap_or_default())
+        .collect();
+    let c_envp: Vec<CString> = envp
+        .iter()
+        .map(|s| CString::new(s.as_str()).unwrap_or_default())
+        .collect();
+    let mut argv_ptrs: Vec<*const u8> = c_argv.iter().map(|c| c.as_ptr() as *const u8).collect();
+    argv_ptrs.push(std::ptr::null());
+    let mut envp_ptrs: Vec<*const u8> = c_envp.iter().map(|c| c.as_ptr() as *const u8).collect();
+    envp_ptrs.push(std::ptr::null());
+    unsafe { execve(c_path.as_ptr() as *const u8, argv_ptrs.as_ptr(), envp_ptrs.as_ptr()) };
+    last_errno()
 }
 
 pub fn uid() -> u64 {

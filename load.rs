@@ -668,31 +668,72 @@ pub struct FsSpec {
     /// The directory the guest is confined to. `None` means the sysroot, which
     /// is the directory the guest's own libraries came from.
     pub root: Option<PathBuf>,
+    /// The guest's working directory as the guest sees it. Only chroot mode
+    /// needs it: passthrough and deny both track the host's cwd, which survives
+    /// an `execv` on its own.
+    pub guest_cwd: Option<PathBuf>,
 }
 
 impl FsSpec {
     /// The view to hand the runtime, once the sysroot is known.
     fn resolve(&self, sysroot: &Path) -> FsRoot {
         let root = self.root.as_deref().unwrap_or(sysroot);
-        FsRoot::new(self.mode, root.as_os_str().as_bytes())
+        let mut fs = FsRoot::new(self.mode, root.as_os_str().as_bytes());
+        if self.mode == FsMode::Chroot {
+            if let Some(cwd) = &self.guest_cwd {
+                // The guest's path is relative to the root; `set_cwd` wants the
+                // host path the walk would produce.
+                let mut host = root.as_os_str().as_bytes().to_vec();
+                for part in cwd.as_os_str().as_bytes().split(|&b| b == b'/') {
+                    if part.is_empty() || part == b"." {
+                        continue;
+                    }
+                    if host.last() != Some(&b'/') {
+                        host.push(b'/');
+                    }
+                    host.extend_from_slice(part);
+                }
+                fs.set_cwd(&host);
+            }
+        }
+        fs
     }
 }
 
-/// Load `path`, and with `run` execute it.
+/// How cold was invoked, so a guest's `execve` can re-exec cold itself with the
+/// new image rather than replacing cold with a native process.
 ///
-/// `arch` may be `None`, in which case the ELF header decides — that is what
-/// lets `cold run` work on either arch without being told which. A `Some` that
-/// disagrees with `e_machine` is an error rather than a silent override: the
-/// caller asked for something the file is not.
-pub fn load(
-    path: &Path,
-    arch: Option<ArchKind>,
-    run: bool,
-    guest_args: &[String],
-    search: &SearchPath,
-    env: &EnvSpec,
-    fs: &FsSpec,
-) -> Result<LoadReport, String> {
+/// `flags` is the loader's own command line, already in CLI form: the new cold
+/// parses it exactly as this one did, so the two cannot drift.
+#[derive(Clone, Debug)]
+pub struct ExecSpec {
+    /// cold's own binary.
+    pub exe: PathBuf,
+    /// The loader flags to repeat, without the subcommand or the image.
+    pub flags: Vec<String>,
+}
+
+/// Everything about a load that is not the image or the guest's own command
+/// line.
+#[derive(Clone, Copy)]
+pub struct LoadConfig<'a> {
+    /// `None` lets the ELF header decide, which is what makes `cold run` work on
+    /// either arch. A `Some` that disagrees with `e_machine` is an error rather
+    /// than a silent override: the caller asked for something the file is not.
+    pub arch: Option<ArchKind>,
+    pub run: bool,
+    pub search: &'a SearchPath,
+    pub env: &'a EnvSpec,
+    pub fs: &'a FsSpec,
+    /// How to re-exec cold, for a guest `execve`.
+    pub exec: Option<&'a ExecSpec>,
+    /// The descriptor table an exec'd image inherits, as guest fd -> host fd.
+    pub inherit_fds: &'a [(u64, i32)],
+}
+
+/// Load `path`, and with `run` execute it.
+pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<LoadReport, String> {
+    let LoadConfig { arch, run, search, env, fs, exec, inherit_fds } = *cfg;
     let file = read_leaked(path)?;
     let ehdr = parse_ehdr(file)?;
     let arch = match arch {
@@ -902,7 +943,11 @@ pub fn load(
     if run {
         let (code, rtld_slots) = match arch {
             ArchKind::AArch64 => {
-                let rt = Process::new(images, scope, search.dirs.clone(), root, tp, native_base, fs);
+                let mut rt = Process::new(images, scope, search.dirs.clone(), root, tp, native_base, fs);
+                rt.set_exec(exec.cloned());
+                if !inherit_fds.is_empty() {
+                    rt.set_inherit_fds(inherit_fds.to_vec());
+                }
                 runtime::run_guest(rt, entry, &inits.run, guest_args, env, mem)?
             }
             #[cfg(feature = "rv64")]

@@ -1,0 +1,13 @@
+; `execve` re-execs cold itself, so the execed process also runs under cold.
+;
+; The guest's argv[0] has to survive as its own rather than becoming the image
+; path — a shell execs `/bin/ls` as `ls` — and the new image's exit status has
+; to reach whoever waited for this process.
+; RUN: %cold load --arch aarch64 --run %fixtures/exec.elf -- %fixtures/execchild.elf | %FileCheck %s
+
+; CHECK: {{^}}exec{{$}}
+; CHECK: {{^}}execchild{{$}}
+; CHECK: argv: custom-argv0{{$}}
+; CHECK: argv: {{.*}}execchild.elf{{$}}
+; CHECK: argv: extra{{$}}
+; CHECK: guest exit code: 42
