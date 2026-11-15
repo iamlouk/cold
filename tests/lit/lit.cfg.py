@@ -27,6 +27,14 @@ for feature in ("busybox",):
     if os.path.exists(os.path.join(repo, "examples", feature)):
         config.available_features.add(feature)
 
+# The libc sysroots are out of tree too, but almost every test needs one, so a
+# checkout without them is a setup error rather than a skip.
+for name in ("sysroot", "sysroot-riscv64"):
+    if not os.path.isdir(os.path.join(repo, "examples", name, "lib")):
+        lit_config.fatal(
+            f"examples/{name} does not resolve; run tests/fetch-sysroots.sh"
+        )
+
 config.substitutions += [
     # A guest's exit status is cold's, so a RUN line that pipes cold into
     # FileCheck would fail on a guest that exits non-zero. `%coldok` swallows

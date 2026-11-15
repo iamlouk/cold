@@ -644,9 +644,9 @@ examples/hello_glibc.c        the same through glibc's __libc_start_main
 examples/hello_musl_rv64.elf  the same source, static ET_EXEC, for the interpreter
 examples/pthreads.c           pthread_create/pthread_join through glibc
 examples/pthreads_musl.c + .elf  the same through musl, prebuilt
-examples/sysroot/             Debian aarch64 glibc sysroot (for the .so work)
-examples/sysroot-riscv64/     the rv64 musl sysroot
-examples/busybox              symlink into ~/dev/sysroots/busybox (see Tests)
+examples/sysroot              symlink into ~/dev/sysroots/glibc-aarch64 (see Tests)
+examples/sysroot-riscv64      symlink into ~/dev/sysroots/glibc-riscv64
+examples/busybox              symlink into ~/dev/sysroots/busybox
 riscv64-sim/                  submodule: the rv64 interpreter, embedded
 ```
 
@@ -655,6 +655,14 @@ riscv64-sim/                  submodule: the rv64 interpreter, embedded
 `cargo test` runs the unit tests and drives the lit/FileCheck suite in
 `tests/lit/` using the LLVM build at `~/dev/llvm-project/build/rel+deb/bin`
 (`llvm-lit`, `FileCheck`; override with `COLD_LLVM_BIN`/`COLD_BIN`).
+
+The libc sysroots and the busybox binary are **not** in the tree: they are
+megabytes of someone else's build output, and `examples/` holds a relative
+symlink into `~/dev/sysroots` for each. `tests/fetch-sysroots.sh` rebuilds the
+two libc trees from a container image (Debian for aarch64, Ubuntu 22.04 for
+riscv64, which needs qemu in the engine); busybox comes from any static build.
+A checkout without them fails at lit configuration rather than one test at a
+time.
 
 The suite is deliberately granular — one test per mechanism, not one big
 end-to-end run — so a failure names the step that broke:
