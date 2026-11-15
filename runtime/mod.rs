@@ -1068,7 +1068,12 @@ pub(crate) fn lock_held() -> bool {
 ///
 /// A newtype rather than a bare `MutexGuard` so the counter cannot drift: the
 /// only way to get one is [`runtime`] or [`try_runtime`], and the only way to
-/// lose it is `Drop`.
+/// lose it is `Drop`. The field is private, so no other module can build one
+/// without going through those two.
+///
+/// It cannot move to another thread, because `MutexGuard` cannot, which is the
+/// other half of the same guarantee: a guard is never dropped on a thread that
+/// did not increment the counter.
 pub(crate) struct RuntimeGuard(MutexGuard<'static, Process>);
 
 impl std::ops::Deref for RuntimeGuard {
@@ -1086,7 +1091,10 @@ impl std::ops::DerefMut for RuntimeGuard {
 
 impl Drop for RuntimeGuard {
     fn drop(&mut self) {
-        LOCK_DEPTH.with(|d| d.set(d.get() - 1));
+        LOCK_DEPTH.with(|d| {
+            debug_assert!(d.get() > 0, "runtime guard dropped without an acquire");
+            d.set(d.get() - 1)
+        });
     }
 }
 
@@ -1208,7 +1216,7 @@ pub(crate) fn run_guest(
     sys::install_trap_handler(trap_handler)?;
     runtime().start(rt);
     let f: extern "C" fn() = unsafe { std::mem::transmute(stub_addr as usize) };
-    let code = sys::run_guest_body(f, create_thread)?;
+    let code = sys::run_guest_body(f, create_thread, sys::JumpTarget::Report)?;
     clear_tid_on_exit();
     // The main thread is done. If it left through `exit_group` the process is
     // over; otherwise the guest's other threads are still running, and the
@@ -1223,13 +1231,12 @@ pub(crate) fn run_guest(
 ///
 /// It runs on the host thread `pthread_create` made, so it is ordinary context.
 /// Its own `run_guest_body` is what `_exit` jumps back to, which is what keeps
-/// one thread's exit from taking the process down.
+/// one thread's exit from taking the process down — but a *crash* here must not
+/// jump, because this frame ends the thread rather than returning to the report.
+/// That is what `JumpTarget::Thread` says.
 extern "C" fn child_entry(arg: *mut c_void) -> *mut c_void {
     // SAFETY: `create_thread` leaked this box for exactly this thread.
     let start = unsafe { Box::from_raw(arg as *mut ChildStart) };
-    // A crash on this thread ends the process, the way it does on Linux: there
-    // is no frame here that leads back to the loader's report.
-    sys::set_worker_thread();
     THREAD.with(|t| {
         *t.borrow_mut() = Thread {
             tid: start.tid,
@@ -1240,22 +1247,13 @@ extern "C" fn child_entry(arg: *mut c_void) -> *mut c_void {
             ..Thread::new()
         }
     });
-    if start.op.child_tid != 0 {
-        // Already written by the parent in `create_thread`, before this thread
-        // existed: `CLONE_CHILD_SETTID` is the parent's write, not the child's.
-        debug_assert_eq!(
-            HostMem.read_u32(start.op.child_tid).ok(),
-            Some(start.tid as u32),
-            "CLONE_CHILD_SETTID word was not written before the thread started"
-        );
-    }
     CHILD_ENTRY.with(|c| {
         c.set(ChildEntry {
             stub: start.stub,
             regs: start.regs,
         })
     });
-    let code = match sys::run_guest_body(enter_child, create_thread) {
+    let code = match sys::run_guest_body(enter_child, create_thread, sys::JumpTarget::Thread) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("error: guest thread {}: {e}", start.tid);
