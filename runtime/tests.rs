@@ -204,6 +204,50 @@ fn a_handler_frame_round_trips_through_sigreturn() {
     assert_eq!(thread.sig_frame, 0);
 }
 
+/// A handler can be interrupted by a *different* signal, so the frames have to
+/// chain: the inner `rt_sigreturn` must leave the outer handler's frame live, or
+/// the outer handler's own return finds nothing and the guest runs off the end of
+/// the restorer stub.
+#[test]
+fn a_nested_handler_returns_to_the_outer_one() {
+    let mut rt = with_handler(10, 0);
+    rt.sigactions[12] = Some(GuestSigaction {
+        handler: 0xbeef_1000,
+        flags: 0,
+        restorer: 0,
+        mask: 0,
+    });
+    let mut thread = Thread::new();
+    let mut mem = HostMem;
+    let stack = mem.alloc(4096).unwrap();
+    let mut uc = fake_context();
+    let ucp = uc.as_mut_ptr() as *mut c_void;
+    sys::uc_set(ucp, sys::UC_SP, stack + 4096);
+    sys::uc_set(ucp, sys::UC_PC, 0xdead_0000);
+
+    assert!(rt.deliver(&mut thread, 10, ucp, &mut mem));
+    let outer = sys::uc_get(ucp, sys::UC_SP);
+    // The guest is now running the outer handler, on its own frame.
+    assert_eq!(sys::uc_get(ucp, sys::UC_PC), 0xbeef_0000);
+
+    assert!(rt.deliver(&mut thread, 12, ucp, &mut mem));
+    let inner = sys::uc_get(ucp, sys::UC_SP);
+    assert!(inner < outer, "the inner frame must sit below the outer one");
+    assert_eq!(sys::uc_get(ucp, sys::UC_PC), 0xbeef_1000);
+
+    // The inner handler returns to the outer one, not to the interrupted guest.
+    assert!(rt.sigreturn(&mut thread, ucp, &mut mem));
+    assert_eq!(sys::uc_get(ucp, sys::UC_PC), 0xbeef_0000);
+    assert_eq!(sys::uc_get(ucp, sys::UC_SP), outer);
+    assert_eq!(thread.sig_frame, outer);
+
+    // And the outer one returns to the guest.
+    assert!(rt.sigreturn(&mut thread, ucp, &mut mem));
+    assert_eq!(sys::uc_get(ucp, sys::UC_PC), 0xdead_0000);
+    assert_eq!(sys::uc_get(ucp, sys::UC_SP), stack + 4096);
+    assert_eq!(thread.sig_frame, 0);
+}
+
 /// `SA_SIGINFO` puts the `siginfo_t` and the `ucontext` in x1 and x2, and
 /// the `siginfo_t` names the signal that arrived.
 #[test]
@@ -223,7 +267,18 @@ fn a_siginfo_handler_gets_the_signal_in_x1() {
     assert_eq!(info, sys::uc_get(ucp, sys::UC_SP) + SIGFRAME_INFO);
     assert_eq!(ucontext, sys::uc_get(ucp, sys::UC_SP) + SIGFRAME_UCONTEXT);
     assert_eq!(mem.read_u32(info).unwrap(), 12);
-    assert_eq!(mem.read_u32(info + 4).unwrap(), LINUX_SI_USER);
+    assert_eq!(mem.read_u32(info + SIGINFO_CODE).unwrap(), LINUX_SI_USER);
+}
+
+/// `siginfo_t` is `{ int si_signo; int si_errno; int si_code; ... }`, so
+/// `si_code` is the third word. Pinned with literals: a test that used the
+/// constants would move with them, and `SI_USER` is 0, so writing it at the
+/// wrong offset is invisible until a guest reads `si_code` for a signal that
+/// has a non-zero one.
+#[test]
+fn the_siginfo_layout_is_the_kernels() {
+    assert_eq!(SIGINFO_SIGNO, 0);
+    assert_eq!(SIGINFO_CODE, 8);
 }
 
 /// `SA_NODEFER` leaves the signal unblocked inside its own handler, so a
@@ -345,6 +400,33 @@ fn sigreturn_without_a_frame_is_refused() {
     assert!(!rt.sigreturn(&mut thread, ucp, &mut mem));
 }
 
+/// A signal with no handler takes its default action, which is to die from it.
+/// `deliver_pending` reports that rather than jumping itself: `siglongjmp` runs
+/// no destructors, so a jump from inside `with_thread` would leave the thread
+/// state borrowed and the next `with_thread` would panic instead of the process
+/// exiting with `128 + signal`.
+#[test]
+fn a_signal_with_no_handler_is_reported_and_leaves_the_thread_state_usable() {
+    let mut uc = fake_context();
+    let ucp = uc.as_mut_ptr() as *mut c_void;
+    with_thread(|thread| thread.sig_pending = 1 << 10);
+    assert_eq!(deliver_pending(ucp), Err(10));
+    assert!(
+        try_with_thread(|_| ()).is_some(),
+        "the thread state outlived the delivery"
+    );
+}
+
+/// A futex deadline past the end of `Instant`'s range is unreachable, so it
+/// waits for the wake like no timeout at all. `Instant + Duration` panics on
+/// the overflow, and the duration is the guest's.
+#[test]
+fn a_futex_deadline_past_the_end_of_instants_range_waits_for_the_wake() {
+    assert_eq!(futex_deadline(None), None);
+    assert_eq!(futex_deadline(Some(Duration::MAX)), None);
+    assert!(futex_deadline(Some(Duration::from_secs(1))).is_some());
+}
+
 /// A thread-local starts as the main thread, because that is the thread that
 /// exists before any `clone`. `set_tid_address` has always reported 1, and
 /// `gettid` now agrees with it.
@@ -367,6 +449,17 @@ fn guest_tids_start_after_the_main_thread() {
     assert_eq!(rt.take_tid(), FIRST_CLONE_TID);
     assert_eq!(rt.take_tid(), FIRST_CLONE_TID + 1);
     assert_ne!(FIRST_CLONE_TID, sys::pid());
+}
+
+/// The pid is skipped wherever it falls in the sequence, not just when it is
+/// the next number: a worker whose tid *is* the pid would be unreachable,
+/// because `tgkill` and `Thread::tid` both read that number as the main thread.
+#[test]
+fn a_cloned_tid_never_collides_with_the_process_id() {
+    let mut rt = Process::empty();
+    rt.next_tid = sys::pid();
+    assert_eq!(rt.take_tid(), sys::pid() + 1);
+    assert_eq!(rt.take_tid(), sys::pid() + 2);
 }
 
 /// `clone` refuses anything that is not a thread. A `fork` would need a
@@ -792,7 +885,8 @@ fn every_unsupported_syscall_is_named_the_kernels_way() {
 /// bites, because dropping it makes the host follow a link the guest asked it
 /// not to.
 #[test]
-fn the_open_flags_are_aarch64s_not_asm_generics() {    assert_eq!(LINUX_O_DIRECTORY, 0o40000);
+fn the_open_flags_are_aarch64s_not_asm_generics() {
+    assert_eq!(LINUX_O_DIRECTORY, 0o40000);
     assert_eq!(LINUX_O_NOFOLLOW, 0o100000);
     // `O_LARGEFILE` is the value asm-generic gives `O_NOFOLLOW`, and confusing
     // the two is exactly the bug this pins down.
@@ -802,4 +896,51 @@ fn the_open_flags_are_aarch64s_not_asm_generics() {    assert_eq!(LINUX_O_DIRECT
     assert_eq!(host & sys::O_NOFOLLOW, sys::O_NOFOLLOW);
     assert_eq!(host & sys::O_DIRECTORY, 0);
     assert_eq!(host_open_flags(LINUX_O_DIRECTORY) & sys::O_DIRECTORY, sys::O_DIRECTORY);
+}
+
+/// `writev` stops at the first short write and reports what it wrote. Skipping
+/// ahead to the next iovec would drop the tail of the one that did not fit and
+/// then report the *next* write's failure, so the guest would lose bytes it was
+/// told were never written.
+///
+/// A pipe is the only place a short write is reachable: a regular file takes
+/// everything. Filling it and draining less than one iovec makes the first write
+/// short and the second fail, which is exactly the case the loop has to stop on.
+#[test]
+fn a_short_writev_reports_what_it_wrote_and_stops() {
+    /// More than `PIPE_BUF`, so a partial write is allowed rather than `EAGAIN`.
+    const CHUNK: usize = 2000;
+    /// The room the drain leaves, which is less than one chunk.
+    const ROOM: usize = 600;
+
+    let (read, write) = sys::pipe_pair().expect("pipe");
+    let cur = sys::fcntl_fd(write, sys::F_GETFL, 0).expect("F_GETFL");
+    sys::fcntl_fd(write, sys::F_SETFL, cur | sys::O_NONBLOCK).expect("F_SETFL");
+    // Fill the pipe, so the only room left is what the drain makes.
+    let filler = [b'z'; 4096];
+    let mut filled = 0usize;
+    while let Ok(n) = sys::write_fd(write, &filler) {
+        filled += n;
+    }
+    let mut drained = [0u8; ROOM];
+    assert_eq!(sys::read_fd(read, &mut drained).expect("drain"), ROOM);
+
+    let op = BlockingOp::Writev {
+        host: write,
+        chunks: vec![vec![b'a'; CHUNK], vec![b'b'; CHUNK]],
+    };
+    let Outcome::Value(written) = op.perform() else {
+        panic!("a short writev must report a count, not an error");
+    };
+    assert_eq!(written, ROOM as u64, "the count is what actually reached the pipe");
+
+    // The filler is still ahead of it in the pipe; past that, only the first chunk.
+    let mut rest = vec![0u8; filled - ROOM];
+    assert_eq!(sys::read_fd(read, &mut rest).expect("drain the filler"), rest.len());
+    let mut got = [0u8; ROOM];
+    assert_eq!(sys::read_fd(read, &mut got).expect("read back"), ROOM);
+    assert!(got.iter().all(|&b| b == b'a'), "the second iovec was written");
+
+    let _ = sys::close_fd(read);
+    let _ = sys::close_fd(write);
 }

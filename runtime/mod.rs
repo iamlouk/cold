@@ -293,6 +293,10 @@ pub(crate) const TMS_SIZE: usize = 32;
 
 /// `struct rusage` is two `timeval`s and fourteen `long`s, 144 bytes, same order on both.
 pub(crate) const RUSAGE_SIZE: usize = 144;
+/// `ru_maxrss` is the third field, after the two `timeval`s.
+pub(crate) const RUSAGE_MAXRSS: usize = 2;
+/// Darwin reports `ru_maxrss` in bytes, Linux in KiB.
+pub(crate) const BYTES_PER_KIB: i64 = 1024;
 
 /// `struct pollfd` is `{ int fd; short events; short revents; }` on both systems.
 pub(crate) const POLLFD_SIZE: usize = 8;
@@ -328,6 +332,10 @@ pub(crate) const LINUX_SS_DISABLE: u32 = 2;
 
 /// `siginfo_t` is 128 bytes; cold fills the three leading `int`s.
 pub(crate) const SIGINFO_SIZE: usize = 128;
+/// `{ int si_signo; int si_errno; int si_code; ... }`: `si_code` is the *third* word, and
+/// `si_errno` stays zero.
+pub(crate) const SIGINFO_SIGNO: u64 = 0;
+pub(crate) const SIGINFO_CODE: u64 = 8;
 /// `si_code` for a signal the process sent itself.
 pub(crate) const LINUX_SI_USER: u32 = 0;
 
@@ -350,7 +358,10 @@ pub(crate) const SIGFRAME_PC: u64 = SIGFRAME_SP + 8;
 /// `cpsr`, so the guest's condition flags survive a handler.
 pub(crate) const SIGFRAME_PSTATE: u64 = SIGFRAME_PC + 8;
 pub(crate) const SIGFRAME_MASK: u64 = SIGFRAME_PSTATE + 8;
-pub(crate) const SIGFRAME_SIZE: u64 = SIGFRAME_MASK + 8;
+/// The frame of the handler this one interrupted, or 0. A handler can be interrupted by another
+/// signal, and each `rt_sigreturn` has to find the frame that was live when its own was built.
+pub(crate) const SIGFRAME_PREV: u64 = SIGFRAME_MASK + 8;
+pub(crate) const SIGFRAME_SIZE: u64 = SIGFRAME_PREV + 8;
 /// The guest's `sp` must be 16-byte aligned at a call, so the frame is too.
 pub(crate) const SIGFRAME_ALIGN: u64 = 16;
 
@@ -634,7 +645,8 @@ pub(crate) struct Thread {
     sig_pending: u64,
     /// The guest's alternate stack, if it set one.
     sig_altstack: Option<GuestAltStack>,
-    /// The frame a running guest handler will `rt_sigreturn` from, or 0. One at a time.
+    /// The frame a running guest handler will `rt_sigreturn` from, or 0. Frames chain through
+    /// [`SIGFRAME_PREV`], so a handler interrupted by another signal returns to the right one.
     sig_frame: u64,
     /// This thread's thread pointer, or `None` for the main thread, whose pointer lives
     /// in [`Process::tp`]. `None` rather than 0, because `clone(CLONE_SETTLS, …, tls = 0)`
@@ -927,7 +939,16 @@ impl BlockingOp {
                 let mut total = 0u64;
                 for chunk in chunks {
                     match sys::write_fd(*host, chunk) {
-                        Ok(n) => total += n as u64,
+                        Ok(n) => {
+                            total += n as u64;
+                            // A short write means the rest of this iovec did not fit; Linux stops
+                            // there rather than skipping ahead to the next one.
+                            if n < chunk.len() {
+                                break;
+                            }
+                        }
+                        // Bytes already written are reported, as Linux does.
+                        Err(_) if total > 0 => break,
                         Err(e) => return Outcome::Err(guest_errno(e)),
                     }
                 }
@@ -956,33 +977,27 @@ impl BlockingOp {
                 timeout,
             } => {
                 let mut woken = waiter.woken.lock().unwrap_or_else(|e| e.into_inner());
-                let timed_out = match timeout {
-                    None => {
-                        while !*woken {
-                            woken = waiter.cv.wait(woken).unwrap_or_else(|e| e.into_inner());
-                        }
-                        false
-                    }
-                    Some(d) => {
-                        let deadline = Instant::now() + *d;
-                        while !*woken {
+                let deadline = futex_deadline(*timeout);
+                while !*woken {
+                    woken = match deadline {
+                        None => waiter.cv.wait(woken).unwrap_or_else(|e| e.into_inner()),
+                        Some(deadline) => {
                             let left = deadline.saturating_duration_since(Instant::now());
                             if left.is_zero() {
                                 break;
                             }
-                            let (guard, _) = waiter
+                            waiter
                                 .cv
                                 .wait_timeout(woken, left)
-                                .unwrap_or_else(|e| e.into_inner());
-                            woken = guard;
+                                .unwrap_or_else(|e| e.into_inner())
+                                .0
                         }
-                        !*woken
-                    }
-                };
+                    };
+                }
                 Outcome::Futex {
                     addr: *addr,
                     waiter: Arc::clone(waiter),
-                    timed_out,
+                    timed_out: !*woken,
                 }
             }
             BlockingOp::Pread {
@@ -1050,7 +1065,9 @@ impl BlockingOp {
             },
             BlockingOp::Sleep { dur, rem } => {
                 let req = sys::Timespec {
-                    tv_sec: dur.as_secs() as i64,
+                    // Clamped: `as i64` goes negative past `i64::MAX` seconds, which `nanosleep`
+                    // rejects, and the guest would see `EINTR` for a request it never made.
+                    tv_sec: dur.as_secs().min(i64::MAX as u64) as i64,
                     tv_nsec: dur.subsec_nanos() as i64,
                 };
                 match sys::nanosleep_for(&req) {
@@ -1100,6 +1117,13 @@ impl BlockingOp {
             }
         }
     }
+}
+
+/// The instant a futex wait sleeps until, or `None` for "until woken". A guest can name a deadline
+/// past the end of `Instant`'s range, where `+` would panic; such a deadline is unreachable, so it
+/// waits like no timeout at all.
+fn futex_deadline(timeout: Option<Duration>) -> Option<Instant> {
+    timeout.and_then(|d| Instant::now().checked_add(d))
 }
 
 /// Apply `pipe2`'s flags to both ends of a fresh host pipe.
@@ -1174,8 +1198,7 @@ pub(crate) fn commit(out: Outcome, mem: &mut dyn Mem) -> u64 {
                 return errno(LINUX_EFAULT);
             }
             if let Some(mut usage) = usage {
-                // `ru_maxrss` is bytes here and KiB on Linux.
-                usage[2] /= 1024;
+                usage[RUSAGE_MAXRSS] /= BYTES_PER_KIB;
                 let mut out = [0u8; RUSAGE_SIZE];
                 for (i, v) in usage.iter().enumerate() {
                     out[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
@@ -1340,17 +1363,7 @@ pub(crate) fn run_guest(
     let hook = install_dlfcn_hook(&rt.images, &rt.global, mem)?;
 
     // The stub gets its own JIT page: XNU allows only one non-contiguous RX seal per JIT mapping.
-    let stub_addr = mem.alloc_code(sys::host_page_size())?;
-    let stub = aarch64::entry_stub(entry, stack_top, inits);
-    if stub.len() > sys::host_page_size() {
-        return Err(format!(
-            "entry stub is {} bytes, more than one host page ({} initialisers)",
-            stub.len(),
-            inits.len()
-        ));
-    }
-    mem.copy_to(stub_addr, &stub)?;
-    mem.seal_exec(stub_addr, stub.len() as u64)?;
+    let stub_addr = emit_code(mem, &aarch64::entry_stub(entry, stack_top, inits))?;
 
     if sys::debug_enabled() {
         eprintln!(
@@ -1528,7 +1541,7 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
     if imm == Some(aarch64::BRK_RESUME) {
         // The trampoline is done. A signal that arrived meanwhile is folded in first.
         sys::tramp_resume(uc);
-        deliver_pending(uc);
+        deliver_or_die(uc);
         return;
     }
     if let Some(call) = imm.and_then(DlCall::from_imm) {
@@ -1571,7 +1584,7 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
         return;
     }
     // Last, because `deliver` rewrites the context the guest is about to resume from.
-    deliver_pending(uc);
+    deliver_or_die(uc);
 }
 
 /// Where a syscall is translated: ordinary context, on a cold stack, reached by `sigreturn`
@@ -1830,7 +1843,14 @@ impl Process {
         );
         // An exec'd image brings its own table; a fresh load keeps the guest's.
         self.fds = match self.inherit_fds.take() {
-            Some(inherit) => Process::fds_from(&inherit),
+            Some(inherit) => {
+                // The old image's descriptors went with it. `seeded` dup'ed 0/1/2 without
+                // `CLOEXEC`, so they survived the exec and would leak one set per `execve`.
+                for entry in carried.fds.iter().flatten().filter(|e| e.owned) {
+                    let _ = sys::close_fd(entry.fd);
+                }
+                Process::fds_from(&inherit)
+            }
             None => carried.fds,
         };
         self.heap_base = carried.heap_base;
@@ -1858,14 +1878,15 @@ impl Process {
         ArchKind::from_machine(self.images.first()?.ehdr.machine)
     }
 
-    /// The next guest tid, skipping the process id so the main thread's tid stays
-    /// unique. Called before the host thread exists, so a failed `pthread_create` burns a tid, as on Linux.
+    /// The next guest tid, skipping the process id: the main thread's tid *is* the pid, and
+    /// `tgkill` addresses a thread by tid, so a worker with the same number would be unreachable.
+    /// Called before the host thread exists, so a failed `pthread_create` burns a tid, as on Linux.
     pub(crate) fn take_tid(&mut self) -> u64 {
-        let tid = self.next_tid;
-        self.next_tid += 1;
-        if self.next_tid == sys::pid() {
-            self.next_tid += 1;
+        let mut tid = self.next_tid;
+        if tid == sys::pid() {
+            tid += 1;
         }
+        self.next_tid = tid + 1;
         tid
     }
 

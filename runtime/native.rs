@@ -39,13 +39,16 @@ pub(crate) const NATIVE_SYMBOLS: &[Native] = &[
 /// cold claims, or a sequence abort reads as a TLS load.
 pub(crate) const RSEQ_SIG_BRK_IMM: u16 = 0x45E0;
 
+/// The bytes one stub occupies: `brk`, `ldr` from the literal pool, `br`, and the literal.
+const STUB_SIZE: usize = aarch64::NATIVE_STUB_WORDS * aarch64::INSN_SIZE;
+/// The smallest host page, which is what `emit_code` allocates for the whole table.
+const STUB_PAGE: usize = 4096;
+
 // The `brk` immediates cold claims must be disjoint: one immediate, one meaning.
 const _: () = assert!(aarch64::BRK_SYSCALL < aarch64::BRK_LOADER);
 const _: () = assert!(crate::rtld::dlfcn::ENTRIES <= (aarch64::BRK_THREAD_START - aarch64::BRK_LOADER) as usize);
 // Every stub must fit the one page `install_native_stubs` allocates.
-const _: () = assert!(
-    NATIVE_SYMBOLS.len() * aarch64::NATIVE_STUB_WORDS * aarch64::INSN_SIZE <= 4096
-);
+const _: () = assert!(NATIVE_SYMBOLS.len() * STUB_SIZE <= STUB_PAGE);
 const _: () = assert!(aarch64::BRK_THREAD_START < aarch64::BRK_TPIDR);
 const _: () = assert!(aarch64::BRK_TPIDR < aarch64::BRK_TPIDR_SET);
 // `BRK_TPIDR_SET + rt` for `rt` in 0..31, and a `brk` immediate is 16 bits.
@@ -65,10 +68,12 @@ pub(crate) fn native_pthread_self(rt: &mut Process, thread: &mut Thread, _mem: &
     thread_tp(rt, thread)
 }
 
+/// `getpid()`: the host's, so the guest agrees with the filesystem it reads.
 pub(crate) fn native_getpid(_rt: &mut Process, _thread: &mut Thread, _mem: &mut dyn Mem) -> u64 {
     sys::pid()
 }
 
+/// `gettid()`: this thread's guest tid, which is the pid for the main thread.
 pub(crate) fn native_gettid(_rt: &mut Process, thread: &mut Thread, _mem: &mut dyn Mem) -> u64 {
     thread.tid()
 }
@@ -91,15 +96,13 @@ pub(crate) fn native_stub_addr(base: u64, name: &str) -> Option<u64> {
         return None;
     }
     let i = NATIVE_SYMBOLS.iter().position(|n| n.name == name)?;
-    Some(base + (i * aarch64::NATIVE_STUB_WORDS * aarch64::INSN_SIZE) as u64)
+    Some(base + (i * STUB_SIZE) as u64)
 }
 
 /// Allocate the page of native-symbol stubs and return its base. One page holds every stub, sealed
 /// RX: they are code and never change.
 pub(crate) fn install_native_stubs(mem: &mut dyn Mem) -> Result<u64, String> {
-    let mut code = Vec::with_capacity(
-        NATIVE_SYMBOLS.len() * aarch64::NATIVE_STUB_WORDS * aarch64::INSN_SIZE,
-    );
+    let mut code = Vec::with_capacity(NATIVE_SYMBOLS.len() * STUB_SIZE);
     for n in NATIVE_SYMBOLS {
         for w in aarch64::native_stub(n.shim as usize as u64) {
             code.extend_from_slice(&w.to_le_bytes());

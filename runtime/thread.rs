@@ -34,8 +34,7 @@ fn clear_tid_words(words: &[u64]) {
 /// Create the guest thread a `clone` asked for, and return the value the guest should see in x0.
 /// Runs in the syscall trampoline, which is ordinary context: `pthread_create` is not
 /// async-signal-safe.
-pub(crate) fn create_thread(start: Box<ChildStart>) -> u64 {
-    let mut start = start;
+pub(crate) fn create_thread(mut start: Box<ChildStart>) -> u64 {
     let stub = match runtime().thread_stub() {
         Ok(stub) => stub,
         Err(e) => {
@@ -72,8 +71,7 @@ pub(crate) fn create_thread(start: Box<ChildStart>) -> u64 {
 }
 
 /// Clear this thread's `clear_child_tid` word and wake whoever is waiting on it, which is what
-/// `pthread_join` does. The write and the wake are one step: a joiner that saw the zero and then
-/// slept would never be woken.
+/// `pthread_join` does. The write precedes the wake, so a joiner cannot sleep on a zeroed word.
 pub(crate) fn clear_tid_on_exit() {
     let addr = with_thread(|t| t.clear_tid);
     if addr != 0 {

@@ -43,21 +43,32 @@ pub(crate) fn hold_signal(sig: u64) {
 
 /// Enter the guest's handler for the first signal that is waiting. A signal that arrives
 /// mid-syscall waits in `sig_pending` until the trap has finished.
-pub(crate) fn deliver_pending(uc: *mut c_void) {
+///
+/// `Err(sig)` means the signal has no handler, so the caller's only recourse is to die from it.
+/// The jump has to happen out there: `siglongjmp` runs no destructors, so jumping from inside
+/// `with_thread` would leave the thread state borrowed for the rest of the process.
+pub(crate) fn deliver_pending(uc: *mut c_void) -> Result<(), u64> {
     with_thread(|thread| {
         let mut rt = runtime();
         thread.sig_pending |= take_held_signals();
         let Some(sig) = rt.take_pending(thread) else {
-            return;
+            return Ok(());
         };
-        if !rt.deliver(thread, sig, uc, &mut HostMem) {
-            // No handler, so the default action is to die from it. The guard is dropped first, or
-            // the jump would leave the lock held.
-            drop(rt);
-            let darwin = sys::linux_to_darwin_signal(sig).unwrap_or(sig as i32);
-            sys::jump_out(sys::SIGNAL_BASE + darwin);
+        if rt.deliver(thread, sig, uc, &mut HostMem) {
+            Ok(())
+        } else {
+            Err(sig)
         }
-    });
+    })
+}
+
+/// [`deliver_pending`], taking the default action when there is no handler: die from the signal,
+/// which a shell reports as `128 + the Darwin number`.
+pub(crate) fn deliver_or_die(uc: *mut c_void) {
+    if let Err(sig) = deliver_pending(uc) {
+        let darwin = sys::linux_to_darwin_signal(sig).unwrap_or(sig as i32);
+        sys::jump_out(sys::SIGNAL_BASE + darwin);
+    }
 }
 
 /// The host handler for a signal the guest asked to catch. It does not call the guest's handler: it
@@ -101,8 +112,8 @@ pub(crate) fn guest_args(uc: *mut c_void) -> [u64; 6] {
 
 impl Process {
     /// `rt_sigaction`: record the guest's handler and install cold's own for the same signal, so
-    /// delivery reaches `guest_signal_handler`. `SIGTRAP`, `SIGSEGV` and `SIGBUS` are refused with
-    /// `EINVAL`: cold owns all three.
+    /// delivery reaches `guest_signal_handler`. `SIGKILL` and `SIGSTOP` are uncatchable, and
+    /// `SIGTRAP`/`SIGSEGV`/`SIGBUS` are cold's own, so all five are `EINVAL`.
     pub(crate) fn sigaction(
         &mut self,
         sig: u64,
@@ -322,8 +333,8 @@ impl Process {
         let sp = sys::uc_get(uc, sys::UC_SP);
         let frame = sp.saturating_sub(SIGFRAME_SIZE) & !(SIGFRAME_ALIGN - 1);
         let mut info = [0u8; SIGINFO_SIZE];
-        info[..4].copy_from_slice(&(sig as u32).to_le_bytes());
-        info[4..8].copy_from_slice(&LINUX_SI_USER.to_le_bytes());
+        info[SIGINFO_SIGNO as usize..][..4].copy_from_slice(&(sig as u32).to_le_bytes());
+        info[SIGINFO_CODE as usize..][..4].copy_from_slice(&LINUX_SI_USER.to_le_bytes());
         let written = mem
             .copy_to(frame + SIGFRAME_INFO, &info)
             // A placeholder, not Linux's `ucontext_t`: dereferencing it gets zeroes.
@@ -338,7 +349,8 @@ impl Process {
             .and_then(|()| mem.write_u64(frame + SIGFRAME_SP, sp))
             .and_then(|()| mem.write_u64(frame + SIGFRAME_PC, sys::uc_get(uc, sys::UC_PC)))
             .and_then(|()| mem.write_u64(frame + SIGFRAME_PSTATE, sys::uc_get(uc, sys::UC_CPSR)))
-            .and_then(|()| mem.write_u64(frame + SIGFRAME_MASK, thread.sig_blocked));
+            .and_then(|()| mem.write_u64(frame + SIGFRAME_MASK, thread.sig_blocked))
+            .and_then(|()| mem.write_u64(frame + SIGFRAME_PREV, thread.sig_frame));
         if written.is_err() {
             return false;
         }
@@ -381,11 +393,12 @@ impl Process {
             };
             *slot = v;
         }
-        let (Ok(sp), Ok(pc), Ok(pstate), Ok(mask)) = (
+        let (Ok(sp), Ok(pc), Ok(pstate), Ok(mask), Ok(prev)) = (
             mem.read_u64(frame + SIGFRAME_SP),
             mem.read_u64(frame + SIGFRAME_PC),
             mem.read_u64(frame + SIGFRAME_PSTATE),
             mem.read_u64(frame + SIGFRAME_MASK),
+            mem.read_u64(frame + SIGFRAME_PREV),
         ) else {
             return false;
         };
@@ -396,7 +409,7 @@ impl Process {
         sys::uc_set(uc, sys::UC_PC, pc);
         sys::uc_set(uc, sys::UC_CPSR, pstate);
         thread.sig_blocked = mask;
-        thread.sig_frame = 0;
+        thread.sig_frame = prev;
         true
     }
 
