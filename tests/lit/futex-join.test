@@ -1,0 +1,7 @@
+; The payoff: `pthread_join`'s wait. A thread exits, CLONE_CHILD_CLEARTID clears
+; its tid word and futex-wakes it, and the joiner sleeps until then. Before the
+; futex table existed the joiner spun on the word, which is why this test would
+; have passed either way — what it pins down is that the clear and the wake are
+; one step, so a joiner that saw the zero cannot then sleep forever.
+; RUN: %cold load --arch aarch64 --run %fixtures/futexjoin.elf | %FileCheck %s
+; CHECK: guest exit code: 0

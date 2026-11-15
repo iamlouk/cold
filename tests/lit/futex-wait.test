@@ -1,0 +1,6 @@
+; FUTEX_WAIT really blocks and FUTEX_WAKE really wakes. A stub that returned 0
+; from every futex op would pass a "did the call return" check, so the fixture
+; asserts the wake's *count*: 1 when a waiter is there, 0 when the table is
+; empty. That is the difference between a table and a lie.
+; RUN: %cold load --arch aarch64 --run %fixtures/futexwait.elf | %FileCheck %s
+; CHECK: guest exit code: 0

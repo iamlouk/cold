@@ -172,6 +172,9 @@ pub struct Timespec {
 }
 
 pub const CLOCK_REALTIME: i32 = 0;
+/// Darwin's `CLOCK_MONOTONIC`. `futex`'s absolute timeouts are measured against
+/// it unless `FUTEX_CLOCK_REALTIME` says otherwise.
+pub const CLOCK_MONOTONIC: i32 = 6;
 
 extern "C" {
     pub fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;

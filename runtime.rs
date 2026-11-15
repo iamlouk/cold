@@ -25,7 +25,8 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::aarch64;
 use crate::arch::ArchKind;
@@ -108,6 +109,21 @@ const LINUX_ELOOP: u64 = 40;
 const LINUX_EOVERFLOW: u64 = 75;
 const LINUX_ESTALE: u64 = 116;
 const LINUX_EDQUOT: u64 = 122;
+const LINUX_ETIMEDOUT: u64 = 110;
+
+// `futex` operations. The low seven bits are the command; the flags above them
+// are orthogonal, which is why `futex_cmd` masks rather than matches.
+const FUTEX_WAIT: u32 = 0;
+const FUTEX_WAKE: u32 = 1;
+const FUTEX_REQUEUE: u32 = 3;
+const FUTEX_CMP_REQUEUE: u32 = 4;
+const FUTEX_WAKE_OP: u32 = 5;
+const FUTEX_WAIT_BITSET: u32 = 9;
+const FUTEX_WAKE_BITSET: u32 = 10;
+const FUTEX_CMD_MASK: u64 = 0x7f;
+const FUTEX_CLOCK_REALTIME: u64 = 256;
+/// `FUTEX_WAIT` and `FUTEX_WAKE` are the bitset forms with every bit set.
+const FUTEX_BITSET_MATCH_ANY: u32 = 0xffff_ffff;
 
 // The Darwin numbers that differ from the Linux ones above. Everything not
 // listed is the same number on both, which is why `guest_errno` can default to
@@ -399,6 +415,106 @@ struct HostFd {
     owned: bool,
 }
 
+/// One thread asleep on a futex word.
+///
+/// The `Mutex`/`Condvar` pair is the host primitive the sleeper actually blocks
+/// on, and it is per waiter rather than per word: `FUTEX_WAKE` has to be able to
+/// wake exactly one of the threads on a word, and a shared condvar would wake
+/// all of them.
+///
+/// `woken` is the flag `FUTEX_WAKE` sets. It is a `Mutex<bool>` rather than an
+/// atomic because the waiter has to check it and then sleep without a gap, which
+/// is what the condvar's own lock gives for free.
+pub(crate) struct FutexWaiter {
+    woken: Mutex<bool>,
+    cv: Condvar,
+    /// Which `FUTEX_WAIT_BITSET` bitsets this waiter accepts. `FUTEX_WAKE`
+    /// matches every bit, so a plain wait is `FUTEX_BITSET_MATCH_ANY`.
+    bitset: u32,
+}
+
+/// The threads asleep on each futex word, keyed by guest address.
+///
+/// Guarded by the runtime lock, not a lock of its own. The value check and the
+/// enqueue in `FUTEX_WAIT` have to be atomic against `FUTEX_WAKE`, or a wake
+/// that lands between them is lost and the waiter sleeps forever; both run under
+/// the runtime lock, so that is the lock that makes them atomic. The *sleep*
+/// itself is not under it — that is the whole point of [`BlockingOp`].
+#[derive(Default)]
+struct FutexTable {
+    waiters: HashMap<u64, Vec<Arc<FutexWaiter>>>,
+}
+
+impl FutexTable {
+    /// Put `waiter` to sleep on `addr`. The caller has already checked the word.
+    fn enqueue(&mut self, addr: u64, waiter: Arc<FutexWaiter>) {
+        self.waiters.entry(addr).or_default().push(waiter);
+    }
+
+    /// Wake up to `count` waiters on `addr` whose bitset intersects `bitset`,
+    /// and return how many were woken.
+    ///
+    /// A woken waiter is removed here rather than by the waiter itself: it is
+    /// about to be scheduled, and leaving it in the list would let a second
+    /// `FUTEX_WAKE` count it twice.
+    fn wake(&mut self, addr: u64, count: u32, bitset: u32) -> u32 {
+        let Some(list) = self.waiters.get_mut(&addr) else {
+            return 0;
+        };
+        let mut woken = 0;
+        let mut i = 0;
+        while i < list.len() && woken < count {
+            if list[i].bitset & bitset != 0 {
+                let waiter = list.remove(i);
+                *waiter.woken.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                waiter.cv.notify_one();
+                woken += 1;
+            } else {
+                i += 1;
+            }
+        }
+        if list.is_empty() {
+            self.waiters.remove(&addr);
+        }
+        woken
+    }
+
+    /// Move up to `count` waiters from `from` to `to`, and return how many moved.
+    ///
+    /// This is what `pthread_cond_broadcast` uses: the waiters are queued on the
+    /// condition variable's own word, and moving them to the mutex's word means
+    /// they contend for the mutex instead of all waking to find it taken.
+    fn requeue(&mut self, from: u64, to: u64, count: u32) -> u32 {
+        let Some(list) = self.waiters.get_mut(&from) else {
+            return 0;
+        };
+        let moved: Vec<Arc<FutexWaiter>> = list.drain(..count.min(list.len() as u32) as usize).collect();
+        if list.is_empty() {
+            self.waiters.remove(&from);
+        }
+        let n = moved.len() as u32;
+        if n > 0 {
+            self.waiters.entry(to).or_default().extend(moved);
+        }
+        n
+    }
+
+    /// Drop a waiter that is leaving `FUTEX_WAIT` on its own — it timed out, or
+    /// a signal interrupted it. A waiter `wake` already removed is not here, and
+    /// that is not an error.
+    fn remove(&mut self, addr: u64, waiter: &Arc<FutexWaiter>) {
+        let Some(list) = self.waiters.get_mut(&addr) else {
+            return;
+        };
+        if let Some(i) = list.iter().position(|w| Arc::ptr_eq(w, waiter)) {
+            list.remove(i);
+        }
+        if list.is_empty() {
+            self.waiters.remove(&addr);
+        }
+    }
+}
+
 /// The half of the loader's state that every thread shares.
 ///
 /// There is exactly one of these: the one behind [`RUNTIME`]. `Process::new`
@@ -495,6 +611,8 @@ pub(crate) struct Process {
     /// The page holding cold's own implementations of guest symbols, or 0 when
     /// none was allocated. See [`NATIVE_SYMBOLS`].
     native_base: u64,
+    /// The threads asleep on each futex word.
+    futex: FutexTable,
 }
 
 /// The half of the loader's state that belongs to one thread.
@@ -740,6 +858,14 @@ pub(crate) enum BlockingOp {
     /// build the frame, so signalling it while holding the lock would only park
     /// the signal until the target's next trap.
     Signal { handle: HostThread, sig: i32 },
+    /// `futex`: the waiter is already in the table, so a `FUTEX_WAKE` that lands
+    /// between `translate` and here cannot be lost. `timeout` is already a
+    /// duration from now, because reading the guest's `timespec` needs `Mem`.
+    FutexWait {
+        addr: u64,
+        waiter: Arc<FutexWaiter>,
+        timeout: Option<Duration>,
+    },
 }
 
 /// What a [`BlockingOp`] produced.
@@ -752,6 +878,13 @@ pub(crate) enum Outcome {
     Err(u64),
     /// A host descriptor to install in the table.
     Fd(i32),
+    /// A `futex` wait that finished. `commit` takes the waiter out of the table
+    /// and turns `timed_out` into the guest's return value.
+    Futex {
+        addr: u64,
+        waiter: Arc<FutexWaiter>,
+        timed_out: bool,
+    },
 }
 
 impl BlockingOp {
@@ -800,6 +933,41 @@ impl BlockingOp {
                 Ok(()) => Outcome::Value(0),
                 Err(e) => Outcome::Err(guest_errno(e)),
             },
+            BlockingOp::FutexWait {
+                addr,
+                waiter,
+                timeout,
+            } => {
+                let mut woken = waiter.woken.lock().unwrap_or_else(|e| e.into_inner());
+                let timed_out = match timeout {
+                    None => {
+                        while !*woken {
+                            woken = waiter.cv.wait(woken).unwrap_or_else(|e| e.into_inner());
+                        }
+                        false
+                    }
+                    Some(d) => {
+                        let deadline = Instant::now() + *d;
+                        while !*woken {
+                            let left = deadline.saturating_duration_since(Instant::now());
+                            if left.is_zero() {
+                                break;
+                            }
+                            let (guard, _) = waiter
+                                .cv
+                                .wait_timeout(woken, left)
+                                .unwrap_or_else(|e| e.into_inner());
+                            woken = guard;
+                        }
+                        !*woken
+                    }
+                };
+                Outcome::Futex {
+                    addr: *addr,
+                    waiter: Arc::clone(waiter),
+                    timed_out,
+                }
+            }
         }
     }
 }
@@ -831,6 +999,20 @@ fn commit(out: Outcome, mem: &mut dyn Mem) -> u64 {
                 errno(LINUX_EMFILE)
             }
         },
+        Outcome::Futex {
+            addr,
+            waiter,
+            timed_out,
+        } => {
+            // A waiter `wake` already took out of the table is not there, and
+            // that is the normal case for a woken one.
+            runtime().futex.remove(addr, &waiter);
+            if timed_out {
+                errno(LINUX_ETIMEDOUT)
+            } else {
+                0
+            }
+        }
     }
 }
 
@@ -981,6 +1163,7 @@ impl Process {
             exiting: false,
             thread_stub: 0,
             native_base: 0,
+            futex: FutexTable::default(),
         }
     }
 
@@ -1424,6 +1607,164 @@ impl Process {
         }
     }
 
+    /// `futex`: the guest's half of every blocking primitive it has.
+    ///
+    /// The shape is Linux's: the word is checked and the waiter enqueued under
+    /// the runtime lock, so a `FUTEX_WAKE` cannot slip between the two and be
+    /// lost. The sleep itself is a [`BlockingOp`], because holding the runtime
+    /// lock across it would stall every other thread's next syscall.
+    ///
+    /// `FUTEX_PRIVATE_FLAG` is accepted and ignored: cold has one address space,
+    /// so a private futex and a shared one are the same word. `FUTEX_CLOCK_REALTIME`
+    /// only changes which clock an absolute timeout is measured against.
+    fn futex(&mut self, a: [u64; 6], mem: &mut dyn Mem) -> SysResult {
+        let (uaddr, op, val, timeout_ptr, uaddr2, val3) = (a[0], a[1], a[2], a[3], a[4], a[5]);
+        let cmd = (op & FUTEX_CMD_MASK) as u32;
+        let realtime = op & FUTEX_CLOCK_REALTIME != 0;
+
+        // Every op but WAKE and REQUEUE reads the word, and a bad pointer is
+        // EFAULT rather than a fault.
+        let word = |mem: &mut dyn Mem| -> Result<u32, u64> {
+            mem.read_u32(uaddr).map_err(|_| errno(LINUX_EFAULT))
+        };
+
+        match cmd {
+            FUTEX_WAIT | FUTEX_WAIT_BITSET => {
+                let bitset = if cmd == FUTEX_WAIT {
+                    FUTEX_BITSET_MATCH_ANY
+                } else {
+                    // A zero bitset would wait for a wake that can never match.
+                    if val3 as u32 == 0 {
+                        return SysResult::Value(errno(LINUX_EINVAL));
+                    }
+                    val3 as u32
+                };
+                // The check and the enqueue are both under the runtime lock, so
+                // a wake that lands after this point finds the waiter.
+                match word(mem) {
+                    Ok(w) if w as u64 == val => {}
+                    Ok(_) => return SysResult::Value(errno(LINUX_EAGAIN)),
+                    Err(e) => return SysResult::Value(e),
+                }
+                let timeout = match self.futex_timeout(cmd, timeout_ptr, realtime, mem) {
+                    Ok(t) => t,
+                    Err(e) => return SysResult::Value(e),
+                };
+                let waiter = Arc::new(FutexWaiter {
+                    woken: Mutex::new(false),
+                    cv: Condvar::new(),
+                    bitset,
+                });
+                self.futex.enqueue(uaddr, Arc::clone(&waiter));
+                SysResult::Blocking(BlockingOp::FutexWait {
+                    addr: uaddr,
+                    waiter,
+                    timeout,
+                })
+            }
+            FUTEX_WAKE | FUTEX_WAKE_BITSET => {
+                let bitset = if cmd == FUTEX_WAKE {
+                    FUTEX_BITSET_MATCH_ANY
+                } else {
+                    val3 as u32
+                };
+                SysResult::Value(self.futex.wake(uaddr, val as u32, bitset) as u64)
+            }
+            FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
+                // `val` is how many to wake on `uaddr`, `a[3]` how many to move
+                // to `uaddr2`. CMP_REQUEUE checks the word first, which is what
+                // makes it usable: a broadcast that raced with a signal has to
+                // be a no-op, not a requeue of waiters that already left.
+                if cmd == FUTEX_CMP_REQUEUE {
+                    match word(mem) {
+                        Ok(w) if w as u64 == val3 => {}
+                        Ok(_) => return SysResult::Value(errno(LINUX_EAGAIN)),
+                        Err(e) => return SysResult::Value(e),
+                    }
+                }
+                let woken = self.futex.wake(uaddr, val as u32, FUTEX_BITSET_MATCH_ANY);
+                let moved = self.futex.requeue(uaddr, uaddr2, timeout_ptr as u32);
+                SysResult::Value((woken + moved) as u64)
+            }
+            FUTEX_WAKE_OP => {
+                // The atomic op on `uaddr2` is what makes this different from a
+                // plain wake: it is how glibc's condvar signals "the mutex is
+                // free" without a second syscall. `val3` packs the op, the
+                // comparison, the op's argument and the comparison's argument.
+                let op = ((val3 >> 28) & 0xf) as u32;
+                let cmp = ((val3 >> 24) & 0xf) as u32;
+                let mut op_arg = ((val3 >> 12) & 0xfff) as u32;
+                let cmp_arg = (val3 & 0xfff) as u32;
+                if op & FUTEX_OP_OPARG_SHIFT != 0 {
+                    op_arg <<= 12;
+                }
+                let current = match mem.read_u32(uaddr2) {
+                    Ok(w) => w,
+                    Err(_) => return SysResult::Value(errno(LINUX_EFAULT)),
+                };
+                // The comparison gates the *write*, not the wake: a waiter is
+                // woken either way, which is what makes the op a hint.
+                if futex_op_compare(current, cmp, cmp_arg) {
+                    let updated = match futex_op_apply(current, op & 7, op_arg) {
+                        Some(v) => v,
+                        None => return SysResult::Value(errno(LINUX_EINVAL)),
+                    };
+                    if mem.write_u32(uaddr2, updated).is_err() {
+                        return SysResult::Value(errno(LINUX_EFAULT));
+                    }
+                }
+                let woken = self.futex.wake(uaddr, val as u32, FUTEX_BITSET_MATCH_ANY);
+                let woken2 = self
+                    .futex
+                    .wake(uaddr2, (val3 & 0xfff) as u32, FUTEX_BITSET_MATCH_ANY);
+                SysResult::Value((woken + woken2) as u64)
+            }
+            _ => SysResult::Value(errno(LINUX_ENOSYS)),
+        }
+    }
+
+    /// Turn the guest's `timespec` into a duration from now.
+    ///
+    /// `FUTEX_WAIT` takes a *relative* timeout; `FUTEX_WAIT_BITSET` takes an
+    /// absolute one, measured against `CLOCK_REALTIME` or `CLOCK_MONOTONIC`
+    /// depending on `FUTEX_CLOCK_REALTIME`. Getting that backwards turns a
+    /// one-second wait into a wait until 1970, which returns immediately.
+    fn futex_timeout(
+        &self,
+        cmd: u32,
+        ptr: u64,
+        realtime: bool,
+        mem: &mut dyn Mem,
+    ) -> Result<Option<Duration>, u64> {
+        if ptr == 0 {
+            return Ok(None);
+        }
+        let sec = mem.read_u64(ptr).map_err(|_| errno(LINUX_EFAULT))?;
+        let nsec = mem.read_u64(ptr + 8).map_err(|_| errno(LINUX_EFAULT))?;
+        if nsec >= 1_000_000_000 {
+            return Err(errno(LINUX_EINVAL));
+        }
+        let rel = Duration::new(sec, nsec as u32);
+        if cmd == FUTEX_WAIT {
+            return Ok(Some(rel));
+        }
+        // Absolute. `SystemTime` is not async-signal-safe, so the monotonic case
+        // goes through the raw clock instead.
+        let now = if realtime {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+        } else {
+            let mut ts = sys::Timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: `ts` is a live local of the layout `clock_gettime` writes.
+            if unsafe { sys::clock_gettime(sys::CLOCK_MONOTONIC, &mut ts) } != 0 {
+                return Err(errno(sys::last_errno() as u64));
+            }
+            Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+        };
+        Ok(Some(rel.saturating_sub(now)))
+    }
+
     /// `rt_sigaction`: record the guest's handler and install cold's own for the
     /// same signal, so delivery reaches `guest_signal_handler`.
     ///
@@ -1783,8 +2124,15 @@ impl Process {
         // `exit_group` ended the process; every other thread dies at its next
         // trap, which is what the kernel does. A worker spinning in guest code
         // still runs — cold cannot interrupt it without a signal.
+        //
+        // `Exit`, not `ExitProcess`: this thread ends, the process does not.
+        // `ExitProcess` is `_exit`, which would kill the main thread while it is
+        // still on its way back from `run_guest_body` to print the report — and
+        // the race is easy to lose, because the worker's next trap is usually
+        // sooner than the main thread's return. The process ends when the main
+        // thread's own `exit_group` gets there.
         if self.exiting && !thread.is_main() {
-            return SysResult::ExitProcess(0);
+            return SysResult::Exit(0);
         }
         match nr {
             LINUX_SYS_WRITE => {
@@ -2071,10 +2419,7 @@ impl Process {
                     Err(_) => SysResult::Value(errno(LINUX_ENOMEM)),
                 }
             }
-            // TODO(futex): every op returns 0 immediately, so `FUTEX_WAIT`
-            // reports "woken" and a joiner spins on the tid word instead of
-            // sleeping. A guest mutex spins rather than blocks.
-            LINUX_SYS_FUTEX => SysResult::Value(0),
+            LINUX_SYS_FUTEX => self.futex(a, mem),
             LINUX_SYS_RT_SIGACTION => {
                 let (sig, act, oldact, setsize) = (a[0], a[1], a[2], a[3]);
                 self.sigaction(sig, act, oldact, setsize, mem)
@@ -2781,15 +3126,18 @@ extern "C" fn enter_child() {
     enter(entry.regs)
 }
 
-/// Clear this thread's `clear_child_tid` word, which is what `pthread_join`
-/// waits on.
+/// Clear this thread's `clear_child_tid` word and wake whoever is waiting on it,
+/// which is what `pthread_join` does.
 ///
-/// TODO(futex): Linux also futex-wakes the word, so until the futex table exists
-/// a joiner spins instead of sleeping.
+/// The write and the wake are one step, not two: a joiner that saw the zero and
+/// then slept would never be woken, so the wake has to happen after the store
+/// and before anything else can observe it. Both are under the runtime lock,
+/// which is the same lock `FUTEX_WAIT` checks the word under.
 fn clear_tid_on_exit() {
     let addr = with_thread(|t| t.clear_tid);
     if addr != 0 {
         let _ = HostMem.write_u32(addr, 0);
+        runtime().futex.wake(addr, 1, FUTEX_BITSET_MATCH_ANY);
     }
 }
 
@@ -3144,6 +3492,39 @@ fn trace_syscall(pc: u64, nr: u64, a: &[u64; 6], sp: u64) {
 // ---------------------------------------------------------------------------
 // Number and layout translation: the parts of a syscall that need no state.
 // ---------------------------------------------------------------------------
+
+/// `FUTEX_OP_OPARG_SHIFT`: the op's argument is shifted left by 12 rather than
+/// used as-is, so a 12-bit field can express a page-sized value.
+const FUTEX_OP_OPARG_SHIFT: u32 = 8;
+
+/// The arithmetic half of `FUTEX_WAKE_OP`: apply `op` to `current` with `arg`.
+///
+/// The whole point is that the read-modify-write is atomic with the wake.
+/// `None` is an op number Linux does not define, which is `EINVAL`.
+fn futex_op_apply(current: u32, op: u32, arg: u32) -> Option<u32> {
+    Some(match op {
+        0 => arg,
+        1 => current.wrapping_add(arg),
+        2 => current | arg,
+        3 => current & !arg,
+        4 => current ^ arg,
+        _ => return None,
+    })
+}
+
+/// The comparison half of `FUTEX_WAKE_OP`. An unknown comparison is false, which
+/// skips the write and still wakes the waiters.
+fn futex_op_compare(current: u32, cmp: u32, arg: u32) -> bool {
+    match cmp {
+        0 => current == arg,
+        1 => current != arg,
+        2 => current < arg,
+        3 => current <= arg,
+        4 => current > arg,
+        5 => current >= arg,
+        _ => false,
+    }
+}
 
 /// Negative errno as the u64 the kernel would return in x0.
 fn errno(e: u64) -> u64 {

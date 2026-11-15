@@ -524,7 +524,9 @@ examples/guest/ freestanding C guest programs (sum, args, brk, badsys, badptr,
               bss, align, tp, threads, threads3, threadsig, tgkill, settid,
               clonerefuse, clonenested, wx, sigfatal, main, lib, weak, weaklib,
               libfoo, libinit, init, dtinit, initmain, dynmain, nativemain,
-              libnative) plus guest.h, the syscall/constant header they share
+              libnative, futexwait, futexeagain, futextimeout, futexjoin,
+              futexrequeue, futexbitset) plus guest.h, the syscall/constant
+              header they share
 examples/guest/shims_aarch64.s
               the two things C cannot express: `_start` (a C prologue moves sp
               before argc/argv can be read) and `clone` (the child resumes in

@@ -225,6 +225,43 @@ static inline void *mmap_anon(u64 len) {
 // regression reports itself instead of hanging the suite.
 #define SPIN_LIMIT (0x1000UL << 16)
 
+// Linux's `CLOCK_MONOTONIC`, which is what `spin_ms` and the absolute futex
+// deadlines measure against.
+#define CLOCK_MONOTONIC 1
+
+struct timespec {
+    i64 tv_sec;
+    i64 tv_nsec;
+};
+
+// A delay the compiler cannot delete. An empty `for` loop is removed outright at
+// -O1, which turns "give the other thread time to fall asleep" into "no delay at
+// all" — and a test that meant to prove a wake happened then proves nothing.
+static inline void spin_delay(u64 n) {
+    static volatile u64 sink;
+    for (u64 i = 0; i < n; i++) {
+        sink = i;
+    }
+}
+
+// Spin for a wall-clock duration. `spin_delay` counts iterations, which says
+// nothing about how long that takes; a test that needs "longer than the other
+// thread's timeout" needs the clock.
+static inline void spin_ms(i64 ms) {
+    struct timespec start;
+    sys2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, &start);
+    for (;;) {
+        struct timespec now;
+        sys2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, &now);
+        i64 elapsed = (now.tv_sec - start.tv_sec) * 1000 +
+                      (now.tv_nsec - start.tv_nsec) / 1000000;
+        if (elapsed >= ms) {
+            return;
+        }
+    }
+}
+
+
 static inline int wait_nonzero(volatile u32 *word) {
     for (u64 i = 0; i < SPIN_LIMIT; i++) {
         if (*word != 0) {
@@ -268,8 +305,34 @@ i64 clone3_thread_flags(void *stack, u64 size, u32 *parent_tid, u32 *child_tid,
 // function's own prologue has already moved `sp` by the time it could look.
 extern u64 guest_child_sp;
 
+// A relative timeout for the futex calls that would otherwise block forever.
+// Every blocking fixture uses one: a broken futex has to fail by name, not hang
+// the suite until lit's timeout.
+static inline struct timespec futex_deadline(i64 sec) {
+    struct timespec ts;
+    ts.tv_sec = sec;
+    ts.tv_nsec = 0;
+    return ts;
+}
+
+// The same deadline for `FUTEX_WAIT_BITSET`, which takes an *absolute* time.
+// Passing a relative value there is a deadline in 1970, so the wait returns
+// ETIMEDOUT immediately and the test proves nothing.
+static inline struct timespec futex_deadline_abs(i64 sec) {
+    struct timespec ts;
+    sys2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, &ts);
+    ts.tv_sec += sec;
+    return ts;
+}
+
+
+static inline i64 futex6(u32 *addr, int op, u32 val, void *timeout, u32 *addr2,
+                         u32 val3) {
+    return sys6(SYS_FUTEX, (i64)addr, op, val, (i64)timeout, (i64)addr2, val3);
+}
+
 static inline i64 futex(u32 *addr, int op, u32 val) {
-    return sys6(SYS_FUTEX, (i64)addr, op, val, 0, 0, 0);
+    return futex6(addr, op, val, 0, 0, 0);
 }
 
 static inline i64 futex_wait(u32 *addr, u32 val) {
@@ -278,6 +341,46 @@ static inline i64 futex_wait(u32 *addr, u32 val) {
 
 static inline i64 futex_wake(u32 *addr, u32 n) {
     return futex(addr, FUTEX_WAKE, n);
+}
+
+// `FUTEX_WAIT` takes a *relative* timeout; `FUTEX_WAIT_BITSET` takes an absolute
+// one. Both are `struct timespec`.
+static inline i64 futex_wait_timeout(u32 *addr, u32 val, struct timespec *ts) {
+    return futex6(addr, FUTEX_WAIT, val, ts, 0, 0);
+}
+
+static inline i64 futex_wait_bitset(u32 *addr, u32 val, struct timespec *ts,
+                                    u32 bitset) {
+    return futex6(addr, FUTEX_WAIT_BITSET, val, ts, 0, bitset);
+}
+
+static inline i64 futex_wake_bitset(u32 *addr, u32 n, u32 bitset) {
+    return futex6(addr, FUTEX_WAKE_BITSET, n, 0, 0, bitset);
+}
+
+// Wake `addr` until it reports `want` waiters, bounded.
+//
+// A waiter publishes "I am about to sleep" and then sleeps, so a wake that
+// arrives in between finds nothing. Real code re-checks the word and retries;
+// so does this, and the bound is what turns a broken wake into a named failure
+// instead of a hang.
+static inline i64 wake_until(u32 *addr, i64 want) {
+    for (int i = 0; i < 100000; i++) {
+        i64 n = futex_wake(addr, 1);
+        if (n == want) {
+            return n;
+        }
+        spin_delay(1000);
+    }
+    return -1;
+}
+
+// `FUTEX_CMP_REQUEUE` checks `*addr == val3` first, then wakes `n_wake` waiters
+// on `addr` and moves `n_move` of the rest to `addr2`.
+static inline i64 futex_cmp_requeue(u32 *addr, u32 n_wake, u32 n_move,
+                                    u32 *addr2, u32 val3) {
+    return futex6(addr, FUTEX_CMP_REQUEUE, n_wake, (void *)(u64)n_move, addr2,
+                  val3);
 }
 
 static inline i64 tgkill(i64 tgid, i64 tid, int sig) {
