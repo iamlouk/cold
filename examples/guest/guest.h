@@ -95,8 +95,10 @@ typedef unsigned char u8;
 #define SYS_BRK 214
 #define SYS_MUNMAP 215
 #define SYS_CLONE 220
+#define SYS_EXECVE 221
 #define SYS_MMAP 222
 #define SYS_MPROTECT 226
+#define SYS_WAIT4 260
 #define SYS_RENAMEAT2 276
 #define SYS_MEMBARRIER 283
 #define SYS_CLONE3 435
@@ -289,6 +291,23 @@ static inline void fail(const char *msg, int code) {
 // real symbols, which is what the native-symbol test does.
 static inline i64 sys_getpid(void) { return sys0(SYS_GETPID); }
 static inline i64 sys_gettid(void) { return sys0(SYS_GETTID); }
+
+// `fork`, which aarch64 spells `clone(SIGCHLD, 0)`: no `CLONE_VM`, so the child
+// gets its own address space. Unlike a thread `clone` the child resumes in the
+// *caller's* frame on the caller's stack, which is exactly what `fork` means, so
+// a C wrapper is safe here where `clone_thread_tls` has to be assembly.
+static inline i64 sys_fork(void) { return sys5(SYS_CLONE, 17, 0, 0, 0, 0); }
+
+// `wait4`. `status` is the raw `wstatus`; `rusage` may be NULL.
+static inline i64 sys_wait4(i64 pid, int *status, int options, void *rusage) {
+    return sys4(SYS_WAIT4, pid, status, options, rusage);
+}
+
+// `wstatus` decoding, which is the same on Linux and Darwin.
+#define WIFEXITED(s) (((s) & 0x7f) == 0)
+#define WEXITSTATUS(s) (((s) >> 8) & 0xff)
+#define WIFSIGNALED(s) ((((s) & 0x7f) + 1) >> 1 > 0)
+#define WTERMSIG(s) ((s) & 0x7f)
 
 static inline void *mmap_anon(u64 len) {
     return (void *)sys6(SYS_MMAP, 0, (i64)len, PROT_READ | PROT_WRITE,

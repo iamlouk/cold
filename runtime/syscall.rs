@@ -215,6 +215,25 @@ pub(crate) fn guest_path<'b>(
 
 /// Linux `O_*` bits to Darwin's. The two agree on nothing but `O_RDONLY`, so
 /// every bit that matters is translated by name.
+/// Linux's `wait4` option bits as Darwin's, or `None` for a bit neither system
+/// defines.
+///
+/// `WNOHANG` and `WUNTRACED` agree; `WCONTINUED` is 8 on Linux and 0x10 on
+/// Darwin, which is the one that would silently mean something else.
+pub(crate) fn host_wait_options(options: i32) -> Option<i32> {
+    let mut host = 0;
+    for (linux, darwin) in [
+        (LINUX_WNOHANG, sys::WNOHANG),
+        (LINUX_WUNTRACED, sys::WUNTRACED),
+        (LINUX_WCONTINUED, sys::WCONTINUED),
+    ] {
+        if options & linux != 0 {
+            host |= darwin;
+        }
+    }
+    (options & !(LINUX_WNOHANG | LINUX_WUNTRACED | LINUX_WCONTINUED) == 0).then_some(host)
+}
+
 pub(crate) fn host_open_flags(flags: u64) -> i32 {
     let mut out = match flags & LINUX_O_ACCMODE {
         LINUX_O_WRONLY => sys::O_WRONLY,
@@ -1737,6 +1756,18 @@ impl Process {
                 })
             }
             // ---- time ----
+            LINUX_SYS_WAIT4 => {
+                let (pid, status, options, rusage) = (a[0] as i32, a[1], a[2] as i32, a[3]);
+                let Some(options) = host_wait_options(options) else {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                };
+                SysResult::Blocking(BlockingOp::Wait4 {
+                    pid,
+                    status,
+                    options,
+                    rusage,
+                })
+            }
             LINUX_SYS_NANOSLEEP => {
                 let (req, rem) = (a[0], a[1]);
                 let Ok(dur) = guest_duration(mem, req) else {

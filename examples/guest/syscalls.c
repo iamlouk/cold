@@ -181,6 +181,21 @@ int guest_main(u64 *stack) {
         fail("munmap zero length\n", 25);
     }
 
+    // `wait4` with no children is `ECHILD`, not a block. cold has no `fork`, so
+    // this is the only case a guest can reach — but it is the one that proves
+    // the call reaches the host rather than being stubbed to 0.
+    int status = 0;
+    if (sys_wait4(-1, &status, 0, 0) != -10) {
+        fail("wait4 with no children\n", 26);
+    }
+    // An option bit neither system defines is `EINVAL`. `WCONTINUED` is the one
+    // that differs between the two (8 on Linux, 0x10 on Darwin), so it is mapped
+    // by name — but with no child to wait for, both spellings answer `ECHILD`,
+    // so that mapping is not observable here.
+    if (sys_wait4(-1, &status, 0x40, 0) != -22) {
+        fail("wait4 bad option\n", 27);
+    }
+
     puts_raw("syscalls\n");
     exit_group(0);
     return 0;

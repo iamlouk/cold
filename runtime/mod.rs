@@ -157,6 +157,13 @@ pub(crate) const LINUX_SYS_CLONE: u64 = 220;
 pub(crate) const LINUX_SYS_MMAP: u64 = 222;
 pub(crate) const LINUX_SYS_MPROTECT: u64 = 226;
 pub(crate) const LINUX_SYS_MADVISE: u64 = 233;
+pub(crate) const LINUX_SYS_WAIT4: u64 = 260;
+
+// Linux `wait4` option bits. `WNOHANG` and `WUNTRACED` agree with Darwin's;
+// `WCONTINUED` is 8 here and 0x10 there, so the flags are mapped by name.
+pub(crate) const LINUX_WNOHANG: i32 = 1;
+pub(crate) const LINUX_WUNTRACED: i32 = 2;
+pub(crate) const LINUX_WCONTINUED: i32 = 8;
 pub(crate) const LINUX_SYS_PRLIMIT64: u64 = 261;
 pub(crate) const LINUX_SYS_RENAMEAT2: u64 = 276;
 pub(crate) const LINUX_SYS_GETRANDOM: u64 = 278;
@@ -1043,6 +1050,14 @@ pub(crate) enum BlockingOp {
     /// `nanosleep`: a duration, already resolved from the guest's `timespec`,
     /// and where the remainder goes if a signal interrupts the sleep.
     Sleep { dur: Duration, rem: u64 },
+    /// `wait4`: blocks until a child changes state. `status` and `rusage` are
+    /// the guest's buffers, either of which may be 0.
+    Wait4 {
+        pid: i32,
+        status: u64,
+        options: i32,
+        rusage: u64,
+    },
     /// `ppoll`: the guest's `pollfd` array was copied out in `translate`, and
     /// `buf` is where the `revents` words go back.
     ///
@@ -1073,6 +1088,15 @@ pub(crate) enum Outcome {
     Fds { buf: u64, read: i32, write: i32 },
     /// Bytes to copy back into the guest at `buf`, with `value` as the result.
     Copy { buf: u64, data: Vec<u8>, value: u64 },
+    /// A `wait4` that finished: the raw `wstatus`, and the child's usage if the
+    /// guest asked for it.
+    Wait4 {
+        status_buf: u64,
+        wstatus: i32,
+        rusage_buf: u64,
+        usage: Option<[i64; 18]>,
+        pid: i32,
+    },
     /// A `futex` wait that finished. `commit` takes the waiter out of the table
     /// and turns `timed_out` into the guest's return value.
     Futex {
@@ -1182,6 +1206,27 @@ impl BlockingOp {
                 Ok(n) => Outcome::Value(n as u64),
                 Err(e) => Outcome::Err(guest_errno(e)),
             },
+            BlockingOp::Wait4 {
+                pid,
+                status,
+                options,
+                rusage,
+            } => {
+                let mut wstatus = 0i32;
+                let mut usage = [0i64; 18];
+                let want_usage = *rusage != 0;
+                let usage_arg = if want_usage { Some(&mut usage) } else { None };
+                match sys::wait4_host(*pid, &mut wstatus, *options, usage_arg) {
+                    Ok(child) => Outcome::Wait4 {
+                        status_buf: *status,
+                        wstatus,
+                        rusage_buf: *rusage,
+                        usage: want_usage.then_some(usage),
+                        pid: child,
+                    },
+                    Err(e) => Outcome::Err(guest_errno(e)),
+                }
+            }
             BlockingOp::Fsync { host } => match sys::fsync_fd(*host) {
                 Ok(()) => Outcome::Value(0),
                 Err(e) => Outcome::Err(guest_errno(e)),
@@ -1326,6 +1371,30 @@ pub(crate) fn commit(out: Outcome, mem: &mut dyn Mem) -> u64 {
                 }
                 Err(_) => errno(LINUX_EFAULT),
             }
+        }
+        Outcome::Wait4 {
+            status_buf,
+            wstatus,
+            rusage_buf,
+            usage,
+            pid,
+        } => {
+            if status_buf != 0 && mem.write_u32(status_buf, wstatus as u32).is_err() {
+                return errno(LINUX_EFAULT);
+            }
+            if let Some(mut usage) = usage {
+                // `ru_maxrss` is bytes here and KiB on Linux, the same as
+                // `getrusage`.
+                usage[2] /= 1024;
+                let mut out = [0u8; RUSAGE_SIZE];
+                for (i, v) in usage.iter().enumerate() {
+                    out[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+                }
+                if mem.copy_to(rusage_buf, &out).is_err() {
+                    return errno(LINUX_EFAULT);
+                }
+            }
+            pid as u64
         }
         Outcome::Copy { buf, data, value } => match mem.bytes_mut(buf, data.len()) {
             Ok(dst) => {

@@ -217,6 +217,7 @@ extern "C" {
     fn gettimeofday(tv: *mut c_void, tz: *mut c_void) -> i32;
     fn times(buf: *mut c_void) -> i64;
     fn getrusage(who: i32, usage: *mut c_void) -> i32;
+    fn wait4(pid: i32, status: *mut i32, options: i32, usage: *mut c_void) -> i32;
     fn statfs(path: *const u8, buf: *mut c_void) -> i32;
     fn fstatfs(fd: i32, buf: *mut c_void) -> i32;
     fn sysctl(
@@ -1277,6 +1278,26 @@ pub fn times_host() -> Result<(i64, [i64; 4]), i32> {
         return Err(last_errno());
     }
     Ok((ticks, tms))
+}
+
+// Darwin's `wait4` option bits. `WNOHANG` and `WUNTRACED` agree with Linux's;
+// `WCONTINUED` does not.
+pub const WNOHANG: i32 = 0x1;
+pub const WUNTRACED: i32 = 0x2;
+pub const WCONTINUED: i32 = 0x10;
+
+/// `wait4`. `status` is the raw `wstatus`, which both systems encode the same
+/// way, and `usage` is the guest's 144-byte `struct rusage` or null.
+pub fn wait4_host(pid: i32, status: &mut i32, options: i32, usage: Option<&mut [i64; 18]>) -> Result<i32, i32> {
+    let usage_ptr = match usage {
+        Some(ru) => ru.as_mut_ptr() as *mut c_void,
+        None => std::ptr::null_mut(),
+    };
+    let r = unsafe { wait4(pid, status, options, usage_ptr) };
+    if r < 0 {
+        return Err(last_errno());
+    }
+    Ok(r)
 }
 
 /// `struct rusage` has the same 16 fields in the same order on both systems, so
