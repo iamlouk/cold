@@ -5,6 +5,7 @@
 //! touch are `pub(crate)`.
 
 use super::*;
+use crate::rtld::dlfcn;
 
 /// The trap immediate *is* the `dlfcn` table index, so the enum, `ALL` and
 /// the decoder have to agree. An entry added to the enum but not to `ALL`

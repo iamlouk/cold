@@ -3,26 +3,7 @@
 //! that lets a `dlopen` run guest code after the runtime lock is released.
 
 use super::*;
-
-/// `struct dlfcn_hook`: the table libc's `dlopen`/`dlsym`/`dlclose`/`dlerror`
-/// call through.
-///
-/// libc's versions are thin wrappers. Each loads `_rtld_global_ro._dlfcn_hook`
-/// and tail-calls one entry of it, and falls back to "dynamic loading not
-/// supported" when the field is NULL. ld.so's `_dl_start` fills the field in;
-/// cold replaces ld.so's startup, so it fills it in itself.
-///
-/// The offsets are libc's, read off the code that indexes the table: `dlopen`
-/// loads `[hook]`, `dlclose` `[hook+8]`, `dlsym` `[hook+0x10]`, `dlvsym`
-/// `[hook+0x18]`, `dlerror` `[hook+0x20]`, `dladdr` `[hook+0x28]`, `dladdr1`
-/// `[hook+0x30]`, `dlinfo` `[hook+0x38]`, `dlmopen` `[hook+0x40]`.
-pub(crate) mod dlfcn {
-    /// `_rtld_global_ro._dlfcn_hook`, glibc 2.36 aarch64. The struct is 0x2a0
-    /// bytes and this is one of its last pointers.
-    pub const HOOK_IN_RTLD_GLOBAL_RO: u64 = 0x288;
-    /// One pointer per entry.
-    pub const ENTRIES: usize = 9;
-}
+use crate::rtld::dlfcn;
 
 /// One entry of `struct dlfcn_hook`, in the order libc indexes it. The stub for
 /// entry `i` is `brk #(BRK_LOADER + i)`, so the trap immediate *is* the index.
@@ -369,7 +350,7 @@ impl Process {
         if self.rtld_global == 0 || map == 0 {
             return Ok(());
         }
-        let head = mem.read_u64(self.rtld_global + rtld::NS0_LOADED)?;
+        let head = mem.read_u64(self.rtld_global + global::NS0_LOADED)?;
         if head == 0 {
             return Ok(());
         }
@@ -383,8 +364,8 @@ impl Process {
         }
         mem.write_u64(tail + linkmap::L_NEXT, map)?;
         mem.write_u64(map + linkmap::L_PREV, tail)?;
-        let n = mem.read_u32(self.rtld_global + rtld::NS0_NLOADED)?;
-        mem.write_u32(self.rtld_global + rtld::NS0_NLOADED, n + 1)?;
+        let n = mem.read_u32(self.rtld_global + global::NS0_NLOADED)?;
+        mem.write_u32(self.rtld_global + global::NS0_NLOADED, n + 1)?;
         Ok(())
     }
 

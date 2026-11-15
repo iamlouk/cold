@@ -29,7 +29,7 @@ last one for real:
 ## Where to start reading
 
 The files are roughly in dependency order, so each one mostly leans on the ones
-above it. The exception is `load.rs` and `runtime.rs`, which import each other:
+above it. The exception is `load.rs` and `runtime/`, which import each other:
 the loader builds the runtime, and the runtime's `dlopen` calls back into the
 loader.
 
@@ -41,7 +41,12 @@ loader.
    memory-layout diagram.
 4. `load.rs` — the same image, mapped and run. Read `load()` top to bottom, then
    each function it calls in turn.
-5. `runtime.rs` — what happens once the guest is running. It is split the way
+5. `rtld.rs` — the one part of the loader with an expiry date: glibc's internal
+   layout. cold plays ld.so, so it has to fill in `_rtld_global`,
+   `_rtld_global_ro`, `struct link_map`, the DTV slotinfo table and the
+   `dlfcn_hook` table itself, at offsets read off glibc 2.36 aarch64. They live
+   in one file so a glibc bump is one file's work.
+6. `runtime/` — what happens once the guest is running. It is split the way
    Linux splits it: `Process` holds what every thread shares (the `dlopen` state,
    the file descriptors, the heap, the signal actions, the guest thread table) and
    `Thread` holds what each thread owns (the signal mask, the pending set, the
@@ -49,10 +54,10 @@ loader.
    register file it starts with). The `impl Process` block is the syscall table;
    the free functions below it are the lock boundary, the two host signal
    handlers, the thread entry path and the number translation.
-6. `aarch64.rs` / `riscv64.rs` — the per-arch bits, now that you know who calls
+7. `aarch64.rs` / `riscv64.rs` — the per-arch bits, now that you know who calls
    them.
-7. `mem.rs` — the one trait that separates "runs on the CPU" from "interpreted".
-8. `sys.rs` — the Darwin FFI, for when you want to know what `mmap` really did.
+8. `mem.rs` — the one trait that separates "runs on the CPU" from "interpreted".
+9. `sys.rs` — the Darwin FFI, for when you want to know what `mmap` really did.
 
 **Ownership: the input side is borrowed, the output side is owned.** An `Object`
 borrows its section names, symbol names and section bodies from the file it was
@@ -513,7 +518,9 @@ riscv64.rs    R_RISCV_* relocations
 elf.rs        ELF64 types, parsing (borrowing), serialization
 link.rs       the linker
 load.rs       the loader: ELF in, image mapped and relocated
-runtime.rs    what runs after: dlopen, the fd table, the heap, the guest thread
+rtld.rs       glibc's internal layout: _rtld_global(_ro), link_map, slotinfo,
+              dlfcn_hook — every hardcoded offset in one file
+runtime/      what runs after: dlopen, the fd table, the heap, the guest thread
               table, the syscall table
 mem.rs        the Mem trait: the process's address space vs the interpreter's
 sys.rs        Darwin FFI: mmap/MAP_JIT/mprotect/signals/sigsetjmp/fd I/O

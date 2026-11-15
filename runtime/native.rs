@@ -41,7 +41,7 @@ pub(crate) const RSEQ_SIG_BRK_IMM: u16 = 0x45E0;
 // one immediate into exactly one meaning, so an overlap would silently turn one
 // trap into another. Each range must end below the next one's base.
 const _: () = assert!(aarch64::BRK_SYSCALL < aarch64::BRK_LOADER);
-const _: () = assert!(dlfcn::ENTRIES <= (aarch64::BRK_NATIVE - aarch64::BRK_LOADER) as usize);
+const _: () = assert!(crate::rtld::dlfcn::ENTRIES <= (aarch64::BRK_NATIVE - aarch64::BRK_LOADER) as usize);
 const _: () = assert!(
     NATIVE_SYMBOLS.len() <= (aarch64::BRK_THREAD_START - aarch64::BRK_NATIVE) as usize
 );

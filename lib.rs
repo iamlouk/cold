@@ -10,5 +10,6 @@ pub mod elf;
 pub mod link;
 pub mod load;
 pub mod mem;
+pub mod rtld;
 pub mod runtime;
 pub mod sys;
