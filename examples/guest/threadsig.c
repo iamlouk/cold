@@ -17,7 +17,6 @@
 // synchronises the same way.
 #include "guest.h"
 
-#define CHILD_STACK_SIZE 65536
 // The child spins until the signal arrives. Long enough for the parent's
 // `tgkill` to be delivered on a loaded machine, short enough that a lost signal
 // is a named failure in half a second rather than a hang.
@@ -60,11 +59,11 @@ int guest_main(u64 *stack) {
         fail("sigaction\n", 1);
     }
 
-    void *base = mmap_anon(CHILD_STACK_SIZE);
+    void *base = mmap_anon(GUEST_STACK_SIZE);
     if (failed((i64)base)) {
         fail("mmap\n", 2);
     }
-    i64 tid = clone_thread((char *)base + CHILD_STACK_SIZE, (u32 *)&parent_tid,
+    i64 tid = clone_thread((char *)base + GUEST_STACK_SIZE, (u32 *)&parent_tid,
                            (u32 *)&child_tid, child, NULL);
     if (failed(tid)) {
         fail("clone\n", 3);

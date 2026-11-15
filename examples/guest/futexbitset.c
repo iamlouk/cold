@@ -7,7 +7,7 @@ static u32 word;
 static volatile u32 slept;
 static volatile u32 woke;
 static u32 child_tid;
-static u64 stack[4096] __attribute__((aligned(16)));
+static u64 stack[GUEST_STACK_WORDS] __attribute__((aligned(16)));
 
 static void child(void *arg) {
     (void)arg;
@@ -26,7 +26,7 @@ static void child(void *arg) {
 
 int guest_main(u64 *sp) {
     (void)sp;
-    i64 tid = clone_thread(stack + 4096, &child_tid, &child_tid, child, 0);
+    i64 tid = clone_thread(stack + GUEST_STACK_WORDS, &child_tid, &child_tid, child, 0);
     if (tid < 0) {
         fail("clone failed\n", 2);
     }
@@ -42,14 +42,7 @@ int guest_main(u64 *sp) {
     }
     // The matching bitset does. Retried, because the child publishes `slept` and
     // *then* sleeps, so a wake that arrives in between finds nothing.
-    i64 n = 0;
-    for (int i = 0; i < WAKE_RETRIES; i++) {
-        n = futex_wake_bitset(&word, 1, 0x2);
-        if (n == 1) {
-            break;
-        }
-        sleep_ms(1);
-    }
+    i64 n = retry_futex6(&word, FUTEX_WAKE_BITSET, 1, 0, 0, 0x2, 1);
     if (n != 1) {
         fail("matching bitset did not wake\n", 6);
     }

@@ -29,7 +29,7 @@
 ; RUN: %cold load %fixtures/args.elf | %FileCheck %s --check-prefix=LOADONLY
 ; LOADONLY: arch:            aarch64
 ; LOADONLY-NOT: guest exit code
-; RUN: sh -c 'test -z "$(%cold load --verbose 0 %fixtures/args.elf)"' 
+; RUN: sh -c 'test -z "$(%cold load --verbose 0 %fixtures/args.elf)"'
 
 ; `--verbose 2` names each syscall and says it was trapped.
 ; RUN: %coldok run --verbose 2 %fixtures/args.elf hello 2>&1 | %FileCheck %s --check-prefix=TRACE

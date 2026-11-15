@@ -595,18 +595,7 @@ impl FsSpec {
         let mut fs = FsRoot::new(self.mode, root.as_os_str().as_bytes());
         if self.mode == FsMode::Chroot {
             if let Some(cwd) = &self.guest_cwd {
-                // The guest's path is relative to the root; `set_cwd` wants host.
-                let mut host = root.as_os_str().as_bytes().to_vec();
-                for part in cwd.as_os_str().as_bytes().split(|&b| b == b'/') {
-                    if part.is_empty() || part == b"." {
-                        continue;
-                    }
-                    if host.last() != Some(&b'/') {
-                        host.push(b'/');
-                    }
-                    host.extend_from_slice(part);
-                }
-                fs.set_cwd(&host);
+                fs.set_guest_cwd(cwd.as_os_str().as_bytes());
             }
         }
         fs
@@ -2213,5 +2202,24 @@ mod tests {
         assert_eq!(get(AT_EUID), Some(sys::euid()));
         assert_eq!(get(AT_GID), Some(sys::gid()));
         assert_eq!(get(AT_EGID), Some(sys::egid()));
+    }
+
+    /// The root is canonicalised but the guest's cwd is not, so the join has to happen after
+    /// canonicalisation: joining onto the given root leaves a prefix `cwd` cannot strip.
+    #[test]
+    fn the_guest_cwd_is_joined_onto_the_canonical_root() {
+        let dir = std::env::temp_dir().join(format!("cold-guest-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("realdir")).unwrap();
+        std::os::unix::fs::symlink(dir.join("realdir"), dir.join("l")).unwrap();
+        let spec = |cwd: &str| FsSpec {
+            mode: FsMode::Chroot,
+            root: Some(dir.join("l")),
+            guest_cwd: Some(PathBuf::from(cwd)),
+        };
+        assert_eq!(spec("/etc").resolve(&dir).cwd(), b"/etc");
+        assert_eq!(spec("/a/../b").resolve(&dir).cwd(), b"/b");
+        assert_eq!(spec("/../..").resolve(&dir).cwd(), b"/");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

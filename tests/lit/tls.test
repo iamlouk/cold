@@ -36,9 +36,9 @@
 ; value whenever the thread is rescheduled, so a loader that relies on the
 ; register loses the guest's thread pointer the first time the guest is
 ; preempted. cold therefore rewrites the guest's code instead: every
-; `mrs xN, tpidr_el0` becomes `adrp xN, <block page>` (the block is page-aligned,
-; so adrp reproduces the pointer exactly) and every `msr tpidr_el0, xN` becomes a
-; `nop`.
+; `mrs xN, tpidr_el0` becomes `brk #(0x500 + N)` and every `msr tpidr_el0, xN`
+; becomes `brk #(0x600 + N)`, and the trap handler moves the pointer between that
+; register and the calling thread's state.
 ;
 ; This guest installs its own thread pointer, the way glibc's TLS_INIT_TP does,
 ; and then reads a thread-local variable. Both halves of the rewrite have to work
@@ -158,8 +158,7 @@
 ; behind a passing hello world and only showed up as a rare SIGSEGV at exit.
 ;
 ; This guest checks the three properties the loader has to guarantee: TP is not
-; 0, TP is page-aligned (the `adrp` rewrite reproduces it exactly only if it
-; is), and the errno slot below TP is writable.
+; 0, TP is page-aligned, and the errno slot below TP is writable.
 ; RUN: mkdir -p %t.d
 ; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/tp.elf | %FileCheck %s --check-prefix=TP_AARCH64
 

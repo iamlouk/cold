@@ -99,7 +99,9 @@ typedef unsigned char u8;
 #define SYS_MMAP 222
 #define SYS_MPROTECT 226
 #define SYS_WAIT4 260
+#define SYS_PRLIMIT64 261
 #define SYS_RENAMEAT2 276
+#define SYS_GETRANDOM 278
 #define SYS_MEMBARRIER 283
 #define SYS_CLONE3 435
 
@@ -251,7 +253,6 @@ static inline i64 sys6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
 #define sys4(n, a, b, c, d) sys6((n), (i64)(a), (i64)(b), (i64)(c), (i64)(d), 0, 0)
 #define sys5(n, a, b, c, d, e)                                                  \
     sys6((n), (i64)(a), (i64)(b), (i64)(c), (i64)(d), (i64)(e), 0)
-#define syscall6 sys6
 
 // A syscall's result, as a plain value: negative means `-errno`.
 static inline int failed(i64 r) { return r < 0; }
@@ -309,8 +310,6 @@ static inline i64 sys_wait4(i64 pid, int *status, int options, void *rusage) {
 // `wstatus` decoding, which is the same on Linux and Darwin.
 #define WIFEXITED(s) (((s) & 0x7f) == 0)
 #define WEXITSTATUS(s) (((s) >> 8) & 0xff)
-#define WIFSIGNALED(s) ((((s) & 0x7f) + 1) >> 1 > 0)
-#define WTERMSIG(s) ((s) & 0x7f)
 
 static inline void *mmap_anon(u64 len) {
     return (void *)sys6(SYS_MMAP, 0, (i64)len, PROT_READ | PROT_WRITE,
@@ -367,6 +366,16 @@ i64 clone3_thread_tls(void *stack, u64 size, u32 *parent_tid, u32 *child_tid,
 // the stack as a base plus a size, so a fixture can assert the exact top; a C
 // function's own prologue has already moved `sp` by the time it could look.
 extern u64 guest_child_sp;
+
+// The stack every thread fixture gives a child. Far more than any of them uses;
+// what matters is that it is mapped and that its top is known.
+#define GUEST_STACK_SIZE (64 * 1024)
+#define GUEST_STACK_WORDS (GUEST_STACK_SIZE / 8)
+
+// The descriptor `execpipe.c` moves the pipe's write end to before it execs
+// `execwriter.c`, which writes there. Not one of the standard three, so the
+// exec'd image can only reach it if cold carried the guest's numbering across.
+#define EXEC_PIPE_FD 7
 
 // A relative timeout for the futex calls that would otherwise block forever.
 // Every blocking fixture uses one: a broken futex has to fail by name, not hang
@@ -520,9 +529,9 @@ static inline int wait_zero(volatile u32 *word) {
     }
 }
 
-// Wake `addr` until it reports `want` waiters, bounded.
+// Retry a futex op until it reports `want` waiters, bounded.
 //
-// A waiter publishes "I am about to sleep" and then sleeps, so a wake that
+// A waiter publishes "I am about to sleep" and then sleeps, so an op that
 // arrives in between finds nothing. Real code re-checks the word and retries;
 // so does this. The window is the handful of instructions between the waiter's
 // publish and its `FUTEX_WAIT`, so the first retry almost always succeeds — and
@@ -530,15 +539,21 @@ static inline int wait_zero(volatile u32 *word) {
 // waited for needs the core more than this one does.
 #define WAKE_RETRIES 100
 
-static inline i64 wake_until(u32 *addr, i64 want) {
+static inline i64 retry_futex6(u32 *addr, int op, u32 val, void *timeout,
+                               u32 *addr2, u32 val3, i64 want) {
+    i64 got = 0;
     for (int i = 0; i < WAKE_RETRIES; i++) {
-        i64 n = futex_wake(addr, 1);
-        if (n == want) {
-            return n;
+        got = futex6(addr, op, val, timeout, addr2, val3);
+        if (got == want) {
+            break;
         }
         sleep_ms(1);
     }
-    return -1;
+    return got;
+}
+
+static inline i64 wake_until(u32 *addr, i64 want) {
+    return retry_futex6(addr, FUTEX_WAKE, 1, 0, 0, 0, want);
 }
 
 // `FUTEX_CMP_REQUEUE` checks `*addr == val3` first, then wakes `n_wake` waiters

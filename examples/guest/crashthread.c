@@ -15,7 +15,7 @@
 #include "guest.h"
 
 static u32 child_tid;
-static u64 stack[4096] __attribute__((aligned(16)));
+static u64 stack[GUEST_STACK_WORDS] __attribute__((aligned(16)));
 
 static void child(void *arg) {
     (void)arg;
@@ -28,7 +28,7 @@ static void child(void *arg) {
 
 int guest_main(u64 *sp) {
     (void)sp;
-    i64 tid = clone_thread(stack + 4096, NULL, &child_tid, child, NULL);
+    i64 tid = clone_thread(stack + GUEST_STACK_WORDS, NULL, &child_tid, child, NULL);
     if (failed(tid)) {
         fail("clone\n", 1);
     }

@@ -72,18 +72,18 @@ int guest_main(u64 *stack) {
     block_a[MARK_OFF / 8] = (u64)block_a + 0x100;
     block_b[MARK_OFF / 8] = (u64)block_b + 0x100;
 
-    void *stack_a = mmap_anon(65536);
-    void *stack_b = mmap_anon(65536);
+    void *stack_a = mmap_anon(GUEST_STACK_SIZE);
+    void *stack_b = mmap_anon(GUEST_STACK_SIZE);
     if (failed((i64)stack_a) || failed((i64)stack_b)) {
         fail("mmap\n", 4);
     }
 
-    i64 tid_a = clone_thread_tls((char *)stack_a + 65536, NULL, NULL, child,
+    i64 tid_a = clone_thread_tls((char *)stack_a + GUEST_STACK_SIZE, NULL, NULL, child,
                                  (void *)block_a, CLONE_THREAD_FLAGS, block_a);
     if (failed(tid_a)) {
         fail("clone a\n", 5);
     }
-    i64 tid_b = clone3_thread_tls(stack_b, 65536, NULL, NULL, child,
+    i64 tid_b = clone3_thread_tls(stack_b, GUEST_STACK_SIZE, NULL, NULL, child,
                                   (void *)block_b, CLONE_THREAD_FLAGS, block_b);
     if (failed(tid_b)) {
         fail("clone b\n", 6);

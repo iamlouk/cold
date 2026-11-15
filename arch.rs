@@ -154,19 +154,14 @@ mod tests {
         Reloc { rtype, s, addend, p, paired: None }
     }
 
-    #[test]
-    fn aarch64_call26_encoding() {
-        let a = crate::aarch64::AArch64;
-        let mut img = 0x9400_0000u32.to_le_bytes().to_vec(); // bl <imm26>
-        // target 0x100 from place 0 -> delta>>2 = 0x40
-        a.apply(&reloc(R_AARCH64_CALL26, 0x100, 0, 0), &mut img).unwrap();
-        assert_eq!(u32::from_le_bytes(img[0..4].try_into().unwrap()), 0x9400_0040);
-    }
-
     /// `b` and `bl` share the immediate field and differ only in the opcode.
     #[test]
-    fn aarch64_jump26_encoding() {
+    fn aarch64_branch26_encoding() {
         let a = crate::aarch64::AArch64;
+        // target 0x100 from place 0 -> delta>>2 = 0x40
+        let mut img = 0x9400_0000u32.to_le_bytes().to_vec(); // bl <imm26>
+        a.apply(&reloc(R_AARCH64_CALL26, 0x100, 0, 0), &mut img).unwrap();
+        assert_eq!(u32::from_le_bytes(img[0..4].try_into().unwrap()), 0x9400_0040);
         let mut img = 0x1400_0000u32.to_le_bytes().to_vec(); // b <imm26>
         a.apply(&reloc(R_AARCH64_JUMP26, 0x100, 0, 0), &mut img).unwrap();
         assert_eq!(u32::from_le_bytes(img[0..4].try_into().unwrap()), 0x1400_0040);

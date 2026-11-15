@@ -8,8 +8,6 @@
 // a hang.
 #include "guest.h"
 
-#define STACK_SIZE 65536
-
 static volatile u32 a_parent;
 static volatile u32 a_child;
 static volatile u32 b_parent;
@@ -37,7 +35,7 @@ static void thread_b(void *arg) {
 
 static void thread_a(void *arg) {
     (void)arg;
-    i64 tid = clone_thread((char *)stack_b + STACK_SIZE, (u32 *)&b_parent,
+    i64 tid = clone_thread((char *)stack_b + GUEST_STACK_SIZE, (u32 *)&b_parent,
                            (u32 *)&b_child, thread_b, NULL);
     if (failed(tid)) {
         fail("clone b\n", 3);
@@ -63,13 +61,13 @@ static void thread_a(void *arg) {
 int guest_main(u64 *stack) {
     (void)stack;
 
-    stack_a = mmap_anon(STACK_SIZE);
-    stack_b = mmap_anon(STACK_SIZE);
+    stack_a = mmap_anon(GUEST_STACK_SIZE);
+    stack_b = mmap_anon(GUEST_STACK_SIZE);
     if (failed((i64)stack_a) || failed((i64)stack_b)) {
         fail("mmap\n", 1);
     }
 
-    i64 tid = clone_thread((char *)stack_a + STACK_SIZE, (u32 *)&a_parent,
+    i64 tid = clone_thread((char *)stack_a + GUEST_STACK_SIZE, (u32 *)&a_parent,
                            (u32 *)&a_child, thread_a, NULL);
     if (failed(tid)) {
         fail("clone a\n", 2);

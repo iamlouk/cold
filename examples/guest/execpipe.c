@@ -6,8 +6,6 @@
 // argv[1] is the image to exec.
 #include "guest.h"
 
-#define PIPE_FD 7
-
 int guest_main(u64 *stack) {
     u64 argc = stack[0];
     char **argv = (char **)&stack[1];
@@ -29,7 +27,7 @@ int guest_main(u64 *stack) {
         // three, so the exec'd image can only reach it if cold carried the
         // guest's numbering across. Both original ends are closed so the
         // parent's read sees EOF once the writer is gone.
-        if (failed(sys3(SYS_DUP3, fds[1], PIPE_FD, 0))) {
+        if (failed(sys3(SYS_DUP3, fds[1], EXEC_PIPE_FD, 0))) {
             fail("dup3 failed\n", 4);
         }
         sys1(SYS_CLOSE, fds[0]);

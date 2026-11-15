@@ -8,7 +8,7 @@ static u32 mutex;
 static volatile u32 slept;
 static volatile u32 woke;
 static u32 child_tid;
-static u64 stack[4096] __attribute__((aligned(16)));
+static u64 stack[GUEST_STACK_WORDS] __attribute__((aligned(16)));
 
 static void child(void *arg) {
     (void)arg;
@@ -26,7 +26,7 @@ static void child(void *arg) {
 
 int guest_main(u64 *sp) {
     (void)sp;
-    i64 tid = clone_thread(stack + 4096, &child_tid, &child_tid, child, 0);
+    i64 tid = clone_thread(stack + GUEST_STACK_WORDS, &child_tid, &child_tid, child, 0);
     if (tid < 0) {
         fail("clone failed\n", 2);
     }
@@ -39,14 +39,7 @@ int guest_main(u64 *sp) {
     // that arrives in between finds nothing to move. Real code re-checks the
     // word and retries; the bound is what turns a broken requeue into a named
     // failure instead of a hang.
-    i64 n = 0;
-    for (int i = 0; i < WAKE_RETRIES; i++) {
-        n = futex_cmp_requeue(&cond, 0, 1, &mutex, 0);
-        if (n == 1) {
-            break;
-        }
-        sleep_ms(1);
-    }
+    i64 n = retry_futex6(&cond, FUTEX_CMP_REQUEUE, 0, (void *)1, &mutex, 0, 1);
     if (n != 1) {
         fail("requeue moved the wrong count\n", 4);
     }

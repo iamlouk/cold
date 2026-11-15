@@ -17,6 +17,19 @@
 ; LINK_AARCH64: .rela.dyn
 ; LINK_AARCH64: .dynamic
 
+; ---- entry-symbol.test ----
+; `--entry` names the symbol whose address becomes `e_entry`; the default is
+; `_start`. Both symbols exist here, so the two images must disagree.
+; RUN: mkdir -p %t.d
+; RUN: %cold link --arch aarch64 --entry guest_main -o %t.d/entry.elf %fixtures/sum.o %fixtures/shims.o | %FileCheck %s --check-prefix=ENTRY_SYMBOL
+; RUN: %cold link --arch aarch64 -o %t.d/default.elf %fixtures/sum.o %fixtures/shims.o | %FileCheck %s --check-prefix=ENTRY_DEFAULT
+; RUN: %cold inspect %t.d/entry.elf | sed -n 's/.*entry: //p' > %t.d/entry.txt
+; RUN: %cold inspect %t.d/default.elf | sed -n 's/.*entry: //p' > %t.d/default.txt
+; RUN: %not cmp -s %t.d/entry.txt %t.d/default.txt
+
+; ENTRY_SYMBOL: guest_main entry 0x{{[0-9a-f]+}}
+; ENTRY_DEFAULT: _start entry 0x{{[0-9a-f]+}}
+
 ; ---- multi-object-aarch64.test ----
 ; Cross-object symbol resolution: `guest_main` (main.o) calls `answer` (lib.o),
 ; which is undefined in main.o, so the linker has to resolve a CALL26 across

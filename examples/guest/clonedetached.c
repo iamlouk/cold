@@ -29,13 +29,13 @@ static void child(void *arg) {
 int guest_main(u64 *stack) {
     (void)stack;
 
-    void *child_stack = mmap_anon(65536);
+    void *child_stack = mmap_anon(GUEST_STACK_SIZE);
     if (failed((i64)child_stack)) {
         fail("mmap\n", 2);
     }
 
     // The thread set cold supports, plus the flag Linux ignores.
-    i64 tid = clone_thread_flags((char *)child_stack + 65536, NULL, NULL, child,
+    i64 tid = clone_thread_flags((char *)child_stack + GUEST_STACK_SIZE, NULL, NULL, child,
                                  NULL, CLONE_THREAD_FLAGS | CLONE_DETACHED);
     if (failed(tid)) {
         fail("clone detached\n", 3);
@@ -52,12 +52,12 @@ int guest_main(u64 *stack) {
     // `clone3` carries the flags in a struct rather than a register, so the same
     // bit has to be accepted there too. A second child, because the two paths
     // are separate code.
-    void *child_stack2 = mmap_anon(65536);
+    void *child_stack2 = mmap_anon(GUEST_STACK_SIZE);
     if (failed((i64)child_stack2)) {
         fail("mmap 2\n", 6);
     }
     ran = 0;
-    i64 tid2 = clone3_thread_flags(child_stack2, 65536, NULL, NULL, child, NULL,
+    i64 tid2 = clone3_thread_flags(child_stack2, GUEST_STACK_SIZE, NULL, NULL, child, NULL,
                                    CLONE_THREAD_FLAGS | CLONE_DETACHED);
     if (failed(tid2) || tid2 == 0) {
         fail("clone3 detached\n", 7);

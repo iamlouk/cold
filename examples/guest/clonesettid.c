@@ -14,7 +14,7 @@
 static u32 child_word;
 static u32 parent_word;
 static volatile u32 started;
-static u64 stack[4096] __attribute__((aligned(16)));
+static u64 stack[GUEST_STACK_WORDS] __attribute__((aligned(16)));
 
 static void child(void *arg) {
     (void)arg;
@@ -34,7 +34,7 @@ int guest_main(u64 *sp) {
     //    child's word first and fails there — so a loader that wrote the parent's
     //    word first would have to undo it, and this is what notices.
     parent_word = 0xdeadbeef;
-    i64 bad = clone_thread_flags(stack + 4096, &parent_word, (u32 *)1, child, NULL,
+    i64 bad = clone_thread_flags(stack + GUEST_STACK_WORDS, &parent_word, (u32 *)1, child, NULL,
                                  CLONE_THREAD_FLAGS);
     if (!failed(bad) || err(bad) != EFAULT) {
         fail("bad child_tid should be EFAULT\n", 2);
@@ -49,7 +49,7 @@ int guest_main(u64 *sp) {
     //    get it should be told. Either way the child's word must not be left
     //    naming a thread that never started.
     child_word = 0;
-    bad = clone_thread_flags(stack + 4096, (u32 *)1, &child_word, child, NULL,
+    bad = clone_thread_flags(stack + GUEST_STACK_WORDS, (u32 *)1, &child_word, child, NULL,
                              CLONE_THREAD_FLAGS);
     if (!failed(bad) || err(bad) != EFAULT) {
         fail("bad parent_tid should be EFAULT\n", 8);
@@ -61,7 +61,7 @@ int guest_main(u64 *sp) {
     // 3. The real thing. Both words are read straight after the call, before the
     //    child has necessarily run at all: the parent wrote them, so they are
     //    already there.
-    i64 tid = clone_thread_flags(stack + 4096, &parent_word, &child_word, child,
+    i64 tid = clone_thread_flags(stack + GUEST_STACK_WORDS, &parent_word, &child_word, child,
                                  NULL, CLONE_THREAD_FLAGS);
     if (failed(tid)) {
         fail("clone\n", 3);

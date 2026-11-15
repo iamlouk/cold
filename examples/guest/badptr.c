@@ -4,8 +4,6 @@
 // than only "did not crash".
 #include "guest.h"
 
-#define SYS_GETRANDOM 278
-
 int guest_main(u64 *stack) {
     (void)stack;
     i64 r = sys2(SYS_GETRANDOM, 0x1000, 16);

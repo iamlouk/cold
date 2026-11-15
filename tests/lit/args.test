@@ -13,6 +13,16 @@
 ; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/args.elf 2>&1 | %FileCheck %s --check-prefix=ARGS_AUXV_AARCH64_NOARG
 ; ARGS_AUXV_AARCH64_NOARG: guest exit code: 1
 
+; ---- argv0.test ----
+; `--argv0` sets the guest's argv[0] without changing the image path, which is
+; what a shell does when it execs `/bin/ls` as `ls`. The default is the path.
+; RUN: mkdir -p %t.d
+; RUN: %coldok run --argv0 custom %fixtures/execchild.elf 2>&1 | %FileCheck %s --check-prefix=ARGV0
+; RUN: %coldok run %fixtures/execchild.elf 2>&1 | %FileCheck %s --check-prefix=ARGV0_DEFAULT
+
+; ARGV0: {{^}}argv: custom{{$}}
+; ARGV0_DEFAULT: {{^}}argv: {{.*}}execchild.elf{{$}}
+
 ; ---- big-env.test ----
 ; The initial stack is a fixed size, so a huge environment must be rejected
 ; with a clear error instead of writing below the stack mapping.

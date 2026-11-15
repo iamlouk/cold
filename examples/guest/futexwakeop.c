@@ -26,7 +26,7 @@ static u32 other; // uaddr2: the word the op rewrites
 static volatile u32 slept;
 static volatile u32 woke;
 static u32 child_tid;
-static u64 stack[4096] __attribute__((aligned(16)));
+static u64 stack[GUEST_STACK_WORDS] __attribute__((aligned(16)));
 
 static void child(void *arg) {
     (void)arg;
@@ -67,7 +67,7 @@ int guest_main(u64 *sp) {
     //    always true, so retrying until the child is asleep cannot change what
     //    the child reads.
     other = 1;
-    i64 tid = clone_thread(stack + 4096, &child_tid, &child_tid, child, 0);
+    i64 tid = clone_thread(stack + GUEST_STACK_WORDS, &child_tid, &child_tid, child, 0);
     if (tid < 0) {
         fail("clone failed\n", 5);
     }
@@ -76,15 +76,8 @@ int guest_main(u64 *sp) {
     }
     // Retried, because the child publishes `slept` and *then* sleeps, so a wake
     // that arrives in between finds nothing.
-    n = 0;
-    for (int i = 0; i < WAKE_RETRIES; i++) {
-        n = futex6(&word, FUTEX_WAKE_OP, 0, (void *)1, &other,
-                   FUTEX_OP(FUTEX_OP_SET, 1, FUTEX_OP_CMP_GE, 0));
-        if (n == 1) {
-            break;
-        }
-        sleep_ms(1);
-    }
+    n = retry_futex6(&word, FUTEX_WAKE_OP, 0, (void *)1, &other,
+                     FUTEX_OP(FUTEX_OP_SET, 1, FUTEX_OP_CMP_GE, 0), 1);
     if (n != 1) {
         fail("wake op did not wake uaddr2\n", 7);
     }

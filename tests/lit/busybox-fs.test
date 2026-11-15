@@ -54,6 +54,16 @@
 ; working directory must not move with it.
 ; RUN: %coldok load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run --verbose 1 %t.root/bin/busybox -- sh -c 'cd /etc && pwd' 2>&1 | %FileCheck %s --check-prefix=CD
 
+; `--guest-cwd` starts the guest somewhere other than the root. The path it
+; reports is the guest's, and a relative path resolves against it.
+;
+; The root is reached through a symlink, as `/tmp` is on macOS: the guest's cwd
+; has to be joined onto the canonical root, or `getcwd` cannot strip the prefix
+; and reports `/` instead.
+; RUN: ln -sfn %t.root %t.l
+; RUN: %coldok load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.l --guest-cwd /etc --run --verbose 1 %t.root/bin/busybox -- pwd 2>&1 | %FileCheck %s --check-prefix=CWDPWD
+; RUN: %coldok load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.l --guest-cwd /etc --run --verbose 1 %t.root/bin/busybox -- cat motd 2>&1 | %FileCheck %s --check-prefix=CWDCAT
+
 ; `deny` leaves paths alone, so the guest names host paths, and only those
 ; inside the root are reachable.
 ; RUN: %coldok load --arch aarch64 --sysroot %t.root --fs-mode deny --fs-root %t.root --run --verbose 1 %t.root/bin/busybox -- cat %t.root/etc/motd 2>&1 | %FileCheck %s --check-prefix=DENYIN
@@ -99,6 +109,12 @@
 
 ; CD: {{^}}/etc{{$}}
 ; CD: guest exit code: 0
+
+; CWDPWD: {{^}}/etc{{$}}
+; CWDPWD: guest exit code: 0
+
+; CWDCAT: {{^}}hello from the rootfs{{$}}
+; CWDCAT: guest exit code: 0
 
 ; DENYIN: {{^}}hello from the rootfs{{$}}
 ; DENYIN: guest exit code: 0

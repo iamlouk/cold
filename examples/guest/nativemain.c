@@ -6,7 +6,7 @@
 // relocation time, so each call must return the real value instead:
 //
 //   pthread_self()  the thread pointer, which the guest also reads directly
-//                   through `mrs tpidr_el0` (rewritten to an `adrp` at load)
+//                   through `mrs tpidr_el0` (rewritten to a trap at load)
 //   getpid()        the host pid, which the `getpid` syscall also returns
 //   gettid()        the guest tid, which the `gettid` syscall also returns
 //
