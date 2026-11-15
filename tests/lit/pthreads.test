@@ -11,8 +11,11 @@
 ; worker's store.
 ; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %fixtures/pthreads.elf | %FileCheck %s
 
-; CHECK: main tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=1
+; `self_ok` is `pthread_self()` against `mrs tpidr_el0`: cold intercepts the
+; call and answers with its own thread pointer, so a wrong stub shows up here
+; rather than as a silently different address.
+; CHECK: main tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=1 self_ok=1
 ; CHECK: pthread_create rc=0
-; CHECK: worker 7 tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=700
+; CHECK: worker 7 tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=700 self_ok=1
 ; CHECK: pthread_join rc=0 ret=70
 ; CHECK: main tls after=1

@@ -1,0 +1,13 @@
+; An ifunc in a *different* image. `ifunc.test` covers the IRELATIVE case, where
+; the relocation's addend is the resolver; here the relocation is an ordinary
+; symbol reference to an `STT_GNU_IFUNC` symbol, so the loader has to notice the
+; symbol type and call the resolver itself.
+;
+; Both ways a caller reaches it are covered: the PLT slot (`JUMP_SLOT`) and a
+; data pointer (`ABS64`). Storing the resolver's address in either would make the
+; call return that address instead of 7, and the guest exits 1.
+; RUN: %cold load --arch aarch64 --run -L %fixtures %fixtures/ifuncmain.elf | %FileCheck %s
+
+; CHECK: dynamic: 2 image(s), 4 relocs, 6 svc patched
+; CHECK: ifunc: 2 resolver(s) called [pick, pick]
+; CHECK: guest exit code: 0

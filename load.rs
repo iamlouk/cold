@@ -528,7 +528,7 @@ pub(crate) struct DynSym {
     name: &'static str,
     pub(crate) value: u64,
     size: u64,
-    stype: u8,
+    pub(crate) stype: u8,
     bind: u8,
     /// `false` for `SHN_UNDEF`: the symbol is imported, not defined here.
     defined: bool,
@@ -776,7 +776,7 @@ pub fn load(
         0
     } else if arch == ArchKind::AArch64 {
         sys::install_crash_handlers()?;
-        let n = apply_irelative(&pending_ifunc, mem)?;
+        let n = apply_ifuncs(&pending_ifunc, mem)?;
         relocs_applied += n;
         n
     } else if pending_ifunc.is_empty() {
@@ -850,7 +850,7 @@ pub fn load(
         // are resolvers cold actually calls.
         let names: Vec<&str> = pending_ifunc
             .iter()
-            .map(|(_, _, n)| *n)
+            .map(|p| p.name)
             .filter(|n| !n.is_empty())
             .collect();
         verify.push(format!(
@@ -1113,9 +1113,23 @@ impl Scope {
 /// (value 0) or one of cold's own stubs.
 const NO_IMAGE: usize = usize::MAX;
 
-/// A deferred IRELATIVE relocation: where the result goes, the resolver to call,
-/// and the symbol name (only for the trace output).
-pub(crate) type PendingIfunc = (u64, u64, &'static str);
+/// A symbol a relocation resolved to.
+struct Resolved {
+    owner: usize,
+    value: u64,
+    size: u64,
+    stype: u8,
+    name: &'static str,
+}
+
+/// A deferred ifunc: where the result goes, the resolver to call, what to add to
+/// what it returns, and the symbol name (only for the trace output).
+pub(crate) struct PendingIfunc {
+    pub(crate) target: u64,
+    pub(crate) resolver: u64,
+    pub(crate) addend: i64,
+    pub(crate) name: &'static str,
+}
 
 /// Apply RELA + JMPREL for the images in `group`, returning the count and the
 /// IRELATIVE (ifunc) relocations that still need a resolver call.
@@ -1142,7 +1156,7 @@ pub(crate) fn relocate(
     tp: u64,
     skipped: &mut Vec<u32>,
 ) -> Result<(usize, Vec<PendingIfunc>), String> {
-    let mut irel = Vec::new();
+    let mut ifuncs = Vec::new();
     let mut applied = 0;
     // Libraries first, then main: both see the full scope.
     for idx in group.clone().rev() {
@@ -1151,7 +1165,7 @@ pub(crate) fn relocate(
         for (off, size) in [(d.rela, d.relasz), (d.jmprel, d.pltrelsz)] {
             if off != 0 && size != 0 {
                 applied += apply_rela_table(
-                    images, idx, off, size, scope, a, mem, native_base, tp, &mut irel, skipped,
+                    images, idx, off, size, scope, a, mem, native_base, tp, &mut ifuncs, skipped,
                 )?;
             }
         }
@@ -1176,39 +1190,33 @@ pub(crate) fn relocate(
         let bytes = mem.bytes(tp + t.tp_offset, t.filesz as usize)?.to_vec();
         mem.copy_to(img.bias + t.vaddr, &bytes)?;
     }
-    Ok((applied, irel))
+    Ok((applied, ifuncs))
 }
 
-/// Resolve the deferred IRELATIVE (ifunc) relocations by calling each resolver
-/// and storing what it returns.
+/// Call one ifunc resolver and return the address it picked.
 ///
-/// This is the first of the three places the loader runs guest code outside the
-/// guest's own entry path — the other two are the initialisers and a signal
-/// handler — and it is unavoidable: an ifunc's address *is* the return value of
-/// a function. ld.so does the same, in the same place — after relocation, before
-/// the initialisers, because an initialiser may call the resolved function.
-///
-/// glibc's resolvers read `_rtld_global_ro.dl_hwcap` out of ld.so's data. That
-/// struct is zero here, which means "no optional CPU features", so the resolvers
-/// return their generic implementations — correct for a loader that does no
-/// feature detection. A resolver that returns 0 is a bug in the guest, and we
-/// say so rather than storing a null function pointer.
-pub(crate) fn apply_irelative(pending: &[PendingIfunc], mem: &mut dyn Mem) -> Result<usize, String> {
-    if pending.is_empty() {
-        return Ok(0);
-    }
-    // A resolver is guest code: it may execute `svc`, so the trap handler has to
-    // be live before the first call.
+/// A resolver is guest code, so the trap handler has to be live first. glibc's
+/// resolvers read `_rtld_global_ro.dl_hwcap`, which is zero here, so they return
+/// their generic implementations.
+pub(crate) fn call_ifunc_resolver(resolver: u64) -> Result<u64, String> {
     sys::install_trap_handler(runtime::trap_handler)?;
-    for (target, resolver, _) in pending {
-        let f: extern "C" fn() -> u64 = unsafe { std::mem::transmute(*resolver as usize) };
-        let addr = f();
-        if addr == 0 {
-            return Err(format!(
-                "ifunc resolver at {resolver:#x} returned 0; the guest's resolver is broken"
-            ));
-        }
-        mem.write_u64(*target, addr)?;
+    let f: extern "C" fn() -> u64 = unsafe { std::mem::transmute(resolver as usize) };
+    let addr = f();
+    if addr == 0 {
+        return Err(format!(
+            "ifunc resolver at {resolver:#x} returned 0; the guest's resolver is broken"
+        ));
+    }
+    Ok(addr)
+}
+
+/// Resolve the deferred ifuncs by calling each resolver and storing what it
+/// returns. Runs after relocation, before the initialisers: an initialiser may
+/// call the resolved function.
+pub(crate) fn apply_ifuncs(pending: &[PendingIfunc], mem: &mut dyn Mem) -> Result<usize, String> {
+    for p in pending {
+        let addr = call_ifunc_resolver(p.resolver)?;
+        mem.write_u64(p.target, addr.wrapping_add(p.addend as u64))?;
     }
     Ok(pending.len())
 }
@@ -1224,7 +1232,7 @@ fn apply_rela_table(
     mem: &mut dyn Mem,
     native_base: u64,
     tp: u64,
-    irelative_out: &mut Vec<PendingIfunc>,
+    ifunc_out: &mut Vec<PendingIfunc>,
     skipped: &mut Vec<u32>,
 ) -> Result<usize, String> {
     let img = &images[img_idx];
@@ -1254,39 +1262,48 @@ fn apply_rela_table(
         let sym = if matches!(kind, DynKind::Relative | DynKind::Irelative) {
             None
         } else if sym_idx == 0 {
-            // Symbol 0 is the null symbol, so there is nothing to look up: the
-            // addend alone carries the value. For a TLS relocation that value is
-            // an offset inside the relocating image's own block, which is how a
-            // shared library refers to its own thread-locals.
-            Some((img_idx, 0, 0))
+            // Symbol 0 is the null symbol: the addend alone carries the value,
+            // which for a TLS relocation is an offset in the image's own block.
+            Some(Resolved { owner: img_idx, value: 0, size: 0, stype: 0, name: "" })
         } else {
-            let (name, bind) = sym_name_bind(img, sym_idx)?;
-            // The version this image asked for, if it asked for one. A
-            // reference to a versioned library names it in DT_VERNEED; a
-            // reference to an unversioned one has no entry and gets None.
+            let s = dynsym(img, sym_idx)?;
+            let (name, bind) = (s.name, s.bind);
             let want = img.versions.wanted(sym_idx as usize).map(|(_, v)| v);
             match scope.lookup(images, Some(img_idx), name, want) {
                 Some((owner, si)) => {
-                    // cold's own implementation wins over another image's, so a
-                    // guest that calls `pthread_self` reaches cold's stub
-                    // instead of libc's `mrs`. Only across images: a definition
-                    // in the referring image is the guest's own.
+                    // cold's own implementation wins across images, so a guest
+                    // that calls `pthread_self` reaches cold's stub.
                     match (owner != img_idx)
                         .then(|| runtime::native_stub_addr(native_base, name))
                         .flatten()
                     {
-                        Some(at) => Some((NO_IMAGE, at, 0)),
+                        Some(at) => Some(Resolved {
+                            owner: NO_IMAGE,
+                            value: at,
+                            size: 0,
+                            stype: 0,
+                            name,
+                        }),
                         None => {
                             let s = &images[owner].dynsyms()[si];
-                            Some((owner, s.value, s.size))
+                            Some(Resolved {
+                                owner,
+                                value: s.value,
+                                size: s.size,
+                                stype: s.stype,
+                                name: s.name,
+                            })
                         }
                     }
                 }
                 // Weak undefined symbols resolve to 0 (ELF rule).
-                None if bind == STB_WEAK => Some((NO_IMAGE, 0, 0)),
-                // Name the version when there was one: "unresolved symbol
-                // 'foo'" is misleading when `foo` exists but not at the
-                // version this image was linked against.
+                None if bind == STB_WEAK => Some(Resolved {
+                    owner: NO_IMAGE,
+                    value: 0,
+                    size: 0,
+                    stype: 0,
+                    name,
+                }),
                 None => {
                     let what = match want {
                         Some(v) => format!("{name}@{v}"),
@@ -1299,49 +1316,63 @@ fn apply_rela_table(
         match kind {
             DynKind::Relative => mem.write_u64(target, img.bias.wrapping_add(addend as u64))?,
             DynKind::Sym => {
-                let (owner, value, _) = sym.unwrap();
-                let base = if owner == NO_IMAGE { 0 } else { images[owner].bias };
-                mem.write_u64(target, base.wrapping_add(value).wrapping_add(addend as u64))?;
+                let r = sym.unwrap();
+                let base = if r.owner == NO_IMAGE { 0 } else { images[r.owner].bias };
+                let addr = base.wrapping_add(r.value);
+                if r.stype == STT_GNU_IFUNC {
+                    // The value is a resolver, not the function: calling it is
+                    // guest code, so it waits for `apply_ifuncs`.
+                    ifunc_out.push(PendingIfunc {
+                        target,
+                        resolver: addr,
+                        addend,
+                        name: r.name,
+                    });
+                } else {
+                    mem.write_u64(target, addr.wrapping_add(addend as u64))?;
+                }
             }
             DynKind::Copy => {
-                let (owner, value, size) = sym.unwrap();
-                if size > img.span() {
+                let r = sym.unwrap();
+                if r.size > img.span() {
                     return Err(format!(
-                        "{}: COPY relocation is {size:#x} bytes, larger than the image",
-                        img.name
+                        "{}: COPY relocation is {:#x} bytes, larger than the image",
+                        img.name, r.size
                     ));
                 }
-                let src = if owner == NO_IMAGE {
+                let src = if r.owner == NO_IMAGE {
                     0
                 } else {
-                    images[owner].bias + value
+                    images[r.owner].bias + r.value
                 };
-                let bytes = mem.bytes_mut(src, size as usize)?.to_vec();
+                let bytes = mem.bytes_mut(src, r.size as usize)?.to_vec();
                 mem.copy_to(target, &bytes)?;
             }
             // TP-relative: where the owner's block sits, plus the symbol's
             // offset inside it. This is the number the linker would have baked
             // into an instruction had the symbol been local.
             DynKind::TlsTprel => {
-                let (owner, value, _) = sym.unwrap();
-                let at = if owner == NO_IMAGE {
+                let r = sym.unwrap();
+                let at = if r.owner == NO_IMAGE {
                     0
                 } else {
-                    images[owner].tls.as_ref().map_or(0, |t| t.tp_offset)
+                    images[r.owner].tls.as_ref().map_or(0, |t| t.tp_offset)
                 };
-                mem.write_u64(target, at.wrapping_add(value).wrapping_add(addend as u64))?;
+                mem.write_u64(target, at.wrapping_add(r.value).wrapping_add(addend as u64))?;
             }
             // Offset inside the module's block, no TP involved.
             DynKind::TlsDtprel => {
-                let (_, value, _) = sym.unwrap();
-                mem.write_u64(target, value.wrapping_add(addend as u64))?;
+                let r = sym.unwrap();
+                mem.write_u64(target, r.value.wrapping_add(addend as u64))?;
             }
             // One module, so every TLS symbol belongs to module 1.
             DynKind::TlsDtpmod => mem.write_u64(target, 1)?,
-            DynKind::Irelative => {
-                let name = img.ifunc_at(addend as u64).unwrap_or_default();
-                irelative_out.push((target, img.bias + addend as u64, name));
-            }
+            DynKind::Irelative => ifunc_out.push(PendingIfunc {
+                target,
+                resolver: img.bias + addend as u64,
+                addend: 0,
+                name: img.ifunc_at(addend as u64).unwrap_or_default(),
+            }),
             // Not applied, so not counted: the report is the teaching output,
             // and a guest with an unimplemented relocation type must not look
             // fully relocated.
@@ -1355,13 +1386,11 @@ fn apply_rela_table(
     Ok(n)
 }
 
-/// (name, bind) of a dynsym entry.
-fn sym_name_bind(img: &Image, sym_idx: u32) -> Result<(&str, u8), String> {
-    let sym = img
-        .dynsyms()
+/// The dynsym entry `sym_idx` names.
+fn dynsym(img: &Image, sym_idx: u32) -> Result<&DynSym, String> {
+    img.dynsyms()
         .get(sym_idx as usize)
-        .ok_or_else(|| format!("{}: dynsym index {sym_idx} is out of range", img.name))?;
-    Ok((sym.name, sym.bind))
+        .ok_or_else(|| format!("{}: dynsym index {sym_idx} is out of range", img.name))
 }
 
 /// Lay every module's TLS block out in one region and return the thread pointer.

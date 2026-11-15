@@ -5,6 +5,8 @@
 use std::ops::Range;
 
 use super::*;
+use crate::elf::STT_GNU_IFUNC;
+use crate::load::call_ifunc_resolver;
 use crate::rtld::dlfcn;
 
 /// One entry of `struct dlfcn_hook`, in the order libc indexes it. The stub for
@@ -179,9 +181,18 @@ pub(crate) fn dl_sym(handle: u64, name: u64, caller: u64, mem: &mut dyn Mem) -> 
         Ok(n) => n,
         Err(e) => return fail(e, 0),
     };
+    // Its own statement, for the same reason as `dl_open`: a resolver is guest
+    // code and may call back in.
     let found = runtime().sym(handle, &name, caller);
-    match found {
-        Ok(addr) => addr,
+    let (addr, stype) = match found {
+        Ok(v) => v,
+        Err(e) => return fail(e, 0),
+    };
+    if stype != STT_GNU_IFUNC {
+        return addr;
+    }
+    match call_ifunc_resolver(addr) {
+        Ok(v) => v,
         Err(e) => fail(e, 0),
     }
 }
@@ -203,14 +214,8 @@ pub(crate) fn dl_error(mem: &mut dyn Mem) -> u64 {
 
 /// Run the guest code a `dlopen` deferred: ifunc resolvers first (an initialiser
 /// may call the resolved function), then the new images' initialisers.
-///
-/// FIXME: `apply_irelative` installs the trap handler, and `install_handler`
-/// calls `sigaltstack`, which fails with EPERM while a handler is running on the
-/// alternate stack — which is where this runs. So a `dlopen`ed library with an
-/// `IRELATIVE` relocation fails with "sigaltstack failed: errno 1". The fix is
-/// to install the alternate stack once per thread, in `sys`.
 pub(crate) fn run_pending(pending: &Pending, mem: &mut dyn Mem) -> Result<(), String> {
-    apply_irelative(&pending.ifuncs, mem)?;
+    apply_ifuncs(&pending.ifuncs, mem)?;
     if pending.inits.is_empty() {
         return Ok(());
     }
@@ -431,14 +436,10 @@ impl Process {
         Ok(())
     }
 
-    /// The address `name` resolves to, as seen through `handle`.
-    ///
-    /// FIXME: an `STT_GNU_IFUNC` symbol resolves to its *resolver*, not to the
-    /// implementation the resolver picks, because the answer is `bias +
-    /// st_value`. glibc's `dlsym` calls the resolver. `relocate` has the same
-    /// hole for every symbol-based relocation, so the fix belongs next to
-    /// `apply_irelative`: one helper that calls a resolver, used by all three.
-    pub(crate) fn sym(&self, handle: u64, name: &str, caller: u64) -> Result<u64, String> {
+    /// The address `name` resolves to, as seen through `handle`, and its symbol
+    /// type: an `STT_GNU_IFUNC` answer is the resolver, which the caller has to
+    /// call itself, outside this lock.
+    pub(crate) fn sym(&self, handle: u64, name: &str, caller: u64) -> Result<(u64, u8), String> {
         let found = match handle {
             RTLD_DEFAULT => self.global.lookup(&self.images, None, name, None),
             RTLD_NEXT => {
@@ -455,7 +456,11 @@ impl Process {
             }
         };
         found
-            .map(|(owner, si)| self.images[owner].bias + self.images[owner].dynsyms()[si].value)
+            .map(|(owner, si)| {
+                let img = &self.images[owner];
+                let s = &img.dynsyms()[si];
+                (img.bias + s.value, s.stype)
+            })
             .ok_or_else(|| format!("dlsym: symbol '{name}' not found"))
     }
 

@@ -17,7 +17,8 @@
 ; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o %t.d/libdlopenplug.so %examples/dlopenplug.c
 ; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o %t.d/libdlopenchainlib.so %examples/dlopenchainlib.c
 ; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o %t.d/libdlopenchain.so %examples/dlopenchain.c -L%t.d -ldlopenchainlib
-; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -Wl,-Bsymbolic -o %t.d/libdlopenbadifunc.so %examples/dlopenbadifunc.c
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o %t.d/libdlopenifunc.so %examples/dlopenifunc.c
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o %t.d/libdlopenbadifunc.so %examples/dlopenbadifunc.c
 ; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run -L %t.d %fixtures/dlopenmain.elf | %FileCheck %s
 
 ; The plugin's own writes go straight to fd 1, so they land before the guest's
@@ -63,6 +64,9 @@
 ; `RTLD_NEXT` searches everything loaded after the caller, so it reaches the
 ; RTLD_LOCAL plugin that `RTLD_DEFAULT` could not.
 ; CHECK: {{^}}dlsym(RTLD_NEXT, plug_answer) = found{{$}}
+; `dlsym` of an ifunc calls the resolver, so the call reaches the implementation
+; rather than the resolver.
+; CHECK: {{^}}plug_ifunc() = 11{{$}}
 ; A library whose ifunc resolver returns 0 fails *after* `load_group` has
 ; linked it in. The second `dlopen` must report the failure rather than hand
 ; back a handle to a library whose initialisers never ran.

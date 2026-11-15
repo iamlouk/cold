@@ -88,6 +88,12 @@ int main(void) {
     printf("dlsym(RTLD_NEXT, plug_answer) = %s\n",
            dlsym(RTLD_NEXT, "plug_answer") ? "found" : "missing");
 
+    /* `dlsym` of an ifunc has to call the resolver: the symbol's value is the
+     * resolver's address, not the implementation's. */
+    void *ifh = dlopen("libdlopenifunc.so", RTLD_NOW);
+    int (*plug_ifunc)(void) = ifh ? (int (*)(void))dlsym(ifh, "plug_ifunc") : 0;
+    printf("plug_ifunc() = %d\n", plug_ifunc ? plug_ifunc() : -1);
+
     /* A library whose ifunc resolver returns 0 fails after it is already in the
      * image list. A second `dlopen` must report the failure, not hand back a
      * handle to a library whose initialisers never ran. */

@@ -4,12 +4,7 @@
  * list: `load_group` succeeds, and `run_pending` then refuses the resolver's
  * answer. The image is loaded and relocated but its initialisers never ran, so
  * a second `dlopen` of it must report the failure rather than hand back a
- * handle.
- *
- * `-Wl,-Bsymbolic` is what makes lld emit an `R_AARCH64_IRELATIVE` for the
- * reference to `foo`. Without it the symbol stays preemptible and the
- * relocation is an `ABS64` against the ifunc, which cold resolves to the
- * resolver's address without ever calling it. */
+ * handle. */
 static void *resolver(void) {
     return 0;
 }

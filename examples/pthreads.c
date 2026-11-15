@@ -22,18 +22,26 @@ static long gettid_raw(void) {
 // its own copy, which only works if each thread has its own TP.
 static __thread long tls_counter;
 
+// cold intercepts `pthread_self` and answers with its own thread pointer, so a
+// mismatch against the register means the stub is wrong.
+static int self_is_tp(void) {
+    unsigned long tp;
+    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
+    return (unsigned long)pthread_self() == tp;
+}
+
 static void *worker(void *arg) {
     long n = (long)arg;
     tls_counter = n * 100;
-    printf("worker %ld tid=%ld self=%p tls=%ld\n", n, gettid_raw(),
-           (void *)pthread_self(), tls_counter);
+    printf("worker %ld tid=%ld self=%p tls=%ld self_ok=%d\n", n, gettid_raw(),
+           (void *)pthread_self(), tls_counter, self_is_tp());
     return (void *)(n * 10);
 }
 
 int main(void) {
     tls_counter = 1;
-    printf("main tid=%ld self=%p tls=%ld\n", gettid_raw(),
-           (void *)pthread_self(), tls_counter);
+    printf("main tid=%ld self=%p tls=%ld self_ok=%d\n", gettid_raw(),
+           (void *)pthread_self(), tls_counter, self_is_tp());
 
     pthread_t t;
     int rc = pthread_create(&t, NULL, worker, (void *)7L);

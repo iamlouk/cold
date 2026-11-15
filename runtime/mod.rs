@@ -39,7 +39,7 @@ use crate::aarch64;
 use crate::arch::ArchKind;
 use crate::elf::PAGE_SIZE;
 use crate::load::{
-    apply_irelative, build_initial_stack, find_image, find_library, init_functions, leak_str,
+    apply_ifuncs, build_initial_stack, find_image, find_library, init_functions, leak_str,
     load_needed, patch_and_seal, read_leaked, relocate, EnvSpec, Image, PendingIfunc, Scope,
     STACK_SIZE,
 };

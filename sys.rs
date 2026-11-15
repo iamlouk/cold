@@ -64,6 +64,10 @@ thread_local! {
     static ALTSTACK: UnsafeCell<[u8; ALTSTACK_SIZE]> =
         const { UnsafeCell::new([0; ALTSTACK_SIZE]) };
 
+    /// True once this thread's alternate stack is installed. See
+    /// [`install_altstack`].
+    static ALTSTACK_SET: Cell<bool> = const { Cell::new(false) };
+
     /// The crash dump's formatting buffer.
     ///
     /// Per thread so two threads crashing at once do not interleave, and static
@@ -253,6 +257,20 @@ fn install_handler(
     f: extern "C" fn(i32, *mut c_void, *mut c_void),
     flags: i32,
 ) -> Result<(), String> {
+    install_altstack()?;
+    install_sigaction(sig, f as usize, flags)
+}
+
+/// Give this thread its alternate stack, once.
+///
+/// Every handler cold installs uses `SA_ONSTACK`, and the stack is per thread, so
+/// this has to run on each one. It must not run twice: `sigaltstack` returns
+/// `EPERM` when the caller is already running on the stack, which is exactly
+/// where a resolver called from the trap handler runs.
+fn install_altstack() -> Result<(), String> {
+    if ALTSTACK_SET.with(|s| s.get()) {
+        return Ok(());
+    }
     unsafe {
         let mut ss: stack_t = std::mem::zeroed();
         ss.ss_sp = ALTSTACK.with(|a| a.get() as *mut c_void);
@@ -261,8 +279,9 @@ fn install_handler(
         if sigaltstack(&ss, std::ptr::null_mut()) != 0 {
             return Err(format!("sigaltstack failed: errno {}", last_errno()));
         }
-        install_sigaction(sig, f as usize, flags)
     }
+    ALTSTACK_SET.with(|s| s.set(true));
+    Ok(())
 }
 
 /// Install `f` as the SIGTRAP handler (the guest's patched `brk` sites).

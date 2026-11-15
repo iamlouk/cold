@@ -54,11 +54,11 @@ FREE_EXE := sum args brk badsys badptr bss align tp \
 # are built as objects and the test does the linking.
 FREE_OBJ := main lib weak weaklib
 # Executables that link against one of the shared libraries below.
-LIB_EXE := nativemain dynmain initmain
+LIB_EXE := nativemain dynmain initmain ifuncmain
 # Freestanding fixtures that are still assembly.
 FREE_ASM := cloneregs weakabs
 # Freestanding shared libraries.
-FREE_SO := libnative libfoo libinit
+FREE_SO := libnative libfoo libinit libifunc
 # libc fixtures.
 LIBC_C := hello_glibc identity fileio guestmmap signal signal-external \
           sigaltstack ioctl crash dlopenmain dlopenlibc dlopenrefuse pthreads
@@ -102,6 +102,10 @@ $(BUILD)/libinit.so: $(GUEST)/initlib.c
 	@mkdir -p $(BUILD)
 	$(CLANG) $(TARGET) -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o $@ $<
 
+$(BUILD)/libifunc.so: $(GUEST)/libifunc.c
+	@mkdir -p $(BUILD)
+	$(CLANG) $(TARGET) -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o $@ $<
+
 # --- executables that use a shared library ----------------------------------
 $(BUILD)/nativemain.elf: $(BUILD)/nativemain.o $(BUILD)/shims.o $(BUILD)/libnative.so
 	$(LINK) -nostdlib -pie -o $@ $(BUILD)/nativemain.o $(BUILD)/shims.o -L$(BUILD) -lnative
@@ -111,6 +115,9 @@ $(BUILD)/dynmain.elf: $(BUILD)/dynmain.o $(BUILD)/shims.o $(BUILD)/libfoo.so
 
 $(BUILD)/initmain.elf: $(BUILD)/initmain.o $(BUILD)/shims.o $(BUILD)/libinit.so
 	$(LINK) -nostdlib -pie -o $@ $(BUILD)/initmain.o $(BUILD)/shims.o -L$(BUILD) -linit
+
+$(BUILD)/ifuncmain.elf: $(BUILD)/ifuncmain.o $(BUILD)/shims.o $(BUILD)/libifunc.so
+	$(LINK) -nostdlib -pie -o $@ $(BUILD)/ifuncmain.o $(BUILD)/shims.o -L$(BUILD) -lifunc
 
 # --- libc -------------------------------------------------------------------
 $(addprefix $(BUILD)/,$(addsuffix .elf,$(LIBC_C))): $(BUILD)/%.elf: $(EXAMPLES)/%.c $(GLIBCSTART)
