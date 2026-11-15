@@ -1,5 +1,20 @@
 # cold — a tiny educational ELF linker + loader (aarch64 / rv64)
 
+> ## Warning: in-process aarch64 execution is unsound on macOS
+>
+> Darwin reserves `x18` as its platform register and **zeroes it on every return
+> to user space** — syscall, signal, *and preemption*. Linux aarch64 treats `x18`
+> as an ordinary general-purpose register, and real binaries use it (busybox 102
+> references, glibc 115, musl's `ld.so` 71). A guest that keeps a value live in
+> `x18` across a preemption silently loses it, which surfaces as a rare, random
+> crash. There is no fix available to a locally-signed binary: the
+> `com.apple.private.custom-x18-abi` entitlement that would permit it is gated
+> behind an Apple-issued provisioning profile, and AMFI kills any ad-hoc or
+> self-signed binary that carries it.
+>
+> **Only use the in-process aarch64 path if you can sign `cold` with that
+> entitlement.** The rv64 interpreter is unaffected. See "The x18 problem" below.
+
 `cold` links relocatable ELF objects (`.o`) into a static-PIE executable
 (ET_DYN, linked at base 0) and loads/runs it — in-process, on this macOS arm64
 host. No x86 anywhere. The only external dependency is `clap` (CLI parsing);
@@ -480,6 +495,54 @@ The interpreter has no such constraint: it places the image itself, so an
 `ET_EXEC` rv64 guest runs at its link-time addresses, the way a kernel maps one.
 That is why `examples/hello_musl_rv64.elf` is `ET_EXEC` and the aarch64 fixture
 is `ET_DYN`.
+
+## The x18 problem
+
+Darwin and Linux disagree about `x18`. On Linux aarch64 it is an ordinary
+general-purpose register; on Darwin it is the *platform register*, owned by the
+kernel, which zeroes it on every return to user space. Measured on this host:
+
+| what | result |
+|---|---|
+| `mov x18, 0x1234…` then `raise(SIGUSR1)` | live `x18` in the handler = 0 |
+| the same value read from `uc->uc_mcontext->__ss.__x[18]` | correct |
+| `x18` after the handler returns | 0 |
+| `x18` after a plain `write(1, "", 0)` | 0 |
+| `x18` after a syscall-free spin, 200 K / 2 M / 20 M iterations | 4 / 59 / 220 of 300 lost |
+
+The last row is the one that matters: the loss rate is linear in runtime with no
+syscall and no signal in the loop, which is preemption. So no save/restore around
+traps can fix this — the corruption does not happen at the trap.
+
+`x18` is the *only* register affected. A probe that set every GPR, all 32 FP
+registers and NZCV to distinct values found that everything else survives
+preemption and signals, and that the syscall-row changes (`x0`, `x1`, `x16`,
+NZCV) are ordinary ABI scratch that cold overwrites when it restores the guest's
+register file. `tpidr_el0` is also lost on preemption, but cold already
+intercepts both `mrs` and `msr` for it.
+
+Why it cannot be worked around in-process:
+
+- **No free register to move `x18` into.** Real binaries use all 31, and swapping
+  `x18` with any other register just moves the corruption there, because the
+  kernel preserves all the others.
+- **The value must live in memory**, since only memory survives preemption — and
+  addressing memory needs a register that survives preemption, which is the same
+  problem one level down.
+- **The entitlement is unreachable.** `com.apple.private.custom-x18-abi` is what
+  Rosetta and CrossOver use. Ad-hoc signing with it gets the process SIGKILLed at
+  exec (AMFI `-424`, "adhoc signed but contains restricted entitlements"); a
+  self-signed certificate gets `-413`, "No matching profile found". It needs an
+  Apple-issued provisioning profile.
+
+How rare is it in practice? A preemption must land inside a live window of 1-3
+instructions out of a ~10 ms slice, so roughly 1e-5 per second of guest runtime.
+That is why the test suite and busybox pass. It is latent, not absent, and a
+long-running guest will eventually hit it.
+
+The planned fix is a Hypervisor.framework backend (`hvf/`), which runs the guest
+in a cold-managed VM at EL0 where `x18` is an ordinary register again. Until that
+exists, treat the in-process aarch64 path as a development tool.
 
 ## The 16 KiB page trap
 
