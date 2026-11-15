@@ -1,8 +1,5 @@
-; busybox's `sh`, restricted to what it can do without `fork`: the builtins,
-; the grammar, expansion, redirection and the exit status. Anything that runs
-; another program needs `fork`, which cold does not implement, so `$(...)`,
-; backticks, pipelines and `sh -c 'cat file'` are out of scope here and covered
-; by busybox-tools.test instead.
+; busybox's `sh`: the builtins, the grammar, expansion, redirection, the exit
+; status, and running another program through `fork` + `execve`.
 ;
 ; This is one long script rather than many short ones because the point is that
 ; the pieces compose: a `for` inside a `while` inside a `case`, with the status
@@ -12,6 +9,9 @@
 ; RUN: mkdir -p %t.root/bin %t.root/etc %t.root/tmp
 ; RUN: cp %examples/busybox %t.root/bin/busybox
 ; RUN: ln -s busybox %t.root/bin/sh
+; RUN: ln -s busybox %t.root/bin/ls
+; RUN: ln -s busybox %t.root/bin/cat
+; RUN: ln -s busybox %t.root/bin/wc
 ; RUN: printf 'alpha\nbeta\ngamma\n' > %t.root/etc/words
 ; RUN: printf 'one\ntwo\n' > %t.root/etc/nums
 ; REQUIRES: busybox
@@ -49,6 +49,15 @@
 ; RUN: %bb sh -c 'exit 7' 2>&1 | %FileCheck %s --check-prefix=EXIT7
 ; RUN: %bb sh -c 'false' 2>&1 | %FileCheck %s --check-prefix=EXIT1
 ; RUN: %bb sh -c 'echo done' 2>&1 | %FileCheck %s --check-prefix=EXIT0
+
+; Running another program. `sh` forks, points the child's descriptors where it
+; wants them and execs; cold re-execs itself, so the applet also runs under
+; cold. This is the part that needs `fork` and `execve` together.
+; RUN: %bb sh -c 'ls /etc' 2>&1 | %FileCheck %s --check-prefix=APPLET
+; RUN: %bb sh -c 'cat /etc/words' 2>&1 | %FileCheck %s --check-prefix=CAT
+; RUN: %bb sh -c 'cat /etc/words | wc -l' 2>&1 | %FileCheck %s --check-prefix=PIPE
+; RUN: %bb sh -c 'echo hi > /tmp/x; cat /tmp/x' 2>&1 | %FileCheck %s --check-prefix=REDIRAPP
+; RUN: %bb sh -c 'nosuchcommand' 2>&1 | %FileCheck %s --check-prefix=NOTFOUND
 
 ; A script from a file, which is the same parse but through `open`/`read`.
 ; RUN: printf 'for w in a b; do echo "w=$w"; done\n' > %t.root/tmp/s.sh
@@ -121,6 +130,19 @@
 
 ; EXIT0: {{^}}done{{$}}
 ; EXIT0: guest exit code: 0
+
+; APPLET: {{^}}nums{{$}}
+; APPLET: {{^}}words{{$}}
+
+; CAT: {{^}}alpha{{$}}
+; CAT: {{^}}beta{{$}}
+; CAT: {{^}}gamma{{$}}
+
+; PIPE: {{^}}3{{$}}
+
+; REDIRAPP: {{^}}hi{{$}}
+
+; NOTFOUND: not found
 
 ; SCRIPT: {{^}}w=a{{$}}
 ; SCRIPT: {{^}}w=b{{$}}
