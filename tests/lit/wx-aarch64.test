@@ -1,0 +1,18 @@
+; A guest that asks for executable memory is refused, with a warning.
+;
+; cold rewrites guest instructions at load time (`svc` -> `brk`, `mrs` ->
+; `adrp`), and the `brk` immediate is the only thing that tells a syscall trap
+; from a guest's own `brk`. Code that appears after the loader has run would
+; escape both, so `mmap` and `mprotect` answer `EPERM`.
+;
+; The guest also checks the control case — a mapping without `PROT_EXEC` still
+; works — so the test cannot pass by refusing everything.
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/wx_aarch64.s -o %t.d/wx.o
+; RUN: %cold link --arch aarch64 -o %t.d/wx.elf %t.d/wx.o
+; RUN: %cold load --arch aarch64 --run %t.d/wx.elf 2>&1 | %FileCheck %s
+
+; CHECK: warning: guest mmap asked for PROT_EXEC
+; CHECK: warning: guest mprotect asked for PROT_EXEC
+; CHECK: {{^}}refused{{$}}
+; CHECK: guest exit code: 0

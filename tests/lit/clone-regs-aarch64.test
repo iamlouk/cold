@@ -1,0 +1,19 @@
+; A `clone` child inherits the parent's register file.
+;
+; Linux copies the parent's registers into the child, with x0 zeroed and sp
+; replaced by the stack the parent asked for. glibc's `clone` wrapper depends on
+; it: it passes the thread's start routine in x0 and its argument in x1 across
+; the `svc` and reads them back in the child. cold's entry stub traps so the trap
+; handler can install the whole file.
+;
+; The fixture sets x19..x30 to distinct values before the `svc` and has the child
+; compare each one, reporting a bitmask of mismatches. It also checks that x0 is
+; zero and that sp is the top of the stack the parent asked for — the two
+; registers that are *not* inherited.
+;
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -fuse-ld=lld -nostdlib -pie -o %t.d/cloneregs %examples/asm/cloneregs_aarch64.s
+; RUN: %cold load --arch aarch64 --run %t.d/cloneregs 2>&1 | %FileCheck %s
+
+; CHECK: {{^}}regs{{$}}
+; CHECK: guest exit code: 0

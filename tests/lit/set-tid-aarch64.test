@@ -1,0 +1,19 @@
+; `set_tid_address`, and what it does to `CLONE_CHILD_CLEARTID`.
+;
+; Linux has one word per thread that the kernel zeroes on exit, and
+; `set_tid_address` is how a thread points it somewhere else. `clone` with
+; `CLONE_CHILD_CLEARTID` sets the same word, so a thread that calls
+; `set_tid_address` afterwards *replaces* the address `clone` installed — the
+; original word is then never cleared. That override is what a `pthread_join`
+; implementation depends on, and it is what the fixture checks: the worker's own
+; word is cleared, the one `clone` named still holds its sentinel.
+;
+; The main thread's `set_tid_address` must report the process id, because that is
+; the main thread's tid.
+;
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -fuse-ld=lld -nostdlib -pie -o %t.d/settid %examples/asm/settid_aarch64.s
+; RUN: %cold load --arch aarch64 --run %t.d/settid 2>&1 | %FileCheck %s
+
+; CHECK: {{^}}settid{{$}}
+; CHECK: guest exit code: 0

@@ -682,8 +682,23 @@ pub fn load(
     let scope = Scope::build(&images);
     let mut relocs_skipped = Vec::new();
     let all = 0..images.len();
-    let (mut relocs_applied, pending_ifunc) =
-        relocate(&images, all.clone(), &scope, &*a, mem, &mut relocs_skipped)?;
+    // cold's own implementations of guest symbols. Only the native engine can
+    // call them, so the interpreter gets no stubs and resolves everything the
+    // ordinary way.
+    let native_base = if run && arch == ArchKind::AArch64 {
+        runtime::install_native_stubs(mem)?
+    } else {
+        0
+    };
+    let (mut relocs_applied, pending_ifunc) = relocate(
+        &images,
+        all.clone(),
+        &scope,
+        &*a,
+        mem,
+        native_base,
+        &mut relocs_skipped,
+    )?;
     let (svc_patched, tp_patched) = patch_and_seal(&images, all.clone(), arch, tp, mem)?;
     // Only call the resolvers when we are actually going to run: they are guest
     // code, and `cold load` without --run must not execute anything.
@@ -781,7 +796,7 @@ pub fn load(
     if run {
         let (code, rtld_slots) = match arch {
             ArchKind::AArch64 => {
-                let rt = Process::new(images, scope, search.dirs.clone(), root, tp);
+                let rt = Process::new(images, scope, search.dirs.clone(), root, tp, native_base);
                 runtime::run_guest(rt, entry, &inits.run, guest_args, env, mem)?
             }
             #[cfg(feature = "rv64")]
@@ -1014,6 +1029,11 @@ impl Scope {
     }
 }
 
+/// The owner index for a value that belongs to no image, so the value is an
+/// absolute address rather than an offset into an image: a weak undefined symbol
+/// (value 0) or one of cold's own stubs.
+const NO_IMAGE: usize = usize::MAX;
+
 /// A deferred IRELATIVE relocation: where the result goes, the resolver to call,
 /// and the symbol name (only for the trace output).
 pub(crate) type PendingIfunc = (u64, u64, &'static str);
@@ -1034,6 +1054,7 @@ pub(crate) fn relocate(
     scope: &Scope,
     a: &dyn Arch,
     mem: &mut dyn Mem,
+    native_base: u64,
     skipped: &mut Vec<u32>,
 ) -> Result<(usize, Vec<PendingIfunc>), String> {
     let mut irel = Vec::new();
@@ -1044,8 +1065,9 @@ pub(crate) fn relocate(
         let Some(d) = &img.dyninfo else { continue };
         for (off, size) in [(d.rela, d.relasz), (d.jmprel, d.pltrelsz)] {
             if off != 0 && size != 0 {
-                applied +=
-                    apply_rela_table(images, idx, off, size, scope, a, mem, &mut irel, skipped)?;
+                applied += apply_rela_table(
+                    images, idx, off, size, scope, a, mem, native_base, &mut irel, skipped,
+                )?;
             }
         }
         if d.relr != 0 && d.relrsz != 0 {
@@ -1098,6 +1120,7 @@ fn apply_rela_table(
     scope: &Scope,
     a: &dyn Arch,
     mem: &mut dyn Mem,
+    native_base: u64,
     irelative_out: &mut Vec<PendingIfunc>,
     skipped: &mut Vec<u32>,
 ) -> Result<usize, String> {
@@ -1141,11 +1164,23 @@ fn apply_rela_table(
             let want = img.versions.wanted(sym_idx as usize).map(|(_, v)| v);
             match scope.lookup(images, Some(img_idx), name, want) {
                 Some((owner, si)) => {
-                    let s = &images[owner].dynsyms()[si];
-                    Some((owner, s.value, s.size))
+                    // cold's own implementation wins over another image's, so a
+                    // guest that calls `pthread_self` reaches cold's stub
+                    // instead of libc's `mrs`. Only across images: a definition
+                    // in the referring image is the guest's own.
+                    match (owner != img_idx)
+                        .then(|| runtime::native_stub_addr(native_base, name))
+                        .flatten()
+                    {
+                        Some(at) => Some((NO_IMAGE, at, 0)),
+                        None => {
+                            let s = &images[owner].dynsyms()[si];
+                            Some((owner, s.value, s.size))
+                        }
+                    }
                 }
                 // Weak undefined symbols resolve to 0 (ELF rule).
-                None if bind == STB_WEAK => Some((usize::MAX, 0, 0)),
+                None if bind == STB_WEAK => Some((NO_IMAGE, 0, 0)),
                 // Name the version when there was one: "unresolved symbol
                 // 'foo'" is misleading when `foo` exists but not at the
                 // version this image was linked against.
@@ -1162,7 +1197,7 @@ fn apply_rela_table(
             DynKind::Relative => mem.write_u64(target, img.bias.wrapping_add(addend as u64))?,
             DynKind::Sym => {
                 let (owner, value, _) = sym.unwrap();
-                let base = if owner == usize::MAX { 0 } else { images[owner].bias };
+                let base = if owner == NO_IMAGE { 0 } else { images[owner].bias };
                 mem.write_u64(target, base.wrapping_add(value).wrapping_add(addend as u64))?;
             }
             DynKind::Copy => {
@@ -1173,7 +1208,7 @@ fn apply_rela_table(
                         img.name
                     ));
                 }
-                let src = if owner == usize::MAX {
+                let src = if owner == NO_IMAGE {
                     0
                 } else {
                     images[owner].bias + value
@@ -1186,7 +1221,7 @@ fn apply_rela_table(
             // into an instruction had the symbol been local.
             DynKind::TlsTprel => {
                 let (owner, value, _) = sym.unwrap();
-                let at = if owner == usize::MAX {
+                let at = if owner == NO_IMAGE {
                     0
                 } else {
                     images[owner].tls.as_ref().map_or(0, |t| t.tp_offset)

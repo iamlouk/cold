@@ -1,5 +1,6 @@
-//! aarch64 (EM_AARCH64) relocation implementation, plus the two instruction
-//! sequences the loader needs: the `svc` -> `brk` rewrite and the entry stub.
+//! aarch64 (EM_AARCH64) relocation implementation, plus the instruction
+//! sequences the loader needs: the `svc` -> `brk` rewrite, the entry stub, the
+//! thread stub and the call stubs.
 
 use super::arch::{read_u32, write_u32, write_u64, Arch, DynKind, Reloc};
 
@@ -35,13 +36,33 @@ pub const BRK_SYSCALL: u16 = 0x100;
 /// guest code the loader writes, so it reaches the loader the same way a
 /// syscall does — by trapping.
 pub const BRK_LOADER: u16 = 0x200;
-const AARCH64_MOV_SP_X17: u32 = 0x9100_023F; // mov sp, x17
-const AARCH64_MOV_SP_X0: u32 = 0x9100_001F; // mov sp, x0
+/// The `brk` immediate range the native-symbol stubs use: `BRK_NATIVE + i` is
+/// the `i`-th entry of `runtime::NATIVE_SYMBOLS`. Same shape as `BRK_LOADER` —
+/// a guest calling one of cold's own implementations traps into the loader,
+/// which runs the Rust function and returns its value in x0.
+pub const BRK_NATIVE: u16 = 0x300;
+/// The `brk` immediate a new guest thread's entry stub traps with. A single
+/// value rather than a table index: the stub has nothing to encode, because the
+/// register file it needs is already in the thread's own state.
+pub const BRK_THREAD_START: u16 = 0x400;
+
+/// `add sp, x<rn>, #0`, which is how a stub installs a stack pointer.
+const fn mov_sp_x(rn: u32) -> u32 {
+    0x9100_001F | ((rn & 0x1f) << 5)
+}
+
+/// `br x<rn>`.
+const fn br_x(rn: u32) -> u32 {
+    0xD61F_0000 | ((rn & 0x1f) << 5)
+}
+
+const AARCH64_MOV_SP_X17: u32 = mov_sp_x(17);
 const AARCH64_MOV_X0_ZERO: u32 = movz_x(0, 0); // movz x0, #0
 const AARCH64_BLR_X9: u32 = 0xD63F_0120; // blr x9
-const AARCH64_BR_X9: u32 = 0xD61F_0120; // br x9
-const AARCH64_BR_X1: u32 = 0xD61F_0020; // br x1
-const INSN_SIZE: usize = 4;
+const AARCH64_BR_X9: u32 = br_x(9);
+pub const INSN_SIZE: usize = 4;
+/// A literal-pool entry: `ldr` (literal) loads 64 bits.
+const LITERAL_SIZE: usize = 8;
 
 /// LDR (literal) 64-bit: `ldr x<rt>, <byte_off>` (byte_off must be 4-aligned).
 fn ldr_literal(rt: u32, byte_off: i64) -> u32 {
@@ -50,40 +71,22 @@ fn ldr_literal(rt: u32, byte_off: i64) -> u32 {
     0x5800_0000 | (imm19 << 5) | rt
 }
 
-/// `ldr x<rt>, <literal>` where the literals sit after the code. `lit_base` is
-/// the byte offset of the first literal and `lit_index` picks one.
+/// The stub every new guest thread starts on.
 ///
-/// Both stubs need to reach a 64-bit constant, and `ldr` (literal) is the only
-/// single instruction that can.
-fn ldr_literal_at(code: &mut Vec<u32>, rt: u32, lit_base: usize, lit_index: usize) {
-    let word = code.len();
-    let off = (lit_base + lit_index * 8) as i64 - (word * INSN_SIZE) as i64;
-    code.push(ldr_literal(rt, off));
-}
-
-/// The stub every new guest thread starts on: `x0` is the stack pointer the
-/// parent asked for, `x1` the pc to start at.
+/// It traps, and the trap handler installs the register file the parent had at
+/// `clone`. That is what Linux gives a child: a *copy* of the parent's
+/// registers, with x0 zeroed and sp replaced by the stack the parent asked for.
+/// glibc's `clone` wrapper depends on it — it passes the thread's start routine
+/// and argument in x0/x1 across the `svc` and reads them back in the child.
 ///
-/// One stub serves every thread, because nothing about it is per-thread — the
-/// two values that are arrive as arguments. `x0` is zeroed because that is what
-/// `clone` returns in the child, and glibc's `clone` wrapper branches on it.
+/// A stub cannot do the copy itself: restoring 31 registers needs a scratch
+/// register to branch through, and every register is one the guest owns.
+/// Trapping hands the whole file to cold, which writes it into the child's
+/// `ucontext` before the guest resumes, so nothing is sacrificed.
 ///
-/// A stub rather than a hand-built signal frame: the child has no interrupted
-/// context to resume, so setting `sp` and branching is the only way in. It never
-/// returns, so the host stack frame that called it is abandoned — which is fine,
-/// because `run_guest_body` saved the stack pointer the guest's exit restores.
-pub fn thread_stub() -> Vec<u8> {
-    const WORDS: usize = 3;
-    let mut code = Vec::with_capacity(WORDS);
-    code.push(AARCH64_MOV_SP_X0);
-    code.push(AARCH64_MOV_X0_ZERO);
-    code.push(AARCH64_BR_X1);
-    let mut out = Vec::with_capacity(WORDS * INSN_SIZE);
-    for w in code {
-        out.extend_from_slice(&w.to_le_bytes());
-    }
-    out
-}
+/// The second `brk` is unreachable. It is there so a stub that somehow returns
+/// reports itself as a trap instead of running off the end of the page.
+pub const THREAD_STUB_WORDS: [u32; 2] = [brk(BRK_THREAD_START), brk(0)];
 
 /// The entry stub: install the guest stack pointer, run the image's
 /// initialisers, then branch to `entry`.
@@ -113,7 +116,8 @@ pub fn entry_stub(entry: u64, sp: u64, inits: &[u64]) -> Vec<u8> {
     let mut code = Vec::with_capacity(code_words);
     let mut lits = Vec::with_capacity(inits.len() + 2);
     let ldr = |code: &mut Vec<u32>, rt: u32, lit_index: usize| {
-        ldr_literal_at(code, rt, lit_base, lit_index)
+        let off = (lit_base + lit_index * LITERAL_SIZE) as i64 - (code.len() * INSN_SIZE) as i64;
+        code.push(ldr_literal(rt, off));
     };
 
     ldr(&mut code, 17, 0);
@@ -142,7 +146,7 @@ pub fn entry_stub(entry: u64, sp: u64, inits: &[u64]) -> Vec<u8> {
     code.push(AARCH64_BR_X9);
     lits.push(entry);
 
-    let mut out = Vec::with_capacity(lit_base + lits.len() * 8);
+    let mut out = Vec::with_capacity(lit_base + lits.len() * LITERAL_SIZE);
     for w in code {
         out.extend_from_slice(&w.to_le_bytes());
     }
@@ -244,7 +248,7 @@ pub fn patch_thread_pointer(code: &mut [u8], pc_base: u64, tp: u64) -> Result<us
 }
 
 /// `brk #<imm16>`.
-pub fn brk(imm: u16) -> u32 {
+pub const fn brk(imm: u16) -> u32 {
     0xD420_0000 | ((imm as u32) << 5)
 }
 
@@ -534,15 +538,31 @@ mod tests {
         assert_eq!(stub[1], AARCH64_RET);
     }
 
-    /// A new guest thread enters through this stub, so the three instructions
-    /// are the whole contract: `sp` from x0, `x0` zeroed (which is what `clone`
-    /// returns in the child), and a branch to x1.
+    /// A new guest thread enters through this stub, so the two instructions are
+    /// the whole contract: trap, and the trap handler installs the register file
+    /// the parent had at `clone`.
+    ///
+    /// Pinned against hand-assembled words rather than against the constants the
+    /// stub is built from: comparing the two would pass for any encoding.
     #[test]
-    fn thread_stub_takes_sp_and_pc_as_arguments() {
-        let stub = thread_stub();
-        assert_eq!(stub.len(), 3 * INSN_SIZE);
-        assert_eq!(word(&stub, 0), AARCH64_MOV_SP_X0);
-        assert_eq!(word(&stub, 1), AARCH64_MOV_X0_ZERO);
-        assert_eq!(word(&stub, 2), AARCH64_BR_X1);
+    fn thread_stub_traps_with_the_thread_start_immediate() {
+        assert_eq!(
+            THREAD_STUB_WORDS,
+            [
+                0xD420_8000, // brk #0x400
+                0xD420_0000, // brk #0
+            ]
+        );
+        assert_eq!(brk_imm(THREAD_STUB_WORDS[0]), Some(BRK_THREAD_START));
+    }
+
+    /// `mov_sp_x` and `br_x` are how the stubs name a register, so their
+    /// encodings are worth pinning against hand-assembled words.
+    #[test]
+    fn mov_sp_x_and_br_x_encode_the_register() {
+        assert_eq!(mov_sp_x(17), 0x9100_023F); // mov sp, x17
+        assert_eq!(mov_sp_x(0), 0x9100_001F); // mov sp, x0
+        assert_eq!(br_x(9), 0xD61F_0120); // br x9
+        assert_eq!(br_x(1), 0xD61F_0020); // br x1
     }
 }

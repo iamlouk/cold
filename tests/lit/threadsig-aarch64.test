@@ -13,7 +13,7 @@
 ; RUN: %cold link --arch aarch64 -o %t.d/threadsig.elf %t.d/threadsig.o
 ; RUN: %cold load --arch aarch64 --run %t.d/threadsig.elf 2>&1 | %FileCheck %s
 
-; CHECK: signalled
 ; CHECK-NOT: wrong thread
 ; CHECK-NOT: missed
+; CHECK: {{^}}signalled{{$}}
 ; CHECK: guest exit code: 0

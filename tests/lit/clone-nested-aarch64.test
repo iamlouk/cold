@@ -1,0 +1,18 @@
+; A worker thread creates another thread.
+;
+; This is the case the jump-out-and-back round trip has to get right per thread:
+; `clone` leaves the trap handler through a thread-local `sigsetjmp` buffer, and
+; a nested clone from a worker must not clobber the main thread's. The output
+; order is deterministic — B writes before it exits, A waits for B, main waits
+; for A — so a clobbered buffer shows up as a missing line or a wrong order
+; rather than as a hang.
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/clonenested_aarch64.s -o %t.d/clonenested.o
+; RUN: %cold link --arch aarch64 -o %t.d/clonenested.elf %t.d/clonenested.o
+; RUN: %cold load --arch aarch64 --run %t.d/clonenested.elf 2>&1 | %FileCheck %s
+
+; CHECK-NOT: stuck
+; CHECK: {{^}}b{{$}}
+; CHECK-NEXT: {{^}}a{{$}}
+; CHECK-NEXT: {{^}}m{{$}}
+; CHECK: guest exit code: 0

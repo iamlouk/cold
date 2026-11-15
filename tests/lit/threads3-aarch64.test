@@ -9,6 +9,7 @@
 ; RUN: %cold link --arch aarch64 -o %t.d/threads3.elf %t.d/threads3.o
 ; RUN: %cold load --arch aarch64 --run %t.d/threads3.elf 2>&1 | %FileCheck %s
 
-; CHECK: child
-; CHECK-NEXT: main
+; CHECK-NOT: stuck
+; CHECK: {{^}}child{{$}}
+; CHECK-NEXT: {{^}}main{{$}}
 ; CHECK: guest exit code: 0
