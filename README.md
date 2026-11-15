@@ -23,7 +23,7 @@ last one for real:
 | jump to `e_entry` | ✓ | | | ✓ `run_guest` |
 | `printf`, `malloc`, `_start` | | | ✓ | (the guest's own libc) |
 | `svc #0` → the host | ✓ | | | ✓ `trap_handler` |
-| `open`/`read`/`write`/`fstat` on real files | ✓ | | | ✓ `Runtime`'s fd table |
+| `open`/`read`/`write`/`fstat` on real files | ✓ | | | ✓ `Process`'s fd table |
 | `dlopen` after start | | ✓ | | ✓ `install_dlfcn_hook` |
 
 ## Where to start reading
@@ -41,11 +41,13 @@ loader.
    memory-layout diagram.
 4. `load.rs` — the same image, mapped and run. Read `load()` top to bottom, then
    each function it calls in turn.
-5. `runtime.rs` — what happens once the guest is running: one `Runtime` holding
-   the `dlopen` state, the file descriptors, the heap and the guest's signal
-   state, plus the syscall table. The `impl Runtime` block is the whole of it;
-   the free functions below are the lock boundary, the two host signal handlers
-   and the number translation.
+5. `runtime.rs` — what happens once the guest is running. It is split the way
+   Linux splits it: `Process` holds what every thread shares (the `dlopen` state,
+   the file descriptors, the heap, the signal actions) and `Thread` holds what
+   each thread owns (the signal mask, the pending set, the alternate stack, the
+   handler frame). The `impl Process` block is the syscall table; the free
+   functions below are the lock boundary, the two host signal handlers and the
+   number translation.
 6. `aarch64.rs` / `riscv64.rs` — the per-arch bits, now that you know who calls
    them.
 7. `mem.rs` — the one trait that separates "runs on the CPU" from "interpreted".
@@ -55,7 +57,7 @@ loader.
 borrows its section names, symbol names and section bodies from the file it was
 parsed out of, so `link` takes `&[Input]` — a name and a byte slice per object —
 and allocates nothing but the image it emits. The loader cannot do that: its
-state lives in a `static OnceLock<Mutex<Runtime>>`, so `Image`'s borrows have to be
+state lives in a `static OnceLock<Mutex<Process>>`, so `Image`'s borrows have to be
 `'static`, and `read_leaked` hands it the file bytes for the rest of the process.
 That is not a workaround — the loader never unmaps anything either, so those
 bytes were going to stay resident anyway.
@@ -176,7 +178,7 @@ its own handler runs, and a jump that left it blocked would stop the guest's nex
 the guest's numbers onto host ones, and 0/1/2 start as `dup`s of the host's own —
 so a guest that closes 1 and reopens it as a file cannot take the loader's
 diagnostics with it, and `close(1)` is harmless. The table is seeded once, by
-`Runtime::seeded`, which is the only constructor the global ever uses — so there
+`Process::seeded`, which is the only constructor the global ever uses — so there
 is no "seeded yet" flag to check, and no accessor has to seed before it looks.
 `openat`, `read`, `write`,
 `writev`, `lseek`, `dup`, `dup3`, `close`, `fstat` and `newfstatat` all go
@@ -230,10 +232,16 @@ guest's context. One that arrives from outside interrupts whatever the process
 was doing, and the host handler's `ucontext` describes that — which is the guest
 only if the guest was running. If it was inside a syscall, the context describes
 cold's own code on the alternate stack, where there is no guest stack to build a
-frame on; the signal is parked in an atomic and delivered once the trap returns.
-It cannot wait for the runtime lock instead: that lock is held for the whole of a
-syscall, including a blocking one, so waiting would deadlock against the thread
-the signal interrupted.
+frame on; the signal is parked in a thread-local and delivered once the trap
+returns. It cannot wait for the runtime lock instead: the lock is not reentrant,
+and the trap that was interrupted may still hold it, so waiting would deadlock
+against the very thread the signal interrupted.
+
+The lock is *not* held across a host call that can block. `read`, `write`,
+`writev`, `openat` and `close` return a `BlockingOp` from `translate` instead of
+performing the call, and the trap handler drops the guard, performs it, and
+commits the result. That is what will let a second guest thread make a syscall
+while the first is blocked; single-threaded it changes nothing observable.
 
 `SIGTRAP`, `SIGSEGV` and `SIGBUS` are refused with `EINVAL` rather than accepted
 and never delivered — cold owns all three — and so are `SIGKILL` and `SIGSTOP`,
@@ -297,8 +305,8 @@ guest code (ifunc resolvers, initialisers) are deferred until after the loader's
 lock is released, because that code may itself call `dlopen`.
 
 The loader's state therefore cannot stay a local in `load()`: it lives in a
-`static OnceLock<Mutex<Runtime>>` that the trap handler reaches. The lock is never
-held while guest code runs.
+`static OnceLock<Mutex<Process>>` that the trap handler reaches. The lock is never
+held while guest code runs, and never across a host call that can block.
 
 That deferred guest code runs *from inside* the SIGTRAP handler, which only works
 because the handler is installed with `SA_NODEFER`. Without it the signal stays

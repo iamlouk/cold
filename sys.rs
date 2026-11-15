@@ -2,8 +2,9 @@
 //! guest's exit path jumps through, and the async-signal-safe output helpers the
 //! SIGTRAP handler needs. No dependencies.
 
+use std::cell::{Cell, UnsafeCell};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // Darwin VM protection/flags (XNU <sys/mman.h>).
 pub const PROT_READ: i32 = 0x1;
@@ -52,6 +53,24 @@ const SA_SIGINFO: i32 = 0x0040;
 /// recurse until the stack ran out.
 const SA_NODEFER: i32 = 0x0010;
 const ALTSTACK_SIZE: usize = 64 * 1024;
+
+thread_local! {
+    /// The alternate stack cold's own handlers run on.
+    ///
+    /// Per thread, because `sigaltstack` is a per-thread setting: a guest thread
+    /// whose handler ran on another thread's stack would corrupt it. `const`
+    /// init and no destructor, because `install_handler` is reachable from a
+    /// signal handler.
+    static ALTSTACK: UnsafeCell<[u8; ALTSTACK_SIZE]> =
+        const { UnsafeCell::new([0; ALTSTACK_SIZE]) };
+
+    /// The crash dump's formatting buffer.
+    ///
+    /// Per thread so two threads crashing at once do not interleave, and static
+    /// so the handler does not allocate: a fault inside the allocator would
+    /// deadlock.
+    static BUF: UnsafeCell<[u8; 512]> = const { UnsafeCell::new([0; 512]) };
+}
 
 extern "C" {
     fn mmap(
@@ -211,9 +230,8 @@ fn install_handler(
     flags: i32,
 ) -> Result<(), String> {
     unsafe {
-        static mut ALTSTACK: [u8; ALTSTACK_SIZE] = [0; ALTSTACK_SIZE];
         let mut ss: stack_t = std::mem::zeroed();
-        ss.ss_sp = core::ptr::addr_of_mut!(ALTSTACK) as *mut c_void;
+        ss.ss_sp = ALTSTACK.with(|a| a.get() as *mut c_void);
         ss.ss_size = ALTSTACK_SIZE;
         ss.ss_flags = 0;
         if sigaltstack(&ss, std::ptr::null_mut()) != 0 {
@@ -392,9 +410,8 @@ unsafe fn put_hex(buf: &mut [u8], n: &mut usize, v: u64) {
 #[cfg(target_os = "macos")]
 extern "C" fn segv_handler(sig: i32, _info: *mut c_void, uc: *mut c_void) {
     if DEBUG_DUMP.load(Ordering::Relaxed) {
-        static mut BUF: [u8; 512] = [0; 512];
         unsafe {
-            let buf = &mut *core::ptr::addr_of_mut!(BUF);
+            let buf = BUF.with(|b| &mut *b.get());
             let mut n = 0usize;
             let rd = |off: usize| *((uc as *const u8).add(off) as *const u64);
             put_str(buf, &mut n, "[sig ");
@@ -469,42 +486,50 @@ pub const SIGNAL_BASE: i32 = 128;
 /// saved-mask flag. Measured, and pinned by a test.
 pub type SigJmpBuf = [u32; 49];
 
-/// Where a signal handler goes when the guest is finished.
-///
-/// A handler cannot return to the loader: returning resumes the interrupted
-/// instruction, which is guest code, and the guest is running on the loader's
-/// own stack. So the handler jumps back to `run_guest_body` instead, which is
-/// the frame that called the guest.
-///
-/// `sigsetjmp`/`siglongjmp` rather than `setjmp`/`longjmp` because the mask has
-/// to be restored. SIGTRAP is blocked while its own handler runs, and a jump
-/// that left it blocked would stop the guest's next `brk` from ever trapping.
-static mut JUMP: SigJmpBuf = [0; 49];
+thread_local! {
+    /// Where this thread's signal handler goes when the guest is finished.
+    ///
+    /// A handler cannot return to the loader: returning resumes the interrupted
+    /// instruction, which is guest code, and the guest is running on the
+    /// loader's own stack. So the handler jumps back to `run_guest_body`
+    /// instead, which is the frame that called the guest.
+    ///
+    /// `sigsetjmp`/`siglongjmp` rather than `setjmp`/`longjmp` because the mask
+    /// has to be restored. SIGTRAP is blocked while its own handler runs, and a
+    /// jump that left it blocked would stop the guest's next `brk` from ever
+    /// trapping.
+    ///
+    /// Per thread because `siglongjmp` from thread B to a frame saved on thread
+    /// A is undefined. `const` init and no destructor: this is read from inside
+    /// a signal handler, where a lazy initialiser would allocate.
+    static JUMP: UnsafeCell<SigJmpBuf> = const { UnsafeCell::new([0; 49]) };
 
-/// The code to hand back after the jump.
-///
-/// It travels through a static rather than through `siglongjmp`'s argument
-/// because that argument cannot be 0 — `sigsetjmp` returns 1 for it — and 0 is
-/// the most common guest exit code. Locals are no use either: `siglongjmp`
-/// makes everything modified since `sigsetjmp` indeterminate.
-static JUMP_CODE: AtomicI32 = AtomicI32::new(0);
+    /// The code to hand back after the jump.
+    ///
+    /// It travels through a thread-local rather than through `siglongjmp`'s
+    /// argument because that argument cannot be 0 — `sigsetjmp` returns 1 for it
+    /// — and 0 is the most common guest exit code. Locals are no use either:
+    /// `siglongjmp` makes everything modified since `sigsetjmp` indeterminate.
+    static JUMP_CODE: Cell<i32> = const { Cell::new(0) };
 
-/// False until `run_guest_body` has a target to jump to. A fault during the
-/// ifunc window has none, so it still ends the process.
-static JUMP_ARMED: AtomicBool = AtomicBool::new(false);
+    /// False until `run_guest_body` has a target to jump to. A fault during the
+    /// ifunc window has none, so it still ends the process.
+    static JUMP_ARMED: Cell<bool> = const { Cell::new(false) };
+}
 
 /// Jump back to `run_guest_body` with `code`. Never returns.
 ///
 /// Called from a signal handler, so it must be async-signal-safe: `siglongjmp`
 /// is, and nothing here allocates.
 pub fn jump_out(code: i32) -> ! {
-    if !JUMP_ARMED.load(Ordering::Relaxed) {
+    if !JUMP_ARMED.with(|a| a.get()) {
         // No target: the guest has not started yet, so there is nothing to
         // return to and the code becomes the process's own exit status.
         unsafe { _exit(code) }
     }
-    JUMP_CODE.store(code, Ordering::Relaxed);
-    unsafe { siglongjmp(core::ptr::addr_of_mut!(JUMP) as *mut c_void, 1) }
+    JUMP_CODE.with(|c| c.set(code));
+    let buf = JUMP.with(|j| j.get() as *mut c_void);
+    unsafe { siglongjmp(buf, 1) }
 }
 
 /// Run `f` — the guest's entry stub — and return the code the guest exited with.
@@ -519,18 +544,21 @@ pub fn jump_out(code: i32) -> ! {
 /// would never be printed.
 pub fn run_guest_body(f: extern "C" fn()) -> Result<i32, String> {
     install_crash_handlers()?;
-    let buf = core::ptr::addr_of_mut!(JUMP) as *mut c_void;
-    // SAFETY: `JUMP` is a static, so it outlives the jump, and `savemask` is 1
-    // so the mask is restored on the way back.
+    // The pointer comes out of the thread-local first: `sigsetjmp` has to be
+    // called in *this* frame, because `siglongjmp` restores the stack pointer it
+    // saved and a frame that has since returned is not a valid target.
+    let buf = JUMP.with(|j| j.get() as *mut c_void);
+    // SAFETY: the buffer is thread-local, so it outlives the jump, and
+    // `savemask` is 1 so the mask is restored on the way back.
     if unsafe { sigsetjmp(buf, 1) } == 0 {
-        JUMP_ARMED.store(true, Ordering::Relaxed);
+        JUMP_ARMED.with(|a| a.set(true));
         f();
         // The guest returned instead of exiting, which is a loader bug.
-        JUMP_ARMED.store(false, Ordering::Relaxed);
+        JUMP_ARMED.with(|a| a.set(false));
         Ok(EXIT_GUEST_RETURNED)
     } else {
-        JUMP_ARMED.store(false, Ordering::Relaxed);
-        Ok(JUMP_CODE.load(Ordering::Relaxed))
+        JUMP_ARMED.with(|a| a.set(false));
+        Ok(JUMP_CODE.with(|c| c.get()))
     }
 }
 

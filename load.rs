@@ -37,7 +37,7 @@ use crate::aarch64;
 use crate::arch::{Arch, ArchKind, DynKind};
 use crate::elf::*;
 use crate::mem::{HostMem, Mem};
-use crate::runtime::{self, Runtime};
+use crate::runtime::{self, Process};
 use crate::sys;
 
 #[cfg(feature = "rv64")]
@@ -781,7 +781,7 @@ pub fn load(
     if run {
         let (code, rtld_slots) = match arch {
             ArchKind::AArch64 => {
-                let rt = Runtime::new(images, scope, search.dirs.clone(), root, tp);
+                let rt = Process::new(images, scope, search.dirs.clone(), root, tp);
                 runtime::run_guest(rt, entry, &inits.run, guest_args, env, mem)?
             }
             #[cfg(feature = "rv64")]
@@ -823,7 +823,7 @@ const SYSROOT_SUBDIRS: [&str; 3] = ["", "lib", "usr/lib"];
 /// Read `path` and hand the bytes to the loader for the rest of the process.
 ///
 /// An `Image` borrows its names and section bodies from the file it was parsed
-/// out of, and the loader's state lives in a `static Mutex<Runtime>`, so that
+/// out of, and the loader's state lives in a `static Mutex<Process>`, so that
 /// borrow has to be `'static`. Leaking is the honest answer rather than a
 /// workaround: the loader never unmaps anything either, so a library's file
 /// bytes are already resident for the process's lifetime, and a `dlopen`ed

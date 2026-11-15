@@ -1,21 +1,24 @@
 //! What the loader does while the guest runs.
 //!
 //! `load.rs` gets the guest to its entry point; this module is everything after
-//! that. All of it is one [`Runtime`] — the `dlopen` state, the guest's file
-//! descriptors, its `brk` heap — because all of it is the same thing: the
-//! loader's state while the guest runs.
+//! that. It is split the way Linux splits it: [`Process`] holds what every thread
+//! shares — the `dlopen` state, the guest's file descriptors, its `brk` heap, its
+//! signal actions — and [`Thread`] holds what each thread owns, which is the
+//! signal mask, the pending set, the alternate stack and the handler frame.
 //!
 //! The runtime exists before the guest does. `apply_irelative` calls ifunc
 //! resolvers, which are guest code and may syscall, so [`runtime`] creates an
-//! empty one on first use and [`Runtime::start`] fills it in.
+//! empty one on first use and [`Process::start`] fills it in.
 //!
 //! The syscall table is the other half: a Linux syscall arrives from the SIGTRAP
 //! handler (native) or the interpreter's `ecall` hook (rv64), and leaves as a
-//! Darwin one.
+//! Darwin one. A syscall that can block does not perform its host call here: it
+//! returns a [`BlockingOp`] so the caller can drop the runtime lock first.
 
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 
 use crate::aarch64;
@@ -325,13 +328,13 @@ struct HostFd {
     owned: bool,
 }
 
-/// What the loader needs while the guest runs.
+/// The half of the loader's state that every thread shares.
 ///
-/// There is exactly one of these: the one behind [`RUNTIME`]. `Runtime::new`
+/// There is exactly one of these: the one behind [`RUNTIME`]. `Process::new`
 /// builds a *value* that `run_guest` moves into it, which is not a second
 /// runtime — the loader's state is not known until relocation is done, but the
 /// runtime has to exist before the first ifunc resolver runs, so the two cannot
-/// be the same moment. [`Runtime::start`] is that handover.
+/// be the same moment. [`Process::start`] is that handover.
 ///
 /// `dlopen` extends the image list and builds new symbol scopes after the guest
 /// has started, so none of this can stay a local in `load()`. It sits behind a
@@ -341,7 +344,11 @@ struct HostFd {
 /// The lock is never held while guest code runs (a resolver, an initialiser):
 /// that code may itself call `dlopen`, and the handler would deadlock on a lock
 /// it already holds.
-pub(crate) struct Runtime {
+///
+/// What is *not* here is anything Linux keeps per thread — the signal mask, the
+/// pending set, the alternate stack, the handler frame. Those live in [`Thread`],
+/// because a guest with two threads has two of each and only one of this.
+pub(crate) struct Process {
     images: Vec<Image>,
     /// The global scope: the images the guest started with. `RTLD_LOCAL` means
     /// a `dlopen` never adds to it, so it is built once and never changes.
@@ -370,16 +377,35 @@ pub(crate) struct Runtime {
     /// number spaces are kept apart. The standard three start as `dup`s of the
     /// host's own, which is what makes `close(1)` in the guest harmless.
     ///
-    /// Seeded once, by `Runtime::seeded`, which is the only constructor the
+    /// Seeded once, by `Process::seeded`, which is the only constructor the
     /// global ever uses. There is no "seeded yet" flag because there is no
-    /// second value to seed: `Runtime::new` builds an empty table, but `start`
+    /// second value to seed: `Process::new` builds an empty table, but `start`
     /// keeps the one the guest already has, so that table is discarded.
     fds: Vec<Option<HostFd>>,
     /// The guest's `brk` region, and how far it has been bumped.
     heap_base: u64,
     heap_brk: u64,
-    /// The guest's signal handlers, indexed by Linux signal number.
+    /// The guest's signal handlers, indexed by Linux signal number. Process-wide
+    /// on Linux, so it is process-wide here.
     sigactions: Vec<Option<GuestSigaction>>,
+    /// The `rt_sigreturn` restorer stub, allocated on the first `rt_sigaction`.
+    /// One stub serves every thread: it is code, not state.
+    sig_restorer: u64,
+}
+
+/// The half of the loader's state that belongs to one thread.
+///
+/// Linux keeps the signal mask, the pending set, the alternate stack and the
+/// handler frame per thread, and `sigactions` per process. This is the per-thread
+/// half. There is one of these per host thread, in a thread-local, so a guest
+/// thread's `rt_sigprocmask` cannot change another's.
+///
+/// `tp` is deliberately *not* here yet. It is baked into the guest's code as an
+/// `adrp` immediate at load time, so it is one value for the whole process until
+/// the patching learns to be per-thread; see the multithreading plan in the
+/// project memory.
+#[derive(Clone, Copy)]
+pub(crate) struct Thread {
     /// The guest's blocked mask, one bit per Linux signal number. Advisory in
     /// the sense that cold's own handlers are never blocked, but a signal the
     /// guest blocked is held in `sig_pending` rather than delivered.
@@ -391,8 +417,46 @@ pub(crate) struct Runtime {
     /// The frame a running guest handler will `rt_sigreturn` from, or 0. One at
     /// a time: a signal that arrives inside a handler overwrites it.
     sig_frame: u64,
-    /// The `rt_sigreturn` restorer stub, allocated on the first `rt_sigaction`.
-    sig_restorer: u64,
+}
+
+impl Thread {
+    /// A thread that has not run any guest code yet: nothing blocked, nothing
+    /// pending, no handler frame.
+    const fn new() -> Thread {
+        Thread {
+            sig_blocked: 0,
+            sig_pending: 0,
+            sig_altstack: None,
+            sig_frame: 0,
+        }
+    }
+}
+
+thread_local! {
+    /// The calling thread's half of the runtime state.
+    ///
+    /// `const` init and no destructor, because this is read from inside a signal
+    /// handler: a lazy `thread_local!` initialiser allocates, and a destructor
+    /// would register one.
+    static THREAD: RefCell<Thread> = const { RefCell::new(Thread::new()) };
+}
+
+/// Run `f` with the calling thread's state.
+///
+/// Panics if the state is already borrowed. Only the outermost trap may use
+/// this: a signal handler that interrupts a trap has to use
+/// [`try_with_thread`] and park the signal instead.
+fn with_thread<R>(f: impl FnOnce(&mut Thread) -> R) -> R {
+    try_with_thread(f).expect("thread state borrowed across a trap")
+}
+
+/// [`with_thread`], but `None` when the state is already borrowed.
+///
+/// `try_borrow_mut` rather than `borrow_mut`: a signal handler can interrupt a
+/// trap that already holds the borrow, and the caller's answer to that is to
+/// park the signal, not to panic inside a signal handler.
+fn try_with_thread<R>(f: impl FnOnce(&mut Thread) -> R) -> Option<R> {
+    THREAD.with(|t| t.try_borrow_mut().ok().map(|mut t| f(&mut t)))
 }
 
 /// The parts of a `dlopen` that run guest code, and so happen after the lock is
@@ -412,6 +476,126 @@ pub(crate) enum SysResult {
     /// `rt_sigreturn`: restore the machine from the frame a handler left. Only
     /// the native engine can, because only it has the interrupted context.
     Sigreturn,
+    /// The syscall needs a host call that may block. The caller drops the
+    /// runtime lock, performs it, and commits the result.
+    Blocking(BlockingOp),
+}
+
+/// A host call a syscall needs, with everything it needs already copied out of
+/// the guest.
+///
+/// `translate` returns one of these instead of performing the call, so the trap
+/// handler can drop the runtime lock first. A blocking `read` that held it would
+/// stall every other guest thread on its next syscall, and the lock is not
+/// reentrant, so the stall is a deadlock.
+///
+/// Everything here is owned. That is the point: `perform` runs with no lock
+/// held, so it cannot borrow the fd table or the mapping registry.
+pub(crate) enum BlockingOp {
+    /// `read`: the bytes land in a bounce buffer and `commit` copies them back.
+    Read { host: i32, buf: u64, len: usize },
+    /// `write`: the bytes were copied out of the guest in `translate`.
+    Write { host: i32, data: Vec<u8> },
+    /// `writev`: one `write` per iovec, in order.
+    Writev { host: i32, chunks: Vec<Vec<u8>> },
+    /// `openat`: the path was copied out of the guest in `translate`.
+    OpenAt {
+        dir: i32,
+        path: Vec<u8>,
+        flags: i32,
+        mode: i32,
+    },
+    /// `close`: the entry was already taken out of the table, so no other thread
+    /// can reach the descriptor while the host call is in flight.
+    Close { host: i32 },
+}
+
+/// What a [`BlockingOp`] produced.
+pub(crate) enum Outcome {
+    /// The value the guest sees in a0.
+    Value(u64),
+    /// Bytes to copy back into the guest at `buf`.
+    Read { buf: u64, data: Vec<u8> },
+    /// A Linux errno.
+    Err(u64),
+    /// A host descriptor to install in the table.
+    Fd(i32),
+}
+
+impl BlockingOp {
+    /// Do the host call. No lock is held: the caller dropped the runtime guard
+    /// before calling this, and the op owns copies of everything it needs.
+    fn perform(&self) -> Outcome {
+        match self {
+            BlockingOp::Read { host, buf, len } => {
+                let mut data = vec![0u8; *len];
+                match sys::read_fd(*host, &mut data) {
+                    Ok(n) => {
+                        data.truncate(n);
+                        Outcome::Read { buf: *buf, data }
+                    }
+                    Err(e) => Outcome::Err(guest_errno(e)),
+                }
+            }
+            BlockingOp::Write { host, data } => match sys::write_fd(*host, data) {
+                Ok(n) => Outcome::Value(n as u64),
+                Err(e) => Outcome::Err(guest_errno(e)),
+            },
+            BlockingOp::Writev { host, chunks } => {
+                let mut total = 0u64;
+                for chunk in chunks {
+                    match sys::write_fd(*host, chunk) {
+                        Ok(n) => total += n as u64,
+                        Err(e) => return Outcome::Err(guest_errno(e)),
+                    }
+                }
+                Outcome::Value(total)
+            }
+            BlockingOp::OpenAt {
+                dir,
+                path,
+                flags,
+                mode,
+            } => match sys::open_at(*dir, path, *flags, *mode) {
+                Ok(host) => Outcome::Fd(host),
+                Err(e) => Outcome::Err(guest_errno(e)),
+            },
+            BlockingOp::Close { host } => match sys::close_fd(*host) {
+                Ok(()) => Outcome::Value(0),
+                Err(e) => Outcome::Err(guest_errno(e)),
+            },
+        }
+    }
+}
+
+/// Finish a blocking syscall: copy any bytes back into the guest, then take the
+/// runtime lock to record what changed.
+///
+/// The two locks are taken in sequence, never together: `mem` holds the mapping
+/// registry, and the runtime lock must not be held while it does. That is the
+/// rule `mem.rs` states, and it is why this is a free function rather than a
+/// method on the op.
+fn commit(out: Outcome, mem: &mut dyn Mem) -> u64 {
+    match out {
+        Outcome::Read { buf, data } => match mem.bytes_mut(buf, data.len()) {
+            Ok(dst) => {
+                dst.copy_from_slice(&data);
+                data.len() as u64
+            }
+            // The range was validated in `translate`, so this needs the guest to
+            // have unmapped it in between. `EFAULT` is what Linux would say.
+            Err(_) => errno(LINUX_EFAULT),
+        },
+        Outcome::Value(v) => v,
+        Outcome::Err(e) => e,
+        Outcome::Fd(host) => match runtime().insert_fd(host, true) {
+            Some(guest) => guest,
+            None => {
+                let _ = sys::close_fd(host);
+                errno(LINUX_EMFILE)
+            }
+        },
+    }
 }
 
 /// A guest's `struct sigaction`, in the fields cold needs.
@@ -446,7 +630,7 @@ enum IoctlArg {
 }
 
 /// The loader's state while the guest runs, created empty on first use.
-static RUNTIME: OnceLock<Mutex<Runtime>> = OnceLock::new();
+static RUNTIME: OnceLock<Mutex<Process>> = OnceLock::new();
 
 /// The runtime, created empty on first use.
 ///
@@ -462,27 +646,42 @@ static RUNTIME: OnceLock<Mutex<Runtime>> = OnceLock::new();
 /// diagnostic. Bind the result to a `let` before matching on it: a temporary
 /// guard in a `match` scrutinee lives until the end of the match, and an arm
 /// that calls `fail` would then lock a lock it already holds.
-fn runtime() -> MutexGuard<'static, Runtime> {
+fn runtime() -> MutexGuard<'static, Process> {
     RUNTIME
-        .get_or_init(|| Mutex::new(Runtime::seeded()))
+        .get_or_init(|| Mutex::new(Process::seeded()))
         .lock()
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// Signals that arrived from outside while cold was in the middle of a trap.
-///
-/// `guest_signal_handler` cannot wait for the runtime lock: it is held for the
-/// whole of a syscall, including a blocking one, so waiting would deadlock
-/// against the very thread the signal interrupted. It cannot build a handler
-/// frame either, because the interrupted context then describes cold's own code
-/// rather than the guest's. So the signal is parked here, lock-free, and
-/// `deliver_pending` folds it in once the trap has returned.
-static HELD_SIGNALS: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    /// Signals that arrived from outside while cold was in the middle of a trap.
+    ///
+    /// `guest_signal_handler` cannot wait for the runtime lock: it is held for
+    /// the whole of a syscall, including a blocking one, so waiting would
+    /// deadlock against the very thread the signal interrupted. It cannot build
+    /// a handler frame either, because the interrupted context then describes
+    /// cold's own code rather than the guest's. So the signal is parked here,
+    /// lock-free, and `deliver_pending` folds it in once the trap has returned.
+    ///
+    /// Per thread, because a signal is delivered to one thread: parking it in a
+    /// process-wide word would hand it to whichever thread next trapped.
+    static HELD_SIGNALS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Take everything parked for this thread, leaving it empty.
+fn take_held_signals() -> u64 {
+    HELD_SIGNALS.with(|h| h.replace(0))
+}
+
+/// Park `sig` for this thread until its trap finishes.
+fn hold_signal(sig: u64) {
+    HELD_SIGNALS.with(|h| h.set(h.get() | (1 << sig)));
+}
 
 /// [`runtime`], but without waiting. `None` means cold is inside a trap.
-fn try_runtime() -> Option<MutexGuard<'static, Runtime>> {
+fn try_runtime() -> Option<MutexGuard<'static, Process>> {
     match RUNTIME
-        .get_or_init(|| Mutex::new(Runtime::seeded()))
+        .get_or_init(|| Mutex::new(Process::seeded()))
         .try_lock()
     {
         Ok(guard) => Some(guard),
@@ -491,11 +690,11 @@ fn try_runtime() -> Option<MutexGuard<'static, Runtime>> {
     }
 }
 
-impl Runtime {
+impl Process {
     /// A runtime with no guest in it: the state a syscall can reach before
     /// `run_guest` publishes the real one.
-    fn empty() -> Runtime {
-        Runtime {
+    fn empty() -> Process {
+        Process {
             images: Vec::new(),
             global: Scope::default(),
             global_len: 0,
@@ -510,10 +709,6 @@ impl Runtime {
             heap_base: 0,
             heap_brk: 0,
             sigactions: vec![None; LINUX_NSIG as usize],
-            sig_blocked: 0,
-            sig_pending: 0,
-            sig_altstack: None,
-            sig_frame: 0,
             sig_restorer: 0,
         }
     }
@@ -522,10 +717,10 @@ impl Runtime {
     /// descriptors already in place.
     ///
     /// Seeding here rather than on first use is what lets the table have no
-    /// "seeded yet" flag. Every `Runtime` behind `RUNTIME` comes from this
+    /// "seeded yet" flag. Every `Process` behind `RUNTIME` comes from this
     /// constructor, so the table is always seeded, and `start` keeps it.
-    fn seeded() -> Runtime {
-        let mut rt = Runtime::empty();
+    fn seeded() -> Process {
+        let mut rt = Process::empty();
         for fd in [0, 1, 2] {
             // A `dup` that fails leaves the guest pointing at the host's own
             // descriptor, unowned: better than a guest with no stdout.
@@ -546,15 +741,15 @@ impl Runtime {
         dirs: Vec<PathBuf>,
         root: PathBuf,
         tp: u64,
-    ) -> Runtime {
-        Runtime {
+    ) -> Process {
+        Process {
             global_len: images.len(),
             global: scope,
             images,
             dirs,
             root,
             tp,
-            ..Runtime::empty()
+            ..Process::empty()
         }
     }
 
@@ -565,7 +760,7 @@ impl Runtime {
     /// an ifunc resolver did before `run_guest` got here. `rt` is the one the
     /// loader just built, and it knows nothing about descriptors or the heap.
     /// Those belong to the guest, so they survive the handover.
-    fn start(&mut self, rt: Runtime) {
+    fn start(&mut self, rt: Process) {
         let carried = std::mem::replace(self, rt);
         self.fds = carried.fds;
         self.heap_base = carried.heap_base;
@@ -581,7 +776,7 @@ impl Runtime {
                 }
             }
         }
-        HELD_SIGNALS.store(0, Ordering::Relaxed);
+        HELD_SIGNALS.with(|h| h.set(0));
     }
 
     /// Whether the guest runs on the CPU rather than the interpreter. Only the
@@ -1035,6 +1230,7 @@ impl Runtime {
     /// blocked it would stop its own next `brk` from being handled and hang.
     fn sigprocmask(
         &mut self,
+        thread: &mut Thread,
         how: u64,
         set: u64,
         oldset: u64,
@@ -1048,7 +1244,7 @@ impl Runtime {
         if !matches!(how, LINUX_SIG_BLOCK | LINUX_SIG_UNBLOCK | LINUX_SIG_SETMASK) {
             return SysResult::Value(errno(LINUX_EINVAL));
         }
-        if oldset != 0 && mem.copy_to(oldset, &self.sig_blocked.to_le_bytes()).is_err() {
+        if oldset != 0 && mem.copy_to(oldset, &thread.sig_blocked.to_le_bytes()).is_err() {
             return SysResult::Value(errno(LINUX_EFAULT));
         }
         if set == 0 {
@@ -1058,14 +1254,14 @@ impl Runtime {
             return SysResult::Value(errno(LINUX_EFAULT));
         };
         let mask = u64::from_le_bytes(bytes.try_into().unwrap());
-        self.sig_blocked = if how == LINUX_SIG_BLOCK {
-            self.sig_blocked | mask
+        thread.sig_blocked = if how == LINUX_SIG_BLOCK {
+            thread.sig_blocked | mask
         } else if how == LINUX_SIG_UNBLOCK {
-            self.sig_blocked & !mask
+            thread.sig_blocked & !mask
         } else {
             mask
         };
-        self.sig_blocked &= !(1 << LINUX_SIGTRAP);
+        thread.sig_blocked &= !(1 << LINUX_SIGTRAP);
         // Whatever the new mask unblocked stays pending: the engine delivers it
         // once this trap has finished, which is the same moment Linux would.
         SysResult::Value(0)
@@ -1076,9 +1272,15 @@ impl Runtime {
     /// Recorded, not used. Cold's own handlers already own the process's
     /// alternate stack, and a guest handler that ran on it would share 64 KiB
     /// with the SIGTRAP handler that has to run underneath it.
-    fn sigaltstack(&mut self, ss: u64, oldss: u64, mem: &mut dyn Mem) -> SysResult {
+    fn sigaltstack(
+        &mut self,
+        thread: &mut Thread,
+        ss: u64,
+        oldss: u64,
+        mem: &mut dyn Mem,
+    ) -> SysResult {
         if oldss != 0 {
-            let cur = self.sig_altstack.unwrap_or(GuestAltStack {
+            let cur = thread.sig_altstack.unwrap_or(GuestAltStack {
                 sp: 0,
                 len: 0,
                 flags: LINUX_SS_DISABLE,
@@ -1100,7 +1302,7 @@ impl Runtime {
         let sp = u64::from_le_bytes(bytes[STACK_T_SP as usize..][..8].try_into().unwrap());
         let flags = u32::from_le_bytes(bytes[STACK_T_FLAGS as usize..][..4].try_into().unwrap());
         let len = u64::from_le_bytes(bytes[STACK_T_LEN as usize..][..8].try_into().unwrap());
-        self.sig_altstack = if flags & LINUX_SS_DISABLE != 0 {
+        thread.sig_altstack = if flags & LINUX_SS_DISABLE != 0 {
             None
         } else {
             Some(GuestAltStack { sp, len, flags })
@@ -1146,13 +1348,13 @@ impl Runtime {
     /// Take the lowest signal that is waiting to be delivered: one the guest
     /// raised itself, one it had blocked and has since unblocked, or one that
     /// arrived from outside while cold was emulating a syscall.
-    fn take_pending(&mut self) -> Option<u64> {
-        let ready = self.sig_pending & !self.sig_blocked;
+    fn take_pending(&mut self, thread: &mut Thread) -> Option<u64> {
+        let ready = thread.sig_pending & !thread.sig_blocked;
         if ready == 0 {
             return None;
         }
         let sig = ready.trailing_zeros() as u64;
-        self.sig_pending &= !(1 << sig);
+        thread.sig_pending &= !(1 << sig);
         Some(sig)
     }
 
@@ -1177,12 +1379,18 @@ impl Runtime {
     ///
     /// `false` means there is nothing to run, and the caller's only recourse is
     /// to die from the signal.
-    fn deliver(&mut self, sig: u64, uc: *mut c_void, mem: &mut dyn Mem) -> bool {
+    fn deliver(
+        &mut self,
+        thread: &mut Thread,
+        sig: u64,
+        uc: *mut c_void,
+        mem: &mut dyn Mem,
+    ) -> bool {
         // Checked here rather than at each caller: a signal the guest blocked is
         // held for `rt_sigprocmask` to hand back, whether it arrived from
         // outside or from the guest's own `tgkill`.
-        if self.sig_blocked & (1 << sig) != 0 {
-            self.sig_pending |= 1 << sig;
+        if thread.sig_blocked & (1 << sig) != 0 {
+            thread.sig_pending |= 1 << sig;
             return true;
         }
         let Some(action) = self.sigactions.get(sig as usize).copied().flatten() else {
@@ -1214,11 +1422,11 @@ impl Runtime {
             .and_then(|()| mem.write_u64(frame + SIGFRAME_SP, sp))
             .and_then(|()| mem.write_u64(frame + SIGFRAME_PC, sys::uc_get(uc, sys::UC_PC)))
             .and_then(|()| mem.write_u64(frame + SIGFRAME_PSTATE, sys::uc_get(uc, sys::UC_CPSR)))
-            .and_then(|()| mem.write_u64(frame + SIGFRAME_MASK, self.sig_blocked));
+            .and_then(|()| mem.write_u64(frame + SIGFRAME_MASK, thread.sig_blocked));
         if written.is_err() {
             return false;
         }
-        self.sig_frame = frame;
+        thread.sig_frame = frame;
         sys::uc_set(uc, sys::UC_PC, action.handler);
         sys::uc_set(uc, sys::UC_SP, frame);
         sys::uc_set(uc, sys::UC_X0, sig);
@@ -1230,10 +1438,10 @@ impl Runtime {
         // Linux blocks the signal for the handler's duration unless SA_NODEFER,
         // and always blocks the action's own mask.
         if action.flags & LINUX_SA_NODEFER == 0 {
-            self.sig_blocked |= 1 << sig;
+            thread.sig_blocked |= 1 << sig;
         }
-        self.sig_blocked |= action.mask;
-        self.sig_blocked &= !(1 << LINUX_SIGTRAP);
+        thread.sig_blocked |= action.mask;
+        thread.sig_blocked &= !(1 << LINUX_SIGTRAP);
         if action.flags & LINUX_SA_RESETHAND != 0 {
             self.sigactions[sig as usize] = None;
             // The host handler has to go with it, or the next one of these
@@ -1250,8 +1458,8 @@ impl Runtime {
     ///
     /// `false` means the guest executed the restorer stub with no handler
     /// running, which is a guest bug rather than a loader one.
-    fn sigreturn(&mut self, uc: *mut c_void, mem: &mut dyn Mem) -> bool {
-        let frame = self.sig_frame;
+    fn sigreturn(&mut self, thread: &mut Thread, uc: *mut c_void, mem: &mut dyn Mem) -> bool {
+        let frame = thread.sig_frame;
         if frame == 0 {
             return false;
         }
@@ -1276,8 +1484,8 @@ impl Runtime {
         sys::uc_set(uc, sys::UC_SP, sp);
         sys::uc_set(uc, sys::UC_PC, pc);
         sys::uc_set(uc, sys::UC_CPSR, pstate);
-        self.sig_blocked = mask;
-        self.sig_frame = 0;
+        thread.sig_blocked = mask;
+        thread.sig_frame = 0;
         true
     }
 
@@ -1291,20 +1499,27 @@ impl Runtime {
     /// The two places that do allocate are the descriptor table's first use
     /// (three `dup`s) and the mapping registry's `Vec`; both are safe for the
     /// same reason the `dlfcn` path is, which `trap_handler` explains.
-    fn translate(&mut self, nr: u64, a: [u64; 6], mem: &mut dyn Mem) -> SysResult {
+    fn translate(
+        &mut self,
+        thread: &mut Thread,
+        nr: u64,
+        a: [u64; 6],
+        mem: &mut dyn Mem,
+    ) -> SysResult {
         match nr {
             LINUX_SYS_WRITE => {
                 let (fd, buf, count) = (a[0], a[1], a[2]);
                 let Some(host) = self.host_fd(fd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
-                let Ok(src) = mem.bytes(buf, count as usize) else {
-                    return SysResult::Value(errno(LINUX_EFAULT));
+                // Copied out here, under the lock, so `perform` needs no guest
+                // memory: holding the mapping registry across a write to a full
+                // pipe would stall every other thread's next trap.
+                let data = match mem.bytes(buf, count as usize) {
+                    Ok(src) => src.to_vec(),
+                    Err(_) => return SysResult::Value(errno(LINUX_EFAULT)),
                 };
-                match sys::write_fd(host, src) {
-                    Ok(n) => SysResult::Value(n as u64),
-                    Err(e) => SysResult::Value(guest_errno(e)),
-                }
+                SysResult::Blocking(BlockingOp::Write { host, data })
             }
             LINUX_SYS_WRITEV => {
                 let (fd, iov, count) = (a[0], a[1], a[2]);
@@ -1314,7 +1529,10 @@ impl Runtime {
                 if count > MAX_IOV_COUNT {
                     return SysResult::Value(errno(LINUX_EINVAL));
                 }
-                let mut total = 0u64;
+                // Every iovec is copied out before the first write, so a bad
+                // pointer is `EFAULT` with nothing written rather than a partial
+                // write followed by an error.
+                let mut chunks = Vec::with_capacity(count as usize);
                 for i in 0..count {
                     let Ok(base) = mem.read_u64(iov + IOVEC_SIZE * i) else {
                         return SysResult::Value(errno(LINUX_EFAULT));
@@ -1325,25 +1543,26 @@ impl Runtime {
                     let Ok(src) = mem.bytes(base, len as usize) else {
                         return SysResult::Value(errno(LINUX_EFAULT));
                     };
-                    match sys::write_fd(host, src) {
-                        Ok(n) => total += n as u64,
-                        Err(e) => return SysResult::Value(guest_errno(e)),
-                    }
+                    chunks.push(src.to_vec());
                 }
-                SysResult::Value(total)
+                SysResult::Blocking(BlockingOp::Writev { host, chunks })
             }
             LINUX_SYS_READ => {
                 let (fd, buf, count) = (a[0], a[1], a[2]);
                 let Some(host) = self.host_fd(fd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
-                let Ok(dst) = mem.bytes_mut(buf, count as usize) else {
+                // Validated now, so a bad pointer is `EFAULT` *before* the host
+                // call: consuming bytes from the descriptor and then failing to
+                // deliver them would lose them.
+                if mem.bytes(buf, count as usize).is_err() {
                     return SysResult::Value(errno(LINUX_EFAULT));
-                };
-                match sys::read_fd(host, dst) {
-                    Ok(n) => SysResult::Value(n as u64),
-                    Err(e) => SysResult::Value(guest_errno(e)),
                 }
+                SysResult::Blocking(BlockingOp::Read {
+                    host,
+                    buf,
+                    len: count as usize,
+                })
             }
             LINUX_SYS_OPENAT => {
                 let (dirfd, path, flags, mode) = (a[0], a[1], a[2], a[3]);
@@ -1352,19 +1571,15 @@ impl Runtime {
                 };
                 let mut buf = [0u8; GUEST_PATH_MAX];
                 let path = match guest_path(mem, path, &mut buf) {
-                    Ok(p) => p,
+                    Ok(p) => p.to_vec(),
                     Err(e) => return SysResult::Value(errno(e)),
                 };
-                match sys::open_at(host_dir, path, host_open_flags(flags), mode as i32) {
-                    Ok(host) => match self.insert_fd(host, true) {
-                        Some(guest) => SysResult::Value(guest),
-                        None => {
-                            let _ = sys::close_fd(host);
-                            SysResult::Value(errno(LINUX_EMFILE))
-                        }
-                    },
-                    Err(e) => SysResult::Value(guest_errno(e)),
-                }
+                SysResult::Blocking(BlockingOp::OpenAt {
+                    dir: host_dir,
+                    path,
+                    flags: host_open_flags(flags),
+                    mode: mode as i32,
+                })
             }
             LINUX_SYS_CLOSE => {
                 let Some(entry) = self.remove_fd(a[0]) else {
@@ -1375,10 +1590,9 @@ impl Runtime {
                 if !entry.owned {
                     return SysResult::Value(0);
                 }
-                match sys::close_fd(entry.fd) {
-                    Ok(()) => SysResult::Value(0),
-                    Err(e) => SysResult::Value(guest_errno(e)),
-                }
+                // Taken out of the table already, so no other thread can reach
+                // the descriptor while the host call is in flight.
+                SysResult::Blocking(BlockingOp::Close { host: entry.fd })
             }
             LINUX_SYS_LSEEK => {
                 let Some(host) = self.host_fd(a[0]) else {
@@ -1556,11 +1770,11 @@ impl Runtime {
             }
             LINUX_SYS_RT_SIGPROCMASK => {
                 let (how, set, oldset, setsize) = (a[0], a[1], a[2], a[3]);
-                self.sigprocmask(how, set, oldset, setsize, mem)
+                self.sigprocmask(thread, how, set, oldset, setsize, mem)
             }
             LINUX_SYS_SIGALTSTACK => {
                 let (ss, oldss) = (a[0], a[1]);
-                self.sigaltstack(ss, oldss, mem)
+                self.sigaltstack(thread, ss, oldss, mem)
             }
             // The restorer stub trapped here; the engine restores the machine.
             LINUX_SYS_RT_SIGRETURN => SysResult::Sigreturn,
@@ -1590,7 +1804,7 @@ impl Runtime {
                 }
                 // Held rather than delivered here: entering a handler means
                 // rewriting the interrupted context, and only the engine has it.
-                self.sig_pending |= 1 << sig;
+                thread.sig_pending |= 1 << sig;
                 SysResult::Value(0)
             }
             LINUX_SYS_CLOCK_GETTIME => {
@@ -1868,7 +2082,7 @@ fn dependency_closure(images: &[Image], idx: usize) -> Vec<usize> {
 /// the runtime `dlopen` needs, and run the guest. Returns the guest's exit code
 /// and how many `l_info` slots were filled.
 pub(crate) fn run_guest(
-    mut rt: Runtime,
+    mut rt: Process,
     entry: u64,
     inits: &[u64],
     guest_args: &[String],
@@ -1934,7 +2148,7 @@ struct InterpHost;
 #[cfg(feature = "rv64")]
 impl SyscallHandler for InterpHost {
     fn ecall(&mut self, nr: u64, args: [u64; 6], mem: &mut Memory) -> EcallOutcome {
-        let result = runtime().translate(nr, args, mem);
+        let result = with_thread(|thread| runtime().translate(thread, nr, args, mem));
         match result {
             SysResult::Value(v) => EcallOutcome::Return(v),
             SysResult::Exit(code) => EcallOutcome::Exit(code),
@@ -1942,6 +2156,10 @@ impl SyscallHandler for InterpHost {
             // pending and nothing can be delivered. An honest refusal rather
             // than a silent success.
             SysResult::Sigreturn => EcallOutcome::Return(errno(LINUX_ENOSYS)),
+            // The interpreter has no signal handler to interrupt it, so the
+            // lock is free either way; going through the same two steps keeps
+            // one implementation of each syscall.
+            SysResult::Blocking(op) => EcallOutcome::Return(commit(op.perform(), mem)),
         }
     }
 }
@@ -2067,7 +2285,7 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
         // Bound first, not matched directly: a temporary in a `match` scrutinee
         // lives for the whole match, which would hold the runtime lock across
         // the `Sigreturn` arm's own `runtime()` call.
-        let result = runtime().translate(nr, a, &mut HostMem);
+        let result = with_thread(|thread| runtime().translate(thread, nr, a, &mut HostMem));
         match result {
             SysResult::Value(v) => {
                 sys::uc_set(uc, sys::UC_X0, v);
@@ -2077,10 +2295,19 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
             // The restorer stub trapped here. Resume at the restored pc, not
             // after the `brk`, because the pc came out of the frame.
             SysResult::Sigreturn => {
-                if !runtime().sigreturn(uc, &mut HostMem) {
+                if !with_thread(|thread| runtime().sigreturn(thread, uc, &mut HostMem)) {
                     sys::uc_set(uc, sys::UC_X0, errno(LINUX_ENOSYS));
                     sys::uc_set(uc, sys::UC_PC, pc + 4);
                 }
+            }
+            // The guard from `translate` is gone: `result` owns `op`, and `op`
+            // owns copies of everything it needs. Nothing is locked here, which
+            // is the whole point — a blocking `read` must not hold the runtime
+            // lock, or every other thread stalls on its next syscall.
+            SysResult::Blocking(op) => {
+                let value = commit(op.perform(), &mut HostMem);
+                sys::uc_set(uc, sys::UC_X0, value);
+                sys::uc_set(uc, sys::UC_PC, pc + 4);
             }
         }
     }
@@ -2097,19 +2324,21 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
 /// So a signal that arrives mid-syscall waits in `sig_pending` until the trap
 /// that was running has finished and the guest is about to resume.
 fn deliver_pending(uc: *mut c_void) {
-    let mut rt = runtime();
-    rt.sig_pending |= HELD_SIGNALS.swap(0, Ordering::Relaxed);
-    let Some(sig) = rt.take_pending() else {
-        return;
-    };
-    if !rt.deliver(sig, uc, &mut HostMem) {
-        // No handler, so the default action for a signal the guest asked to
-        // catch is to die from it. The guard is dropped first, or the jump would
-        // leave the lock held.
-        drop(rt);
-        let darwin = sys::linux_to_darwin_signal(sig).unwrap_or(sig as i32);
-        sys::jump_out(sys::SIGNAL_BASE + darwin);
-    }
+    with_thread(|thread| {
+        let mut rt = runtime();
+        thread.sig_pending |= take_held_signals();
+        let Some(sig) = rt.take_pending(thread) else {
+            return;
+        };
+        if !rt.deliver(thread, sig, uc, &mut HostMem) {
+            // No handler, so the default action for a signal the guest asked to
+            // catch is to die from it. The guard is dropped first, or the jump
+            // would leave the lock held.
+            drop(rt);
+            let darwin = sys::linux_to_darwin_signal(sig).unwrap_or(sig as i32);
+            sys::jump_out(sys::SIGNAL_BASE + darwin);
+        }
+    });
 }
 
 /// The host handler for a signal the guest asked to catch.
@@ -2132,16 +2361,21 @@ extern "C" fn guest_signal_handler(sig: i32, _info: *mut c_void, uc: *mut c_void
     // stack to build a handler frame on.
     let guest_code = HostMem.read_u32(sys::uc_get(uc, sys::UC_PC)).is_ok();
     if let Some(mut rt) = try_runtime().filter(|_| guest_code) {
-        if !rt.deliver(linux, uc, &mut HostMem) {
-            // Nothing to run: leave the way a crash does rather than returning
-            // into whatever was interrupted. The guard is dropped first, or the
-            // jump would leave the lock held.
-            drop(rt);
-            sys::jump_out(sys::SIGNAL_BASE + sig);
+        match try_with_thread(|thread| rt.deliver(thread, linux, uc, &mut HostMem)) {
+            Some(true) => return,
+            Some(false) => {
+                // Nothing to run: leave the way a crash does rather than
+                // returning into whatever was interrupted. The guard is dropped
+                // first, or the jump would leave the lock held.
+                drop(rt);
+                sys::jump_out(sys::SIGNAL_BASE + sig);
+            }
+            // The thread state is borrowed, so cold is mid-trap and there is no
+            // guest stack to build a frame on. Park it for `deliver_pending`.
+            None => {}
         }
-        return;
     }
-    HELD_SIGNALS.fetch_or(1 << linux, Ordering::Relaxed);
+    hold_signal(linux);
 }
 
 /// The host handler for a guest `SIG_IGN`: the signal is discarded.
@@ -2303,11 +2537,11 @@ mod tests {
     }
 
     /// The global's constructor seeds the standard three, which is what lets the
-    /// table have no "seeded yet" flag: every `Runtime` behind `RUNTIME` comes
+    /// table have no "seeded yet" flag: every `Process` behind `RUNTIME` comes
     /// from here, so the table is always seeded.
     #[test]
     fn the_runtime_is_seeded_when_it_is_built() {
-        let rt = Runtime::seeded();
+        let rt = Process::seeded();
         assert_eq!(rt.fds.len(), 3);
         for guest in 0..3 {
             assert!(rt.fds[guest].is_some(), "guest fd {guest} is unset");
@@ -2321,13 +2555,13 @@ mod tests {
     /// standard three on top of the copies it already made.
     #[test]
     fn starting_the_runtime_keeps_the_state_the_guest_already_had() {
-        let mut live = Runtime::seeded();
+        let mut live = Process::seeded();
         // A descriptor the guest opened, past the standard three.
         live.fds.push(Some(HostFd { fd: 7, owned: false }));
         live.heap_base = 0x1000;
         live.heap_brk = 0x2000;
 
-        let fresh = Runtime::new(Vec::new(), Scope::default(), Vec::new(), PathBuf::new(), 0x40);
+        let fresh = Process::new(Vec::new(), Scope::default(), Vec::new(), PathBuf::new(), 0x40);
         live.start(fresh);
 
         // The standard three and the guest's own descriptor both survive, and
@@ -2348,8 +2582,8 @@ mod tests {
     }
 
     /// A runtime with a handler installed for `sig`, and a restorer stub.
-    fn with_handler(sig: u64, flags: u64) -> Runtime {
-        let mut rt = Runtime::seeded();
+    fn with_handler(sig: u64, flags: u64) -> Process {
+        let mut rt = Process::seeded();
         rt.sig_restorer = 0x1234;
         rt.sigactions[sig as usize] = Some(GuestSigaction {
             handler: 0xbeef_0000,
@@ -2364,23 +2598,25 @@ mod tests {
     #[test]
     fn the_lowest_pending_signal_is_the_one_taken() {
         // SIGUSR1 is 10 and SIGUSR2 is 12 on Linux aarch64.
-        let mut rt = Runtime::seeded();
-        rt.sig_pending = (1 << 10) | (1 << 12);
-        assert_eq!(rt.take_pending(), Some(10));
-        assert_eq!(rt.take_pending(), Some(12));
-        assert_eq!(rt.take_pending(), None);
+        let mut rt = Process::seeded();
+        let mut thread = Thread::new();
+        thread.sig_pending = (1 << 10) | (1 << 12);
+        assert_eq!(rt.take_pending(&mut thread), Some(10));
+        assert_eq!(rt.take_pending(&mut thread), Some(12));
+        assert_eq!(rt.take_pending(&mut thread), None);
     }
 
     /// A blocked signal stays pending rather than being taken or dropped: that
     /// is what makes `rt_sigprocmask` able to hand it back later.
     #[test]
     fn a_blocked_signal_is_held_rather_than_taken() {
-        let mut rt = Runtime::seeded();
-        rt.sig_pending = (1 << 10) | (1 << 12);
-        rt.sig_blocked = 1 << 10;
-        assert_eq!(rt.take_pending(), Some(12));
-        assert_eq!(rt.take_pending(), None);
-        assert_eq!(rt.sig_pending, 1 << 10);
+        let mut rt = Process::seeded();
+        let mut thread = Thread::new();
+        thread.sig_pending = (1 << 10) | (1 << 12);
+        thread.sig_blocked = 1 << 10;
+        assert_eq!(rt.take_pending(&mut thread), Some(12));
+        assert_eq!(rt.take_pending(&mut thread), None);
+        assert_eq!(thread.sig_pending, 1 << 10);
     }
 
     /// `SIG_BLOCK` adds, `SIG_UNBLOCK` removes, `SIG_SETMASK` replaces, and
@@ -2388,40 +2624,41 @@ mod tests {
     /// guest that blocked it would hang on its own next `brk`.
     #[test]
     fn sigprocmask_arithmetic_keeps_the_trap_unblockable() {
-        let mut rt = Runtime::seeded();
+        let mut rt = Process::seeded();
+        let mut thread = Thread::new();
         let mut mem = HostMem;
         let set = mem.alloc(8).unwrap();
         let old = mem.alloc(8).unwrap();
 
         mem.write_u64(set, 1 << 10).unwrap();
         assert!(matches!(
-            rt.sigprocmask(LINUX_SIG_BLOCK, set, old, 8, &mut mem),
+            rt.sigprocmask(&mut thread, LINUX_SIG_BLOCK, set, old, 8, &mut mem),
             SysResult::Value(0)
         ));
-        assert_eq!(rt.sig_blocked, 1 << 10);
+        assert_eq!(thread.sig_blocked, 1 << 10);
         // `oldset` is the mask from before the change.
         assert_eq!(mem.read_u64(old).unwrap(), 0);
 
         assert!(matches!(
-            rt.sigprocmask(LINUX_SIG_UNBLOCK, set, 0, 8, &mut mem),
+            rt.sigprocmask(&mut thread, LINUX_SIG_UNBLOCK, set, 0, 8, &mut mem),
             SysResult::Value(0)
         ));
-        assert_eq!(rt.sig_blocked, 0);
+        assert_eq!(thread.sig_blocked, 0);
 
         // `SIG_SETMASK` replaces, and the trap is dropped from what it asked for.
         mem.write_u64(set, (1 << 12) | (1 << LINUX_SIGTRAP)).unwrap();
         assert!(matches!(
-            rt.sigprocmask(LINUX_SIG_SETMASK, set, 0, 8, &mut mem),
+            rt.sigprocmask(&mut thread, LINUX_SIG_SETMASK, set, 0, 8, &mut mem),
             SysResult::Value(0)
         ));
-        assert_eq!(rt.sig_blocked, 1 << 12);
+        assert_eq!(thread.sig_blocked, 1 << 12);
 
         // An unknown `how` is `EINVAL` and leaves the mask alone.
         assert!(matches!(
-            rt.sigprocmask(7, set, 0, 8, &mut mem),
+            rt.sigprocmask(&mut thread, 7, set, 0, 8, &mut mem),
             SysResult::Value(v) if v == errno(LINUX_EINVAL)
         ));
-        assert_eq!(rt.sig_blocked, 1 << 12);
+        assert_eq!(thread.sig_blocked, 1 << 12);
     }
 
     /// The frame `deliver` builds is the frame `sigreturn` reads back, so the
@@ -2430,6 +2667,7 @@ mod tests {
     #[test]
     fn a_handler_frame_round_trips_through_sigreturn() {
         let mut rt = with_handler(10, 0);
+        let mut thread = Thread::new();
         let mut mem = HostMem;
         let stack = mem.alloc(4096).unwrap();
         let sp = stack + 4096;
@@ -2442,7 +2680,7 @@ mod tests {
         sys::uc_set(ucp, sys::UC_PC, 0xdead_0000);
         sys::uc_set(ucp, sys::UC_CPSR, 0x4000_0000);
 
-        assert!(rt.deliver(10, ucp, &mut mem));
+        assert!(rt.deliver(&mut thread, 10, ucp, &mut mem));
 
         // The guest resumes *at* the handler, with the signal in x0 and the
         // restorer in lr, on a frame below the interrupted sp.
@@ -2452,18 +2690,18 @@ mod tests {
         let frame = sys::uc_get(ucp, sys::UC_SP);
         assert_eq!(frame, (sp - SIGFRAME_SIZE) & !(SIGFRAME_ALIGN - 1));
         // The signal is blocked for the handler's duration.
-        assert_eq!(rt.sig_blocked, 1 << 10);
+        assert_eq!(thread.sig_blocked, 1 << 10);
 
         // `rt_sigreturn` puts every register back, condition flags included.
-        assert!(rt.sigreturn(ucp, &mut mem));
+        assert!(rt.sigreturn(&mut thread, ucp, &mut mem));
         for i in 0..31 {
             assert_eq!(sys::uc_get(ucp, sys::UC_X0 + 8 * i), 0x1000 + i as u64);
         }
         assert_eq!(sys::uc_get(ucp, sys::UC_SP), sp);
         assert_eq!(sys::uc_get(ucp, sys::UC_PC), 0xdead_0000);
         assert_eq!(sys::uc_get(ucp, sys::UC_CPSR), 0x4000_0000);
-        assert_eq!(rt.sig_blocked, 0);
-        assert_eq!(rt.sig_frame, 0);
+        assert_eq!(thread.sig_blocked, 0);
+        assert_eq!(thread.sig_frame, 0);
     }
 
     /// `SA_SIGINFO` puts the `siginfo_t` and the `ucontext` in x1 and x2, and
@@ -2471,13 +2709,14 @@ mod tests {
     #[test]
     fn a_siginfo_handler_gets_the_signal_in_x1() {
         let mut rt = with_handler(12, LINUX_SA_SIGINFO);
+        let mut thread = Thread::new();
         let mut mem = HostMem;
         let stack = mem.alloc(4096).unwrap();
         let mut uc = fake_context();
         let ucp = uc.as_mut_ptr() as *mut c_void;
         sys::uc_set(ucp, sys::UC_SP, stack + 4096);
 
-        assert!(rt.deliver(12, ucp, &mut mem));
+        assert!(rt.deliver(&mut thread, 12, ucp, &mut mem));
 
         let info = sys::uc_get(ucp, sys::UC_X0 + 8);
         let ucontext = sys::uc_get(ucp, sys::UC_X0 + 16);
@@ -2492,14 +2731,15 @@ mod tests {
     #[test]
     fn sa_nodefer_leaves_the_signal_unblocked_inside_the_handler() {
         let mut rt = with_handler(10, LINUX_SA_NODEFER);
+        let mut thread = Thread::new();
         let mut mem = HostMem;
         let stack = mem.alloc(4096).unwrap();
         let mut uc = fake_context();
         let ucp = uc.as_mut_ptr() as *mut c_void;
         sys::uc_set(ucp, sys::UC_SP, stack + 4096);
 
-        assert!(rt.deliver(10, ucp, &mut mem));
-        assert_eq!(rt.sig_blocked, 0);
+        assert!(rt.deliver(&mut thread, 10, ucp, &mut mem));
+        assert_eq!(thread.sig_blocked, 0);
     }
 
     /// A guest that sets sp below the frame size gets a failed mapping check,
@@ -2507,12 +2747,13 @@ mod tests {
     #[test]
     fn a_frame_below_a_low_stack_pointer_fails_rather_than_panicking() {
         let mut rt = with_handler(10, 0);
+        let mut thread = Thread::new();
         let mut mem = HostMem;
         let mut uc = fake_context();
         let ucp = uc.as_mut_ptr() as *mut c_void;
         sys::uc_set(ucp, sys::UC_SP, 0x100);
 
-        assert!(!rt.deliver(10, ucp, &mut mem));
+        assert!(!rt.deliver(&mut thread, 10, ucp, &mut mem));
     }
 
     /// `rt_sigaction` takes the *kernel* `struct sigaction` — handler, flags,
@@ -2530,7 +2771,7 @@ mod tests {
         const RESTORER: u64 = 16;
         const MASK: u64 = 24;
 
-        let mut rt = Runtime::seeded();
+        let mut rt = Process::seeded();
         let mut mem = HostMem;
         let act = mem.alloc(SIGACTION_SIZE).unwrap();
         let oldact = mem.alloc(SIGACTION_SIZE).unwrap();
@@ -2567,14 +2808,40 @@ mod tests {
         assert_eq!(mem.read_u64(oldact + MASK).unwrap(), 1 << 10);
     }
 
+    /// A blocking syscall hands back a description instead of performing it.
+    ///
+    /// That is the whole point of `SysResult::Blocking`: the guard from
+    /// `runtime()` is a temporary in the caller's statement, so it is gone by
+    /// the time the caller has the op. A second guest thread can then make a
+    /// syscall while this one is blocked in `read`; before this, it deadlocked
+    /// on its first syscall because the lock was held for the read's duration.
+    #[test]
+    fn a_blocking_syscall_hands_back_an_op_instead_of_performing_it() {
+        let mut mem = HostMem;
+        let buf = mem.alloc(16).unwrap();
+        let op = with_thread(|thread| {
+            runtime().translate(thread, LINUX_SYS_READ, [0, buf, 16, 0, 0, 0], &mut mem)
+        });
+        let SysResult::Blocking(BlockingOp::Read { host, buf: got, len }) = op else {
+            panic!("read did not hand back a blocking op");
+        };
+        assert_eq!(got, buf, "the op names the guest buffer");
+        assert_eq!(len, 16);
+        assert!(host >= 0, "the op names a host descriptor");
+        // Nothing was read, and the lock is free. Both follow from `translate`
+        // having returned rather than performed.
+        assert!(try_runtime().is_some(), "the runtime lock is still held");
+    }
+
     /// The restorer stub with no handler running is a guest bug, and the caller
     /// is told so rather than restoring from address 0.
     #[test]
     fn sigreturn_without_a_frame_is_refused() {
-        let mut rt = Runtime::seeded();
+        let mut rt = Process::seeded();
+        let mut thread = Thread::new();
         let mut mem = HostMem;
         let mut uc = fake_context();
         let ucp = uc.as_mut_ptr() as *mut c_void;
-        assert!(!rt.sigreturn(ucp, &mut mem));
+        assert!(!rt.sigreturn(&mut thread, ucp, &mut mem));
     }
 }

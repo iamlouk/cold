@@ -10,7 +10,7 @@
 //! Everything the loader does to guest memory goes through [`Mem`], so the
 //! relocation, TLS and stack code is written once.
 
-use std::sync::Mutex;
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 #[cfg(feature = "rv64")]
 use simrv64i::{Memory, MEMORY_BASE};
@@ -106,14 +106,25 @@ struct Mapping {
 ///
 /// The lock is never held across guest code and never nested inside another
 /// lock: `translate` copies the host descriptor out of the fd table before it
-/// touches guest memory, precisely so the two mutexes cannot interleave.
-static MAPPINGS: Mutex<Vec<Mapping>> = Mutex::new(Vec::new());
+/// touches guest memory, precisely so the two locks cannot interleave.
+///
+/// An `RwLock` rather than a `Mutex` because every guest memory access reads it
+/// and only `mmap`/`munmap` write it. With one thread that distinction is
+/// invisible; with several it is the difference between the registry being a
+/// serialisation point on the hottest path in the loader and not.
+static MAPPINGS: RwLock<Vec<Mapping>> = RwLock::new(Vec::new());
 
-/// The registry, or an empty one if a previous holder panicked. The loader
-/// returns errors rather than panicking, but recovering beats aborting inside a
-/// signal handler.
-fn mappings() -> std::sync::MutexGuard<'static, Vec<Mapping>> {
-    MAPPINGS.lock().unwrap_or_else(|e| e.into_inner())
+/// The registry for reading, or an empty one if a previous holder panicked. The
+/// loader returns errors rather than panicking, but recovering beats aborting
+/// inside a signal handler.
+fn mappings() -> RwLockReadGuard<'static, Vec<Mapping>> {
+    MAPPINGS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The registry for writing. Exclusive, so a reader never sees a half-built
+/// list: `replace_range` rebuilds the whole `Vec`.
+fn mappings_mut() -> RwLockWriteGuard<'static, Vec<Mapping>> {
+    MAPPINGS.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Punch `start..end` out of the registry, keeping the parts of any mapping that
@@ -123,7 +134,7 @@ fn mappings() -> std::sync::MutexGuard<'static, Vec<Mapping>> {
 /// entry on a partial overlap would make `contains` deny memory that is still
 /// mapped, which turns a working guest pointer into a spurious `EFAULT`.
 fn replace_range(start: u64, end: u64, replacement: Option<(u64, u64)>) {
-    let mut maps = mappings();
+    let mut maps = mappings_mut();
     let old = std::mem::take(&mut *maps);
     let mut kept = Vec::with_capacity(old.len() + 2);
     for m in old {
@@ -157,6 +168,14 @@ fn register_mapping(start: u64, len: u64) -> Result<(), String> {
 }
 
 fn mapped_range_ok(addr: u64, len: u64) -> bool {
+    // An empty range is inside anything, and Linux does not validate the
+    // pointer for a zero-length access: `read(fd, NULL, 0)` is 0, not `EFAULT`,
+    // and a zero-length `writev` iovec is skipped without being dereferenced.
+    // Without this, musl's `__stdio_write` — which always passes a second iovec
+    // of `{NULL, 0}` when nothing is pending — gets `EFAULT` on every flush.
+    if len == 0 {
+        return true;
+    }
     let Some(end) = addr.checked_add(len) else {
         return false;
     };
@@ -246,6 +265,10 @@ impl Mem for HostMem {
     }
 
     fn bytes(&self, addr: u64, len: usize) -> Result<&[u8], String> {
+        // A zero-length slice over a null pointer is UB, and `addr` may be 0.
+        if len == 0 {
+            return Ok(&[]);
+        }
         if !self.contains(addr, len as u64) {
             return Err(format!("{addr:#x}..+{len:#x} is not guest memory"));
         }
@@ -255,6 +278,10 @@ impl Mem for HostMem {
     }
 
     fn bytes_mut(&mut self, addr: u64, len: usize) -> Result<&mut [u8], String> {
+        // As `bytes`: an empty range needs no mapping and no pointer.
+        if len == 0 {
+            return Ok(&mut []);
+        }
         // The flat address space bounds-checks every access, so this one has to
         // as well: a safe method must not be able to build a slice over memory
         // we never mapped.
@@ -369,10 +396,17 @@ impl Mem for Memory {
     }
 
     fn bytes(&self, addr: u64, len: usize) -> Result<&[u8], String> {
+        // As `HostMem`: a zero-length access does not validate the pointer.
+        if len == 0 {
+            return Ok(&[]);
+        }
         Memory::read_bytes(self, addr, len).map_err(|e| format!("{e:?}"))
     }
 
     fn bytes_mut(&mut self, addr: u64, len: usize) -> Result<&mut [u8], String> {
+        if len == 0 {
+            return Ok(&mut []);
+        }
         Memory::bytes_mut(self, addr, len).map_err(|e| format!("{e:?}"))
     }
 
@@ -382,8 +416,9 @@ impl Mem for Memory {
         // Above it, the whole array counts: the flat space has no per-mapping
         // registry, so a pointer into a region the loader never handed out is
         // accepted here and only rejected by the bounds check on the access.
-        addr >= MEMORY_BASE
-            && addr.checked_add(len).is_some_and(|end| end <= self.size() as u64)
+        len == 0
+            || (addr >= MEMORY_BASE
+                && addr.checked_add(len).is_some_and(|end| end <= self.size() as u64))
     }
 
     fn seal_exec(&mut self, _addr: u64, _len: u64) -> Result<(), String> {
@@ -462,5 +497,27 @@ mod tests {
         replace_range(base, base + 0x3000, None);
         assert!(!mapped_range_ok(base, 1), "the head is gone");
         assert!(!mapped_range_ok(base + 0x2000, 1), "the tail is gone");
+    }
+
+    /// A zero-length access does not validate the pointer.
+    ///
+    /// Linux returns 0 for `read(fd, NULL, 0)` and skips a zero-length `writev`
+    /// iovec without dereferencing it. musl's `__stdio_write` depends on this:
+    /// it always passes a second iovec of `{NULL, 0}` when nothing is pending,
+    /// so treating that as `EFAULT` breaks every flush.
+    #[test]
+    fn a_zero_length_access_needs_no_mapping() {
+        // Registered first so the registry is definitely non-empty: with an
+        // empty one `mapped_range_ok` answers true for everything, and the test
+        // would pass without the rule it is meant to pin.
+        register_mapping(0x4000_0000, 0x1000).unwrap();
+        let mem = HostMem;
+        assert!(mapped_range_ok(0, 0), "an empty range is inside anything");
+        assert!(mem.contains(0, 0));
+        assert!(mem.bytes(0, 0).is_ok_and(|s| s.is_empty()));
+        // One byte at NULL is still a fault: the rule is about the length, not
+        // about NULL being special.
+        assert!(!mem.contains(0, 1));
+        assert!(mem.bytes(0, 1).is_err());
     }
 }
