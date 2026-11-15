@@ -96,6 +96,17 @@ const SA_SIGINFO: i32 = 0x0040;
 /// recurse until the stack ran out.
 const SA_NODEFER: i32 = 0x0010;
 const ALTSTACK_SIZE: usize = 64 * 1024;
+/// The stack one trampoline level gets: the same budget `translate` has on the
+/// alternate stack today.
+const TRAMP_STACK: usize = 64 * 1024;
+/// How deep trampolines can nest. A trap inside a trap inside a trap is already
+/// pathological; the limit exists so a runaway one reports instead of
+/// scribbling over the level below it.
+const TRAMP_DEPTH: usize = 3;
+
+/// The trampoline stacks, aligned because aarch64 faults on a misaligned sp.
+#[repr(C, align(16))]
+struct TrampStacks([u8; TRAMP_STACK * TRAMP_DEPTH]);
 
 thread_local! {
     /// The alternate stack cold's own handlers run on.
@@ -117,6 +128,21 @@ thread_local! {
     /// so the handler does not allocate: a fault inside the allocator would
     /// deadlock.
     static BUF: UnsafeCell<[u8; 512]> = const { UnsafeCell::new([0; 512]) };
+
+    /// The stacks the syscall trampoline runs on, one slot per nesting level.
+    ///
+    /// Separate from [`ALTSTACK`] because a trampoline can be entered from
+    /// inside a handler that is already using it, and the two would collide.
+    static TRAMP_STACKS: UnsafeCell<TrampStacks> =
+        const { UnsafeCell::new(TrampStacks([0; TRAMP_STACK * TRAMP_DEPTH])) };
+
+    /// The guest register files saved across the trampoline detour, one per
+    /// nesting level.
+    static TRAMP_SAVED: UnsafeCell<[[u8; SAVED_UC_SIZE]; TRAMP_DEPTH]> =
+        const { UnsafeCell::new([[0; SAVED_UC_SIZE]; TRAMP_DEPTH]) };
+
+    /// How many trampolines are live on this thread.
+    static TRAMP_LEVEL: Cell<usize> = const { Cell::new(0) };
 }
 
 extern "C" {
@@ -266,6 +292,18 @@ pub const UC_PC: usize = 0x148;
 /// so the pad round-trips untouched.
 pub const UC_CPSR: usize = 0x150;
 pub const UC_FAR: usize = 0x38;
+/// `__es.__esr` and `__es.__exception`, adjacent 32-bit words. Written as one
+/// 64-bit store, which is why they share a constant.
+pub const UC_ESR: usize = 0x40;
+/// The mcontext is stored inline in the ucontext, right after the header, and
+/// `uc_mcontext` points at it. The kernel reads it from there, so a saved copy
+/// has to be written back in place rather than pointed to.
+pub const UC_MC: usize = 0x38;
+/// `sizeof(struct __darwin_mcontext64)`, measured.
+pub const MCONTEXT_SIZE: usize = 816;
+/// A saved ucontext: the header plus the mcontext, so every `UC_*` offset above
+/// applies to it unchanged.
+pub const SAVED_UC_SIZE: usize = UC_MC + MCONTEXT_SIZE;
 
 /// `struct timespec` is `{ time_t tv_sec; long tv_nsec; }` on both Linux and
 /// Darwin, so the guest's buffer can be filled in place.
@@ -381,6 +419,65 @@ fn install_altstack() -> Result<(), String> {
     }
     ALTSTACK_SET.with(|s| s.set(true));
     Ok(())
+}
+
+/// Hand a trap off to the trampoline at `entry`: save the guest's register file,
+/// point the interrupted context at `entry` and its stack, and let `sigreturn`
+/// take us there.
+///
+/// `false` means the nesting limit was hit, which is a loader bug rather than a
+/// guest one.
+pub fn tramp_enter(uc: *mut c_void, entry: usize) -> bool {
+    let level = TRAMP_LEVEL.with(|l| l.get());
+    if level >= TRAMP_DEPTH {
+        return false;
+    }
+    TRAMP_LEVEL.with(|l| l.set(level + 1));
+    TRAMP_SAVED.with(|s| unsafe {
+        let slot = (*s.get())[level].as_mut_ptr();
+        std::ptr::copy_nonoverlapping(uc as *const u8, slot, SAVED_UC_SIZE);
+    });
+    let base = TRAMP_STACKS.with(|s| s.get() as usize);
+    uc_set(uc, UC_PC, entry as u64);
+    uc_set(uc, UC_SP, (base + (level + 1) * TRAMP_STACK) as u64);
+    true
+}
+
+/// The register file saved for the trampoline running now. Only valid between
+/// [`tramp_enter`] and [`tramp_resume`].
+pub fn tramp_saved() -> *mut c_void {
+    let level = TRAMP_LEVEL.with(|l| l.get());
+    assert!(level > 0, "tramp_saved with no trampoline live");
+    TRAMP_SAVED.with(|s| unsafe { (*s.get())[level - 1].as_mut_ptr() as *mut c_void })
+}
+
+/// Put the guest back: copy the saved register file into the live context, in
+/// place, and clear the exception syndrome.
+///
+/// In place because the kernel reads the mcontext from its own frame slot, not
+/// through `uc_mcontext`; clearing `__es` because a stale BRK syndrome makes the
+/// kernel re-inject the breakpoint at an arbitrary later point.
+pub fn tramp_resume(uc: *mut c_void) {
+    let level = TRAMP_LEVEL.with(|l| l.get());
+    assert!(level > 0, "tramp_resume with no trampoline live");
+    TRAMP_LEVEL.with(|l| l.set(level - 1));
+    TRAMP_SAVED.with(|s| unsafe {
+        let slot = (*s.get())[level - 1].as_ptr();
+        std::ptr::copy_nonoverlapping(
+            slot.add(UC_MC),
+            (uc as *mut u8).add(UC_MC),
+            MCONTEXT_SIZE,
+        );
+    });
+    uc_set(uc, UC_FAR, 0);
+    uc_set(uc, UC_ESR, 0);
+}
+
+/// Trap back to the handler so it can restore the guest. Never returns.
+pub fn brk_resume() -> ! {
+    unsafe {
+        core::arch::asm!("brk #{imm}", imm = const crate::aarch64::BRK_RESUME, options(noreturn))
+    }
 }
 
 /// Install `f` as the SIGTRAP handler (the guest's patched `brk` sites).
@@ -706,14 +803,6 @@ thread_local! {
     ///
     /// `const` init and no destructor, for the same reason as `JUMP`.
     static JUMP_TARGET: Cell<Option<JumpTarget>> = const { Cell::new(None) };
-
-    /// Where the trap handler saved its own frame, so a `clone` can leave the
-    /// handler, create the thread in ordinary context, and come back.
-    ///
-    /// A second buffer rather than reusing `JUMP`: `JUMP` targets the frame that
-    /// called the guest, and a `clone` has to return into the handler, not past
-    /// it. Same `const` init and no destructor, for the same reason.
-    static JUMP_BACK: UnsafeCell<SigJmpBuf> = const { UnsafeCell::new([0; 49]) };
 }
 
 /// Where a jump out of a signal handler lands, which is what decides whether a
@@ -734,16 +823,6 @@ pub enum JumpTarget {
 pub enum JumpReason {
     /// The guest finished; the code is its exit status.
     Exit(i32),
-    /// A `clone` needs a host thread, which only ordinary context can create.
-    Clone,
-}
-
-/// The buffer the trap handler must `sigsetjmp` into before a `clone` jumps out.
-///
-/// A pointer rather than a `sigsetjmp` wrapper because `sigsetjmp` has to run in
-/// the frame that will be returned to, and a wrapper's frame is gone by then.
-pub fn jump_back_buffer() -> *mut c_void {
-    JUMP_BACK.with(|j| j.get() as *mut c_void)
 }
 
 /// Jump back to `run_guest_body` with `reason`. Never returns.
@@ -754,12 +833,7 @@ fn jump_out_with(reason: JumpReason) -> ! {
     if JUMP_TARGET.with(|t| t.get()).is_none() {
         // No target: the guest has not started yet, so there is nothing to
         // return to and the code becomes the process's own exit status.
-        let code = match reason {
-            JumpReason::Exit(code) => code,
-            // A `clone` before the guest started is a loader bug, not a guest
-            // exit; report it as one.
-            JumpReason::Clone => crate::runtime::EXIT_GUEST_TRAP,
-        };
+        let JumpReason::Exit(code) = reason;
         exit_now(code)
     }
     JUMP_REASON.with(|r| r.set(reason));
@@ -770,21 +844,6 @@ fn jump_out_with(reason: JumpReason) -> ! {
 /// Jump back to `run_guest_body` with `code`. Never returns.
 pub fn jump_out(code: i32) -> ! {
     jump_out_with(JumpReason::Exit(code))
-}
-
-/// Jump back to `run_guest_body` because a `clone` needs `pthread_create`, which
-/// is not async-signal-safe. Never returns.
-///
-/// `JUMP_TARGET` is left set: the guest is not finished, it is waiting for a
-/// thread, and `run_guest_body` jumps forward into the handler again.
-pub fn jump_out_for_clone() -> ! {
-    jump_out_with(JumpReason::Clone)
-}
-
-/// Return to the trap handler that called [`jump_out_for_clone`]. Never returns.
-pub fn jump_back() -> ! {
-    let buf = JUMP_BACK.with(|j| j.get() as *mut c_void);
-    unsafe { siglongjmp(buf, 1) }
 }
 
 /// End the process without unwinding. `exit_group` from a thread that is not the
@@ -800,10 +859,6 @@ pub fn exit_now(code: i32) -> ! {
 /// signal handler, so it jumps back here instead. A guest crash does the same
 /// with `128 + signal`, which is the code a shell would report.
 ///
-/// `on_clone` runs when a `clone` jumped out of the trap handler: it creates the
-/// host thread and records the value the guest should see in x0. It runs here
-/// because `pthread_create` is not async-signal-safe.
-///
 /// `target` says what a jump out of a signal handler lands on, which is the
 /// caller's to know: `run_guest`'s frame leads to the report, a worker's
 /// `child_entry` frame does not. Passing it in rather than having the caller
@@ -812,11 +867,7 @@ pub fn exit_now(code: i32) -> ! {
 /// This is why the loader survives the guest at all: without the jump, the
 /// guest's `_exit` would take the process down and the report that follows it
 /// would never be printed.
-pub fn run_guest_body(
-    f: extern "C" fn(),
-    on_clone: fn(),
-    target: JumpTarget,
-) -> Result<i32, String> {
+pub fn run_guest_body(f: extern "C" fn(), target: JumpTarget) -> Result<i32, String> {
     install_crash_handlers()?;
     // The pointer comes out of the thread-local first: `sigsetjmp` has to be
     // called in *this* frame, because `siglongjmp` restores the stack pointer it
@@ -831,19 +882,9 @@ pub fn run_guest_body(
         JUMP_TARGET.with(|t| t.set(None));
         Ok(EXIT_GUEST_RETURNED)
     } else {
-        match JUMP_REASON.with(|r| r.get()) {
-            // The guest is not finished, it is waiting for a thread: create it
-            // in this frame, which is ordinary context, then jump forward into
-            // the handler that asked for it.
-            JumpReason::Clone => {
-                on_clone();
-                jump_back()
-            }
-            JumpReason::Exit(code) => {
-                JUMP_TARGET.with(|t| t.set(None));
-                Ok(code)
-            }
-        }
+        let JumpReason::Exit(code) = JUMP_REASON.with(|r| r.get());
+        JUMP_TARGET.with(|t| t.set(None));
+        Ok(code)
     }
 }
 

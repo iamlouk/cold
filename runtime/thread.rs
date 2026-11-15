@@ -45,28 +45,19 @@ fn clear_tid_words(words: &[u64]) {
     }
 }
 
-/// Create the guest thread a `clone` jumped out of the trap handler for, and
-/// record the value the guest should see in x0.
+/// Create the guest thread a `clone` asked for, and return the value the guest
+/// should see in x0.
 ///
-/// Runs in `run_guest_body`'s frame, which is ordinary context: that is the
-/// whole point, because `pthread_create` is not async-signal-safe.
-pub(crate) fn create_thread() {
-    let Some(mut start) = PENDING_CLONE.with(|p| p.borrow_mut().take()) else {
-        // `run_guest_body` only calls this for `JumpReason::Clone`, which is
-        // only set by `jump_out_for_clone`, which always stores the box first.
-        // Leaving `CLONE_RESULT` alone would hand the guest a stale tid — or 0,
-        // which is what tells it it is the child.
-        debug_assert!(false, "clone jumped out without a pending thread");
-        CLONE_RESULT.with(|r| r.set(errno(LINUX_EINVAL)));
-        return;
-    };
+/// Runs in the syscall trampoline, which is ordinary context: that is the whole
+/// point, because `pthread_create` is not async-signal-safe.
+pub(crate) fn create_thread(start: Box<ChildStart>) -> u64 {
+    let mut start = start;
     let stub = match runtime().thread_stub() {
         Ok(stub) => stub,
         Err(e) => {
             eprintln!("error: guest thread: {e}");
             drop(unsafe { Box::from_raw(start.regs as *mut [u64; THREAD_REGS]) });
-            CLONE_RESULT.with(|r| r.set(errno(LINUX_ENOMEM)));
-            return;
+            return errno(LINUX_ENOMEM);
         }
     };
     start.stub = stub;
@@ -82,8 +73,7 @@ pub(crate) fn create_thread() {
     // word to be written and did not get it should be told.
     if !write_tid_words(child_tid, parent_tid, tid) {
         drop(unsafe { Box::from_raw(regs as *mut [u64; THREAD_REGS]) });
-        CLONE_RESULT.with(|r| r.set(errno(LINUX_EFAULT)));
-        return;
+        return errno(LINUX_EFAULT);
     }
     let arg = Box::into_raw(start);
     // SAFETY: the box is leaked for the child, which takes ownership of it in
@@ -91,7 +81,7 @@ pub(crate) fn create_thread() {
     match unsafe { sys::spawn_host_thread(child_entry, arg as *mut c_void) } {
         Ok(handle) => {
             runtime().threads.insert(tid, handle);
-            CLONE_RESULT.with(|r| r.set(tid));
+            tid
         }
         Err(e) => {
             // The box never reached the child, so reclaim it, and undo the tids
@@ -99,7 +89,7 @@ pub(crate) fn create_thread() {
             drop(unsafe { Box::from_raw(arg) });
             drop(unsafe { Box::from_raw(regs as *mut [u64; THREAD_REGS]) });
             clear_tid_words(&[child_tid, parent_tid]);
-            CLONE_RESULT.with(|r| r.set(guest_errno(e)));
+            guest_errno(e)
         }
     }
 }

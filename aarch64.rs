@@ -53,6 +53,10 @@ pub const BRK_TPIDR: u16 = 0x500;
 /// is "make the current thread's thread pointer `x<rt>`". Same shape as
 /// [`BRK_TPIDR`], and for the same reason — the trap has to name the source.
 pub const BRK_TPIDR_SET: u16 = 0x600;
+/// The `brk` the syscall trampoline traps with when it is finished, so the
+/// handler can put the guest back. Not a guest-visible immediate: only cold's
+/// own trampoline executes it.
+pub const BRK_RESUME: u16 = 0x700;
 
 /// The width of one trap kind's slice of the `brk` immediate space. A table of
 /// up to this many entries fits in its kind's slice, so two kinds cannot share
@@ -67,8 +71,10 @@ const _: () = {
     assert!(BRK_LOADER / BRK_SLOT < BRK_THREAD_START / BRK_SLOT);
     assert!(BRK_THREAD_START / BRK_SLOT < BRK_TPIDR / BRK_SLOT);
     assert!(BRK_TPIDR / BRK_SLOT < BRK_TPIDR_SET / BRK_SLOT);
+    assert!(BRK_TPIDR_SET / BRK_SLOT < BRK_RESUME / BRK_SLOT);
     assert!(BRK_TPIDR.is_multiple_of(BRK_SLOT));
     assert!(BRK_TPIDR_SET.is_multiple_of(BRK_SLOT));
+    assert!(BRK_RESUME.is_multiple_of(BRK_SLOT));
     assert!(31 <= BRK_SLOT);
 };
 

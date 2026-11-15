@@ -59,7 +59,7 @@ LIB_EXE := nativemain dynmain initmain ifuncmain
 # Built but never run by the suite: it prints timings, which are not assertable.
 BENCH := nativebench
 # Freestanding fixtures that are still assembly.
-FREE_ASM := cloneregs weakabs
+FREE_ASM := cloneregs tramprefs weakabs
 # Freestanding shared libraries.
 FREE_SO := libnative libfoo libinit libifunc
 # libc fixtures.

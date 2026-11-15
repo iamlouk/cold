@@ -1526,15 +1526,6 @@ pub(crate) fn try_runtime() -> Option<RuntimeGuard> {
 }
 
 thread_local! {
-    /// The `clone` that jumped out of the trap handler, waiting for
-    /// `pthread_create`. `run_guest_body` takes it and hands the box to the
-    /// child, which is why it is a `Box` and not a value.
-    static PENDING_CLONE: RefCell<Option<Box<ChildStart>>> = const { RefCell::new(None) };
-
-    /// What `create_thread` produced, for the trap handler to put in x0: the
-    /// child's tid, or a negative errno.
-    static CLONE_RESULT: Cell<u64> = const { Cell::new(0) };
-
     /// The stub and its two arguments, for `enter_child`.
     ///
     /// HACK: a thread-local because `run_guest_body` takes a plain
@@ -1620,7 +1611,7 @@ pub(crate) fn run_guest(
     sys::install_trap_handler(trap_handler)?;
     runtime().start(rt);
     let f: extern "C" fn() = unsafe { std::mem::transmute(stub_addr as usize) };
-    let code = sys::run_guest_body(f, create_thread, sys::JumpTarget::Report)?;
+    let code = sys::run_guest_body(f, sys::JumpTarget::Report)?;
     clear_tid_on_exit();
     // The main thread is done. If it left through `exit_group` the process is
     // over; otherwise the guest's other threads are still running, and the
@@ -1657,7 +1648,7 @@ extern "C" fn child_entry(arg: *mut c_void) -> *mut c_void {
             regs: start.regs,
         })
     });
-    let code = match sys::run_guest_body(enter_child, create_thread, sys::JumpTarget::Thread) {
+    let code = match sys::run_guest_body(enter_child, sys::JumpTarget::Thread) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("error: guest thread {}: {e}", start.tid);
@@ -1809,9 +1800,29 @@ pub(crate) fn run_guest_interp(
 ///
 /// The one thing that is *not* safe here is `pthread_create`, which is why
 /// `clone` leaves the handler before creating the thread.
+/// The instruction word at `pc`, whether it is guest code or cold's own.
+///
+/// The trampoline's `brk` lives in the host binary, which is not a registered
+/// guest mapping, so the guest memory model refuses it.
+fn insn_at(pc: u64) -> Option<u32> {
+    if HostMem.contains(pc, 4) {
+        return HostMem.read_u32(pc).ok();
+    }
+    // SAFETY: `pc` came out of the kernel's trap frame, so it is a mapped
+    // instruction address. The only non-guest case is cold's own trampoline.
+    Some(unsafe { std::ptr::read_volatile(pc as *const u32) })
+}
+
 pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_void) {
     let pc = sys::uc_get(uc, sys::UC_PC);
-    let imm = HostMem.read_u32(pc).ok().and_then(aarch64::brk_imm);
+    let imm = insn_at(pc).and_then(aarch64::brk_imm);
+    if imm == Some(aarch64::BRK_RESUME) {
+        // The trampoline is done. Put the guest back and let `sigreturn` take it
+        // there; a signal that arrived meanwhile is folded in first.
+        sys::tramp_resume(uc);
+        deliver_pending(uc);
+        return;
+    }
     if let Some(call) = imm.and_then(DlCall::from_imm) {
         let ret = dispatch(call, &guest_args(uc), &mut HostMem);
         sys::uc_set(uc, sys::UC_X0, ret);
@@ -1847,78 +1858,84 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
         }
         sys::jump_out(EXIT_GUEST_TRAP)
     } else {
-        let nr = sys::uc_get(uc, sys::UC_X8);
-        let a = guest_args(uc);
-        if TRACE_SYSCALLS.load(Ordering::Relaxed) {
-            trace_syscall(pc, nr, &a, sys::uc_get(uc, sys::UC_SP));
+        // A syscall. It is translated in ordinary context, on a cold stack, so
+        // that `fork`, `pthread_create` and anything else that is not
+        // async-signal-safe is legal there. `sigreturn` takes us to the
+        // trampoline; the trampoline traps back here when it is done.
+        if !sys::tramp_enter(uc, syscall_trampoline as extern "C" fn() -> ! as usize) {
+            sys::write_str(2, "error: syscall trampolines nested too deep\n");
+            sys::jump_out(EXIT_GUEST_TRAP);
         }
-        // Bound first, not matched directly: a temporary in a `match` scrutinee
-        // lives for the whole match, which would hold the runtime lock across
-        // the `Sigreturn` arm's own `runtime()` call.
-        let result = with_thread(|thread| runtime().translate(thread, nr, a, &mut HostMem));
-        match result {
-            SysResult::Value(v) => {
-                sys::uc_set(uc, sys::UC_X0, v);
-                sys::uc_set(uc, sys::UC_PC, pc + 4);
-            }
-            SysResult::Exit(code) => sys::jump_out(code),
-            // `exit_group` from a worker: no frame here leads back to the
-            // report, so the process ends the way the kernel would end it.
-            SysResult::ExitProcess(code) => sys::exit_now(code),
-            // The restorer stub trapped here. Resume at the restored pc, not
-            // after the `brk`, because the pc came out of the frame.
-            SysResult::Sigreturn => {
-                if !with_thread(|thread| runtime().sigreturn(thread, uc, &mut HostMem)) {
-                    sys::uc_set(uc, sys::UC_X0, errno(LINUX_ENOSYS));
-                    sys::uc_set(uc, sys::UC_PC, pc + 4);
-                }
-            }
-            // The guard from `translate` is gone: `result` owns `op`, and `op`
-            // owns copies of everything it needs. Nothing is locked here, which
-            // is the whole point — a blocking `read` must not hold the runtime
-            // lock, or every other thread stalls on its next syscall.
-            SysResult::Blocking(op) => {
-                let value = commit(op.perform(), &mut HostMem);
-                sys::uc_set(uc, sys::UC_X0, value);
-                sys::uc_set(uc, sys::UC_PC, pc + 4);
-            }
-            // `clone` returns twice: the parent resumes after the `brk` with the
-            // child's tid, the child starts at the same pc with 0.
-            //
-            // `pthread_create` is not async-signal-safe, so the thread is made
-            // outside this handler: `sigsetjmp` here, `siglongjmp` back to
-            // `run_guest_body`, which creates it and jumps forward into this
-            // frame again. `sigsetjmp` has to run in *this* frame — `siglongjmp`
-            // restores the stack pointer it saved — so it cannot be factored
-            // into a helper.
-            SysResult::Clone(op) => {
-                let buf = sys::jump_back_buffer();
-                // SAFETY: the buffer is thread-local, so it outlives the jump,
-                // and `savemask` is 1 so the mask is restored on the way back.
-                if unsafe { sys::sigsetjmp(buf, 1) } == 0 {
-                    // The child's register file is the parent's, taken here
-                    // because this is the last point where the parent's
-                    // `ucontext` is in hand. Leaked: the child owns it and frees
-                    // it in `install_start_regs`.
-                    let regs = Box::into_raw(Box::new(snapshot_regs(uc, op.sp, pc + 4)));
-                    let start = Box::new(ChildStart {
-                        tid: runtime().take_tid(),
-                        op,
-                        stub: 0,
-                        regs: regs as u64,
-                    });
-                    PENDING_CLONE.with(|p| *p.borrow_mut() = Some(start));
-                    sys::jump_out_for_clone();
-                }
-                sys::uc_set(uc, sys::UC_X0, CLONE_RESULT.with(|r| r.get()));
-                sys::uc_set(uc, sys::UC_PC, pc + 4);
-            }
-        }
+        return;
     }
     // Last, because `deliver` rewrites the context the guest is about to resume
     // from. A signal the guest raised itself, or one that arrived from outside
     // while this trap was being emulated, is waiting here.
     deliver_pending(uc);
+}
+
+/// Where a syscall is translated: ordinary context, on a cold stack, reached by
+/// `sigreturn` from the trap handler.
+///
+/// It traps back with `brk #BRK_RESUME` rather than returning, because the frame
+/// it was entered from is the kernel's, not a caller's.
+extern "C" fn syscall_trampoline() -> ! {
+    let saved = sys::tramp_saved();
+    let pc = sys::uc_get(saved, sys::UC_PC);
+    let nr = sys::uc_get(saved, sys::UC_X8);
+    let a = guest_args(saved);
+    if TRACE_SYSCALLS.load(Ordering::Relaxed) {
+        trace_syscall(pc, nr, &a, sys::uc_get(saved, sys::UC_SP));
+    }
+    // Bound first, not matched directly: a temporary in a `match` scrutinee
+    // lives for the whole match, which would hold the runtime lock across the
+    // `Sigreturn` arm's own `runtime()` call.
+    let result = with_thread(|thread| runtime().translate(thread, nr, a, &mut HostMem));
+    match result {
+        SysResult::Value(v) => {
+            sys::uc_set(saved, sys::UC_X0, v);
+            sys::uc_set(saved, sys::UC_PC, pc + 4);
+        }
+        SysResult::Exit(code) => sys::jump_out(code),
+        // `exit_group` from a worker: no frame here leads back to the report, so
+        // the process ends the way the kernel would end it.
+        SysResult::ExitProcess(code) => sys::exit_now(code),
+        // The restorer stub trapped here. Resume at the restored pc, not after
+        // the `brk`, because the pc came out of the frame.
+        SysResult::Sigreturn => {
+            if !with_thread(|thread| runtime().sigreturn(thread, saved, &mut HostMem)) {
+                sys::uc_set(saved, sys::UC_X0, errno(LINUX_ENOSYS));
+                sys::uc_set(saved, sys::UC_PC, pc + 4);
+            }
+        }
+        // The guard from `translate` is gone: `result` owns `op`, and `op` owns
+        // copies of everything it needs. Nothing is locked here, which is the
+        // whole point — a blocking `read` must not hold the runtime lock, or
+        // every other thread stalls on its next syscall.
+        SysResult::Blocking(op) => {
+            let value = commit(op.perform(), &mut HostMem);
+            sys::uc_set(saved, sys::UC_X0, value);
+            sys::uc_set(saved, sys::UC_PC, pc + 4);
+        }
+        // `clone` returns twice: the parent resumes after the `brk` with the
+        // child's tid, the child starts at the same pc with 0.
+        SysResult::Clone(op) => {
+            // The child's register file is the parent's, taken here because this
+            // is the last point where the parent's context is in hand. Leaked:
+            // the child owns it and frees it in `install_start_regs`.
+            let regs = Box::into_raw(Box::new(snapshot_regs(saved, op.sp, pc + 4)));
+            let start = Box::new(ChildStart {
+                tid: runtime().take_tid(),
+                op,
+                stub: 0,
+                regs: regs as u64,
+            });
+            let value = create_thread(start);
+            sys::uc_set(saved, sys::UC_X0, value);
+            sys::uc_set(saved, sys::UC_PC, pc + 4);
+        }
+    }
+    sys::brk_resume()
 }
 
 /// The bytes of a sequence of instruction words, little-endian.
