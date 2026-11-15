@@ -13,7 +13,7 @@
 ; RUN: %ldlld -shared -soname libtls.so -o %t.d/libtls.so %t.d/tlslib.o
 ; RUN: %ldlld -pie -o %t.d/tlsuser %t.d/tlsuser.o -L%t.d -ltls
 ; RUN: %cold inspect %t.d/libtls.so | %FileCheck %s --check-prefix=INSPECT
-; RUN: %cold load --arch riscv64 --run --sysroot %t.d %t.d/tlsuser | %FileCheck %s
+; RUN: %coldok load --arch riscv64 --run --verbose 1 --sysroot %t.d %t.d/tlsuser | %FileCheck %s
 
 ; The library's own dynamic relocation: R_RISCV_TLS_TPREL64 (11) against
 ; tls_second, which the loader fills in with the block's offset from TP.

@@ -2,7 +2,7 @@
 ; initialisers before the executable's, so the library's 'L' precedes the main
 ; image's 'M', and `_start`'s 'S' comes last.
 ; RUN: mkdir -p %t.d
-; RUN: %cold load --arch aarch64 --run --sysroot %fixtures %fixtures/initmain.elf | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 --sysroot %fixtures %fixtures/initmain.elf | %FileCheck %s
 
 ; CHECK: LMS
 ; CHECK: initialisers: 2

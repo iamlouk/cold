@@ -11,17 +11,17 @@
 ; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -nostdlib -pie -o %t.d/vermain %examples/vermain.c -L%t.d/plugins -lver
 
 ; Found through -L, and the guest runs: 217 is the versioned answer.
-; RUN: %cold load --arch aarch64 --run -L %t.d/plugins %t.d/vermain | %FileCheck %s --check-prefix=FOUND
+; RUN: %coldok load --arch aarch64 --run --verbose 1 -L %t.d/plugins %t.d/vermain | %FileCheck %s --check-prefix=FOUND
 ; FOUND: dynamic: 2 image(s), 3 relocs, 1 svc patched
 ; FOUND: guest exit code: 217
 
 ; Without it, the default sysroot has no libver.so and the error lists every
 ; directory that was tried, so a wrong -L is diagnosable.
-; RUN: %not %cold load --arch aarch64 --run %t.d/vermain 2>&1 | %FileCheck %s --check-prefix=MISSING
+; RUN: %not %cold load --arch aarch64 --run --verbose 1 %t.d/vermain 2>&1 | %FileCheck %s --check-prefix=MISSING
 ; MISSING: libver.so: not found (tried
 
 ; The explicit directory wins over the sysroot. Both hold a libver.so; the one
 ; in -L is the old library, which has no foo@V2, so taking it is what makes this
 ; fail. If the sysroot won, the guest would exit 217 instead.
-; RUN: %not %cold load --arch aarch64 --run -L %t.d/old --sysroot %t.d/plugins %t.d/vermain 2>&1 | %FileCheck %s --check-prefix=ORDER
+; RUN: %not %cold load --arch aarch64 --run --verbose 1 -L %t.d/old --sysroot %t.d/plugins %t.d/vermain 2>&1 | %FileCheck %s --check-prefix=ORDER
 ; ORDER: unresolved symbol 'foo@V2'

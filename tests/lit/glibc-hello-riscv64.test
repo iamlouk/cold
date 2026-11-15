@@ -22,13 +22,13 @@
 ; RUN: %llvmmc -triple=riscv64-unknown-linux-gnu -mattr=+d -filetype=obj %examples/asm/glibcstart_riscv64.s -o %t.d/start.o
 ; RUN: %ldlld -pie -o %t.d/hello_glibc %t.d/hello.o %t.d/start.o -L%examples/sysroot-riscv64/lib -lc
 ; RUN: %cold inspect %t.d/hello_glibc | %FileCheck %s --check-prefix=INSPECT
-; RUN: %cold load --arch riscv64 --sysroot %examples/sysroot-riscv64 --run %t.d/hello_glibc -- one two | %FileCheck %s
+; RUN: %coldok load --arch riscv64 --sysroot %examples/sysroot-riscv64 --run --verbose 1 %t.d/hello_glibc -- one two | %FileCheck %s
 
 ; And through `cold run`, with neither --arch nor --sysroot: the header says
 ; riscv64, and the sysroot default follows the arch, so this is the whole
 ; command line. A dynamic guest is the case where the sysroot default matters —
 ; a static one never opens it.
-; RUN: %cold run %t.d/hello_glibc -- one two | %FileCheck %s --check-prefix=RUNCMD
+; RUN: %coldok run --verbose 1 %t.d/hello_glibc -- one two | %FileCheck %s --check-prefix=RUNCMD
 ; RUNCMD: {{^}}hello from glibc, argc=3{{$}}
 ; RUNCMD: arch:            riscv64
 ; RUNCMD: dynamic: 3 image(s), 1462 relocs, 0 svc patched

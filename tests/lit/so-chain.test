@@ -10,7 +10,7 @@
 ; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o %t.d/libfoo.so %examples/chainfoo.c -L%t.d -lbar
 ; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -nostdlib -pie -o %t.d/chainmain %examples/chainmain.c -L%t.d -lfoo
 ; RUN: %cold inspect %t.d/libfoo.so | %FileCheck %s --check-prefix=INSPECT
-; RUN: %cold load --arch aarch64 --run --sysroot %t.d %t.d/chainmain | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 --sysroot %t.d %t.d/chainmain | %FileCheck %s
 
 ; The middle library names its own dependency, which is what makes this a chain
 ; rather than a fan.

@@ -17,7 +17,7 @@
 ; Built from examples/hello_musl.c in an alpine container:
 ;   docker run --rm --platform linux/riscv64 -v "$PWD/examples:/e" alpine:3.20 \
 ;     sh -c 'apk add gcc musl-dev && gcc -static -O1 -o /e/hello_musl_rv64.elf /e/hello_musl.c'
-; RUN: %cold load --arch riscv64 --run --clear-env --env FOO=bar %examples/hello_musl_rv64.elf one two 2>&1 | %FileCheck %s
+; RUN: %coldok load --arch riscv64 --run --verbose 1 --clear-env --env FOO=bar %examples/hello_musl_rv64.elf one two 2>&1 | %FileCheck %s
 
 ; printf goes through musl's stdio, which needs brk/mmap/ioctl/futex/... — all
 ; of them reached through the interpreter's ecall hook, translated by the same

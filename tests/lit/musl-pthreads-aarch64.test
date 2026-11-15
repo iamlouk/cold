@@ -23,7 +23,7 @@
 ; `pthread_self()` is the sharper check of the two libcs: musl's is literally
 ; the thread pointer, so two threads reporting different `self` values *is* two
 ; threads with different TPs.
-; RUN: %cold load --arch aarch64 --run %examples/pthreads_musl.elf 2>&1 | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %examples/pthreads_musl.elf 2>&1 | %FileCheck %s
 
 ; CHECK: main tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=1
 ; CHECK: pthread_create rc=0
@@ -39,5 +39,5 @@
 ; The worker's `self` must differ from the main thread's, or every thread is
 ; sharing one thread pointer and the `tls=` values above would be the only thing
 ; telling them apart. Capture both and compare.
-; RUN: %cold load --arch aarch64 --run %examples/pthreads_musl.elf 2>&1 \
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %examples/pthreads_musl.elf 2>&1 \
 ; RUN:   | %python -c 'import re,sys; s=sys.stdin.read(); m=re.search(r"main tid=\d+ self=(0x[0-9a-f]+)", s); w=re.search(r"worker 7 tid=\d+ self=(0x[0-9a-f]+)", s); assert m and w, s; assert m.group(1) != w.group(1), "worker shares the main thread pointer: " + m.group(1)'

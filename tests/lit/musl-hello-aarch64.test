@@ -2,7 +2,7 @@
 ; examples/hello_musl.c in an alpine container) running under our loader:
 ; printf goes through musl's stdio, which needs brk/mmap/ioctl/futex/...
 ; The loader forwards argv and filters the environment (--clear-env/--env).
-; RUN: %cold load --arch aarch64 --run --clear-env --env FOO=bar --env BAZ=qux %examples/hello_musl.elf one two 2>&1 | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 --clear-env --env FOO=bar --env BAZ=qux %examples/hello_musl.elf one two 2>&1 | %FileCheck %s
 
 ; CHECK: {{^}}hello from musl printf, argc=3{{$}}
 ; CHECK-NEXT: {{^}}argv[0]=
@@ -14,7 +14,7 @@
 
 ; Host env vars are forwarded when --clear-env is absent, and --env overrides
 ; an existing one.
-; RUN: env FOO=host %cold load --arch aarch64 --run --env FOO=override %examples/hello_musl.elf 2>&1 | %FileCheck %s --check-prefix=OVERRIDE
+; RUN: env FOO=host %coldok load --arch aarch64 --run --verbose 1 --env FOO=override %examples/hello_musl.elf 2>&1 | %FileCheck %s --check-prefix=OVERRIDE
 ; OVERRIDE: env: FOO=override
 ; OVERRIDE-NOT: env: FOO=host
 
@@ -22,7 +22,7 @@
 ; PT_INTERP, and it carries musl. musl's `__libc_start_main` runs `.init_array`
 ; itself, so the loader must leave it alone — running it here as well would run
 ; it twice. The guest still prints, which is the proof that nothing was lost.
-; RUN: %cold load --arch aarch64 --run %examples/hello_musl.elf 2>&1 | %FileCheck %s --check-prefix=DEFER
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %examples/hello_musl.elf 2>&1 | %FileCheck %s --check-prefix=DEFER
 ; DEFER: hello from musl printf, argc=1
 ; DEFER: initialisers: {{[1-9][0-9]*}} left to the guest's libc
 ; DEFER-NOT: initialisers: {{[0-9]+}}{{$}}

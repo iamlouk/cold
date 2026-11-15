@@ -18,10 +18,14 @@ pub(crate) struct Native {
 macro_rules! native {
     ($name:literal => $call:path) => {{
         extern "C" fn shim() -> u64 {
-            with_thread(|thread| {
+            let value = with_thread(|thread| {
                 let mut rt = runtime();
                 $call(&mut rt, thread, &mut HostMem)
-            })
+            });
+            if sys::verbose() >= 2 {
+                trace_native($name, value);
+            }
+            value
         }
         Native { name: $name, shim }
     }};

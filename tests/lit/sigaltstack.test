@@ -10,7 +10,7 @@
 ; headers, where `ss_flags` sits between the pointer and the size.
 ;
 ; RUN: mkdir -p %t.d
-; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %fixtures/sigaltstack.elf | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/sigaltstack.elf | %FileCheck %s
 
 ; Nothing set yet, so the kernel reports a disabled stack.
 ; CHECK: {{^}}initial=0 flags=2{{$}}

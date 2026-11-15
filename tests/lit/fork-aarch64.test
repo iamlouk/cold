@@ -6,7 +6,7 @@
 ; `exit_group`, and hand that status back to the parent's `wait4` — which only
 ; works if a forked child exits like a real process instead of falling through
 ; to the loader's report.
-; RUN: %cold load --arch aarch64 --run %fixtures/fork.elf 2>&1 | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/fork.elf 2>&1 | %FileCheck %s
 
 ; CHECK: {{^}}fork{{$}}
 ; CHECK: {{^}}vfork{{$}}

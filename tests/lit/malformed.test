@@ -46,5 +46,5 @@
 
 ; An ET_EXEC guest cannot run here: XNU rejects MAP_JIT|MAP_FIXED.
 ; RUN: %ldlld -m aarch64elf -e _start -o %t.d/exec.elf %fixtures/sum.o %fixtures/shims.o
-; RUN: %not %cold load --arch aarch64 --run %t.d/exec.elf 2>&1 | %FileCheck %s --check-prefix=EXEC
+; RUN: %not %cold load --arch aarch64 --run --verbose 1 %t.d/exec.elf 2>&1 | %FileCheck %s --check-prefix=EXEC
 ; EXEC: only ET_DYN

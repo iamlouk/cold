@@ -13,7 +13,7 @@
 ; deadline 20 ms out has to wait 20 ms, not return at once.
 ;
 ; RUN: mkdir -p %t.d
-; RUN: %cold load --arch aarch64 --run %fixtures/clocks.elf 2>&1 | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/clocks.elf 2>&1 | %FileCheck %s
 
 ; CHECK: {{^}}clocks{{$}}
 ; CHECK: guest exit code: 0

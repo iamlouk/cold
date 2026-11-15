@@ -10,7 +10,7 @@
 ; is `EINVAL`, and `gettid` agrees with `getpid` for the main thread.
 ;
 ; RUN: mkdir -p %t.d
-; RUN: %cold load --arch aarch64 --run %fixtures/tgkill.elf 2>&1 | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/tgkill.elf 2>&1 | %FileCheck %s
 
 ; CHECK: {{^}}tid{{$}}
 ; CHECK: guest exit code: 0

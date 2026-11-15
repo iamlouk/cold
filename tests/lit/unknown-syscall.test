@@ -1,6 +1,6 @@
 ; Unknown Linux syscall numbers must exit the loader with an error.
 ; RUN: mkdir -p %t.d
-; RUN: %cold load --arch aarch64 --run %fixtures/badsys.elf 2>&1 | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/badsys.elf 2>&1 | %FileCheck %s
 
 ; CHECK: unsupported linux syscall 9999
 ; CHECK: guest exit code: 127

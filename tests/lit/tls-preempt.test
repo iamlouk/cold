@@ -11,7 +11,7 @@
 ; bug, never invent one.
 ; RUN: mkdir -p %t.d
 ; RUN: %clang --target=aarch64-linux-gnu -O1 -ftls-model=local-exec -fuse-ld=lld -nostdlib -pie -o %t.d/tlsspin %examples/tlsspin.c
-; RUN: %cold load --arch aarch64 --run %t.d/tlsspin | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %t.d/tlsspin | %FileCheck %s
 
 ; CHECK: {{^}}5{{$}}
 ; CHECK: tp patched: 1

@@ -11,7 +11,7 @@
 ; RUN: %ldlld -pie -o %t.d/ifunc.elf %t.d/ifunc.o
 ; RUN: %cold inspect %t.d/ifunc.elf | %FileCheck %s --check-prefix=INSPECT
 ; RUN: %cold load --arch riscv64 %t.d/ifunc.elf | %FileCheck %s --check-prefix=LOAD
-; RUN: %not %cold load --arch riscv64 --run %t.d/ifunc.elf 2>&1 | %FileCheck %s --check-prefix=EXEC
+; RUN: %not %cold load --arch riscv64 --run --verbose 1 %t.d/ifunc.elf 2>&1 | %FileCheck %s --check-prefix=EXEC
 
 ; R_RISCV_IRELATIVE (58) carries no symbol index: the addend *is* the resolver.
 ; INSPECT: rela sec {{[0-9]+}} off 0x{{[0-9a-f]+}} type 58 sym 0 addend 0x{{[0-9a-f]+}}

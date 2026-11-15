@@ -9,7 +9,7 @@
 ; tid `clone` returned, so a signal delivered to the parent instead of the child
 ; is reported as "wrong thread" rather than passing.
 ; RUN: mkdir -p %t.d
-; RUN: %cold load --arch aarch64 --run %fixtures/threadsig.elf 2>&1 | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/threadsig.elf 2>&1 | %FileCheck %s
 
 ; CHECK-NOT: wrong thread
 ; CHECK-NOT: missed

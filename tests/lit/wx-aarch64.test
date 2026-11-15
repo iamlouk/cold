@@ -8,7 +8,7 @@
 ; The guest also checks the control case — a mapping without `PROT_EXEC` still
 ; works — so the test cannot pass by refusing everything.
 ; RUN: mkdir -p %t.d
-; RUN: %cold load --arch aarch64 --run %fixtures/wx.elf 2>&1 | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/wx.elf 2>&1 | %FileCheck %s
 
 ; CHECK: warning: guest mmap asked for PROT_EXEC
 ; CHECK: warning: guest mprotect asked for PROT_EXEC

@@ -6,7 +6,7 @@
 ; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/bss_riscv64.rs -o %t.d/bss.o
 ; RUN: %cold link --arch riscv64 -o %t.d/bss.elf %t.d/bss.o
 ; RUN: %cold inspect %t.d/bss.elf | %FileCheck %s --check-prefix=INSPECT
-; RUN: %cold load --arch riscv64 --run %t.d/bss.elf | %FileCheck %s --check-prefix=EXEC
+; RUN: %coldok load --arch riscv64 --run --verbose 1 %t.d/bss.elf | %FileCheck %s --check-prefix=EXEC
 
 ; The RW segment must be bigger in memory than in the file: that gap is .bss.
 ; 0x10 of .data in the file, 0x14 in memory.

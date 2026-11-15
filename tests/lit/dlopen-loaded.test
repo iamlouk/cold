@@ -9,7 +9,7 @@
 ;
 ; The symbol is `atoi`: it is in libc, it is not a macro, it is a plain `FUNC`
 ; rather than an `IFUNC`, and its result is printable.
-; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %fixtures/dlopenlibc.elf | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/dlopenlibc.elf | %FileCheck %s
 
 ; The handle is non-NULL, so the image had a map to hand back.
 ; CHECK: {{^}}dlopen(libc.so.6) ok{{$}}

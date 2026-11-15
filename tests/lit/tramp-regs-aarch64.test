@@ -8,7 +8,7 @@
 ;
 ; The fixture checks x19-x28 and d0-d7 after a value-returning syscall and after
 ; a blocking one, so both arms of the trampoline are covered.
-; RUN: %cold load --arch aarch64 --run %fixtures/tramprefs.elf 2>&1 | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/tramprefs.elf 2>&1 | %FileCheck %s
 
 ; CHECK: {{^}}ok{{$}}
 ; CHECK: guest exit code: 0

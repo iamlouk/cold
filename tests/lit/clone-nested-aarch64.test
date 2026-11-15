@@ -7,7 +7,7 @@
 ; for A — so a clobbered buffer shows up as a missing line or a wrong order
 ; rather than as a hang.
 ; RUN: mkdir -p %t.d
-; RUN: %cold load --arch aarch64 --run %fixtures/clonenested.elf 2>&1 | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/clonenested.elf 2>&1 | %FileCheck %s
 
 ; CHECK-NOT: stuck
 ; CHECK: {{^}}b{{$}}

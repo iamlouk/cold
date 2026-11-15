@@ -10,7 +10,7 @@
 ; changes anyway), then the count with a real waiter and `cmparg` 0 against
 ; `val2` 1.
 ; RUN: mkdir -p %t.d
-; RUN: %cold load --arch aarch64 --run %fixtures/futexwakeop.elf 2>&1 | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/futexwakeop.elf 2>&1 | %FileCheck %s
 
 ; CHECK: {{^}}futexwakeop{{$}}
 ; CHECK: guest exit code: 0

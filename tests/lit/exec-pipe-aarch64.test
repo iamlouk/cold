@@ -4,7 +4,7 @@
 ; cold re-execs itself, so the guest's descriptor numbering has to travel with
 ; it. Without that the exec'd image would start with a fresh table and write to
 ; the terminal instead of the pipe, and the parent's read would block forever.
-; RUN: %cold load --arch aarch64 --run %fixtures/execpipe.elf -- %fixtures/execwriter.elf 2>&1 | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/execpipe.elf -- %fixtures/execwriter.elf 2>&1 | %FileCheck %s
 
 ; The child's own output went into the pipe, not to stdout.
 ; CHECK-NOT: {{^}}through the pipe{{$}}

@@ -12,7 +12,7 @@
 ;
 ; The sysroot has no `Scrt1.o`, so the startup stub is hand-written.
 ; RUN: mkdir -p %t.d
-; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %fixtures/hello_glibc.elf -- one two | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/hello_glibc.elf -- one two | %FileCheck %s
 
 ; The program itself, with argv forwarded. The guest writes before the loader
 ; prints its report, so these come first.

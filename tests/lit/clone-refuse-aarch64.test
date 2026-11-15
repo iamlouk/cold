@@ -5,7 +5,7 @@
 ; one proves a *process* does not. Without it, a `clone` that quietly created a
 ; thread for `CLONE_NEWPID` would look like success.
 ; RUN: mkdir -p %t.d
-; RUN: %cold load --arch aarch64 --run %fixtures/clonerefuse.elf 2>&1 | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/clonerefuse.elf 2>&1 | %FileCheck %s
 
 ; CHECK: {{^}}refused{{$}}
 ; CHECK: guest exit code: 0

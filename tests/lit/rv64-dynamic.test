@@ -15,7 +15,7 @@
 ; RUN: %ldlld -pie -o %t.d/dynmain.elf %t.d/dynmain.o -L%t.d -lfoo
 ; RUN: %cold inspect %t.d/dynmain.elf | %FileCheck %s --check-prefix=INSPECT
 ; RUN: %cold load --arch riscv64 --sysroot %t.d %t.d/dynmain.elf | %FileCheck %s --check-prefix=LOAD
-; RUN: %cold load --arch riscv64 --run --sysroot %t.d %t.d/dynmain.elf | %FileCheck %s --check-prefix=EXEC
+; RUN: %coldok load --arch riscv64 --run --verbose 1 --sysroot %t.d %t.d/dynmain.elf | %FileCheck %s --check-prefix=EXEC
 
 ; INSPECT: type:          DYN (pie/shared)  e_machine: 243
 ; INSPECT: DT_NEEDED    0x{{[0-9a-f]+}}  libfoo.so

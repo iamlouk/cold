@@ -1,9 +1,9 @@
 ; A strong definition beats a weak one, regardless of link order.
 ; RUN: mkdir -p %t.d
 ; RUN: %cold link --arch aarch64 -o %t.d/a.elf %fixtures/weak.o %fixtures/weaklib.o %fixtures/shims.o
-; RUN: %cold load --arch aarch64 --run %t.d/a.elf | %FileCheck %s --check-prefix=STRONG
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %t.d/a.elf | %FileCheck %s --check-prefix=STRONG
 ; RUN: %cold link --arch aarch64 -o %t.d/b.elf %fixtures/weaklib.o %fixtures/weak.o %fixtures/shims.o
-; RUN: %cold load --arch aarch64 --run %t.d/b.elf | %FileCheck %s --check-prefix=STRONG
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %t.d/b.elf | %FileCheck %s --check-prefix=STRONG
 
 ; The strong definition returns 2; the weak one would return 1.
 ; STRONG: guest exit code: 2
@@ -14,8 +14,8 @@
 ; the load bias", which would turn the NULL into wherever the image landed.
 ; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/weakabs_aarch64.s -o %t.d/weakabs.o
 ; RUN: %cold link --arch aarch64 -o %t.d/c.elf %t.d/weakabs.o
-; RUN: %cold load --arch aarch64 --run %t.d/c.elf | %FileCheck %s --check-prefix=ABS
-; RUN: %cold load --arch aarch64 --run %t.d/c.elf | %FileCheck %s --check-prefix=NORELOC
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %t.d/c.elf | %FileCheck %s --check-prefix=ABS
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %t.d/c.elf | %FileCheck %s --check-prefix=NORELOC
 
 ; The guest exits 0 only if the pointer was NULL.
 ; ABS: guest exit code: 0

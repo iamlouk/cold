@@ -1,5 +1,5 @@
 ; FUTEX_WAIT on a word whose value is not the expected one returns EAGAIN
 ; without sleeping. This is the check that makes a futex usable at all: it is
 ; how a waiter knows the wake it was about to wait for already happened.
-; RUN: %cold load --arch aarch64 --run %fixtures/futexeagain.elf | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/futexeagain.elf | %FileCheck %s
 ; CHECK: guest exit code: 0

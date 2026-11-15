@@ -1,0 +1,51 @@
+; How much cold says about itself, and what a guest's exit status means.
+;
+; Running a guest is silent by default: the guest's own output is the only
+; output, and the guest's exit status is cold's, so a shell that ran cold sees
+; what it would have seen from the guest directly. `--verbose 1` adds the load
+; report, `--verbose 2` a line per syscall naming it and saying whether it was
+; trapped or answered by one of cold's own symbols.
+;
+; `args.elf` prints argv[1] and exits with argc, so it gives both an output and
+; a non-zero status to check.
+; RUN: mkdir -p %t.d
+
+; Silent: the guest's line, nothing else, and its status.
+; RUN: sh -c '%cold run %fixtures/args.elf hello > %t.d/quiet.txt 2>&1; echo "exit=$?"' | %FileCheck %s --check-prefix=QUIET
+; QUIET-NOT: {{.}}
+; QUIET: exit=2
+; RUN: %FileCheck %s --check-prefix=QUIETOUT < %t.d/quiet.txt
+; QUIETOUT: {{^}}hello{{$}}
+
+; `--verbose 1` is the report, and the status is still the guest's.
+; RUN: sh -c '%cold run --verbose 1 %fixtures/args.elf hello 2>&1; echo "exit=$?"' | %FileCheck %s --check-prefix=REPORT
+; REPORT: hello
+; REPORT: arch:            aarch64
+; REPORT: guest exit code: 2
+; REPORT: exit=2
+
+; A load that does not run has no guest output to protect, so the report is on
+; unless it is asked for silence.
+; RUN: %cold load %fixtures/args.elf | %FileCheck %s --check-prefix=LOADONLY
+; LOADONLY: arch:            aarch64
+; LOADONLY-NOT: guest exit code
+; RUN: sh -c 'test -z "$(%cold load --verbose 0 %fixtures/args.elf)"' 
+
+; `--verbose 2` names each syscall and says it was trapped.
+; RUN: %coldok run --verbose 2 %fixtures/args.elf hello 2>&1 | %FileCheck %s --check-prefix=TRACE
+; TRACE: [svc] brk write(0x1,
+; TRACE: hello
+; TRACE: [svc] brk exit_group(0x2,
+
+; A symbol cold implements itself costs no trap, and the trace says so.
+; RUN: %coldok load --arch aarch64 --run --verbose 2 --sysroot %fixtures %fixtures/nativemain.elf 2>&1 | %FileCheck %s --check-prefix=NATIVE
+; NATIVE: [svc] native pthread_self() =
+; NATIVE: [svc] native getpid() =
+; NATIVE: [svc] native gettid() =
+
+; A guest that execs is a new cold, and it inherits the level: the child's own
+; syscalls are traced after the `execve` that replaced the parent.
+; RUN: %coldok load --arch aarch64 --run --verbose 2 %fixtures/exec.elf -- %fixtures/execchild.elf 2>&1 | %FileCheck %s --check-prefix=EXEC
+; EXEC: [svc] brk execve(
+; EXEC: {{^}}execchild{{$}}
+; EXEC: [svc] brk write(0x1,

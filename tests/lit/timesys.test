@@ -15,7 +15,7 @@
 ;   getppid/getpgid     the host's, so positive
 ;   membarrier          the query answers "no command supported"
 ;
-; RUN: %cold load --arch aarch64 --run %fixtures/timesys.elf | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/timesys.elf | %FileCheck %s
 
 ; CHECK: {{^}}timesys{{$}}
 ; CHECK: guest exit code: 0

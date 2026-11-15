@@ -9,7 +9,7 @@
 ; RUN: mkdir -p %t.d
 ; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/errno_riscv64.rs -o %t.d/errno.o
 ; RUN: %cold link --arch riscv64 -o %t.d/errno.elf %t.d/errno.o
-; RUN: %cold load --arch riscv64 --run %t.d/errno.elf | %FileCheck %s
+; RUN: %coldok load --arch riscv64 --run --verbose 1 %t.d/errno.elf | %FileCheck %s
 
 ; The guest survived the failure and wrote to stdout afterwards.
 ; CHECK: {{^}}ok{{$}}

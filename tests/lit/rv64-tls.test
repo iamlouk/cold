@@ -9,7 +9,7 @@
 ; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/tls_riscv64.rs -o %t.d/tls.o
 ; RUN: %ldlld -static -o %t.d/tls.elf %t.d/tls.o
 ; RUN: %cold inspect %t.d/tls.elf | %FileCheck %s --check-prefix=INSPECT
-; RUN: %cold load --arch riscv64 --run %t.d/tls.elf | %FileCheck %s --check-prefix=EXEC
+; RUN: %coldok load --arch riscv64 --run --verbose 1 %t.d/tls.elf | %FileCheck %s --check-prefix=EXEC
 
 ; .tdata is initialised (4 bytes in the file), .tbss is not (4 bytes of memory
 ; only). Both carry SHF_TLS (0x400).

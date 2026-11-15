@@ -13,7 +13,7 @@
 ; RUN: mkdir -p %t.d
 ; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/trap_riscv64.rs -o %t.d/trap.o
 ; RUN: %cold link --arch riscv64 -o %t.d/trap.elf %t.d/trap.o
-; RUN: %cold load --arch riscv64 --run %t.d/trap.elf > %t.d/out.txt 2> %t.d/err.txt
+; RUN: %coldok load --arch riscv64 --run --verbose 1 %t.d/trap.elf > %t.d/out.txt 2> %t.d/err.txt
 ; RUN: cat %t.d/out.txt %t.d/err.txt | %FileCheck %s
 
 ; The report is captured before the error, so the entry address is available as

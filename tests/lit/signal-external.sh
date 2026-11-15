@@ -27,7 +27,7 @@ mkfifo "$fifo" "$pipe"
 # never written, which is what makes the guest's `read` block.
 exec 9<>"$fifo"
 
-"$cold" load --arch aarch64 --sysroot "$sysroot" --run "$guest" \
+"$cold" load --arch aarch64 --sysroot "$sysroot" --run --verbose 1 "$guest" \
     < "$fifo" > "$pipe" 2>&1 &
 pid=$!
 # Opening the read end is what lets the guest's redirect above complete.
@@ -67,4 +67,5 @@ kill -USR2 "$(sed -n 's/^pid=//p' "$out" | head -1)"
 while IFS= read -r line <&8; do
     printf '%s\n' "$line" >> "$out"
 done
-wait "$pid"
+# The guest's exit status is cold's now, and this script only cares that it ran.
+wait "$pid" || true

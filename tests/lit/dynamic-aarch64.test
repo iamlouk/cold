@@ -2,7 +2,7 @@
 ; --sysroot, resolves `foo` into the global scope, and patches the JUMP_SLOT.
 ; RUN: mkdir -p %t.d
 ; RUN: %cold load --arch aarch64 --sysroot %fixtures %fixtures/dynmain.elf | %FileCheck %s --check-prefix=LOAD
-; RUN: %cold load --arch aarch64 --run --sysroot %fixtures %fixtures/dynmain.elf | %FileCheck %s --check-prefix=EXEC
+; RUN: %coldok load --arch aarch64 --run --verbose 1 --sysroot %fixtures %fixtures/dynmain.elf | %FileCheck %s --check-prefix=EXEC
 
 ; LOAD: dynamic: 2 image(s), 1 relocs, {{[0-9]+}} svc patched
 ; LOAD: image <main> bias=0x{{[0-9a-f]+}}

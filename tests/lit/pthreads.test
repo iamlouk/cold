@@ -9,7 +9,7 @@
 ; The `__thread` variable is what makes it a TLS test rather than a thread test:
 ; each thread must see its own copy, and the main thread's must survive the
 ; worker's store.
-; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %fixtures/pthreads.elf | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/pthreads.elf | %FileCheck %s
 
 ; `self_ok` is `pthread_self()` against `mrs tpidr_el0`: cold intercepts the
 ; call and answers with its own thread pointer, so a wrong stub shows up here

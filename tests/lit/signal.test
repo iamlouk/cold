@@ -11,7 +11,7 @@
 ; sysroot's own headers.
 ;
 ; RUN: mkdir -p %t.d
-; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %fixtures/signal.elf | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/signal.elf | %FileCheck %s
 
 ; The handler runs and the guest carries on afterwards, which is the whole
 ; `rt_sigreturn` path: the restorer stub traps, cold restores the machine from

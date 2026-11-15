@@ -128,23 +128,6 @@ pub(crate) fn guest_args(uc: *mut c_void) -> [u64; 6] {
     a
 }
 
-/// `COLD_DEBUG=1` tracing. Async-signal-safe: raw writes, no allocation.
-pub(crate) fn trace_syscall(pc: u64, nr: u64, a: &[u64; 6], sp: u64) {
-    sys::write_str(2, "[svc] pc=");
-    sys::write_dec(2, pc);
-    sys::write_str(2, " nr=");
-    sys::write_dec(2, nr);
-    sys::write_str(2, " sp=");
-    sys::write_dec(2, sp);
-    for (i, v) in a.iter().enumerate().take(3) {
-        sys::write_str(2, " a");
-        sys::write_dec(2, i as u64);
-        sys::write_str(2, "=");
-        sys::write_dec(2, *v);
-    }
-    sys::write_str(2, "\n");
-}
-
 impl Process {
     /// `rt_sigaction`: record the guest's handler and install cold's own for the
     /// same signal, so delivery reaches `guest_signal_handler`.

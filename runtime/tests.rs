@@ -745,13 +745,54 @@ fn the_unsupported_table_is_disjoint_from_the_implemented_ones() {
     }
 }
 
+/// The name table is what `--verbose 2` prints, and a binary search over an
+/// unsorted table silently misses entries.
+#[test]
+fn the_syscall_name_table_is_sorted_and_complete() {
+    for pair in SYSCALL_NAMES.windows(2) {
+        assert!(pair[0].0 < pair[1].0, "{} is out of order", pair[1].1);
+    }
+    // Spot checks against the kernel's own numbers, one per syscall family.
+    for (nr, name) in [
+        (LINUX_SYS_READ, "read"),
+        (LINUX_SYS_WRITE, "write"),
+        (LINUX_SYS_OPENAT, "openat"),
+        (LINUX_SYS_CLOSE, "close"),
+        (LINUX_SYS_MMAP, "mmap"),
+        (LINUX_SYS_MPROTECT, "mprotect"),
+        (LINUX_SYS_BRK, "brk"),
+        (LINUX_SYS_EXIT, "exit"),
+        (LINUX_SYS_EXIT_GROUP, "exit_group"),
+        (LINUX_SYS_CLONE, "clone"),
+        (LINUX_SYS_CLONE3, "clone3"),
+        (LINUX_SYS_EXECVE, "execve"),
+        (LINUX_SYS_EXECVEAT, "execveat"),
+        (LINUX_SYS_FUTEX, "futex"),
+        (LINUX_SYS_GETPID, "getpid"),
+        (LINUX_SYS_GETTID, "gettid"),
+        (LINUX_SYS_RT_SIGRETURN, "rt_sigreturn"),
+    ] {
+        assert_eq!(syscall_name(nr), Some(name), "syscall {nr}");
+    }
+    assert_eq!(syscall_name(9999), None);
+}
+
+/// `UNSUPPORTED_SYSCALLS` carries its own names, and a wrong number there is
+/// invisible: the table stays sorted and the name still reads right. The kernel
+/// table is the authority, so every entry has to agree with it.
+#[test]
+fn every_unsupported_syscall_is_named_the_kernels_way() {
+    for (nr, name) in UNSUPPORTED_SYSCALLS {
+        assert_eq!(syscall_name(*nr), Some(*name), "syscall {nr}");
+    }
+}
+
 /// aarch64 overrides four of the generic `O_*` values, and getting one wrong is
 /// silent: the guest's flag is simply dropped. `O_NOFOLLOW` is the one that
 /// bites, because dropping it makes the host follow a link the guest asked it
 /// not to.
 #[test]
-fn the_open_flags_are_aarch64s_not_asm_generics() {
-    assert_eq!(LINUX_O_DIRECTORY, 0o40000);
+fn the_open_flags_are_aarch64s_not_asm_generics() {    assert_eq!(LINUX_O_DIRECTORY, 0o40000);
     assert_eq!(LINUX_O_NOFOLLOW, 0o100000);
     // `O_LARGEFILE` is the value asm-generic gives `O_NOFOLLOW`, and confusing
     // the two is exactly the bug this pins down.

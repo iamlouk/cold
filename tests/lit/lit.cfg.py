@@ -28,6 +28,11 @@ for feature in ("busybox",):
         config.available_features.add(feature)
 
 config.substitutions += [
+    # A guest's exit status is cold's, so a RUN line that pipes cold into
+    # FileCheck would fail on a guest that exits non-zero. `%coldok` swallows
+    # cold's status and leaves FileCheck's alone. Before `%cold`, which is a
+    # prefix of it.
+    ("%coldok", "sh -c '\"$@\" || true' -- " + cold),
     ("%cold", cold),
     ("%FileCheck", os.path.join(llvm_bin, "FileCheck")),
     ("%objdump", os.path.join(llvm_bin, "llvm-objdump")),
@@ -46,7 +51,9 @@ config.substitutions += [
     # care about the syscalls, not about the flags, so they share one spelling.
     (
         "%bb",
-        cold + " load --arch aarch64 --sysroot %t.root --fs-mode chroot"
-        " --fs-root %t.root --run %t.root/bin/busybox --",
+        "sh -c '\"$@\" || true' -- "
+        + cold
+        + " load --arch aarch64 --sysroot %t.root --fs-mode chroot"
+        " --fs-root %t.root --run --verbose 1 %t.root/bin/busybox --",
     ),
 ]

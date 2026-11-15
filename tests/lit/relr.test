@@ -13,7 +13,7 @@
 ; RUN: mkdir -p %t.d
 ; RUN: %clang --target=aarch64-linux-gnu -O1 -ffreestanding -fno-builtin -fuse-ld=lld -nostdlib -pie -Wl,--pack-dyn-relocs=relr -o %t.d/relr %examples/relr.c
 ; RUN: %cold inspect %t.d/relr | %FileCheck %s --check-prefix=INSPECT
-; RUN: %cold load --arch aarch64 --run %t.d/relr | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %t.d/relr | %FileCheck %s
 
 ; The link step on its own: a RELR table and no RELA table at all, which is the
 ; point of packing them.

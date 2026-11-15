@@ -14,9 +14,9 @@
 ; STRONGOBJ: GLOBAL pick                     shndx {{[1-9][0-9]*}}
 
 ; RUN: %cold link --arch riscv64 -o %t.d/a.elf %t.d/weak.o %t.d/weaklib.o
-; RUN: %cold load --arch riscv64 --run %t.d/a.elf | %FileCheck %s --check-prefix=STRONG
+; RUN: %coldok load --arch riscv64 --run --verbose 1 %t.d/a.elf | %FileCheck %s --check-prefix=STRONG
 ; RUN: %cold link --arch riscv64 -o %t.d/b.elf %t.d/weaklib.o %t.d/weak.o
-; RUN: %cold load --arch riscv64 --run %t.d/b.elf | %FileCheck %s --check-prefix=STRONG
+; RUN: %coldok load --arch riscv64 --run --verbose 1 %t.d/b.elf | %FileCheck %s --check-prefix=STRONG
 
 ; The strong definition returns 2; the weak one would return 1.
 ; STRONG: guest exit code: 2

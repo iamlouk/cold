@@ -12,7 +12,7 @@
 ; the main thread's tid.
 ;
 ; RUN: mkdir -p %t.d
-; RUN: %cold load --arch aarch64 --run %fixtures/settid.elf 2>&1 | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/settid.elf 2>&1 | %FileCheck %s
 
 ; CHECK: {{^}}settid{{$}}
 ; CHECK: guest exit code: 0

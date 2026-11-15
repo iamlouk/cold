@@ -9,7 +9,7 @@
 ;
 ; RUN: mkdir -p %t.d
 ; RUN: ln -sfn /tmp %t.d/link
-; RUN: %cold load --arch aarch64 --run %fixtures/sysinfo.elf -- %t.d/link | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/sysinfo.elf -- %t.d/link | %FileCheck %s
 
 ; CHECK: {{^}}sysinfo{{$}}
 ; CHECK: guest exit code: 0

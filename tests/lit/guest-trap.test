@@ -2,7 +2,7 @@
 ; reported as a guest trap, not misread as a syscall. (musl's a_crash() is
 ; literally `brk #0`, so this distinction matters.)
 ; RUN: mkdir -p %t.d
-; RUN: %cold load --arch aarch64 --run %fixtures/brk.elf 2>&1 | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/brk.elf 2>&1 | %FileCheck %s
 
 ; CHECK: error: guest trapped at 0x
 ; CHECK-SAME: (brk #0)

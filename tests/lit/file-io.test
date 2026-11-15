@@ -9,7 +9,7 @@
 ; RUN: printf 'hello from a file' > %t.d/input.txt
 ; RUN: mkdir -p %t.d/list/sub
 ; RUN: touch %t.d/list/a %t.d/list/b
-; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %fixtures/fileio.elf -- %t.d/input.txt %t.d/list | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/fileio.elf -- %t.d/input.txt %t.d/list | %FileCheck %s
 
 ; `fstat` is Darwin's 144-byte `struct stat` rebuilt as Linux's 128-byte one, so
 ; the size and the file type have to survive the translation.
@@ -64,6 +64,6 @@
 ; CHECK: guest exit code: 0
 
 ; A path that does not exist is ENOENT, not a crash.
-; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %fixtures/fileio.elf -- %t.d/missing.txt 2>&1 | %FileCheck %s --check-prefix=MISSING
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/fileio.elf -- %t.d/missing.txt 2>&1 | %FileCheck %s --check-prefix=MISSING
 ; MISSING: {{^}}open failed{{$}}
 ; MISSING: guest exit code: 1

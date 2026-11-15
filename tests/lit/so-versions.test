@@ -12,7 +12,7 @@
 ; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -Wl,--version-script=%examples/verold.map -o %t.d/libverold.so %examples/verold.c
 ; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -nostdlib -pie -o %t.d/vermain %examples/vermain.c -L%t.d -lver
 ; RUN: %cold inspect %t.d/libver.so | %FileCheck %s --check-prefix=INSPECT
-; RUN: %cold load --arch aarch64 --run --sysroot %t.d %t.d/vermain | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 --sysroot %t.d %t.d/vermain | %FileCheck %s
 
 ; The library carries all three tables: the per-symbol indices, and the
 ; definitions they point at. Three definitions is the base version plus V1 and
@@ -30,5 +30,5 @@
 ; it — so the V2 reference has nowhere to go, and the error names the version
 ; rather than just the symbol.
 ; RUN: cp %t.d/libverold.so %t.d/old/libver.so
-; RUN: %not %cold load --arch aarch64 --run --sysroot %t.d/old %t.d/vermain 2>&1 | %FileCheck %s --check-prefix=MISSING
+; RUN: %not %cold load --arch aarch64 --run --verbose 1 --sysroot %t.d/old %t.d/vermain 2>&1 | %FileCheck %s --check-prefix=MISSING
 ; MISSING: unresolved symbol 'foo@V2'

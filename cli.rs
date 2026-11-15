@@ -70,7 +70,7 @@ enum Cmd {
         /// ISA of the guest; default: read it from the ELF header
         #[arg(long, value_enum)]
         arch: Option<ArchKind>,
-        /// run the guest and report its exit code: aarch64 runs natively, rv64
+        /// run the guest and exit with its status: aarch64 runs natively, rv64
         /// runs on the interpreter
         #[arg(long)]
         run: bool,
@@ -105,6 +105,10 @@ enum Cmd {
         /// with --fs-mode chroot, where cold tracks it
         #[arg(long, value_name = "DIR")]
         guest_cwd: Option<PathBuf>,
+        /// how much to say: 0 nothing, 1 the load report, 2 a line per syscall;
+        /// default: 1 for a load that does not run, 0 for one that does
+        #[arg(long, value_name = "N")]
+        verbose: Option<u8>,
         /// ELF file (also becomes the guest's argv[0])
         file: PathBuf,
         /// extra guest command-line arguments
@@ -144,6 +148,10 @@ enum Cmd {
         /// with --fs-mode chroot, where cold tracks it
         #[arg(long, value_name = "DIR")]
         guest_cwd: Option<PathBuf>,
+        /// how much to say: 0 nothing, 1 the load report, 2 a line per syscall;
+        /// default: 1 for a load that does not run, 0 for one that does
+        #[arg(long, value_name = "N")]
+        verbose: Option<u8>,
         /// ELF file (also becomes the guest's argv[0])
         file: PathBuf,
         /// guest command-line arguments
@@ -160,7 +168,7 @@ enum Cmd {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(&cli) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(code),
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE
@@ -168,7 +176,8 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: &Cli) -> Result<(), String> {
+/// The process's exit status: the guest's, when one ran.
+fn run(cli: &Cli) -> Result<u8, String> {
     match &cli.cmd {
         Cmd::Link { arch, output, entry, objects } => cmd_link(*arch, output, entry, objects),
         Cmd::Load {
@@ -183,6 +192,7 @@ fn run(cli: &Cli) -> Result<(), String> {
             argv0,
             inherit_fd,
             guest_cwd,
+            verbose,
             file,
             args,
         } => {
@@ -198,6 +208,7 @@ fn run(cli: &Cli) -> Result<(), String> {
                 argv0: argv0.as_deref(),
                 inherit_fd,
                 guest_cwd: guest_cwd.as_deref(),
+                verbose: *verbose,
             };
             cmd_load(&opts, file, args)
         }
@@ -211,6 +222,7 @@ fn run(cli: &Cli) -> Result<(), String> {
             argv0,
             inherit_fd,
             guest_cwd,
+            verbose,
             file,
             args,
         } => {
@@ -226,6 +238,7 @@ fn run(cli: &Cli) -> Result<(), String> {
                 argv0: argv0.as_deref(),
                 inherit_fd,
                 guest_cwd: guest_cwd.as_deref(),
+                verbose: *verbose,
             };
             cmd_load(&opts, file, args)
         }
@@ -233,7 +246,12 @@ fn run(cli: &Cli) -> Result<(), String> {
     }
 }
 
-fn cmd_link(arch: ArchKind, output: &Path, entry: &str, objects: &[PathBuf]) -> Result<(), String> {
+fn cmd_link(
+    arch: ArchKind,
+    output: &Path,
+    entry: &str,
+    objects: &[PathBuf],
+) -> Result<u8, String> {
     if objects.is_empty() {
         return Err("no input objects".into());
     }
@@ -259,7 +277,7 @@ fn cmd_link(arch: ArchKind, output: &Path, entry: &str, objects: &[PathBuf]) -> 
         entry,
         linked.entry
     );
-    Ok(())
+    Ok(0)
 }
 
 /// Everything `load` needs that is not the guest's own command line.
@@ -273,9 +291,10 @@ struct LoadOpts<'a> {
     argv0: Option<&'a str>,
     inherit_fd: &'a [String],
     guest_cwd: Option<&'a Path>,
+    verbose: Option<u8>,
 }
 
-fn cmd_load(opts: &LoadOpts, file: &Path, args: &[String]) -> Result<(), String> {
+fn cmd_load(opts: &LoadOpts, file: &Path, args: &[String]) -> Result<u8, String> {
     let mut vars = Vec::new();
     for kv in opts.env {
         let (k, v) = kv.split_once('=').ok_or_else(|| format!("--env {kv}: want KEY=VAL"))?;
@@ -288,6 +307,9 @@ fn cmd_load(opts: &LoadOpts, file: &Path, args: &[String]) -> Result<(), String>
         .map(str::to_owned)
         .unwrap_or_else(|| file.to_string_lossy().into_owned())];
     guest_args.extend(args.iter().cloned());
+    // The report is the whole output of a load that does not run, so it is on
+    // unless the caller asked for silence; running a guest is silent by default.
+    let verbose = opts.verbose.unwrap_or(if opts.run { 0 } else { 1 });
     let env_spec = EnvSpec { clear: opts.clear_env, vars };
     let inherit = parse_inherit_fds(opts.inherit_fd)?;
     let exec = exec_spec(opts);
@@ -299,13 +321,15 @@ fn cmd_load(opts: &LoadOpts, file: &Path, args: &[String]) -> Result<(), String>
         fs: opts.fs,
         exec: exec.as_ref(),
         inherit_fds: &inherit,
+        verbose,
     };
     let report = cold::load::load(file, &guest_args, &cfg)?;
-    print!("{report}");
-    // The guest's exit code is in the report, not in cold's exit status: cold
-    // succeeded at loading and running it, and a guest that exits 42 is not a
-    // loader failure.
-    Ok(())
+    if verbose >= 1 {
+        print!("{report}");
+    }
+    // Silent by default, and the guest's status is cold's: a guest that exits 42
+    // is not a loader failure, and a shell running cold wants the 42.
+    Ok(report.guest_exit.unwrap_or(0) as u8)
 }
 
 /// `--inherit-fd GUEST=HOST`, parsed.
@@ -363,6 +387,10 @@ fn exec_spec(opts: &LoadOpts) -> Option<ExecSpec> {
     if let Some(cwd) = opts.guest_cwd {
         flags.push("--guest-cwd".to_string());
         flags.push(cwd.display().to_string());
+    }
+    if let Some(verbose) = opts.verbose {
+        flags.push("--verbose".to_string());
+        flags.push(verbose.to_string());
     }
     Some(ExecSpec { exe, flags })
 }
@@ -484,7 +512,7 @@ fn vaddr_to_offset(phdrs: &[Phdr], vaddr: u64) -> Option<u64> {
         .and_then(|p| p.offset.checked_add(vaddr - p.vaddr))
 }
 
-fn cmd_inspect(file: &Path) -> Result<(), String> {
+fn cmd_inspect(file: &Path) -> Result<u8, String> {
     let buf = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let ehdr = parse_ehdr(&buf)?;
     let type_name = match ehdr.e_type {
@@ -617,7 +645,7 @@ fn cmd_inspect(file: &Path) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    Ok(0)
 }
 
 #[cfg(test)]

@@ -8,7 +8,7 @@
 ; RUN: chmod +x %t.d/notelf
 ; RUN: printf 'x\n' > %t.d/noexec
 ; RUN: chmod -x %t.d/noexec
-; RUN: %cold load --arch aarch64 --run %fixtures/execfail.elf -- %t.d/missing %t.d/noexec %t.d/notelf | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/execfail.elf -- %t.d/missing %t.d/noexec %t.d/notelf | %FileCheck %s
 
 ; CHECK: {{^}}execfail{{$}}
 ; CHECK: guest exit code: 0

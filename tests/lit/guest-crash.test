@@ -8,7 +8,7 @@
 ;
 ; RUN: mkdir -p %t.d
 ; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -pie -nostartfiles -nodefaultlibs -isystem %examples/sysroot/usr/include -isystem %examples/sysroot/usr/include/aarch64-linux-gnu -o %t.d/crash %examples/crash.c %examples/asm/glibcstart_aarch64.s -L%examples/sysroot/lib -lc
-; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %t.d/crash | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %t.d/crash | %FileCheck %s
 
 ; The guest ran and got as far as the fault.
 ; CHECK: {{^}}about to fault{{$}}

@@ -12,7 +12,7 @@
 ; registers that are *not* inherited.
 ;
 ; RUN: mkdir -p %t.d
-; RUN: %cold load --arch aarch64 --run %fixtures/cloneregs.elf 2>&1 | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/cloneregs.elf 2>&1 | %FileCheck %s
 
 ; CHECK: {{^}}regs{{$}}
 ; CHECK: guest exit code: 0

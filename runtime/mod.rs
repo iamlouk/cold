@@ -31,7 +31,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -65,12 +64,14 @@ mod native;
 pub use fs::{FsMode, FsRoot};
 mod signal;
 mod syscall;
+mod sysnames;
 mod thread;
 
 pub(crate) use dlopen::*;
 pub(crate) use native::*;
 pub(crate) use signal::*;
 pub(crate) use syscall::*;
+pub(crate) use sysnames::*;
 pub(crate) use thread::*;
 
 // Linux aarch64 syscall numbers (asm-generic table, shared with riscv64).
@@ -521,10 +522,6 @@ pub(crate) const CLONE_ARGS_MIN: u64 = 64;
 /// struct it described.
 const _: () = assert!(CLONE_ARGS_TLS + 8 <= CLONE_ARGS_MIN);
 
-/// Set by the loader before running: mirror COLD_DEBUG into a flag the signal
-/// handler can read (getenv is not async-signal-safe).
-pub(crate) static TRACE_SYSCALLS: AtomicBool = AtomicBool::new(false);
-
 // ---------------------------------------------------------------------------
 // The runtime.
 // ---------------------------------------------------------------------------
@@ -774,6 +771,9 @@ pub(crate) struct Process {
     /// The descriptor table an exec'd image inherits, as guest fd -> host fd.
     /// `None` for a fresh load, which seeds 0/1/2 from the host's own.
     inherit_fds: Option<Vec<(u64, i32)>>,
+    /// Set in a process this one forked. A forked child is a real process: it
+    /// loaded nothing, so it prints no report and exits with the guest's code.
+    forked: bool,
 }
 
 /// The half of the loader's state that belongs to one thread.
@@ -1561,11 +1561,6 @@ pub(crate) fn try_runtime() -> Option<RuntimeGuard> {
 }
 
 thread_local! {
-    /// True in a process this one forked. A forked child is a real process: it
-    /// exits with the guest's code and prints no loader report, because it did
-    /// not load anything.
-    static FORKED_CHILD: Cell<bool> = const { Cell::new(false) };
-
     /// The stub and its two arguments, for `enter_child`.
     ///
     /// HACK: a thread-local because `run_guest_body` takes a plain
@@ -1647,14 +1642,13 @@ pub(crate) fn run_guest(
             inits.len()
         );
     }
-    TRACE_SYSCALLS.store(sys::debug_enabled(), Ordering::Relaxed);
     sys::install_trap_handler(trap_handler)?;
     runtime().start(rt);
     let f: extern "C" fn() = unsafe { std::mem::transmute(stub_addr as usize) };
     let code = sys::run_guest_body(f, sys::JumpTarget::Report)?;
-    if FORKED_CHILD.with(|f| f.get()) {
-        // A forked child is a real process: exit with the guest's code, and
-        // print no report, because it did not load anything.
+    if runtime().forked {
+        // A forked child is a real process: it loaded nothing, so it prints no
+        // report and exits with the guest's code.
         sys::exit_now(code);
     }
     clear_tid_on_exit();
@@ -1932,8 +1926,8 @@ extern "C" fn syscall_trampoline() -> ! {
     let pc = sys::uc_get(saved, sys::UC_PC);
     let nr = sys::uc_get(saved, sys::UC_X8);
     let a = guest_args(saved);
-    if TRACE_SYSCALLS.load(Ordering::Relaxed) {
-        trace_syscall(pc, nr, &a, sys::uc_get(saved, sys::UC_SP));
+    if sys::verbose() >= 2 {
+        trace_syscall(nr, &a);
     }
     // Bound first, not matched directly: a temporary in a `match` scrutinee
     // lives for the whole match, which would hold the runtime lock across the
@@ -1992,9 +1986,9 @@ extern "C" fn syscall_trampoline() -> ! {
                 // has no joiner waiting on a `clear_child_tid` word.
                 let mut rt = runtime();
                 rt.main_handle = sys::current_host_thread();
+                rt.forked = true;
                 drop(rt);
                 with_thread(|thread| thread.clear_tid = 0);
-                FORKED_CHILD.with(|f| f.set(true));
             }
             let value = if pid < 0 {
                 guest_errno(sys::last_errno())
@@ -2074,6 +2068,7 @@ impl Process {
             fs: FsRoot::new(FsMode::Passthrough, b"/"),
             exec: None,
             inherit_fds: None,
+            forked: false,
         }
     }
 

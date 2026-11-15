@@ -20,7 +20,7 @@
 ;   unlinkat     removes a file, and a directory with AT_REMOVEDIR
 ;
 ; RUN: mkdir -p %t.d
-; RUN: %cold load --arch aarch64 --run %fixtures/fsops.elf -- %t.d | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/fsops.elf -- %t.d | %FileCheck %s
 
 ; CHECK: {{^}}fsops{{$}}
 ; CHECK: guest exit code: 0

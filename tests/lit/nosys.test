@@ -2,7 +2,7 @@
 ; than aborting the loader. The guest checks the return value; the warning is
 ; what tells a user why the call failed.
 ;
-; RUN: %cold load --arch aarch64 --run %fixtures/nosys.elf 2>&1 | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/nosys.elf 2>&1 | %FileCheck %s
 
 ; CHECK: warning: eventfd2: no Darwin equivalent, returning ENOSYS
 ; CHECK: warning: epoll_create1: no Darwin equivalent, returning ENOSYS

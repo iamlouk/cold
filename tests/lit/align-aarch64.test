@@ -10,7 +10,7 @@
 ; The guest writes a 3-byte string out of that section, so a misplaced section
 ; shows up as a fault rather than as a wrong byte.
 ; RUN: mkdir -p %t.d
-; RUN: %cold load --arch aarch64 --run %fixtures/align.elf | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/align.elf | %FileCheck %s
 
 ; CHECK: ok
 ; CHECK: guest exit code: 0

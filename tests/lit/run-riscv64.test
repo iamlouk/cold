@@ -2,7 +2,7 @@
 ; from e_machine (0xf3) and the sysroot from the arch, so a static guest needs
 ; neither. This is the shortest path from a file on disk to a running Linux
 ; program on this host.
-; RUN: %cold run --clear-env --env FOO=bar %examples/hello_musl_rv64.elf one two 2>&1 | %FileCheck %s
+; RUN: %coldok run --verbose 1 --clear-env --env FOO=bar %examples/hello_musl_rv64.elf one two 2>&1 | %FileCheck %s
 
 ; CHECK: {{^}}hello from musl printf, argc=3{{$}}
 ; CHECK-NEXT: {{^}}argv[0]=
@@ -16,5 +16,5 @@
 ; it does support, rather than falling through to a decode error somewhere deep
 ; in the loader. x86-64 is the case that matters: this project does not do it.
 ; RUN: %python %S/malformed.py machine %examples/hello_musl_rv64.elf %t.x86.elf
-; RUN: %not %cold run %t.x86.elf 2>&1 | %FileCheck %s --check-prefix=NOMACHINE
+; RUN: %not %cold run --verbose 1 %t.x86.elf 2>&1 | %FileCheck %s --check-prefix=NOMACHINE
 ; NOMACHINE: e_machine 0x3e: cold has no backend for it (aarch64 is 0xb7, riscv64 is 0xf3)

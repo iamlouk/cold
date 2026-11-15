@@ -15,7 +15,7 @@
 ; leaves the child's word to be undone. cold reports `EFAULT` for both, where
 ; Linux ignores the failed parent store and returns the tid.
 ; RUN: mkdir -p %t.d
-; RUN: %cold load --arch aarch64 --run %fixtures/clonesettid.elf 2>&1 | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/clonesettid.elf 2>&1 | %FileCheck %s
 
 ; CHECK: {{^}}clonesettid{{$}}
 ; CHECK: guest exit code: 0

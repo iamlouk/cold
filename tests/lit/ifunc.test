@@ -10,9 +10,9 @@
 ; RUN: mkdir -p %t.d
 ; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -nostdlib -pie -o %t.d/ifunc %examples/ifunc.c %examples/ifuncuser.c
 ; RUN: %cold load --arch aarch64 %t.d/ifunc | %FileCheck %s --check-prefix=LOAD
-; RUN: %cold load --arch aarch64 --run %t.d/ifunc | %FileCheck %s --check-prefix=EXEC
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %t.d/ifunc | %FileCheck %s --check-prefix=EXEC
 ; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -nostdlib -pie -o %t.d/ifuncnull %examples/ifuncnull.c %examples/ifuncuser.c
-; RUN: %not %cold load --arch aarch64 --run %t.d/ifuncnull 2>&1 | %FileCheck %s --check-prefix=NULL
+; RUN: %not %cold load --arch aarch64 --run --verbose 1 %t.d/ifuncnull 2>&1 | %FileCheck %s --check-prefix=NULL
 
 ; Without --run the loader must not execute anything, so the resolver is only
 ; counted, and the relocation it would fill in is not counted as applied.

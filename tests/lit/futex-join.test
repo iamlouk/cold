@@ -7,5 +7,5 @@
 ; The child sleeps before exiting, so the parent is in `futex_wait` when the
 ; clear lands. A sleep, not a spin: the parent needs the core more than the
 ; child does.
-; RUN: %cold load --arch aarch64 --run %fixtures/futexjoin.elf | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/futexjoin.elf | %FileCheck %s
 ; CHECK: guest exit code: 0

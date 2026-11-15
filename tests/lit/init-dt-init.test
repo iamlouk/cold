@@ -3,7 +3,7 @@
 ; `e_entry` too. Output "IS", not "SI".
 ; RUN: mkdir -p %t.d
 ; RUN: %cold inspect %fixtures/dtinit.elf | %FileCheck %s --check-prefix=INSPECT
-; RUN: %cold load --arch aarch64 --run %fixtures/dtinit.elf | %FileCheck %s --check-prefix=EXEC
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/dtinit.elf | %FileCheck %s --check-prefix=EXEC
 
 ; INSPECT: DT_INIT 0x{{[0-9a-f]+}}
 ; INSPECT-NOT: DT_INIT_ARRAY

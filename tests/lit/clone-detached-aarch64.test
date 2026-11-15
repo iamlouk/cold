@@ -9,7 +9,7 @@
 ;
 ; Both `clone` and `clone3` are checked, because the flag arrives in a register
 ; on one and in a struct on the other, and they are separate code paths.
-; RUN: %cold load --arch aarch64 --run %fixtures/clonedetached.elf 2>&1 | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/clonedetached.elf 2>&1 | %FileCheck %s
 
 ; CHECK: {{^}}clonedetached{{$}}
 ; CHECK: guest exit code: 0

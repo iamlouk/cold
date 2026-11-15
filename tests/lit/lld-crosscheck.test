@@ -2,7 +2,7 @@
 ; lld's output through OUR loader. If both agree, the loader speaks real ELF.
 ; RUN: mkdir -p %t.d
 ; RUN: %ldlld -m aarch64elf -pie --entry _start -o %t.d/lld.elf %fixtures/sum.o %fixtures/shims.o
-; RUN: %cold load --arch aarch64 --run %t.d/lld.elf 2>&1 | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %t.d/lld.elf 2>&1 | %FileCheck %s
 
 ; CHECK: ok
 ; CHECK: guest exit code: 42

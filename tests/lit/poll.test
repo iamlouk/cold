@@ -7,7 +7,7 @@
 ;           ready returns 0, and a null timeout still returns at once when the
 ;           descriptor is ready
 ;
-; RUN: %cold load --arch aarch64 --run %fixtures/poll.elf | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/poll.elf | %FileCheck %s
 
 ; CHECK: {{^}}poll{{$}}
 ; CHECK: guest exit code: 0

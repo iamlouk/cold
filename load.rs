@@ -71,6 +71,8 @@ pub struct LoadReport {
     pub relocs_skipped: Vec<u32>,
     pub svc_patched: usize,
     pub verify: Vec<String>,
+    /// The guest's exit status, or `None` when it was not run.
+    pub guest_exit: Option<i32>,
 }
 
 /// How the guest's environment is built: start from the host environment
@@ -729,11 +731,14 @@ pub struct LoadConfig<'a> {
     pub exec: Option<&'a ExecSpec>,
     /// The descriptor table an exec'd image inherits, as guest fd -> host fd.
     pub inherit_fds: &'a [(u64, i32)],
+    /// How much cold says about itself; see [`sys::verbose`].
+    pub verbose: u8,
 }
 
 /// Load `path`, and with `run` execute it.
 pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<LoadReport, String> {
-    let LoadConfig { arch, run, search, env, fs, exec, inherit_fds } = *cfg;
+    let LoadConfig { arch, run, search, env, fs, exec, inherit_fds, verbose } = *cfg;
+    sys::set_verbose(verbose);
     let file = read_leaked(path)?;
     let ehdr = parse_ehdr(file)?;
     let arch = match arch {
@@ -940,6 +945,7 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     let bias = images[0].bias;
     let segments = images[0].loads().count();
 
+    let mut guest_exit = None;
     if run {
         let (code, rtld_slots) = match arch {
             ArchKind::AArch64 => {
@@ -967,6 +973,7 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
             verify.push(format!("rtld: {rtld_slots} l_info slot(s) filled"));
         }
         verify.push(format!("guest exit code: {code}"));
+        guest_exit = Some(code);
     }
 
     Ok(LoadReport {
@@ -978,6 +985,7 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
         relocs_skipped,
         svc_patched,
         verify,
+        guest_exit,
     })
 }
 

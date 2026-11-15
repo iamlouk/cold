@@ -11,4 +11,4 @@ import sys
 size, out, cold, elf = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 with open(out, "w") as f:
     f.write("#!/bin/sh\n")
-    f.write(f'exec "{cold}" load --arch aarch64 --run --clear-env --env "BIG={"x" * int(size)}" "{elf}"\n')
+    f.write(f'exec "{cold}" load --arch aarch64 --run --verbose 1 --clear-env --env "BIG={"x" * int(size)}" "{elf}"\n')

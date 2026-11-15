@@ -13,7 +13,7 @@
 ; RUN: %cold inspect %t.d/main.o | %FileCheck %s --check-prefix=MAIN
 ; RUN: %cold inspect %t.d/lib.o | %FileCheck %s --check-prefix=LIB
 ; RUN: %cold link --arch riscv64 -o %t.d/multi.elf %t.d/main.o %t.d/lib.o
-; RUN: %cold load --arch riscv64 --run %t.d/multi.elf | %FileCheck %s
+; RUN: %coldok load --arch riscv64 --run --verbose 1 %t.d/multi.elf | %FileCheck %s
 
 ; `answer` is undefined in main.o (shndx 0) and reached by R_RISCV_CALL_PLT (19).
 ; MAIN: GLOBAL answer                   shndx 0

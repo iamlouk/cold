@@ -21,49 +21,49 @@
 ; RUN: printf 'root:x:0:0:root:/root:/bin/sh\n' > %t.root/etc/passwd
 ; RUN: ln -s /etc/motd %t.root/etc/absolute-link
 ; RUN: ln -s motd %t.root/etc/relative-link
-; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run %t.root/bin/busybox -- cat /etc/motd 2>&1 | %FileCheck %s --check-prefix=CAT
+; RUN: %coldok load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run --verbose 1 %t.root/bin/busybox -- cat /etc/motd 2>&1 | %FileCheck %s --check-prefix=CAT
 ; REQUIRES: busybox
 
 
 ; The guest's `/` is the root, not the host's: `bin` and `etc` are there and the
 ; host's own top level is not.
-; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run %t.root/bin/busybox -- ls / 2>&1 | %FileCheck %s --check-prefix=LS
-; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run %t.root/bin/busybox -- pwd 2>&1 | %FileCheck %s --check-prefix=PWD
+; RUN: %coldok load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run --verbose 1 %t.root/bin/busybox -- ls / 2>&1 | %FileCheck %s --check-prefix=LS
+; RUN: %coldok load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run --verbose 1 %t.root/bin/busybox -- pwd 2>&1 | %FileCheck %s --check-prefix=PWD
 
 ; A symlink is followed inside the root, whether its target is absolute or
 ; relative. An absolute target is the case that matters: the host would follow
 ; it to the host's own `/`.
-; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run %t.root/bin/busybox -- cat /etc/absolute-link 2>&1 | %FileCheck %s --check-prefix=ABS
-; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run %t.root/bin/busybox -- cat /etc/relative-link 2>&1 | %FileCheck %s --check-prefix=REL
+; RUN: %coldok load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run --verbose 1 %t.root/bin/busybox -- cat /etc/absolute-link 2>&1 | %FileCheck %s --check-prefix=ABS
+; RUN: %coldok load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run --verbose 1 %t.root/bin/busybox -- cat /etc/relative-link 2>&1 | %FileCheck %s --check-prefix=REL
 
 ; `readlink` reports the link's own target, verbatim, and `ls -l` sees a link
 ; rather than what it points at: the resolver must not follow the last
 ; component when the syscall does not.
-; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run %t.root/bin/busybox -- readlink /etc/absolute-link 2>&1 | %FileCheck %s --check-prefix=READLINK
-; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run %t.root/bin/busybox -- ls -l /etc/absolute-link 2>&1 | %FileCheck %s --check-prefix=LSL
+; RUN: %coldok load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run --verbose 1 %t.root/bin/busybox -- readlink /etc/absolute-link 2>&1 | %FileCheck %s --check-prefix=READLINK
+; RUN: %coldok load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run --verbose 1 %t.root/bin/busybox -- ls -l /etc/absolute-link 2>&1 | %FileCheck %s --check-prefix=LSL
 
 ; `..` stops at the root instead of climbing out of it, so neither of these
 ; reaches the host's `/etc/motd`.
-; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run %t.root/bin/busybox -- cat /../../../etc/motd 2>&1 | %FileCheck %s --check-prefix=ESCAPE
-; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run %t.root/bin/busybox -- cat /etc/../../etc/motd 2>&1 | %FileCheck %s --check-prefix=ESCAPE
+; RUN: %coldok load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run --verbose 1 %t.root/bin/busybox -- cat /../../../etc/motd 2>&1 | %FileCheck %s --check-prefix=ESCAPE
+; RUN: %coldok load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run --verbose 1 %t.root/bin/busybox -- cat /etc/../../etc/motd 2>&1 | %FileCheck %s --check-prefix=ESCAPE
 
 ; A walk of the whole tree finds only what is in the root.
-; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run %t.root/bin/busybox -- find / -name motd 2>&1 | %FileCheck %s --check-prefix=FIND
+; RUN: %coldok load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run --verbose 1 %t.root/bin/busybox -- find / -name motd 2>&1 | %FileCheck %s --check-prefix=FIND
 
 ; `chdir` and `getcwd` are the guest's own when it is isolated: the host's
 ; working directory must not move with it.
-; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run %t.root/bin/busybox -- sh -c 'cd /etc && pwd' 2>&1 | %FileCheck %s --check-prefix=CD
+; RUN: %coldok load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run --verbose 1 %t.root/bin/busybox -- sh -c 'cd /etc && pwd' 2>&1 | %FileCheck %s --check-prefix=CD
 
 ; `deny` leaves paths alone, so the guest names host paths, and only those
 ; inside the root are reachable.
-; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode deny --fs-root %t.root --run %t.root/bin/busybox -- cat %t.root/etc/motd 2>&1 | %FileCheck %s --check-prefix=DENYIN
-; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode deny --fs-root %t.root --run %t.root/bin/busybox -- cat /etc/motd 2>&1 | %FileCheck %s --check-prefix=DENYOUT
-; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode deny --fs-root %t.root --run %t.root/bin/busybox -- ls / 2>&1 | %FileCheck %s --check-prefix=DENYOUT
+; RUN: %coldok load --arch aarch64 --sysroot %t.root --fs-mode deny --fs-root %t.root --run --verbose 1 %t.root/bin/busybox -- cat %t.root/etc/motd 2>&1 | %FileCheck %s --check-prefix=DENYIN
+; RUN: %coldok load --arch aarch64 --sysroot %t.root --fs-mode deny --fs-root %t.root --run --verbose 1 %t.root/bin/busybox -- cat /etc/motd 2>&1 | %FileCheck %s --check-prefix=DENYOUT
+; RUN: %coldok load --arch aarch64 --sysroot %t.root --fs-mode deny --fs-root %t.root --run --verbose 1 %t.root/bin/busybox -- ls / 2>&1 | %FileCheck %s --check-prefix=DENYOUT
 
 ; `passthrough` is the default and hands the guest's paths to the host as they
 ; are, so the same file is reachable by its host path and `/etc/motd` is the
 ; host's.
-; RUN: %cold load --arch aarch64 --sysroot %t.root --run %t.root/bin/busybox -- cat %t.root/etc/motd 2>&1 | %FileCheck %s --check-prefix=PASS
+; RUN: %coldok load --arch aarch64 --sysroot %t.root --run --verbose 1 %t.root/bin/busybox -- cat %t.root/etc/motd 2>&1 | %FileCheck %s --check-prefix=PASS
 
 ; CAT: {{^}}hello from the rootfs{{$}}
 ; CAT: guest exit code: 0

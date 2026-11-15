@@ -10,7 +10,7 @@
 ; RUN: mkdir -p %t.d
 ; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o %t.d/libdlopenplug.so %examples/dlopenplug.c
 ; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o %t.d/libdlopenplugtls.so %examples/dlopenplugtls.c
-; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run -L %t.d %fixtures/dlopenrefuse.elf | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 -L %t.d %fixtures/dlopenrefuse.elf | %FileCheck %s
 
 ; The one `dlopen` that succeeds still runs the plugin's initialiser, and its
 ; raw `svc` write lands before the guest's buffered `printf` output.

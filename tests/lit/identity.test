@@ -7,7 +7,7 @@
 ;
 ; RUN: mkdir -p %t.d
 ; RUN: printf 'x' > %t.d/input.txt
-; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %fixtures/identity.elf -- %t.d/input.txt | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/identity.elf -- %t.d/input.txt | %FileCheck %s
 
 ; A real pid, not the stand-in 1 the loader used to report.
 ; CHECK: {{^}}realpid=1{{$}}

@@ -4,7 +4,7 @@
 ; RUN: mkdir -p %t.d
 ; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/badsys_riscv64.rs -o %t.d/bad.o
 ; RUN: %cold link --arch riscv64 -o %t.d/bad.elf %t.d/bad.o
-; RUN: %cold load --arch riscv64 --run %t.d/bad.elf 2>&1 | %FileCheck %s
+; RUN: %coldok load --arch riscv64 --run --verbose 1 %t.d/bad.elf 2>&1 | %FileCheck %s
 
 ; CHECK: unsupported linux syscall 9999
 ; CHECK: guest exit code: 127

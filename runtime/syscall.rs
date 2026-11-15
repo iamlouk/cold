@@ -149,6 +149,22 @@ pub(crate) fn refuse_exec(what: &str) -> u64 {
     errno(LINUX_EPERM)
 }
 
+/// `--verbose 2`: one line per syscall, naming it and saying it was trapped.
+///
+/// Called from the trampoline, which is ordinary context, so this may allocate.
+pub(crate) fn trace_syscall(nr: u64, a: &[u64; 6]) {
+    let name = syscall_name(nr).unwrap_or("?");
+    eprintln!(
+        "[svc] brk {name}({:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x})",
+        a[0], a[1], a[2], a[3], a[4], a[5]
+    );
+}
+
+/// The same for a symbol cold answers itself, which costs no trap at all.
+pub(crate) fn trace_native(name: &str, value: u64) {
+    eprintln!("[svc] native {name}() = {value:#x}");
+}
+
 /// Darwin's `errno` numbers are not Linux's. Only the ones a file or memory
 /// syscall can return are translated; the rest are the same number on both, and
 /// the default arm says so.

@@ -5,7 +5,7 @@
 ; RUN: mkdir -p %t.d
 ; RUN: %clang --target=aarch64-linux-gnu -O1 -ftls-model=local-exec -fuse-ld=lld -nostdlib -pie -o %t.d/tls %examples/tls.c
 ; RUN: %cold inspect %t.d/tls | %FileCheck %s --check-prefix=INSPECT
-; RUN: %cold load --arch aarch64 --run %t.d/tls | %FileCheck %s --check-prefix=EXEC
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %t.d/tls | %FileCheck %s --check-prefix=EXEC
 
 ; .tdata is initialised (PROGBITS, 4 bytes in the file); .tbss is not (NOBITS,
 ; 4 bytes of memory only). Both carry SHF_TLS (0x400).

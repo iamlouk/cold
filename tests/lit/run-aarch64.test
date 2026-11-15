@@ -3,7 +3,7 @@
 ; file is; asking the user to repeat it is asking them to be wrong.
 ; RUN: mkdir -p %t.d
 ; RUN: %cold link --arch aarch64 -o %t.d/sum.elf %fixtures/sum.o %fixtures/shims.o
-; RUN: %cold run %t.d/sum.elf 2>&1 | %FileCheck %s
+; RUN: %coldok run --verbose 1 %t.d/sum.elf 2>&1 | %FileCheck %s
 
 ; The guest writes "ok\n" through the intercepted write syscall, then
 ; exit_group(42).

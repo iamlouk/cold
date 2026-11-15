@@ -5,7 +5,7 @@
 use std::cell::{Cell, UnsafeCell};
 use std::ffi::c_void;
 use std::os::unix::ffi::OsStrExt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 // Darwin VM protection/flags (XNU <sys/mman.h>).
 pub const PROT_READ: i32 = 0x1;
@@ -274,9 +274,22 @@ pub fn host_page_size() -> usize {
 /// forwarded to the guest).
 pub const ENV_DEBUG: &str = "COLD_DEBUG";
 
-/// `COLD_DEBUG=1` turns on the `[dbg]`/`[svc]` traces and the crash dump.
+/// `COLD_DEBUG=1` turns on the `[dbg]` traces and the crash dump.
 pub fn debug_enabled() -> bool {
     std::env::var_os(ENV_DEBUG).is_some()
+}
+
+/// How much cold says about itself: 0 is silent, 1 the load report, 2 a line per
+/// syscall. Set from `--verbose` before the guest starts, and inherited by a
+/// forked or exec'd child because it is a flag on cold's own command line.
+static VERBOSE: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_verbose(level: u8) {
+    VERBOSE.store(level, Ordering::Relaxed);
+}
+
+pub fn verbose() -> u8 {
+    VERBOSE.load(Ordering::Relaxed)
 }
 
 // arm64 Darwin ucontext_t -> mcontext offsets, verified with a C harness that

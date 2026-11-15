@@ -527,9 +527,13 @@ executes `MAP_JIT` memory in a signed process (the lit driver signs it itself):
 codesign -s - -f target/debug/cold
 ```
 
-`COLD_DEBUG=1` traces the loader and adds a register dump to the `SIGSEGV`/`SIGBUS`
-handler. The handlers themselves are always installed, because a guest crash has
-to report `128 + signal` either way.
+`--verbose N` says how much cold reports: 0 nothing, 1 the load report, 2 a line
+per syscall naming it and saying whether it was trapped or answered by one of
+cold's own symbols. Running a guest is silent by default and exits with the
+guest's status; a load that does not run defaults to 1, because the report is its
+whole output. `COLD_DEBUG=1` traces the loader and adds a register dump to the
+`SIGSEGV`/`SIGBUS` handler. The handlers themselves are always installed, because
+a guest crash has to report `128 + signal` either way.
 
 ## Use
 
@@ -537,7 +541,7 @@ to report `128 + signal` either way.
 ./test.sh                     # same as `cargo test`
 make -C tests                 # builds every guest fixture into tests/build/
 cold link  --arch aarch64 -o sum.elf tests/build/sum.o tests/build/shims.o
-cold load  --arch aarch64 --run sum.elf     # prints "ok", reports exit 42
+cold load  --arch aarch64 --run sum.elf     # prints "ok", exits 42
 cold inspect sum.elf                        # headers, phdrs, sections, dynamic,
                                             # symbols, relocations
 
@@ -545,7 +549,7 @@ cold inspect sum.elf                        # headers, phdrs, sections, dynamic,
 rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O \
       examples/asm/sum_riscv64.rs -o sum_rv.o
 cold link  --arch riscv64 -o sum_rv.elf sum_rv.o
-cold load  --arch riscv64 --run sum_rv.elf  # interpreted, reports exit 42
+cold load  --arch riscv64 --run sum_rv.elf  # interpreted, exits 42
 
 # a real musl libc hello world (static-PIE, built in an alpine container):
 cold load --arch aarch64 --run examples/hello_musl.elf
@@ -660,7 +664,7 @@ end-to-end run — so a failure names the step that broke:
 | linking | `link-aarch64`, `multi-object-aarch64`, `weak-symbol`, `bss-aarch64`, `align-aarch64`, `lld-crosscheck` |
 | linking (rv64) | `link-load-rv64`, `rv64-multi-object`, `rv64-weak-symbol`, `rv64-bss`, `rv64-reloc-encoding`, `rv64-relax` |
 | loading | `load-run-aarch64`, `run-aarch64`, `run-riscv64`, `inspect-object`, `rv64-inspect-object`, `inspect-linked`, `malformed`, `negative`, `seal-overlap` |
-| syscalls | `unknown-syscall`, `bad-pointer-aarch64`, `guest-trap`, `guest-crash` (a faulting guest is reported as `128 + signal`, not a dead loader), `args-auxv-aarch64`, `big-env`, `identity` (the guest is told the host's pid and ids), `ioctl` (the forwarded requests, and `ENOTTY` for the rest), `file-io` (the fd table on real files), `guest-mmap` (`mmap`/`mprotect`/`MAP_FIXED`/`munmap`), `syscalls-aarch64` (`rseq` and `madvise`, the two glibc's startup path needs, `rseq`'s argument checks, the `mprotect` widening, and a length that wraps the address space), `clocks-aarch64` (the clock ids are the guest's, not the host's: monotonic is uptime and realtime is the epoch, so a `FUTEX_WAIT_BITSET` with an absolute monotonic deadline actually waits) |
+| syscalls | `unknown-syscall`, `bad-pointer-aarch64`, `guest-trap`, `guest-crash` (a faulting guest is reported as `128 + signal`, not a dead loader), `args-auxv-aarch64`, `big-env`, `identity` (the guest is told the host's pid and ids), `ioctl` (the forwarded requests, and `ENOTTY` for the rest), `verbose` (silent by default, the guest's status as cold's, and the two trace levels), `file-io` (the fd table on real files), `guest-mmap` (`mmap`/`mprotect`/`MAP_FIXED`/`munmap`), `syscalls-aarch64` (`rseq` and `madvise`, the two glibc's startup path needs, `rseq`'s argument checks, the `mprotect` widening, and a length that wraps the address space), `clocks-aarch64` (the clock ids are the guest's, not the host's: monotonic is uptime and realtime is the epoch, so a `FUTEX_WAIT_BITSET` with an absolute monotonic deadline actually waits) |
 | signals | `signal` (a handler runs and the guest carries on, twice; a second signal; `oldact`; `kill(getpid())` and a signal-0 probe; `SA_RESETHAND` and the reset it leaves behind; the action's own `sa_mask` holding a raise from inside the handler; `SA_SIGINFO`; `SIG_IGN` and `SIG_DFL`; block, unblock and `SIG_SETMASK`; the signals cold refuses, with `EINVAL`), `signal-external` (a signal from outside the process, both while the guest is running its own code and while it is blocked in a syscall), `sigaltstack`, `sigfatal` (a signal with no handler takes its default action, and the status is `128 + the Darwin number`) |
 | threads | `threads-aarch64` (`clone`, the child starts with `x0 == 0`, both threads syscall, the child's `exit` leaves the process alive, `CLONE_CHILD_CLEARTID` releases the parent's wait, `gettid` differs), `threads3-aarch64` (the same through `clone3`, whose stack argument is the base plus a size), `threadsig-aarch64` (`tgkill` reaching another thread, checked by comparing the handler's `gettid` against the tid `clone` returned), `clone-regs-aarch64` (the child inherits the parent's register file, with `x0` zeroed and `sp` replaced), `clone-nested-aarch64` (a thread cloning a thread), `clone-refuse-aarch64` (every `clone`/`clone3` shape cold refuses), `clone-detached-aarch64` (`CLONE_DETACHED` accepted and ignored, through both `clone` and `clone3`), `tgkill-aarch64` (`tgkill(getpid(), getpid(), sig)` reaches the main thread, `ESRCH` for an unknown tid, signal 0 as a probe, `EINVAL` past `NSIG`, `gettid == getpid`), `set-tid-aarch64` (`set_tid_address` reports the tid and *replaces* the word `CLONE_CHILD_CLEARTID` installed), `clone-settid-aarch64` (`CLONE_CHILD_SETTID` is the *parent*'s write, so the word is there as soon as `clone` returns and a bad pointer is `EFAULT` from the call itself), `crash-thread-aarch64` (a fault on a worker kills the process, the way it does on Linux) |
 | per-thread TLS | `clone-settls-aarch64` (`CLONE_SETTLS` gives each child its own thread pointer, through `clone` and through `clone3`, with no libc involved), `pthreads` (a real glibc `pthread_create`/`pthread_join`, with a `__thread` variable each thread must see its own copy of), `musl-pthreads-aarch64` (the same through musl, which shares no code with glibc between `pthread_create` and `clone`) |

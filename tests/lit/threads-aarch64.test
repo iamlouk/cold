@@ -10,7 +10,7 @@
 ; The output order is deterministic: the child writes before it exits, and the
 ; parent only writes once the child has cleared the word.
 ; RUN: mkdir -p %t.d
-; RUN: %cold load --arch aarch64 --run %fixtures/threads.elf 2>&1 | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/threads.elf 2>&1 | %FileCheck %s
 
 ; CHECK-NOT: same tid
 ; CHECK: {{^}}child{{$}}

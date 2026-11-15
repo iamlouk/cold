@@ -3,7 +3,7 @@
 ; the proof: "AB" from the initialisers, then "S" from the entry point.
 ; RUN: mkdir -p %t.d
 ; RUN: %cold inspect %fixtures/init.elf | %FileCheck %s --check-prefix=INSPECT
-; RUN: %cold load --arch aarch64 --run %fixtures/init.elf | %FileCheck %s --check-prefix=EXEC
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/init.elf | %FileCheck %s --check-prefix=EXEC
 
 ; Two entries, so DT_INIT_ARRAYSZ is 16.
 ; INSPECT: DT_INIT_ARRAY 0x{{[0-9a-f]+}}

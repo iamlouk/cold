@@ -14,7 +14,7 @@
 ; RUN: %rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O %examples/asm/sum_riscv64.rs -o %t.d/sum.o
 ; RUN: %cold link --arch riscv64 -o %t.d/sum.elf %t.d/sum.o
 ; RUN: %cold inspect %t.d/sum.elf | %FileCheck %s --check-prefix=INSPECT
-; RUN: %cold load --arch riscv64 --run %t.d/sum.elf | %FileCheck %s --check-prefix=EXEC
+; RUN: %coldok load --arch riscv64 --run --verbose 1 %t.d/sum.elf | %FileCheck %s --check-prefix=EXEC
 
 ; No TLS segment at all, so the region exists only for the thread pointer.
 ; INSPECT-NOT: phdr TLS

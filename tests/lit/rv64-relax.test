@@ -19,5 +19,5 @@
 ; Linking must succeed and the guest must run: `_start` calls `foo`, which
 ; leaves 0 in a0, then exits with it.
 ; RUN: %cold link --arch riscv64 -o %t.d/relax.elf %t.d/relax.o
-; RUN: %cold load --arch riscv64 --run %t.d/relax.elf | %FileCheck %s --check-prefix=EXEC
+; RUN: %coldok load --arch riscv64 --run --verbose 1 %t.d/relax.elf | %FileCheck %s --check-prefix=EXEC
 ; EXEC: guest exit code: 0

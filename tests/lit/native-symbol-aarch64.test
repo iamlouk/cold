@@ -9,7 +9,7 @@
 ; The comparison is what makes this a test: if the library's definition won, the
 ; guest would print nothing and exit 1, 2 or 3.
 ; RUN: mkdir -p %t.d
-; RUN: %cold load --arch aarch64 --run --sysroot %fixtures %fixtures/nativemain.elf 2>&1 | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 --sysroot %fixtures %fixtures/nativemain.elf 2>&1 | %FileCheck %s
 
 ; CHECK: {{^}}native{{$}}
 ; CHECK: guest exit code: 0

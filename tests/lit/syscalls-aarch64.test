@@ -28,7 +28,7 @@
 ; The two error cases are Linux's: a range that wraps the address space is
 ; `ENOMEM` (not `EINVAL`), and a zero length is a no-op that returns 0.
 ; RUN: mkdir -p %t.d
-; RUN: %cold load --arch aarch64 --run %fixtures/syscalls.elf 2>&1 | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/syscalls.elf 2>&1 | %FileCheck %s
 
 ; The warning goes to stderr and the guest's own line to stdout, both before the
 ; loader's report, so the order is fixed. The fixture widens exactly twice — the

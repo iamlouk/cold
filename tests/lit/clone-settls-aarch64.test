@@ -15,7 +15,7 @@
 ; field of `struct clone_args` rather than a register. That is a second, separate
 ; place to drop it, and a dropped field hands the child the process's pointer.
 ; RUN: mkdir -p %t.d
-; RUN: %cold load --arch aarch64 --run %fixtures/clonesettls.elf 2>&1 | %FileCheck %s
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/clonesettls.elf 2>&1 | %FileCheck %s
 
 ; The guest writes before the loader prints its report, so this comes first.
 ; CHECK: {{^}}clonesettls{{$}}
