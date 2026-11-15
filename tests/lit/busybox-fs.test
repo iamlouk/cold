@@ -1,0 +1,110 @@
+; A real Linux binary: busybox, statically linked against musl. It is the first
+; guest here that is not one of cold's own fixtures, and it reaches the syscall
+; layer the way a real program does.
+;
+; This test is about the filesystem view. `--fs-mode chroot` re-roots every path
+; under `--fs-root`, so the guest sees that directory as `/`; `--fs-mode deny`
+; leaves paths alone but refuses anything that resolves outside it. Both resolve
+; the path themselves, one component at a time, because a symlink is where a
+; re-rooted path would otherwise escape.
+;
+; RUN: rm -rf %t.root
+; RUN: mkdir -p %t.root/bin %t.root/etc %t.root/tmp %t.root/usr/bin
+; RUN: cp %examples/busybox %t.root/bin/busybox
+; RUN: ln -s busybox %t.root/bin/cat
+; RUN: ln -s busybox %t.root/bin/find
+; RUN: ln -s busybox %t.root/bin/ls
+; RUN: ln -s busybox %t.root/bin/pwd
+; RUN: ln -s busybox %t.root/bin/readlink
+; RUN: ln -s busybox %t.root/bin/sh
+; RUN: printf 'hello from the rootfs\n' > %t.root/etc/motd
+; RUN: printf 'root:x:0:0:root:/root:/bin/sh\n' > %t.root/etc/passwd
+; RUN: ln -s /etc/motd %t.root/etc/absolute-link
+; RUN: ln -s motd %t.root/etc/relative-link
+; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run %t.root/bin/busybox -- cat /etc/motd 2>&1 | %FileCheck %s --check-prefix=CAT
+; REQUIRES: busybox
+
+
+; The guest's `/` is the root, not the host's: `bin` and `etc` are there and the
+; host's own top level is not.
+; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run %t.root/bin/busybox -- ls / 2>&1 | %FileCheck %s --check-prefix=LS
+; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run %t.root/bin/busybox -- pwd 2>&1 | %FileCheck %s --check-prefix=PWD
+
+; A symlink is followed inside the root, whether its target is absolute or
+; relative. An absolute target is the case that matters: the host would follow
+; it to the host's own `/`.
+; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run %t.root/bin/busybox -- cat /etc/absolute-link 2>&1 | %FileCheck %s --check-prefix=ABS
+; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run %t.root/bin/busybox -- cat /etc/relative-link 2>&1 | %FileCheck %s --check-prefix=REL
+
+; `readlink` reports the link's own target, verbatim, and `ls -l` sees a link
+; rather than what it points at: the resolver must not follow the last
+; component when the syscall does not.
+; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run %t.root/bin/busybox -- readlink /etc/absolute-link 2>&1 | %FileCheck %s --check-prefix=READLINK
+; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run %t.root/bin/busybox -- ls -l /etc/absolute-link 2>&1 | %FileCheck %s --check-prefix=LSL
+
+; `..` stops at the root instead of climbing out of it, so neither of these
+; reaches the host's `/etc/motd`.
+; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run %t.root/bin/busybox -- cat /../../../etc/motd 2>&1 | %FileCheck %s --check-prefix=ESCAPE
+; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run %t.root/bin/busybox -- cat /etc/../../etc/motd 2>&1 | %FileCheck %s --check-prefix=ESCAPE
+
+; A walk of the whole tree finds only what is in the root.
+; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run %t.root/bin/busybox -- find / -name motd 2>&1 | %FileCheck %s --check-prefix=FIND
+
+; `chdir` and `getcwd` are the guest's own when it is isolated: the host's
+; working directory must not move with it.
+; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode chroot --fs-root %t.root --run %t.root/bin/busybox -- sh -c 'cd /etc && pwd' 2>&1 | %FileCheck %s --check-prefix=CD
+
+; `deny` leaves paths alone, so the guest names host paths, and only those
+; inside the root are reachable.
+; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode deny --fs-root %t.root --run %t.root/bin/busybox -- cat %t.root/etc/motd 2>&1 | %FileCheck %s --check-prefix=DENYIN
+; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode deny --fs-root %t.root --run %t.root/bin/busybox -- cat /etc/motd 2>&1 | %FileCheck %s --check-prefix=DENYOUT
+; RUN: %cold load --arch aarch64 --sysroot %t.root --fs-mode deny --fs-root %t.root --run %t.root/bin/busybox -- ls / 2>&1 | %FileCheck %s --check-prefix=DENYOUT
+
+; `passthrough` is the default and hands the guest's paths to the host as they
+; are, so the same file is reachable by its host path and `/etc/motd` is the
+; host's.
+; RUN: %cold load --arch aarch64 --sysroot %t.root --run %t.root/bin/busybox -- cat %t.root/etc/motd 2>&1 | %FileCheck %s --check-prefix=PASS
+
+; CAT: {{^}}hello from the rootfs{{$}}
+; CAT: guest exit code: 0
+
+; LS: {{^}}bin{{$}}
+; LS: {{^}}etc{{$}}
+; LS: {{^}}tmp{{$}}
+; LS: {{^}}usr{{$}}
+; LS-NOT: {{^}}Applications{{$}}
+; LS-NOT: {{^}}System{{$}}
+; LS: guest exit code: 0
+
+; PWD: {{^}}/{{$}}
+; PWD: guest exit code: 0
+
+; ABS: {{^}}hello from the rootfs{{$}}
+; ABS: guest exit code: 0
+
+; REL: {{^}}hello from the rootfs{{$}}
+; REL: guest exit code: 0
+
+; READLINK: {{^}}/etc/motd{{$}}
+; READLINK: guest exit code: 0
+
+; LSL: {{^}}lrwx{{.*}}/etc/absolute-link -> /etc/motd{{$}}
+; LSL: guest exit code: 0
+
+; ESCAPE: {{^}}hello from the rootfs{{$}}
+; ESCAPE: guest exit code: 0
+
+; FIND: {{^}}/etc/motd{{$}}
+; FIND: guest exit code: 0
+
+; CD: {{^}}/etc{{$}}
+; CD: guest exit code: 0
+
+; DENYIN: {{^}}hello from the rootfs{{$}}
+; DENYIN: guest exit code: 0
+
+; DENYOUT: Permission denied
+; DENYOUT: guest exit code: 1
+
+; PASS: {{^}}hello from the rootfs{{$}}
+; PASS: guest exit code: 0

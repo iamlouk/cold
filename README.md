@@ -642,6 +642,7 @@ examples/pthreads.c           pthread_create/pthread_join through glibc
 examples/pthreads_musl.c + .elf  the same through musl, prebuilt
 examples/sysroot/             Debian aarch64 glibc sysroot (for the .so work)
 examples/sysroot-riscv64/     the rv64 musl sysroot
+examples/busybox              symlink into ~/dev/sysroots/busybox (see Tests)
 riscv64-sim/                  submodule: the rv64 interpreter, embedded
 ```
 
@@ -675,6 +676,14 @@ end-to-end run — so a failure names the step that broke:
 | ifunc | `ifunc` (refused on the flat path, with an explanation; called natively; a resolver returning 0 is refused), `rv64-ifunc`, `glibc-ifunc` |
 | libc | `musl-hello-aarch64`, `glibc-hello`, `musl-hello-rv64`, `glibc-hello-riscv64` |
 | dlopen | `dlopen` (load, `dlsym`, call, `dlerror`, `dlclose`, a missing library, a library with its own `DT_NEEDED`, and the `RTLD_LOCAL` scope), `dlopen-loaded` (a library that was already loaded, so the handle is the map cold built at startup), `dlopen-refuse` (every mode and entry point cold refuses, and `dladdr`'s zero) |
+| real guests | `busybox-fs` (a static musl busybox under `--fs-mode chroot`: `cat`, `ls`, `pwd`, symlinks absolute and relative, `readlink`, `lstat`, `..` escapes, `find`, `cd`, and the `deny` and `passthrough` modes), `busybox-tools` (the applets one at a time — `cp`/`mv`/`ln`/`rm` for the mutating calls, `touch`+`chmod` for the variadic `mode` argument, `tar`/`gzip` for the descriptor table, `find` for `getdents`), `busybox-sh` (the shell's builtins, grammar, expansion, redirection and exit status — everything that does not need `fork`) |
+
+Real-world guests are too big to commit. They live in `~/dev/sysroots/<name>/`
+and `examples/<name>` is a symlink into it, so the repo tracks the link and the
+test sources only. A test that needs one says `REQUIRES: <name>` and lit skips
+it when the link does not resolve. `examples/busybox` is
+`~/dev/sysroots/busybox/bin/busybox`, a static musl PIE from Alpine
+(`apk add busybox-static`, then copy `/bin/busybox.static`).
 
 Unit tests cover the pure functions the loader and linker depend on: relocation
 encoding per arch, the `svc` -> `brk` rewrite, the `mrs`/`msr` thread-pointer

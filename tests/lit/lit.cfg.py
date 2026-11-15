@@ -18,9 +18,17 @@ config.test_timeout = 60
 
 repo = os.path.abspath(os.path.join(config.test_source_root, "..", ".."))
 llvm_bin = os.environ.get("COLD_LLVM_BIN", "/Users/lou/dev/llvm-project/build/rel+deb/bin")
+cold = os.environ.get("COLD_BIN", os.path.join(repo, "target", "debug", "cold"))
+
+# Real-world guests are too big to commit, so they live in ~/dev/sysroots and
+# `examples/` holds a symlink to each. A test that needs one says
+# `REQUIRES: <name>` and is skipped when the symlink does not resolve.
+for feature in ("busybox",):
+    if os.path.exists(os.path.join(repo, "examples", feature)):
+        config.available_features.add(feature)
 
 config.substitutions += [
-    ("%cold", os.environ.get("COLD_BIN", os.path.join(repo, "target", "debug", "cold"))),
+    ("%cold", cold),
     ("%FileCheck", os.path.join(llvm_bin, "FileCheck")),
     ("%objdump", os.path.join(llvm_bin, "llvm-objdump")),
     ("%not", os.path.join(llvm_bin, "not")),
@@ -34,4 +42,11 @@ config.substitutions += [
     # `cargo test` runs it before lit, so a test only names the artifact.
     ("%fixtures", os.path.join(repo, "tests", "build")),
     ("%python", sys.executable),
+    # A busybox applet, chrooted into the test's own rootfs. The applet tests
+    # care about the syscalls, not about the flags, so they share one spelling.
+    (
+        "%bb",
+        cold + " load --arch aarch64 --sysroot %t.root --fs-mode chroot"
+        " --fs-root %t.root --run %t.root/bin/busybox --",
+    ),
 ]

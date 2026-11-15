@@ -1,0 +1,158 @@
+; busybox's applets, invoked directly, over the syscall layer. Each one is a
+; different corner of it: `cp` is open/read/write/close, `mv` is rename, `ln -s`
+; is symlink, `find` is getdents, `tar` and `gzip` are the file-backed mapping
+; and the descriptor table, `chmod` is fchmodat, `touch` is open with `O_CREAT`
+; and a mode.
+;
+; The rootfs is the guest's `/` so that every path in the test is a guest path.
+; `sh` cannot run any of these: they are separate applets, so it would need
+; `fork`, which cold does not implement. Each applet is therefore its own
+; invocation, and the ones that mutate the filesystem run in sequence.
+;
+; RUN: rm -rf %t.root
+; RUN: mkdir -p %t.root/bin %t.root/etc %t.root/tmp
+; RUN: cp %examples/busybox %t.root/bin/busybox
+; RUN: sh -c 'for a in awk basename cat chmod cp cut date dirname expr find grep gzip head ln ls mkdir mv printf readlink rm rmdir sed seq sort tar test touch tr uname wc; do ln -s busybox %t.root/bin/$a; done'
+; RUN: printf 'hello from the rootfs\n' > %t.root/etc/motd
+; RUN: printf 'root:x:0:0:root:/root:/bin/sh\nbin:x:1:1:bin:/bin:/sbin/nologin\n' > %t.root/etc/passwd
+; REQUIRES: busybox
+
+
+; The read-only applets: open, read, write, close, and the stdio they build on.
+; RUN: %bb cat /etc/motd 2>&1 | %FileCheck %s --check-prefix=CAT
+; RUN: %bb ls /etc 2>&1 | %FileCheck %s --check-prefix=LS
+; RUN: %bb wc -c /etc/motd 2>&1 | %FileCheck %s --check-prefix=WC
+; RUN: %bb head -1 /etc/passwd 2>&1 | %FileCheck %s --check-prefix=HEAD
+; RUN: %bb grep bin /etc/passwd 2>&1 | %FileCheck %s --check-prefix=GREP
+; RUN: %bb sed s/root/ROOT/ /etc/passwd 2>&1 | %FileCheck %s --check-prefix=SED
+; RUN: %bb cut -d: -f1 /etc/passwd 2>&1 | %FileCheck %s --check-prefix=CUT
+; RUN: %bb sort -r /etc/passwd 2>&1 | %FileCheck %s --check-prefix=SORT
+; RUN: %bb tr a-z A-Z 2>&1 < %t.root/etc/motd | %FileCheck %s --check-prefix=TR
+; RUN: %bb awk -F: '{print $1}' /etc/passwd 2>&1 | %FileCheck %s --check-prefix=AWK
+; RUN: %bb find /etc -type f 2>&1 | sort | %FileCheck %s --check-prefix=FIND
+; RUN: %bb expr 6 '*' 7 2>&1 | %FileCheck %s --check-prefix=EXPR
+; RUN: %bb seq 3 2>&1 | %FileCheck %s --check-prefix=SEQ
+; RUN: %bb uname -m 2>&1 | %FileCheck %s --check-prefix=UNAME
+; RUN: %bb basename /a/b/c 2>&1 | %FileCheck %s --check-prefix=BASENAME
+; RUN: %bb dirname /a/b/c 2>&1 | %FileCheck %s --check-prefix=DIRNAME
+; RUN: %bb date -u +%Y 2>&1 | %FileCheck %s --check-prefix=DATE
+
+; `touch` creates with `O_CREAT` and a mode, and `chmod` changes it. The mode is
+; the check that the variadic `mode` argument reaches the host at all: a
+; fixed-arity declaration of Darwin's `openat` loses it and every file comes out
+; mode 0.
+; RUN: %bb touch /tmp/t 2>&1 | %FileCheck %s --check-prefix=QUIET
+; RUN: %bb ls -l /tmp/t 2>&1 | %FileCheck %s --check-prefix=MODE644
+; RUN: %bb chmod 600 /tmp/t 2>&1 | %FileCheck %s --check-prefix=QUIET
+; RUN: %bb ls -l /tmp/t 2>&1 | %FileCheck %s --check-prefix=MODE600
+
+; The mutating applets, in the order they depend on each other: create, copy,
+; rename, link, read back through the link, remove, and check the directory is
+; empty again.
+; RUN: %bb sh -c 'echo one > /tmp/a' 2>&1 | %FileCheck %s --check-prefix=CREATE
+; RUN: %bb cp /tmp/a /tmp/b 2>&1 | %FileCheck %s --check-prefix=QUIET
+; RUN: %bb mv /tmp/b /tmp/c 2>&1 | %FileCheck %s --check-prefix=QUIET
+; RUN: %bb ln -s /tmp/c /tmp/l 2>&1 | %FileCheck %s --check-prefix=QUIET
+; RUN: %bb cat /tmp/l 2>&1 | %FileCheck %s --check-prefix=THROUGH
+; RUN: %bb readlink /tmp/l 2>&1 | %FileCheck %s --check-prefix=READLINK
+; RUN: %bb rm /tmp/a /tmp/c /tmp/l 2>&1 | %FileCheck %s --check-prefix=QUIET
+; RUN: %bb ls /tmp 2>&1 | %FileCheck %s --check-prefix=EMPTY
+
+; `mkdir` and `rmdir` are the directory half of the same calls.
+; RUN: %bb mkdir /tmp/d 2>&1 | %FileCheck %s --check-prefix=QUIET
+; RUN: %bb test -d /tmp/d 2>&1 | %FileCheck %s --check-prefix=QUIET
+; RUN: %bb rmdir /tmp/d 2>&1 | %FileCheck %s --check-prefix=QUIET
+; RUN: %bb test -d /tmp/d 2>&1 | %FileCheck %s --check-prefix=GONE
+
+; `tar` and `gzip` read and write real files through the descriptor table, and
+; `tar` maps the archive it writes.
+; RUN: %bb tar cf /tmp/t.tar /etc/motd 2>&1 | %FileCheck %s --check-prefix=QUIET
+; RUN: %bb tar tf /tmp/t.tar 2>&1 | %FileCheck %s --check-prefix=TARLIST
+; RUN: %bb gzip -c /etc/motd > %t.root/tmp/m.gz 2>/dev/null
+; RUN: test -s %t.root/tmp/m.gz
+; RUN: %bb gzip -dc /tmp/m.gz 2>&1 | %FileCheck %s --check-prefix=GUNZIP
+
+; CAT: {{^}}hello from the rootfs{{$}}
+; CAT: guest exit code: 0
+
+; LS: {{^}}motd{{$}}
+; LS: {{^}}passwd{{$}}
+; LS: guest exit code: 0
+
+; WC: {{^}}22 /etc/motd{{$}}
+; WC: guest exit code: 0
+
+; HEAD: {{^}}root:x:0:0:root:/root:/bin/sh{{$}}
+; HEAD: guest exit code: 0
+
+; GREP: {{^}}bin:x:1:1:bin:/bin:/sbin/nologin{{$}}
+; GREP: guest exit code: 0
+
+; SED: {{^}}ROOT:x:0:0:root:/root:/bin/sh{{$}}
+; SED: guest exit code: 0
+
+; CUT: {{^}}root{{$}}
+; CUT: {{^}}bin{{$}}
+; CUT: guest exit code: 0
+
+; SORT: {{^}}root:x:0:0:root:/root:/bin/sh{{$}}
+; SORT: {{^}}bin:x:1:1:bin:/bin:/sbin/nologin{{$}}
+; SORT: guest exit code: 0
+
+; TR: {{^}}HELLO FROM THE ROOTFS{{$}}
+; TR: guest exit code: 0
+
+; AWK: {{^}}root{{$}}
+; AWK: {{^}}bin{{$}}
+; AWK: guest exit code: 0
+
+; FIND: {{^}}/etc/motd{{$}}
+; FIND: {{^}}/etc/passwd{{$}}
+; FIND: guest exit code: 0
+
+; EXPR: {{^}}42{{$}}
+; EXPR: guest exit code: 0
+
+; SEQ: {{^}}1{{$}}
+; SEQ: {{^}}2{{$}}
+; SEQ: {{^}}3{{$}}
+; SEQ: guest exit code: 0
+
+; UNAME: {{^}}aarch64{{$}}
+; UNAME: guest exit code: 0
+
+; BASENAME: {{^}}c{{$}}
+; BASENAME: guest exit code: 0
+
+; DIRNAME: {{^}}/a/b{{$}}
+; DIRNAME: guest exit code: 0
+
+; DATE: {{^20[0-9][0-9]$}}
+; DATE: guest exit code: 0
+
+; CREATE: guest exit code: 0
+
+; QUIET: guest exit code: 0
+
+; THROUGH: {{^}}one{{$}}
+; THROUGH: guest exit code: 0
+
+; READLINK: {{^}}/tmp/c{{$}}
+; READLINK: guest exit code: 0
+
+; EMPTY: guest exit code: 0
+; EMPTY-NOT: {{^}}[a-z]{{$}}
+
+; MODE644: {{^}}-rw-r--r--{{.*}}/tmp/t{{$}}
+; MODE644: guest exit code: 0
+
+; MODE600: {{^}}-rw-------{{.*}}/tmp/t{{$}}
+; MODE600: guest exit code: 0
+
+; GONE: guest exit code: 1
+
+; TARLIST: {{^}}etc/motd{{$}}
+; TARLIST: guest exit code: 0
+
+; GUNZIP: {{^}}hello from the rootfs{{$}}
+; GUNZIP: guest exit code: 0

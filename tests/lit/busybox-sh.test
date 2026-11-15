@@ -1,0 +1,127 @@
+; busybox's `sh`, restricted to what it can do without `fork`: the builtins,
+; the grammar, expansion, redirection and the exit status. Anything that runs
+; another program needs `fork`, which cold does not implement, so `$(...)`,
+; backticks, pipelines and `sh -c 'cat file'` are out of scope here and covered
+; by busybox-tools.test instead.
+;
+; This is one long script rather than many short ones because the point is that
+; the pieces compose: a `for` inside a `while` inside a `case`, with the status
+; of the last command feeding the next.
+;
+; RUN: rm -rf %t.root
+; RUN: mkdir -p %t.root/bin %t.root/etc %t.root/tmp
+; RUN: cp %examples/busybox %t.root/bin/busybox
+; RUN: ln -s busybox %t.root/bin/sh
+; RUN: printf 'alpha\nbeta\ngamma\n' > %t.root/etc/words
+; RUN: printf 'one\ntwo\n' > %t.root/etc/nums
+; REQUIRES: busybox
+
+
+; Grammar: `for`, `while`, `until`, `if`/`elif`/`else`, `case`, `&&`/`||`, and
+; arithmetic. Every line here is a builtin, so no `fork` is needed.
+; RUN: %bb sh -c 'for i in 1 2 3; do echo "for=$i"; done' 2>&1 | %FileCheck %s --check-prefix=FOR
+; RUN: %bb sh -c 'x=3; while test $x -gt 0; do echo "while=$x"; x=$((x-1)); done' 2>&1 | %FileCheck %s --check-prefix=WHILE
+; RUN: %bb sh -c 'x=0; until test $x -ge 2; do x=$((x+1)); echo "until=$x"; done' 2>&1 | %FileCheck %s --check-prefix=UNTIL
+; RUN: %bb sh -c 'if false; then echo no; elif true; then echo elif; else echo no; fi' 2>&1 | %FileCheck %s --check-prefix=IF
+; RUN: %bb sh -c 'case beta in a*) echo a;; b*) echo b;; *) echo other;; esac' 2>&1 | %FileCheck %s --check-prefix=CASE
+; RUN: %bb sh -c 'true && echo and; false || echo or; false && echo no || echo fallback' 2>&1 | %FileCheck %s --check-prefix=ANDOR
+; RUN: %bb sh -c 'echo $((2+3*4)) $((7/2)) $((1<<4))' 2>&1 | %FileCheck %s --check-prefix=ARITH
+
+; Expansion: quoting, `${var:-default}`, `${#var}`, `$?`, and globbing against
+; the guest's own directory.
+; RUN: %bb sh -c 'v=hello; echo "$v" ${v} ${#v} ${missing:-dflt} ${v:+set}' 2>&1 | %FileCheck %s --check-prefix=EXPAND
+; RUN: %bb sh -c 'false; echo "status=$?"; true; echo "status=$?"' 2>&1 | %FileCheck %s --check-prefix=STATUS
+; RUN: %bb sh -c 'cd /etc; echo *; echo w*; echo nomatch*' 2>&1 | %FileCheck %s --check-prefix=GLOB
+; RUN: %bb sh -c 'echo "a  b" a\ b "c\"d"' 2>&1 | %FileCheck %s --check-prefix=QUOTE
+
+; Redirection: `>` truncates, `>>` appends, `<` feeds a loop, `2>&1` merges.
+; The file is read back with `read`, which is a builtin.
+; RUN: %bb sh -c 'echo one > /tmp/r; echo two >> /tmp/r; while read l; do echo "line=$l"; done < /tmp/r' 2>&1 | %FileCheck %s --check-prefix=REDIR
+; RUN: %bb sh -c 'echo out; echo err >&2; echo merged 2>&1' 2>&1 | %FileCheck %s --check-prefix=STREAMS
+; RUN: %bb sh -c 'echo hidden > /dev/null; echo after' 2>&1 | %FileCheck %s --check-prefix=DEVNULL
+
+; `read` splits on IFS and reports end of file through its status.
+; RUN: %bb sh -c 'printf "a:b:c\n" > /tmp/ifs; IFS=:; read x y z < /tmp/ifs; echo "$x-$y-$z"' 2>&1 | %FileCheck %s --check-prefix=IFS
+; RUN: %bb sh -c 'read l < /dev/null || echo eof' 2>&1 | %FileCheck %s --check-prefix=EOF
+
+; The exit status reaches cold, and `exit` inside a subshell-free script is the
+; guest's `_exit`.
+; RUN: %bb sh -c 'exit 7' 2>&1 | %FileCheck %s --check-prefix=EXIT7
+; RUN: %bb sh -c 'false' 2>&1 | %FileCheck %s --check-prefix=EXIT1
+; RUN: %bb sh -c 'echo done' 2>&1 | %FileCheck %s --check-prefix=EXIT0
+
+; A script from a file, which is the same parse but through `open`/`read`.
+; RUN: printf 'for w in a b; do echo "w=$w"; done\n' > %t.root/tmp/s.sh
+; RUN: %bb sh /tmp/s.sh 2>&1 | %FileCheck %s --check-prefix=SCRIPT
+
+; FOR: {{^}}for=1{{$}}
+; FOR: {{^}}for=2{{$}}
+; FOR: {{^}}for=3{{$}}
+; FOR: guest exit code: 0
+
+; WHILE: {{^}}while=3{{$}}
+; WHILE: {{^}}while=2{{$}}
+; WHILE: {{^}}while=1{{$}}
+; WHILE: guest exit code: 0
+
+; UNTIL: {{^}}until=1{{$}}
+; UNTIL: {{^}}until=2{{$}}
+; UNTIL: guest exit code: 0
+
+; IF: {{^}}elif{{$}}
+; IF: guest exit code: 0
+
+; CASE: {{^}}b{{$}}
+; CASE: guest exit code: 0
+
+; ANDOR: {{^}}and{{$}}
+; ANDOR: {{^}}or{{$}}
+; ANDOR: {{^}}fallback{{$}}
+; ANDOR: guest exit code: 0
+
+; ARITH: {{^}}14 3 16{{$}}
+; ARITH: guest exit code: 0
+
+; EXPAND: {{^}}hello hello 5 dflt set{{$}}
+; EXPAND: guest exit code: 0
+
+; STATUS: {{^}}status=1{{$}}
+; STATUS: {{^}}status=0{{$}}
+; STATUS: guest exit code: 0
+
+; GLOB: {{^}}nums words{{$}}
+; GLOB: {{^}}words{{$}}
+; GLOB: {{^}}nomatch*{{$}}
+; GLOB: guest exit code: 0
+
+; QUOTE: {{^}}a  b a b c"d{{$}}
+; QUOTE: guest exit code: 0
+
+; REDIR: {{^}}line=one{{$}}
+; REDIR: {{^}}line=two{{$}}
+; REDIR: guest exit code: 0
+
+; STREAMS: {{^}}out{{$}}
+; STREAMS: {{^}}err{{$}}
+; STREAMS: {{^}}merged{{$}}
+; STREAMS: guest exit code: 0
+
+; DEVNULL: {{^}}after{{$}}
+; DEVNULL: guest exit code: 0
+
+; IFS: {{^}}a-b-c{{$}}
+; IFS: guest exit code: 0
+
+; EOF: {{^}}eof{{$}}
+; EOF: guest exit code: 0
+
+; EXIT7: guest exit code: 7
+
+; EXIT1: guest exit code: 1
+
+; EXIT0: {{^}}done{{$}}
+; EXIT0: guest exit code: 0
+
+; SCRIPT: {{^}}w=a{{$}}
+; SCRIPT: {{^}}w=b{{$}}
+; SCRIPT: guest exit code: 0
