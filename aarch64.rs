@@ -41,11 +41,6 @@ pub const BRK_SYSCALL: u16 = 0x100;
 /// guest code the loader writes, so it reaches the loader the same way a
 /// syscall does — by trapping.
 pub const BRK_LOADER: u16 = 0x200;
-/// The `brk` immediate range the native-symbol stubs use: `BRK_NATIVE + i` is
-/// the `i`-th entry of `runtime::NATIVE_SYMBOLS`. Same shape as `BRK_LOADER` —
-/// a guest calling one of cold's own implementations traps into the loader,
-/// which runs the Rust function and returns its value in x0.
-pub const BRK_NATIVE: u16 = 0x300;
 /// The `brk` immediate a new guest thread's entry stub traps with. A single
 /// value rather than a table index: the stub has nothing to encode, because the
 /// register file it needs is already in the thread's own state.
@@ -69,8 +64,7 @@ const _: () = {
     // register (0..=30). The tables that index the other slices must stay under
     // `BRK_SLOT` entries, or two kinds would share an immediate.
     assert!(BRK_SYSCALL / BRK_SLOT < BRK_LOADER / BRK_SLOT);
-    assert!(BRK_LOADER / BRK_SLOT < BRK_NATIVE / BRK_SLOT);
-    assert!(BRK_NATIVE / BRK_SLOT < BRK_THREAD_START / BRK_SLOT);
+    assert!(BRK_LOADER / BRK_SLOT < BRK_THREAD_START / BRK_SLOT);
     assert!(BRK_THREAD_START / BRK_SLOT < BRK_TPIDR / BRK_SLOT);
     assert!(BRK_TPIDR / BRK_SLOT < BRK_TPIDR_SET / BRK_SLOT);
     assert!(BRK_TPIDR.is_multiple_of(BRK_SLOT));
@@ -311,6 +305,28 @@ pub const LOADER_STUB_WORDS: usize = 2;
 
 pub fn loader_stub(imm: u16) -> [u32; LOADER_STUB_WORDS] {
     [brk(imm), AARCH64_RET]
+}
+
+/// A native-symbol stub: load the host shim's address from the literal pool and
+/// tail-call it, so the shim's own `ret` returns straight to the guest.
+///
+/// `br`, not `blr`: `blr` would set x30 to the instruction after it, and the
+/// shim restores x30 on return, so a following `ret` would jump to itself. A
+/// tail call leaves x30 holding the guest's return address, which is exactly
+/// what a PLT entry does. x16 is IP0, linker scratch, so clobbering it is free.
+///
+/// The address is a literal rather than `adrp`+`add` because the stub page is a
+/// cold `mmap` and the shim lives in cold's own text: nothing puts them within
+/// `adrp`'s ±4 GiB.
+pub const NATIVE_STUB_WORDS: usize = 4;
+
+pub fn native_stub(shim: u64) -> [u32; NATIVE_STUB_WORDS] {
+    [
+        ldr_literal(16, 8),
+        br_x(16),
+        shim as u32,
+        (shim >> 32) as u32,
+    ]
 }
 
 /// Rewrite every `svc #0` in `code` to `brk #BRK_SYSCALL`, returning how many
@@ -594,7 +610,7 @@ mod tests {
     /// tables that index the others must stay under `BRK_SLOT` entries.
     #[test]
     fn the_brk_slices_hold_their_tables() {
-        assert!(crate::runtime::NATIVE_SYMBOLS.len() < BRK_SLOT as usize);
+        assert!(crate::rtld::dlfcn::ENTRIES < BRK_SLOT as usize);
         for rt in 0..31u16 {
             assert!(BRK_TPIDR + rt < BRK_TPIDR + BRK_SLOT);
             assert_eq!(brk_imm(brk(BRK_TPIDR + rt)), Some(BRK_TPIDR + rt));

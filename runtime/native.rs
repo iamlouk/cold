@@ -1,34 +1,45 @@
 //! Native symbols: guest-callable functions cold implements itself.
 //!
-//! The guest reaches one through a two-instruction stub (`brk #BRK_NATIVE + i;
-//! ret`), so a call costs one trap — the same as a syscall — but needs no syscall
-//! number and no guest-visible ABI beyond "the result is in x0".
+//! The guest reaches one through a stub that tail-calls a Rust shim, so a call
+//! costs no trap at all — just the runtime lock.
 
 use super::*;
 
-/// A guest-callable function cold implements in Rust.
-///
-/// The guest reaches it through a two-instruction stub (`brk #BRK_NATIVE + i;
-/// ret`), so a call costs one trap — the same as a syscall — but needs no
-/// syscall number and no guest-visible ABI beyond "the result is in x0".
-pub(crate) type NativeFn = fn(&mut Process, &mut Thread, &mut dyn Mem) -> u64;
+/// One entry of the native-symbol table.
+pub(crate) struct Native {
+    pub(crate) name: &'static str,
+    /// The trapless entry point the stub tail-calls. `extern "C" fn() -> u64`
+    /// takes no arguments, so a native symbol must take none either: the shim
+    /// clobbers x0..x7.
+    pub(crate) shim: extern "C" fn() -> u64,
+}
+
+/// One table entry plus the shim that reaches it.
+macro_rules! native {
+    ($name:literal => $call:path) => {{
+        extern "C" fn shim() -> u64 {
+            with_thread(|thread| {
+                let mut rt = runtime();
+                $call(&mut rt, thread, &mut HostMem)
+            })
+        }
+        Native { name: $name, shim }
+    }};
+}
 
 /// The symbols cold answers for, in stub order.
 ///
 /// `relocate` prefers these over another image's definition, so a guest that
-/// calls `pthread_self` reaches cold's implementation instead of libc's. That is
-/// the seam the hot `pthread_*` functions move into once every `mrs` costs a
-/// trap; today it is a demonstration plus two syscalls that no longer need a
-/// number.
+/// calls `pthread_self` reaches cold's implementation instead of libc's.
 ///
 /// Only across images: a definition in the referring image is the guest's own
 /// and is left alone. glibc's *internal* calls are not reachable this way at
 /// all — inside libc, `pthread_self()` compiles to the `THREAD_SELF` macro, a
 /// bare `mrs`, with no symbol and no relocation.
-pub(crate) const NATIVE_SYMBOLS: &[(&str, NativeFn)] = &[
-    ("pthread_self", native_pthread_self),
-    ("getpid", native_getpid),
-    ("gettid", native_gettid),
+pub(crate) const NATIVE_SYMBOLS: &[Native] = &[
+    native!("pthread_self" => native_pthread_self),
+    native!("getpid" => native_getpid),
+    native!("gettid" => native_gettid),
 ];
 
 /// glibc's `RSEQ_SIG` on aarch64, as the `brk` immediate it encodes:
@@ -41,9 +52,11 @@ pub(crate) const RSEQ_SIG_BRK_IMM: u16 = 0x45E0;
 // one immediate into exactly one meaning, so an overlap would silently turn one
 // trap into another. Each range must end below the next one's base.
 const _: () = assert!(aarch64::BRK_SYSCALL < aarch64::BRK_LOADER);
-const _: () = assert!(crate::rtld::dlfcn::ENTRIES <= (aarch64::BRK_NATIVE - aarch64::BRK_LOADER) as usize);
+const _: () = assert!(crate::rtld::dlfcn::ENTRIES <= (aarch64::BRK_THREAD_START - aarch64::BRK_LOADER) as usize);
+// Every stub has to fit in the one page `install_native_stubs` allocates, at
+// the smallest host page size there is.
 const _: () = assert!(
-    NATIVE_SYMBOLS.len() <= (aarch64::BRK_THREAD_START - aarch64::BRK_NATIVE) as usize
+    NATIVE_SYMBOLS.len() * aarch64::NATIVE_STUB_WORDS * aarch64::INSN_SIZE <= 4096
 );
 const _: () = assert!(aarch64::BRK_THREAD_START < aarch64::BRK_TPIDR);
 const _: () = assert!(aarch64::BRK_TPIDR < aarch64::BRK_TPIDR_SET);
@@ -92,20 +105,14 @@ pub(crate) fn tpidr_set_reg(imm: u16) -> Option<u32> {
     (rt < 31).then_some(rt)
 }
 
-/// The index of the native symbol a `brk` immediate names, if it names one.
-pub(crate) fn native_call_index(imm: u16) -> Option<usize> {
-    let i = imm.checked_sub(aarch64::BRK_NATIVE)? as usize;
-    (i < NATIVE_SYMBOLS.len()).then_some(i)
-}
-
 /// The address of cold's stub for `name`, or `None` if cold does not implement
 /// it. `base` is the stub page, or 0 when none was allocated.
 pub(crate) fn native_stub_addr(base: u64, name: &str) -> Option<u64> {
     if base == 0 {
         return None;
     }
-    let i = NATIVE_SYMBOLS.iter().position(|(n, _)| *n == name)?;
-    Some(base + (i * aarch64::LOADER_STUB_WORDS * aarch64::INSN_SIZE) as u64)
+    let i = NATIVE_SYMBOLS.iter().position(|n| n.name == name)?;
+    Some(base + (i * aarch64::NATIVE_STUB_WORDS * aarch64::INSN_SIZE) as u64)
 }
 
 /// Allocate the page of native-symbol stubs and return its base.
@@ -114,11 +121,12 @@ pub(crate) fn native_stub_addr(base: u64, name: &str) -> Option<u64> {
 /// changes once the guest starts.
 pub(crate) fn install_native_stubs(mem: &mut dyn Mem) -> Result<u64, String> {
     let mut code = Vec::with_capacity(
-        NATIVE_SYMBOLS.len() * aarch64::LOADER_STUB_WORDS * aarch64::INSN_SIZE,
+        NATIVE_SYMBOLS.len() * aarch64::NATIVE_STUB_WORDS * aarch64::INSN_SIZE,
     );
-    for i in 0..NATIVE_SYMBOLS.len() {
-        let imm = aarch64::BRK_NATIVE + i as u16;
-        code.extend_from_slice(&insn_bytes(&aarch64::loader_stub(imm)));
+    for n in NATIVE_SYMBOLS {
+        for w in aarch64::native_stub(n.shim as usize as u64) {
+            code.extend_from_slice(&w.to_le_bytes());
+        }
     }
     emit_code(mem, &code)
 }

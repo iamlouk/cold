@@ -49,7 +49,7 @@ FREE_EXE := sum args brk badsys badptr bss align tp \
             clonerefuse clonenested clonesettls clonedetached clonesettid \
             crashthread wx sigfatal init dtinit \
             futexwait futexeagain futextimeout futexjoin futexrequeue \
-            futexbitset futexwakeop syscalls clocks
+            futexbitset futexwakeop syscalls clocks nativebench
 # Freestanding C fixtures that are only ever linked into something else, so they
 # are built as objects and the test does the linking.
 FREE_OBJ := main lib weak weaklib
@@ -118,6 +118,10 @@ $(BUILD)/initmain.elf: $(BUILD)/initmain.o $(BUILD)/shims.o $(BUILD)/libinit.so
 
 $(BUILD)/ifuncmain.elf: $(BUILD)/ifuncmain.o $(BUILD)/shims.o $(BUILD)/libifunc.so
 	$(LINK) -nostdlib -pie -o $@ $(BUILD)/ifuncmain.o $(BUILD)/shims.o -L$(BUILD) -lifunc
+
+# Built but never run by the suite: it prints timings, which are not assertable.
+$(BUILD)/nativebench.elf: $(BUILD)/nativebench.o $(BUILD)/shims.o $(BUILD)/libnative.so
+	$(LINK) -nostdlib -pie -o $@ $(BUILD)/nativebench.o $(BUILD)/shims.o -L$(BUILD) -lnative
 
 # --- libc -------------------------------------------------------------------
 $(addprefix $(BUILD)/,$(addsuffix .elf,$(LIBC_C))): $(BUILD)/%.elf: $(EXAMPLES)/%.c $(GLIBCSTART)

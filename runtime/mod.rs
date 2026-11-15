@@ -1412,15 +1412,6 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
         let ret = dispatch(call, &guest_args(uc), &mut HostMem);
         sys::uc_set(uc, sys::UC_X0, ret);
         sys::uc_set(uc, sys::UC_PC, pc + 4);
-    } else if let Some(i) = imm.and_then(native_call_index) {
-        // A guest called one of cold's own implementations. The stub's `ret`
-        // follows the `brk`, so resuming at pc + 4 returns to the caller.
-        let ret = with_thread(|thread| {
-            let mut rt = runtime();
-            (NATIVE_SYMBOLS[i].1)(&mut rt, thread, &mut HostMem)
-        });
-        sys::uc_set(uc, sys::UC_X0, ret);
-        sys::uc_set(uc, sys::UC_PC, pc + 4);
     } else if let Some(rt) = imm.and_then(tpidr_reg) {
         // A rewritten `mrs x<rt>, tpidr_el0`. The pointer is per-thread, so the
         // instruction cannot carry it; the trap names the destination instead.

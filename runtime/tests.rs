@@ -474,7 +474,6 @@ fn every_tpidr_trap_names_a_real_register() {
         let imm = aarch64::BRK_TPIDR + rt;
         assert_eq!(tpidr_reg(imm), Some(rt as u32));
         assert_eq!(DlCall::from_imm(imm), None, "brk #{imm} is a dlfcn call");
-        assert_eq!(native_call_index(imm), None, "brk #{imm} is a native call");
     }
     for imm in [
         aarch64::BRK_TPIDR - 1,
@@ -498,7 +497,6 @@ fn every_tpidr_set_trap_names_a_real_register() {
         assert_eq!(tpidr_set_reg(imm), Some(rt as u32));
         assert_eq!(tpidr_reg(imm), None, "brk #{imm} is a read, not a write");
         assert_eq!(DlCall::from_imm(imm), None, "brk #{imm} is a dlfcn call");
-        assert_eq!(native_call_index(imm), None, "brk #{imm} is a native call");
     }
     for imm in [
         aarch64::BRK_TPIDR_SET - 1,
@@ -537,18 +535,22 @@ fn clone_settls_is_the_only_way_to_get_a_thread_pointer() {
     assert_eq!(child_tls(LINUX_CLONE_SETTLS, 0), Some(0));
 }
 
-/// The native-symbol stubs are `BRK_NATIVE + i`, so the decoder has to stop
-/// at the table's end rather than reading past it.
+/// A native stub loads the shim's address from its own literal pool and tail
+/// calls it. `br`, not `blr`: `blr` would set x30 to the instruction after it,
+/// and the shim restores x30 on return, so a following `ret` would jump to
+/// itself.
 #[test]
-fn native_stub_immediates_stop_at_the_table() {
-    for i in 0..NATIVE_SYMBOLS.len() {
-        assert_eq!(native_call_index(aarch64::BRK_NATIVE + i as u16), Some(i));
-    }
-    assert_eq!(native_call_index(aarch64::BRK_NATIVE - 1), None);
-    assert_eq!(
-        native_call_index(aarch64::BRK_NATIVE + NATIVE_SYMBOLS.len() as u16),
-        None
-    );
+fn native_stub_tail_calls_the_shim_from_its_literal_pool() {
+    let shim = 0x1234_5678_9abc_def0u64;
+    let stub = aarch64::native_stub(shim);
+    assert_eq!(stub.len(), aarch64::NATIVE_STUB_WORDS);
+    // `ldr x16, [pc, #8]`: the literal is the two words after the branch.
+    assert_eq!(stub[0], 0x5800_0050);
+    assert_eq!(aarch64::brk_imm(stub[0]), None);
+    // `br x16`.
+    assert_eq!(stub[1], 0xD61F_0200);
+    assert_eq!(stub[2], shim as u32);
+    assert_eq!(stub[3], (shim >> 32) as u32);
 }
 
 /// `madvise` is the one syscall that reaches the host's VM system without

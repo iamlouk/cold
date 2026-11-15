@@ -176,10 +176,17 @@ The price is that every `mrs` is a signal-handler round trip that takes the
 runtime lock, and glibc's `pthread_self` is one instruction. So `pthread_self`,
 `getpid` and `gettid` are also offered as *native symbols* (`runtime/native.rs`):
 `relocate` prefers cold's own implementation over another image's definition, and
-the guest reaches it through a two-instruction stub that traps, so a call costs
-one trap but no syscall number. Only across images — glibc's internal calls
-compile to a bare `mrs` with no symbol and no relocation, so they still take the
-trap.
+the guest reaches it through a stub that **does not trap** — it loads the address
+of a Rust shim from its own literal pool and tail-calls it, so the shim's `ret`
+returns straight to the guest. `br`, not `blr`: `blr` would set x30 to the
+instruction after it and the shim restores x30 on return, so a following `ret`
+would jump to itself.
+
+Only across images — glibc's internal calls compile to a bare `mrs` with no
+symbol and no relocation, so they still take the trap. Measured with
+`examples/guest/nativebench.c`: **13 ns per `pthread_self()` against 3200 ns per
+`mrs tpidr_el0`**, a factor of 250. The 13 ns includes the PLT, the stub, the
+tail call and the runtime mutex.
 
 **Syscalls**: guests are real Linux aarch64 code. The loader rewrites every
 `svc #0` to `brk #0x100` and installs a SIGTRAP handler; the handler reads the
