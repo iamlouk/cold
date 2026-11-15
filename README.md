@@ -646,6 +646,7 @@ examples/pthreads.c           pthread_create/pthread_join through glibc
 examples/pthreads_musl.c + .elf  the same through musl, prebuilt
 examples/sysroot              symlink into ~/dev/sysroots/glibc-aarch64 (see Tests)
 examples/sysroot-riscv64      symlink into ~/dev/sysroots/glibc-riscv64
+examples/sysroot-alpine       symlink into ~/dev/sysroots/alpine-aarch64 (musl)
 examples/busybox              symlink into ~/dev/sysroots/busybox
 riscv64-sim/                  submodule: the rv64 interpreter, embedded
 ```
@@ -659,12 +660,18 @@ riscv64-sim/                  submodule: the rv64 interpreter, embedded
 The libc sysroots and the busybox binary are **not** in the tree: they are
 megabytes of someone else's build output, and `examples/` holds a relative
 symlink into `~/dev/sysroots` for each. `tests/fetch-sysroots.sh` rebuilds the
-two libc trees from a container image (Debian for aarch64, Ubuntu 22.04 for
-riscv64, which needs qemu in the engine); busybox comes from any static build.
-A checkout without them fails at lit configuration rather than one test at a
-time. A test that needs one says `REQUIRES: <name>` and lit skips it when the
-link does not resolve; busybox is the only optional one, and it is a static musl
-PIE from Alpine (`apk add busybox-static`, then copy `/bin/busybox.static`).
+libc trees from a container image (Debian for aarch64, Ubuntu 22.04 for
+riscv64, which needs qemu in the engine, Alpine for the musl one); busybox comes
+from any static build. A checkout without the two glibc trees fails at lit
+configuration rather than one test at a time. A test that needs an optional one
+says `REQUIRES: <name>` and lit skips it when the link does not resolve; busybox
+and `sysroot-alpine` are the optional ones. busybox is a static musl PIE from
+Alpine (`apk add busybox-static`, then copy `/bin/busybox.static`).
+
+The Alpine tree is what `tests/Makefile` links the musl fixtures against, so
+they are rebuilt from source instead of frozen as binaries. It carries musl's
+`rcrt1.o` (static-PIE crt) and `libgcc.a`, which is not optional: musl's
+`vfprintf` calls the 128-bit float helpers.
 
 One file per mechanism, not one per assertion: a failure names the mechanism,
 and the `; ---- name ----` markers inside say which case broke. Each block keeps

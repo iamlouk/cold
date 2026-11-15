@@ -1,0 +1,36 @@
+; ---- musl-sysroot.test ----
+; The Alpine sysroot: musl's own crt objects, `libc.a` and `libgcc.a`, linked by
+; tests/Makefile into static-PIE fixtures. `examples/hello_musl.elf` and
+; `examples/pthreads_musl.elf` are the same sources frozen as binaries; these
+; are rebuilt from the sysroot on every `make`, so a musl bump shows up here
+; rather than in a file nobody regenerates.
+;
+; `rcrt1.o` is musl's static-PIE crt and `libgcc.a` is not optional: musl's
+; `vfprintf` calls the 128-bit float helpers, which only gcc ships.
+; REQUIRES: sysroot-alpine
+; RUN: %coldok load --arch aarch64 --run --verbose 1 --clear-env --env FOO=bar %fixtures/hello_musl.elf one two 2>&1 | %FileCheck %s --check-prefix=MUSL_SYSROOT_HELLO
+
+; MUSL_SYSROOT_HELLO: {{^}}hello from musl printf, argc=3{{$}}
+; MUSL_SYSROOT_HELLO-NEXT: {{^}}argv[0]=
+; MUSL_SYSROOT_HELLO-NEXT: {{^}}argv[1]=one{{$}}
+; MUSL_SYSROOT_HELLO-NEXT: {{^}}argv[2]=two{{$}}
+; MUSL_SYSROOT_HELLO-NEXT: {{^}}env: FOO=bar{{$}}
+; MUSL_SYSROOT_HELLO: guest exit code: 0
+
+; The pthread fixture is the one that depends on musl's exact internals: the TCB
+; at the top of the thread mapping, `CLONE_SETTLS`, and a one-page guard that
+; cold has to widen to this host's 16 KiB pages. A sysroot that links a
+; different musl fails here before it fails anywhere else.
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/pthreads_musl.elf 2>&1 | %FileCheck %s --check-prefix=MUSL_SYSROOT_PTHREADS
+
+; MUSL_SYSROOT_PTHREADS: main tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=1
+; MUSL_SYSROOT_PTHREADS: pthread_create rc=0
+; MUSL_SYSROOT_PTHREADS: worker 7 tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=700
+; MUSL_SYSROOT_PTHREADS: pthread_join rc=0 ret=70
+; MUSL_SYSROOT_PTHREADS: main tls after=1
+; MUSL_SYSROOT_PTHREADS: guest exit code: 0
+
+; musl's `pthread_self()` is the thread pointer itself, so two threads
+; reporting different `self` values is two threads with different TPs.
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/pthreads_musl.elf 2>&1 \
+; RUN:   | %python -c 'import re,sys; s=sys.stdin.read(); m=re.search(r"main tid=\d+ self=(0x[0-9a-f]+)", s); w=re.search(r"worker 7 tid=\d+ self=(0x[0-9a-f]+)", s); assert m and w, s; assert m.group(1) != w.group(1), "worker shares the main thread pointer: " + m.group(1)'

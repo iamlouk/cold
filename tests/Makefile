@@ -43,6 +43,18 @@ SYSINC := -isystem $(SYSROOT)/usr/include -isystem $(SYSROOT)/usr/include/aarch6
 LIBC := -O1 -fuse-ld=lld -pie -nostartfiles -nodefaultlibs $(SYSINC) -L$(SYSROOT)/lib -lc
 GLIBCSTART := $(ASM)/glibcstart_aarch64.s
 
+# musl: the Alpine sysroot, static-PIE. `rcrt1.o` is musl's static-PIE crt, and
+# `libgcc.a` is not optional — musl's `vfprintf` calls the 128-bit float
+# helpers. This sysroot is optional, so without it these fixtures are not built
+# and the tests that need them are skipped by `REQUIRES: sysroot-alpine`.
+MUSLROOT := $(EXAMPLES)/sysroot-alpine
+MUSL := -O1 -fuse-ld=lld -static-pie -nostdlib -isystem $(MUSLROOT)/usr/include -L$(MUSLROOT)/lib
+MUSL_CRT := $(MUSLROOT)/lib/rcrt1.o $(MUSLROOT)/lib/crti.o
+MUSL_CRT_END := $(MUSLROOT)/lib/crtn.o
+ifneq ($(wildcard $(MUSLROOT)/lib/libc.a),)
+MUSL_C := hello_musl pthreads_musl
+endif
+
 # Freestanding C fixtures that are complete programs: linked with the shims.
 FREE_EXE := sum args brk badsys badptr bss align tp \
             threads threads3 threadsig tgkill settid \
@@ -70,6 +82,7 @@ OBJ := $(addprefix $(BUILD)/,$(addsuffix .o,$(FREE_EXE) $(FREE_OBJ) $(LIB_EXE) $
 ELF := $(addprefix $(BUILD)/,$(addsuffix .elf,$(FREE_EXE) $(FREE_ASM)))
 ELF += $(addprefix $(BUILD)/,$(addsuffix .elf,$(LIB_EXE)))
 ELF += $(addprefix $(BUILD)/,$(addsuffix .elf,$(LIBC_C)))
+ELF += $(addprefix $(BUILD)/,$(addsuffix .elf,$(MUSL_C)))
 SO := $(addprefix $(BUILD)/,$(addsuffix .so,$(FREE_SO)))
 
 .PHONY: all clean
@@ -129,6 +142,11 @@ $(BUILD)/nativebench.elf: $(BUILD)/nativebench.o $(BUILD)/shims.o $(BUILD)/libna
 $(addprefix $(BUILD)/,$(addsuffix .elf,$(LIBC_C))): $(BUILD)/%.elf: $(EXAMPLES)/%.c $(GLIBCSTART)
 	@mkdir -p $(BUILD)
 	$(CLANG) $(TARGET) $(LIBC) -o $@ $< $(GLIBCSTART)
+
+# --- musl -------------------------------------------------------------------
+$(addprefix $(BUILD)/,$(addsuffix .elf,$(MUSL_C))): $(BUILD)/%.elf: $(EXAMPLES)/%.c
+	@mkdir -p $(BUILD)
+	$(CLANG) $(TARGET) $(MUSL) -o $@ $< $(MUSL_CRT) -lc -lgcc $(MUSL_CRT_END)
 
 clean:
 	rm -rf $(BUILD)
