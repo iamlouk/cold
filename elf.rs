@@ -199,12 +199,10 @@ impl Writer {
     pub fn bytes(&mut self, v: &[u8]) {
         self.buf.extend_from_slice(v);
     }
+    /// No caller: a `Writer` is never asked whether it is empty, only how long it is.
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.buf.len()
-    }
-    /// No caller: this exists so clippy's `len_without_is_empty` is satisfied.
-    pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
     }
     /// Overwrite bytes at an existing offset (used to stamp ehdr/phdrs into the image).
     pub fn write_at(&mut self, off: usize, v: &[u8]) {
