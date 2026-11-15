@@ -339,8 +339,8 @@ pub(crate) fn build_link_map(img: &Image, mem: &mut dyn Mem) -> Result<(u64, usi
 
     let dyn_at = img.bias + dynamic.vaddr;
     let mut slots = 0;
-    for i in 0..(dynamic.filesz / 16) {
-        let entry = dyn_at + i * 16;
+    for i in 0..(dynamic.filesz / DYN_SIZE as u64) {
+        let entry = dyn_at + i * DYN_SIZE as u64;
         let tag = mem.read_u64(entry)? as i64;
         if tag == DT_NULL {
             break;
@@ -353,7 +353,8 @@ pub(crate) fn build_link_map(img: &Image, mem: &mut dyn Mem) -> Result<(u64, usi
     Ok((map, slots))
 }
 
-/// What `setup_rtld_global` built, so `dlopen` can extend it later.
+/// What `setup_rtld_global` built: the address `run_guest` publishes, the maps
+/// it has to record on the images, and the slot count the report prints.
 pub(crate) struct RtldGlobal {
     /// `_rtld_global`'s address, or 0 for a guest with no ld.so.
     pub(crate) addr: u64,
@@ -361,8 +362,13 @@ pub(crate) struct RtldGlobal {
     /// the image has none. Every image needs its own: `dlopen` hands a map back
     /// as the handle for a library that is already loaded, so a map left at 0
     /// makes an image that is plainly there look like a failed load.
+    ///
+    /// Always one entry per image, zeros included, so the caller can assign
+    /// them with a `zip` that cannot silently stop short.
     pub(crate) maps: Vec<u64>,
-    /// How many `l_info` slots were filled, summed over the images.
+    /// How many dynamic entries were indexed into an `l_info` slot, summed over
+    /// the images. A tag that repeats counts once per entry — `DT_NEEDED` does
+    /// — because glibc's own `elf_get_dynamic_info` overwrites the slot too.
     pub(crate) slots: usize,
 }
 
@@ -370,8 +376,8 @@ pub(crate) struct RtldGlobal {
 /// `_rtld_global`, so glibc's `__libc_start_main` can find the main image and
 /// `_dl_allocate_tls_init` can find every module's TLS block.
 ///
-/// The maps come back with it rather than being written into the images: the
-/// caller owns the image list, so recording each image's map is its job.
+/// The maps come back with it rather than being written into the images because
+/// the flat rv64 path only has `&[Image]`; the caller records them.
 ///
 /// `stack_top` is the initial `sp`: glibc reads it back through
 /// `__libc_stack_end`, and derives `_dl_argv` from it.
@@ -381,7 +387,7 @@ pub(crate) fn setup_rtld_global(
     stack_top: u64,
     mem: &mut dyn Mem,
 ) -> Result<RtldGlobal, String> {
-    let none = RtldGlobal { addr: 0, maps: Vec::new(), slots: 0 };
+    let none = RtldGlobal { addr: 0, maps: vec![0; images.len()], slots: 0 };
     let Some(rtld_global) = sym_addr(images, scope, "_rtld_global") else {
         return Ok(none);
     };
