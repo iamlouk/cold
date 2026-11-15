@@ -246,7 +246,10 @@ pub(crate) const LINUX_O_TRUNC: u64 = 0o1000;
 pub(crate) const LINUX_O_APPEND: u64 = 0o2000;
 pub(crate) const LINUX_O_NONBLOCK: u64 = 0o4000;
 pub(crate) const LINUX_O_DIRECTORY: u64 = 0o40000;
-pub(crate) const LINUX_O_NOFOLLOW: u64 = 0o400000;
+// aarch64 overrides four of the generic `O_*` values, so these are arm64's and
+// not asm-generic's: `O_NOFOLLOW` is 0o100000 here and 0o400000 is
+// `O_LARGEFILE`.
+pub(crate) const LINUX_O_NOFOLLOW: u64 = 0o100000;
 pub(crate) const LINUX_O_CLOEXEC: u64 = 0o2000000;
 
 // Linux `fcntl` commands. Darwin agrees up to `F_SETFL` and diverges from

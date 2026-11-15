@@ -740,3 +740,21 @@ fn the_unsupported_table_is_disjoint_from_the_implemented_ones() {
         );
     }
 }
+
+/// aarch64 overrides four of the generic `O_*` values, and getting one wrong is
+/// silent: the guest's flag is simply dropped. `O_NOFOLLOW` is the one that
+/// bites, because dropping it makes the host follow a link the guest asked it
+/// not to.
+#[test]
+fn the_open_flags_are_aarch64s_not_asm_generics() {
+    assert_eq!(LINUX_O_DIRECTORY, 0o40000);
+    assert_eq!(LINUX_O_NOFOLLOW, 0o100000);
+    // `O_LARGEFILE` is the value asm-generic gives `O_NOFOLLOW`, and confusing
+    // the two is exactly the bug this pins down.
+    assert_ne!(LINUX_O_NOFOLLOW, 0o400000);
+
+    let host = host_open_flags(LINUX_O_NOFOLLOW);
+    assert_eq!(host & sys::O_NOFOLLOW, sys::O_NOFOLLOW);
+    assert_eq!(host & sys::O_DIRECTORY, 0);
+    assert_eq!(host_open_flags(LINUX_O_DIRECTORY) & sys::O_DIRECTORY, sys::O_DIRECTORY);
+}

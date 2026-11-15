@@ -228,6 +228,7 @@ pub(crate) fn host_open_flags(flags: u64) -> i32 {
         (LINUX_O_APPEND, sys::O_APPEND),
         (LINUX_O_NONBLOCK, sys::O_NONBLOCK),
         (LINUX_O_DIRECTORY, sys::O_DIRECTORY),
+        (LINUX_O_NOFOLLOW, sys::O_NOFOLLOW),
         (LINUX_O_CLOEXEC, sys::O_CLOEXEC),
     ] {
         if flags & linux != 0 {
@@ -253,6 +254,7 @@ pub(crate) fn linux_open_flags(flags: i32) -> u64 {
         (LINUX_O_APPEND, sys::O_APPEND),
         (LINUX_O_NONBLOCK, sys::O_NONBLOCK),
         (LINUX_O_DIRECTORY, sys::O_DIRECTORY),
+        (LINUX_O_NOFOLLOW, sys::O_NOFOLLOW),
         (LINUX_O_CLOEXEC, sys::O_CLOEXEC),
     ] {
         if flags & darwin != 0 {

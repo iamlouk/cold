@@ -161,7 +161,10 @@ extern "C" {
     // open/read/write/lseek/close are these, one for one. `openat` rather than
     // `open`: aarch64 Linux has no `open` syscall, so every guest path arrives
     // with a directory descriptor, and `AT_FDCWD` is the common case.
-    fn openat(dirfd: i32, path: *const u8, flags: i32, mode: i32) -> i32;
+    // Variadic, as Darwin declares it: AAPCS64 passes a variadic argument on
+    // the stack, so a fixed-arity declaration puts `mode` in a register the
+    // callee never reads and every created file comes out mode 0.
+    fn openat(dirfd: i32, path: *const u8, flags: i32, ...) -> i32;
     fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
     fn write(fd: i32, buf: *const u8, n: usize) -> isize;
     fn close(fd: i32) -> i32;
