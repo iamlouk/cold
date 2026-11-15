@@ -1,0 +1,18 @@
+; `CLONE_SETTLS`: each thread gets its own thread pointer, with no libc involved.
+;
+; Every `mrs x<rt>, tpidr_el0` in the guest was rewritten into a trap that answers
+; with the *calling thread's* pointer, so this is the whole per-thread TLS
+; mechanism in one fixture: the parent builds two blocks, hands one to each child
+; through `CLONE_SETTLS`, and each child reads its own back through the trap and
+; stores into it. The main thread's pointer must not move.
+;
+; The argument order is the part that is easy to get wrong: aarch64's `clone` is
+; `(flags, stack, parent_tidptr, tls, child_tidptr)`, so `tls` is in x3 and
+; `child_tid` in x4 — the opposite of x86_64. Swapping them hands the child the
+; address of a tid word as its thread pointer, which is what this catches.
+; RUN: mkdir -p %t.d
+; RUN: %cold load --arch aarch64 --run %fixtures/clonesettls.elf 2>&1 | %FileCheck %s
+
+; The guest writes before the loader prints its report, so this comes first.
+; CHECK: {{^}}clonesettls{{$}}
+; CHECK: guest exit code: 0

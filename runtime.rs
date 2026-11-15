@@ -82,12 +82,22 @@ const LINUX_SYS_GETEGID: u64 = 177;
 const LINUX_SYS_GETTID: u64 = 178;
 const LINUX_SYS_BRK: u64 = 214;
 const LINUX_SYS_MUNMAP: u64 = 215;
+const LINUX_SYS_MADVISE: u64 = 233;
+const LINUX_MADV_NORMAL: u64 = 0;
+const LINUX_MADV_RANDOM: u64 = 1;
+const LINUX_MADV_SEQUENTIAL: u64 = 2;
+const LINUX_MADV_WILLNEED: u64 = 3;
+const LINUX_MADV_DONTNEED: u64 = 4;
+const LINUX_MADV_FREE: u64 = 8;
 const LINUX_SYS_MMAP: u64 = 222;
 const LINUX_SYS_CLONE: u64 = 220;
 const LINUX_SYS_MPROTECT: u64 = 226;
 const LINUX_SYS_PRLIMIT64: u64 = 261;
 const LINUX_SYS_GETRANDOM: u64 = 278;
 const LINUX_SYS_CLONE3: u64 = 435;
+/// `rseq`: register a restartable-sequences area. glibc calls it from every new
+/// thread and treats `ENOSYS` as "not available", disabling its use.
+const LINUX_SYS_RSEQ: u64 = 293;
 
 // Linux errno values. Only the ones cold names are here: `guest_errno` passes
 // every other Darwin number through unchanged, because the two systems agree on
@@ -316,6 +326,9 @@ const CLONE_ARGS_PARENT_TID: u64 = 24;
 const CLONE_ARGS_EXIT_SIGNAL: u64 = 32;
 const CLONE_ARGS_STACK: u64 = 40;
 const CLONE_ARGS_STACK_SIZE: u64 = 48;
+/// The child's thread pointer, which `clone3` carries in the struct rather than
+/// in a register.
+const CLONE_ARGS_TLS: u64 = 56;
 /// `CLONE_ARGS_SIZE_VER0`: the smallest `size` the kernel accepts, which covers
 /// every field cold reads. A smaller one is `EINVAL` on Linux too.
 const CLONE_ARGS_MIN: u64 = 64;
@@ -644,6 +657,13 @@ pub(crate) struct Thread {
     /// The frame a running guest handler will `rt_sigreturn` from, or 0. One at
     /// a time: a signal that arrives inside a handler overwrites it.
     sig_frame: u64,
+    /// This thread's thread pointer, or 0 for the main thread, whose pointer is
+    /// the process's and lives in [`Process::tp`].
+    ///
+    /// A `clone` child gets its own from `CLONE_SETTLS`; every `mrs tpidr_el0`
+    /// in the guest was rewritten to a trap that reads this, so a thread that
+    /// uses TLS from a second thread sees its own block.
+    tp: u64,
     /// The register file this thread starts with, or 0 once it has started.
     ///
     /// Linux gives a `clone` child a copy of the parent's registers, and glibc's
@@ -665,6 +685,7 @@ impl Thread {
             sig_pending: 0,
             sig_altstack: None,
             sig_frame: 0,
+            tp: 0,
             start_regs: 0,
         }
     }
@@ -758,6 +779,9 @@ pub(crate) struct CloneOp {
     clear_tid: u64,
     /// The signal mask the child inherits, which is the parent's.
     sig_blocked: u64,
+    /// The child's thread pointer (`CLONE_SETTLS`), or 0 to inherit the
+    /// process's.
+    tls: u64,
 }
 
 /// What a new guest thread needs to start, handed to it through
@@ -1071,6 +1095,15 @@ fn runtime() -> MutexGuard<'static, Process> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// Set the process's thread pointer before any guest code runs.
+///
+/// The loader calls `__libc_early_init` before `run_guest` builds the runtime,
+/// and that function reads TLS. Without this the rewritten `mrs tpidr_el0` trap
+/// hands it a NULL pointer and the guest faults at `tp + offset`.
+pub(crate) fn set_tp(tp: u64) {
+    runtime().tp = tp;
+}
+
 thread_local! {
     /// Signals that arrived from outside while cold was in the middle of a trap.
     ///
@@ -1326,12 +1359,13 @@ impl Process {
             &*a,
             mem,
             self.native_base,
+            self.tp,
             &mut skipped,
         )?;
         if !skipped.is_empty() {
             return Err(format!("{name}: unsupported relocation type(s) {skipped:?}"));
         }
-        patch_and_seal(&self.images, group.clone(), arch, self.tp, mem)?;
+        patch_and_seal(&self.images, group.clone(), arch, mem)?;
         let inits = init_functions(&self.images, group, mem)?.run;
         let (map, _) = build_link_map(&self.images[start], mem)?;
         self.images[start].map = map;
@@ -2322,6 +2356,13 @@ impl Process {
                 SysResult::Value(thread.tid())
             }
             LINUX_SYS_SET_ROBUST_LIST => SysResult::Value(0),
+            // Restartable sequences. The kernel's half of this is writing
+            // `cpu_id` on every context switch, which cold cannot do, so the
+            // area stays as glibc initialised it: `cpu_id` is -1, which is what
+            // makes glibc take its non-rseq paths. Accepting the registration is
+            // required, not optional — glibc 2.36 treats any error here as fatal
+            // ("rseq registration failed") rather than falling back.
+            LINUX_SYS_RSEQ => SysResult::Value(0),
             LINUX_SYS_GETPID => SysResult::Value(sys::pid()),
             LINUX_SYS_GETUID => SysResult::Value(sys::uid()),
             LINUX_SYS_GETEUID => SysResult::Value(sys::euid()),
@@ -2331,7 +2372,13 @@ impl Process {
             // which is what Linux guarantees; `clone` numbers the rest.
             LINUX_SYS_GETTID => SysResult::Value(thread.tid()),
             LINUX_SYS_CLONE => {
-                let (flags, stack, parent_tid, child_tid, tls) = (a[0], a[1], a[2], a[3], a[4]);
+                // aarch64's `clone` is `(flags, stack, parent_tidptr, tls,
+                // child_tidptr)` — `tls` before `child_tidptr`, the opposite of
+                // x86_64. glibc's wrapper is the ground truth: it loads
+                // `parent_tid` into x2, `tls` into x3 and `child_tid` into x4,
+                // and `create_thread` sets the two tid pointers to the same
+                // address, which is what tells the two apart.
+                let (flags, stack, parent_tid, tls, child_tid) = (a[0], a[1], a[2], a[3], a[4]);
                 self.clone_thread(thread, flags, stack, parent_tid, child_tid, tls)
             }
             LINUX_SYS_CLONE3 => self.clone3_thread(thread, a[0], a[1], mem),
@@ -2404,6 +2451,34 @@ impl Process {
                 match mem.unmap_guest(addr, len as usize) {
                     Ok(()) => SysResult::Value(0),
                     Err(_) => SysResult::Value(errno(LINUX_EINVAL)),
+                }
+            }
+            // `madvise` is a hint, and the guest's pages *are* the host's, so
+            // the honest implementation is to pass it through. Zeroing the range
+            // instead would be wrong twice over: `MADV_DONTNEED` is lazy, and a
+            // guest range may include a `PROT_NONE` guard page that must not be
+            // touched. A host refusal is not the guest's error — the host's VM
+            // system is not the guest's — so the result is always success.
+            LINUX_SYS_MADVISE => {
+                let (addr, len, advice) = (a[0], a[1], a[2]);
+                if addr % PAGE_SIZE != 0 {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                }
+                let host = match advice {
+                    LINUX_MADV_NORMAL => sys::MADV_NORMAL,
+                    LINUX_MADV_RANDOM => sys::MADV_RANDOM,
+                    LINUX_MADV_SEQUENTIAL => sys::MADV_SEQUENTIAL,
+                    LINUX_MADV_WILLNEED => sys::MADV_WILLNEED,
+                    LINUX_MADV_DONTNEED => sys::MADV_DONTNEED,
+                    LINUX_MADV_FREE => sys::MADV_FREE,
+                    _ => return SysResult::Value(errno(LINUX_EINVAL)),
+                };
+                // The host's answer is the guest's: a range that is not mapped
+                // is `ENOMEM` on Linux too, and swallowing it would make the
+                // advice number untestable.
+                match sys::madvise_range(addr, len as usize, host) {
+                    Ok(()) => SysResult::Value(0),
+                    Err(e) => SysResult::Value(errno(guest_errno(e))),
                 }
             }
             LINUX_SYS_MPROTECT => {
@@ -2568,7 +2643,7 @@ impl Process {
         sp: u64,
         parent_tid: u64,
         child_tid: u64,
-        _tls: u64,
+        tls: u64,
     ) -> SysResult {
         if !clone_flags_ok(flags) {
             return SysResult::Value(errno(LINUX_ENOSYS));
@@ -2582,17 +2657,15 @@ impl Process {
             // two harts, so threads are the native engine's alone for now.
             return SysResult::Value(errno(LINUX_ENOSYS));
         }
-        // TODO(tls): `CLONE_SETTLS`'s `tls` is accepted and dropped. The guest
-        // reads its thread pointer from an `adrp` immediate baked in at load
-        // time, so every thread still sees the main thread's block, and a guest
-        // that uses TLS from a second thread will corrupt it. Making the thread
-        // pointer per-thread is the TLS phase.
         SysResult::Clone(CloneOp {
             sp,
             parent_tid: if flags & LINUX_CLONE_PARENT_SETTID != 0 { parent_tid } else { 0 },
             child_tid: if flags & LINUX_CLONE_CHILD_SETTID != 0 { child_tid } else { 0 },
             clear_tid: if flags & LINUX_CLONE_CHILD_CLEARTID != 0 { child_tid } else { 0 },
             sig_blocked: thread.sig_blocked,
+            // Without `CLONE_SETTLS` the child shares the process's pointer,
+            // which is what a bare `clone` means.
+            tls: if flags & LINUX_CLONE_SETTLS != 0 { tls } else { 0 },
         })
     }
 
@@ -2613,15 +2686,16 @@ impl Process {
             Some(at) => mem.read_u64(at),
             None => Err(String::new()),
         };
-        let (flags, child_tid, parent_tid, exit_signal, stack, stack_size) = match (
+        let (flags, child_tid, parent_tid, exit_signal, stack, stack_size, tls) = match (
             field(CLONE_ARGS_FLAGS),
             field(CLONE_ARGS_CHILD_TID),
             field(CLONE_ARGS_PARENT_TID),
             field(CLONE_ARGS_EXIT_SIGNAL),
             field(CLONE_ARGS_STACK),
             field(CLONE_ARGS_STACK_SIZE),
+            field(CLONE_ARGS_TLS),
         ) {
-            (Ok(f), Ok(c), Ok(p), Ok(e), Ok(s), Ok(ss)) => (f, c, p, e, s, ss),
+            (Ok(f), Ok(c), Ok(p), Ok(e), Ok(s), Ok(ss), Ok(t)) => (f, c, p, e, s, ss, t),
             _ => return SysResult::Value(errno(LINUX_EFAULT)),
         };
         if exit_signal != 0 {
@@ -2634,7 +2708,7 @@ impl Process {
             Some(sp) => sp,
             None => return SysResult::Value(errno(LINUX_EINVAL)),
         };
-        self.clone_thread(thread, flags, sp, parent_tid, child_tid, 0)
+        self.clone_thread(thread, flags, sp, parent_tid, child_tid, tls)
     }
 
     /// `tgkill` for a thread that is not the caller: the host delivers the
@@ -2726,8 +2800,19 @@ pub(crate) const NATIVE_SYMBOLS: &[(&str, NativeFn)] = &[
 ///
 /// TODO(tls): one value for the whole process until the thread pointer is
 /// per-thread.
-fn native_pthread_self(rt: &mut Process, _thread: &mut Thread, _mem: &mut dyn Mem) -> u64 {
-    rt.tp
+/// This thread's thread pointer. The main thread stores 0 and means "the
+/// process's", because its `Thread` is a `const` thread-local that cannot read
+/// the runtime.
+fn thread_tp(rt: &Process, thread: &Thread) -> u64 {
+    if thread.tp == 0 {
+        rt.tp
+    } else {
+        thread.tp
+    }
+}
+
+fn native_pthread_self(rt: &mut Process, thread: &mut Thread, _mem: &mut dyn Mem) -> u64 {
+    thread_tp(rt, thread)
 }
 
 fn native_getpid(_rt: &mut Process, _thread: &mut Thread, _mem: &mut dyn Mem) -> u64 {
@@ -2736,6 +2821,13 @@ fn native_getpid(_rt: &mut Process, _thread: &mut Thread, _mem: &mut dyn Mem) ->
 
 fn native_gettid(_rt: &mut Process, thread: &mut Thread, _mem: &mut dyn Mem) -> u64 {
     thread.tid()
+}
+
+/// The destination register a `brk #(BRK_TPIDR + rt)` names, if it names one.
+/// `rt == 31` is `xzr` and never traps, so it is not a register here.
+fn tpidr_reg(imm: u16) -> Option<u32> {
+    let rt = imm.checked_sub(aarch64::BRK_TPIDR)? as u32;
+    (rt < 31).then_some(rt)
 }
 
 /// The index of the native symbol a `brk` immediate names, if it names one.
@@ -3090,6 +3182,7 @@ extern "C" fn child_entry(arg: *mut c_void) -> *mut c_void {
             tid: start.tid,
             clear_tid: start.op.clear_tid,
             sig_blocked: start.op.sig_blocked,
+            tp: start.op.tls,
             start_regs: start.regs,
             ..Thread::new()
         }
@@ -3305,6 +3398,12 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
             (NATIVE_SYMBOLS[i].1)(&mut rt, thread, &mut HostMem)
         });
         sys::uc_set(uc, sys::UC_X0, ret);
+        sys::uc_set(uc, sys::UC_PC, pc + 4);
+    } else if let Some(rt) = imm.and_then(tpidr_reg) {
+        // A rewritten `mrs x<rt>, tpidr_el0`. The pointer is per-thread, so the
+        // instruction cannot carry it; the trap names the destination instead.
+        let tp = with_thread(|thread| thread_tp(&runtime(), thread));
+        sys::uc_set(uc, sys::UC_X0 + 8 * rt as usize, tp);
         sys::uc_set(uc, sys::UC_PC, pc + 4);
     } else if imm == Some(aarch64::BRK_THREAD_START) {
         // A new guest thread's first instruction. The register file the parent

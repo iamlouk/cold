@@ -1,0 +1,18 @@
+; The two syscalls glibc's startup path needs that cold answers itself: `rseq`
+; and `madvise`.
+;
+; `rseq` has to *succeed*. glibc 2.36 registers a restartable-sequence area from
+; every new thread and treats `ENOSYS` as fatal ("rseq registration failed"), not
+; as "not available", so a loader that does not implement it cannot start a
+; thread at all — which is why this is a startup test and not a curiosity.
+;
+; `madvise` is forwarded to the host, and the advice numbers differ between Linux
+; and Darwin (`MADV_FREE` is 8 on Linux, 5 on Darwin), so a pass-through would
+; silently turn one into the other. The fixture also pins the two `EINVAL` cases:
+; an advice cold does not know, and an unaligned address.
+; RUN: mkdir -p %t.d
+; RUN: %cold load --arch aarch64 --run %fixtures/syscalls.elf 2>&1 | %FileCheck %s
+
+; The guest writes before the loader prints its report, so this comes first.
+; CHECK: {{^}}syscalls{{$}}
+; CHECK: guest exit code: 0

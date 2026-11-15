@@ -67,7 +67,8 @@
 ; libc's DT_INIT and DT_INIT_ARRAY, run from the entry stub before main.
 ; CHECK: initialisers: 2
 
-; The link map cold builds for glibc's startup. 11 slots is what this binary's
-; _DYNAMIC has; a regression in the tag-to-slot mapping changes the number.
-; CHECK: rtld: 11 l_info slot(s) filled
+; The link maps cold builds for glibc's startup. The number is the largest
+; `l_info` fill across the three images, and 17 is what this sysroot's ld.so
+; carries; a regression in the tag-to-slot mapping changes it.
+; CHECK: rtld: 17 l_info slot(s) filled
 ; CHECK: guest exit code: 0

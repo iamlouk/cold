@@ -1,0 +1,18 @@
+; A real glibc pthread guest: `pthread_create` and `pthread_join` through libc's
+; own implementation, not through cold's `clone` shims.
+;
+; This is the acceptance test for per-thread TLS. glibc allocates a `struct
+; pthread`, builds the child's TLS block and passes it as `CLONE_SETTLS`; until
+; cold honours that argument every thread shares the main thread's TCB and
+; `pthread_create` faults before it reaches a syscall.
+;
+; The `__thread` variable is what makes it a TLS test rather than a thread test:
+; each thread must see its own copy, and the main thread's must survive the
+; worker's store.
+; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %fixtures/pthreads.elf | %FileCheck %s
+
+; CHECK: main tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=1
+; CHECK: pthread_create rc=0
+; CHECK: worker 7 tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=700
+; CHECK: pthread_join rc=0 ret=70
+; CHECK: main tls after=1

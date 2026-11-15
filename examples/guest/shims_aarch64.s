@@ -25,27 +25,41 @@ _start:
     mov  x8, #94            // SYS_exit_group
     svc  #0
 
-// i64 clone_thread_flags(void *stack, u32 *parent_tid, u32 *child_tid,
-//                        void (*fn)(void *), void *arg, u64 flags)
+// i64 clone_thread_tls(void *stack, u32 *parent_tid, u32 *child_tid,
+//                      void (*fn)(void *), void *arg, u64 flags, void *tls)
 //
 // Returns the child's tid in the parent. The child never returns: it calls
 // `fn(arg)` on the new stack and then `exit`s.
+//
+// `tls` is the child's thread pointer, which `CLONE_SETTLS` installs. aarch64's
+// `clone` takes it in x3, *before* `child_tid` in x4 — the opposite of x86_64,
+// and the one place the two ABIs disagree about this syscall.
+    .globl clone_thread_tls
+clone_thread_tls:
+    b    2f
+
+// i64 clone_thread_flags(...) — the same, with no thread pointer of its own, so
+// the child inherits the process's.
     .globl clone_thread_flags
 clone_thread_flags:
+    mov  x6, #0
+2:
     stp  x29, x30, [sp, #-16]!
     mov  x29, sp
     stp  x19, x20, [sp, #-16]!
     stp  x21, x22, [sp, #-16]!
+    stp  x23, x24, [sp, #-16]!
     // Callee-saved, so the child inherits them across the `svc`.
     mov  x19, x3            // fn
     mov  x20, x4            // arg
     mov  x21, x1            // parent_tid
     mov  x22, x2            // child_tid
+    mov  x23, x6            // tls
     mov  x1, x0             // the child's sp
     mov  x0, x5             // flags
-    mov  x2, x21
-    mov  x3, x22
-    mov  x4, #0
+    mov  x2, x21            // parent_tid
+    mov  x3, x23            // tls
+    mov  x4, x22            // child_tid
     mov  x8, #220           // SYS_clone
     svc  #0
     cbnz x0, 1f
@@ -64,7 +78,8 @@ clone_thread_flags:
     mov  x8, #93            // SYS_exit, if fn returned
     svc  #0
 
-1:  ldp  x21, x22, [sp], #16
+1:  ldp  x23, x24, [sp], #16
+    ldp  x21, x22, [sp], #16
     ldp  x19, x20, [sp], #16
     ldp  x29, x30, [sp], #16
     ret

@@ -83,6 +83,7 @@ extern "C" {
     ) -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> i32;
     fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+    fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
     fn pthread_jit_write_protect_np(enabled: i32);
     fn getpagesize() -> i32;
     #[cfg(target_os = "macos")]
@@ -723,6 +724,24 @@ pub fn mmap_at(addr: u64, len: usize, prot: i32, flags: i32) -> Result<u64, i32>
 
 pub fn munmap_range(addr: u64, len: usize) -> Result<(), i32> {
     if unsafe { munmap(addr as *mut c_void, len) } != 0 {
+        return Err(last_errno());
+    }
+    Ok(())
+}
+
+// Darwin's `madvise` advice numbers. They agree with Linux's up to
+// `MADV_WILLNEED` and diverge after it (`MADV_FREE` is 5 here, 8 on Linux).
+pub const MADV_NORMAL: i32 = 0;
+pub const MADV_RANDOM: i32 = 1;
+pub const MADV_SEQUENTIAL: i32 = 2;
+pub const MADV_WILLNEED: i32 = 3;
+pub const MADV_DONTNEED: i32 = 4;
+pub const MADV_FREE: i32 = 5;
+
+/// The host's `madvise`. The advice is already translated: Darwin's numbering
+/// differs from Linux's above `MADV_WILLNEED`.
+pub fn madvise_range(addr: u64, len: usize, advice: i32) -> Result<(), i32> {
+    if unsafe { madvise(addr as *mut c_void, len, advice) } != 0 {
         return Err(last_errno());
     }
     Ok(())

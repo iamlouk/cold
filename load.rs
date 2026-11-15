@@ -144,6 +144,9 @@ pub(crate) struct Image {
 /// choice: the block starts at `TP + tp_offset`.
 pub(crate) struct TlsSeg {
     offset: u64,
+    /// The segment's link-time address. A relocation names its target by vaddr,
+    /// so this is what decides whether a relocation lands in the block.
+    vaddr: u64,
     filesz: u64,
     memsz: u64,
     align: u64,
@@ -457,6 +460,7 @@ impl Image {
         }
         self.tls = Some(TlsSeg {
             offset: p.offset,
+            vaddr: p.vaddr,
             filesz: p.filesz,
             memsz: p.memsz,
             align: p.align,
@@ -466,6 +470,25 @@ impl Image {
         Ok(())
     }
 
+}
+
+/// Where a relocation whose link-time target is `offset` must be written.
+///
+/// A `PT_TLS` segment is loaded twice: once as part of its `PT_LOAD`, and once as
+/// the module's block in the shared TLS region. A relocation that targets
+/// `.tdata` has to land in the *block*, because that is the copy the guest reads
+/// through its thread pointer — the `PT_LOAD` copy is dead. A `.tdata` holding a
+/// pointer (glibc's `_nl_current_default_domain` is one) is otherwise left
+/// unrelocated, and the guest dereferences a link-time address.
+///
+/// `tp` is the region's base, or 0 when the image has no block.
+fn reloc_target(tls: Option<&TlsSeg>, bias: u64, offset: u64, tp: u64) -> u64 {
+    match tls {
+        Some(t) if tp != 0 && offset >= t.vaddr && offset < t.vaddr + t.filesz => {
+            tp + t.tp_offset + (offset - t.vaddr)
+        }
+        _ => bias + offset,
+    }
 }
 
 /// One defined dynamic symbol. `value` is an offset, not an address: for a TLS
@@ -678,8 +701,18 @@ pub fn load(
         img.describe_tls(&*a)?;
     }
     let tp = setup_tls_region(&mut images, &*a, mem)?;
+    // Every `mrs tpidr_el0` in the guest is a trap that reads the runtime's
+    // thread pointer, and the loader runs guest code before `run_guest` builds
+    // the rest of the runtime: ifunc resolvers, `__libc_early_init`. Publish the
+    // pointer as soon as the block exists, or the first of those reads TLS at
+    // address 0.
+    runtime::set_tp(tp);
 
     let scope = Scope::build(&images);
+    install_tls_geometry(&images, &scope, &*a, mem)?;
+    // Before any guest code runs: an ifunc resolver or `__libc_early_init` may
+    // allocate or lock, and ld.so's pointers are NULL until this is done.
+    let rtld_hooks = install_rtld_hooks(&images, &scope, mem)?;
     let mut relocs_skipped = Vec::new();
     let all = 0..images.len();
     // cold's own implementations of guest symbols. Only the native engine can
@@ -697,9 +730,10 @@ pub fn load(
         &*a,
         mem,
         native_base,
+        tp,
         &mut relocs_skipped,
     )?;
-    let (svc_patched, tp_patched) = patch_and_seal(&images, all.clone(), arch, tp, mem)?;
+    let (svc_patched, tp_patched) = patch_and_seal(&images, all.clone(), arch, mem)?;
     // Only call the resolvers when we are actually going to run: they are guest
     // code, and `cold load` without --run must not execute anything.
     // An ifunc resolver is guest code, so only the native engine can call it.
@@ -725,6 +759,13 @@ pub fn load(
             pending_ifunc.len()
         ));
     };
+    // ld.so calls this from `_dl_start`, before any initialiser. It is guest
+    // code, so only the native engine can run it.
+    let early_init = if run && arch == ArchKind::AArch64 {
+        call_libc_early_init(&images, &scope)?
+    } else {
+        false
+    };
     let entry = images[0].entry();
     let inits = init_functions(&images, all, mem)?;
 
@@ -745,6 +786,12 @@ pub fn load(
         .collect();
     verify.push(format!("TLS: tp={tp:#x} blocks {}", blocks.join(" ")));
     verify.push(format!("tp patched: {tp_patched}"));
+    if early_init {
+        verify.push("libc early init: called".to_string());
+    }
+    if rtld_hooks != 0 {
+        verify.push(format!("rtld hooks: {rtld_hooks} pointer(s)"));
+    }
     if !inits.run.is_empty() {
         // The flat path never runs them: a static guest's own libc runs its
         // DT_INIT_ARRAY, and a dynamic one would need the loader to play ld.so,
@@ -1048,6 +1095,11 @@ pub(crate) type PendingIfunc = (u64, u64, &'static str);
 ///
 /// `group` is a range because `dlopen` relocates only what it just loaded, and
 /// the images it loads are appended to the end of the list.
+///
+/// `tp` is the shared TLS region's base, so a relocation that targets a
+/// `PT_TLS` segment lands in the module's block rather than in the dead
+/// `PT_LOAD` copy. See [`reloc_target`].
+#[allow(clippy::too_many_arguments)] // one call site per engine, and every argument is distinct
 pub(crate) fn relocate(
     images: &[Image],
     group: Range<usize>,
@@ -1055,24 +1107,42 @@ pub(crate) fn relocate(
     a: &dyn Arch,
     mem: &mut dyn Mem,
     native_base: u64,
+    tp: u64,
     skipped: &mut Vec<u32>,
 ) -> Result<(usize, Vec<PendingIfunc>), String> {
     let mut irel = Vec::new();
     let mut applied = 0;
     // Libraries first, then main: both see the full scope.
-    for idx in group.rev() {
+    for idx in group.clone().rev() {
         let img = &images[idx];
         let Some(d) = &img.dyninfo else { continue };
         for (off, size) in [(d.rela, d.relasz), (d.jmprel, d.pltrelsz)] {
             if off != 0 && size != 0 {
                 applied += apply_rela_table(
-                    images, idx, off, size, scope, a, mem, native_base, &mut irel, skipped,
+                    images, idx, off, size, scope, a, mem, native_base, tp, &mut irel, skipped,
                 )?;
             }
         }
         if d.relr != 0 && d.relrsz != 0 {
-            applied += apply_relr_table(images, idx, d.relr, d.relrsz, mem)?;
+            applied += apply_relr_table(images, idx, d.relr, d.relrsz, tp, mem)?;
         }
+    }
+    // A relocation whose target is in `PT_TLS` was applied to the live TLS
+    // block, not to the image's own `.tdata` — see [`reloc_target`]. That copy
+    // is the one the main thread reads, but `l_tls_initimage` points at the
+    // image, and `_dl_allocate_tls_init` copies *that* into every new thread's
+    // block. Left alone it holds the link-time values, so a second thread sees
+    // an unrelocated pointer and faults on it. ld.so relocates `.tdata` in
+    // place and has no second copy; cold refreshes the image from the block,
+    // which is the same bytes.
+    for idx in group {
+        let img = &images[idx];
+        let Some(t) = img.tls.as_ref() else { continue };
+        if t.filesz == 0 {
+            continue;
+        }
+        let bytes = mem.bytes(tp + t.tp_offset, t.filesz as usize)?.to_vec();
+        mem.copy_to(img.bias + t.vaddr, &bytes)?;
     }
     Ok((applied, irel))
 }
@@ -1121,6 +1191,7 @@ fn apply_rela_table(
     a: &dyn Arch,
     mem: &mut dyn Mem,
     native_base: u64,
+    tp: u64,
     irelative_out: &mut Vec<PendingIfunc>,
     skipped: &mut Vec<u32>,
 ) -> Result<usize, String> {
@@ -1144,7 +1215,7 @@ fn apply_rela_table(
                 img.min_vaddr() + img.span()
             ));
         }
-        let target = img.bias + offset;
+        let target = reloc_target(img.tls.as_ref(), img.bias, offset, tp);
         let kind = a.dyn_kind(rtype);
         // Resolve the symbol once; every kind except RELATIVE and IRELATIVE
         // needs it, and the owner decides what its `st_value` means.
@@ -1351,9 +1422,36 @@ pub(crate) mod linkmap {
     pub const L_PHDR: u64 = 0x2a8;
     pub const L_ENTRY: u64 = 0x2b0;
     pub const L_PHNUM: u64 = 0x2b8;
-    /// The name string, placed after the map in the same page.
-    pub const NAME: u64 = 0x300;
-    pub const SIZE: usize = 0x400;
+    /// `l_tls_initimage` .. `l_tls_modid`: what `_dl_allocate_tls_init` copies
+    /// from, and where it copies to. `l_tls_offset` is TP-relative, which is the
+    /// same number cold calls `tp_offset`, so the two layouts agree by
+    /// construction.
+    pub const L_TLS_INITIMAGE: u64 = 0x478;
+    pub const L_TLS_INITIMAGE_SIZE: u64 = 0x480;
+    pub const L_TLS_BLOCKSIZE: u64 = 0x488;
+    pub const L_TLS_ALIGN: u64 = 0x490;
+    pub const L_TLS_FIRSTBYTE_OFFSET: u64 = 0x498;
+    pub const L_TLS_OFFSET: u64 = 0x4a0;
+    pub const L_TLS_MODID: u64 = 0x4a8;
+    /// The name string, placed after the struct so it cannot collide with a
+    /// field cold does not fill. The real `struct link_map` ends at 0x4b0.
+    pub const NAME: u64 = 0x500;
+    pub const SIZE: usize = 0x600;
+}
+
+/// `struct dtv_slotinfo_list` / `struct dtv_slotinfo`: the modid table
+/// `_dl_allocate_tls_init` walks to find each module's TLS block.
+///
+/// `slotinfo[0]` is modid 0, which no module owns, and must stay NULL. cold
+/// assigns modids 1, 2, ... in load order, so the table is one node with no
+/// successor and `slotinfo[modid]` names the module that owns that modid.
+pub(crate) mod dtv_slotinfo {
+    pub const LEN: u64 = 0x00;
+    pub const NEXT: u64 = 0x08;
+    pub const SLOTINFO: u64 = 0x10;
+    pub const ENTRY_SIZE: u64 = 0x10;
+    pub const GEN: u64 = 0x00;
+    pub const MAP: u64 = 0x08;
 }
 
 /// `_rtld_global`'s first namespace, `_dl_ns[0]` — the only one cold fills in.
@@ -1364,6 +1462,151 @@ pub(crate) mod rtld {
     pub const NS0_LOADED: u64 = 0x00;
     /// `_dl_ns[0]._ns_nloaded`: how many objects that namespace holds.
     pub const NS0_NLOADED: u64 = 0x08;
+    /// `_dl_stack_used`, `_dl_stack_user`, `_dl_stack_cache`: the three
+    /// `list_t`s `pthread_create` walks to find a reusable stack. Each is
+    /// circular and empty when it points at itself, which is what
+    /// `INIT_LIST_HEAD` does — and what `__pthread_initialize_minimal_internal`
+    /// would have done had cold run it. Left zeroed, `pthread_create` follows a
+    /// NULL `next` and faults.
+    pub const STACK_LISTS: [u64; 3] = [0x1160, 0x1170, 0x1180];
+    /// `GL(dl_tls_max_dtv_idx)`: the highest modid in use. `allocate_dtv` sizes
+    /// the dtv from it, and `_dl_allocate_tls_init` grows the dtv when the
+    /// thread's copy is shorter.
+    pub const TLS_MAX_DTV_IDX: u64 = 0x1120;
+    /// `GL(dl_tls_dtv_slotinfo_list)`: the head of the modid table. Left NULL,
+    /// `_dl_allocate_tls_init` dereferences it and faults at address 0.
+    pub const TLS_DTV_SLOTINFO_LIST: u64 = 0x1128;
+    /// `GL(dl_tls_generation)`: bumped whenever a module with TLS is added.
+    /// `_dl_allocate_tls_init` refuses a slotinfo entry newer than this.
+    pub const TLS_GENERATION: u64 = 0x1150;
+}
+
+/// The two `_rtld_global_ro` fields that describe the static TLS block.
+///
+/// `_dl_determine_tlsoffset` fills them in while relocating, and `allocate_stack`
+/// reads them to size a new thread's stack. cold relocates itself, so they stay
+/// zero — and `allocate_stack` then computes `ALIGN_UP(size, 0)`, which is 0, and
+/// trips its own `assert (size != 0)`.
+///
+/// Offsets are glibc 2.36 aarch64, read off `_dl_get_tls_static_info`, which is
+/// nothing but `*sizep = GLRO(dl_tls_static_size); *alignp = GLRO(dl_tls_static_align)`.
+pub(crate) mod tls_glibc {
+    /// `GLRO(dl_pagesize)`. `getpagesize` reads it and falls back to a syscall
+    /// when it is zero, but `__libc_early_init` reads it directly.
+    pub const RTLD_GLOBAL_RO_PAGESIZE: u64 = 0x18;
+    pub const RTLD_GLOBAL_RO_TLS_STATIC_SIZE: u64 = 0x1d0;
+    pub const RTLD_GLOBAL_RO_TLS_STATIC_ALIGN: u64 = 0x1d8;
+    /// glibc's own floor for the block's alignment (`_dl_determine_tlsoffset`
+    /// starts `max_align` at 32).
+    pub const MIN_ALIGN: u64 = 32;
+}
+
+/// Tell ld.so how big the static TLS block is and how it is aligned.
+///
+/// cold owns the layout — `setup_tls_region` places every module's block — so
+/// this is the loader reporting its own decision, not a value it has to guess.
+/// `tp_offset` is already the number glibc calls `l_tls_offset`, and it starts at
+/// the 16-byte `tcbhead_t` for the same reason glibc's does.
+pub(crate) fn install_tls_geometry(
+    images: &[Image],
+    scope: &Scope,
+    a: &dyn Arch,
+    mem: &mut dyn Mem,
+) -> Result<(), String> {
+    let Some(ro) = sym_addr(images, scope, "_rtld_global_ro") else {
+        // No ld.so: a static guest's own libc sets up its TLS.
+        return Ok(());
+    };
+    let mut end = a.tls_tcb_size();
+    let mut align = tls_glibc::MIN_ALIGN;
+    for img in images {
+        let Some(tls) = &img.tls else { continue };
+        end = end.max(tls.tp_offset + tls.memsz);
+        align = align.max(tls.align);
+    }
+    mem.write_u64(ro + tls_glibc::RTLD_GLOBAL_RO_PAGESIZE, PAGE_SIZE)?;
+    mem.write_u64(ro + tls_glibc::RTLD_GLOBAL_RO_TLS_STATIC_SIZE, align_up(end, align))?;
+    mem.write_u64(ro + tls_glibc::RTLD_GLOBAL_RO_TLS_STATIC_ALIGN, align)?;
+    Ok(())
+}
+
+/// The two tables of function pointers ld.so fills in at startup, and that cold
+/// has to fill in instead because it plays ld.so and never runs `_dl_start`.
+///
+/// Both live in `.data.rel.ro` just before `_rtld_global_ro`, which is the only
+/// anchor available: ld.so is stripped. Offsets are glibc 2.36 aarch64.
+pub(crate) mod rtld_hooks {
+    /// `struct rtld_malloc`. ld.so cannot call libc's `malloc` before libc is
+    /// relocated, so it starts on `__minimal_malloc` and
+    /// `__rtld_malloc_init_real` swaps in the real ones once the main map is
+    /// ready. Nothing performs the swap under cold, and `allocate_dtv` then
+    /// calls a NULL `calloc`.
+    pub const MALLOC_FROM_RTLD_GLOBAL_RO: u64 = 0x68;
+    pub const CALLOC: u64 = 0x00;
+    pub const FREE: u64 = 0x08;
+    pub const MALLOC: u64 = 0x10;
+    pub const REALLOC: u64 = 0x18;
+
+    /// `__rtld_lock_lock_recursive` / `__rtld_lock_unlock_recursive`. ld.so
+    /// starts them on a no-op stub and `__rtld_mutex_init` swaps in libc's
+    /// `pthread_mutex_lock`/`unlock`. `_dl_allocate_tls_init` takes
+    /// `dl_load_lock` through them, so a NULL here is a jump to address 0.
+    pub const MUTEX_FROM_RTLD_GLOBAL_RO: u64 = 0x48;
+    pub const LOCK: u64 = 0x00;
+    pub const UNLOCK: u64 = 0x08;
+}
+
+/// Fill in ld.so's function-pointer tables from libc, which is what
+/// `__rtld_malloc_init_real` and `__rtld_mutex_init` do.
+///
+/// ld.so exports none of these names, so the scope lookup finds libc's.
+pub(crate) fn install_rtld_hooks(
+    images: &[Image],
+    scope: &Scope,
+    mem: &mut dyn Mem,
+) -> Result<usize, String> {
+    let Some(ro) = sym_addr(images, scope, "_rtld_global_ro") else {
+        // No ld.so: a static guest's own libc sets up its own TLS and locks.
+        return Ok(0);
+    };
+    let mut n = 0;
+    for (from_ro, off, name) in [
+        (rtld_hooks::MALLOC_FROM_RTLD_GLOBAL_RO, rtld_hooks::CALLOC, "calloc"),
+        (rtld_hooks::MALLOC_FROM_RTLD_GLOBAL_RO, rtld_hooks::FREE, "free"),
+        (rtld_hooks::MALLOC_FROM_RTLD_GLOBAL_RO, rtld_hooks::MALLOC, "malloc"),
+        (rtld_hooks::MALLOC_FROM_RTLD_GLOBAL_RO, rtld_hooks::REALLOC, "realloc"),
+        (rtld_hooks::MUTEX_FROM_RTLD_GLOBAL_RO, rtld_hooks::LOCK, "pthread_mutex_lock"),
+        (rtld_hooks::MUTEX_FROM_RTLD_GLOBAL_RO, rtld_hooks::UNLOCK, "pthread_mutex_unlock"),
+    ] {
+        if let Some(f) = sym_addr(images, scope, name) {
+            mem.write_u64(ro - from_ro + off, f)?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// Call libc's `__libc_early_init`, which ld.so calls from `_dl_start`.
+///
+/// It is the only thing that fills in `__default_pthread_attr` — the default
+/// stack size and guard size `pthread_create` reads. A shared libc has no
+/// `__pthread_initialize_minimal` at all, so nothing else does it, and
+/// `allocate_stack` then computes a zero-sized stack and trips its own
+/// `assert (size != 0)`.
+///
+/// It reads `GLRO(dl_pagesize)` and the two TLS fields, so it has to run after
+/// [`install_tls_geometry`]. It is guest code, so the trap handler has to be
+/// live: it calls `getrlimit64`.
+pub(crate) fn call_libc_early_init(images: &[Image], scope: &Scope) -> Result<bool, String> {
+    let Some(f) = sym_addr(images, scope, "__libc_early_init") else {
+        return Ok(false);
+    };
+    sys::install_trap_handler(runtime::trap_handler)?;
+    // `bool initial`: ld.so passes true, and so does cold — this is the first
+    // and only call.
+    let init: extern "C" fn(i32) = unsafe { std::mem::transmute(f as usize) };
+    init(1);
+    Ok(true)
 }
 
 /// A symbol's runtime address, if the scope defines it.
@@ -1429,8 +1672,9 @@ pub(crate) struct RtldGlobal {
     pub(crate) slots: usize,
 }
 
-/// Build the main image's `struct link_map` and install it in ld.so's
-/// `_rtld_global`, so glibc's `__libc_start_main` can find the image.
+/// Build every image's `struct link_map` and install the namespace in ld.so's
+/// `_rtld_global`, so glibc's `__libc_start_main` can find the main image and
+/// `_dl_allocate_tls_init` can find every module's TLS block.
 ///
 /// `stack_top` is the initial `sp`: glibc reads it back through
 /// `__libc_stack_end`, and derives `_dl_argv` from it.
@@ -1444,16 +1688,74 @@ pub(crate) fn setup_rtld_global(
     let Some(rtld_global) = sym_addr(images, scope, "_rtld_global") else {
         return Ok(none);
     };
-    let (map, slots) = build_link_map(&images[0], mem)?;
-    if map == 0 {
+    // One map per image, chained the way `_dl_map_object` would chain them: the
+    // namespace's list is what `dlsym(RTLD_DEFAULT)` and `_dl_fini` walk, and
+    // `dlopen` appends to it.
+    let mut maps = Vec::with_capacity(images.len());
+    let mut slots = 0;
+    for img in images {
+        let (map, n) = build_link_map(img, mem)?;
+        slots = slots.max(n);
+        maps.push(map);
+    }
+    let live: Vec<u64> = maps.iter().copied().filter(|&m| m != 0).collect();
+    let Some(&main_map) = live.first() else {
         return Ok(none);
+    };
+    for (i, &map) in live.iter().enumerate() {
+        mem.write_u64(map + linkmap::L_NEXT, live.get(i + 1).copied().unwrap_or(0))?;
+        mem.write_u64(map + linkmap::L_PREV, if i == 0 { 0 } else { live[i - 1] })?;
     }
 
-    // `_dl_ns[0]`: the base namespace, holding just the main image. `_dl_nns`
-    // stays zero, so `_dl_fini` walks nothing — cold runs the initialisers
-    // itself and registers no finaliser.
-    mem.write_u64(rtld_global + rtld::NS0_LOADED, map)?;
-    mem.write_u32(rtld_global + rtld::NS0_NLOADED, 1)?;
+    // `_dl_ns[0]`: the base namespace. `_dl_nns` stays zero, so `_dl_fini` walks
+    // nothing — cold runs the initialisers itself and registers no finaliser.
+    mem.write_u64(rtld_global + rtld::NS0_LOADED, main_map)?;
+    mem.write_u32(rtld_global + rtld::NS0_NLOADED, live.len() as u32)?;
+
+    // The modid table. `_dl_allocate_tls_init` walks it to find each module's
+    // block, so a module with a `PT_TLS` and no entry here gets a zeroed block
+    // instead of its `.tdata` — which is what a `__thread` variable reads.
+    let mut tls_maps = Vec::new();
+    for (i, img) in images.iter().enumerate() {
+        let (Some(tls), map) = (&img.tls, maps[i]) else {
+            continue;
+        };
+        if map == 0 {
+            continue;
+        }
+        let modid = tls_maps.len() as u64 + 1;
+        mem.write_u64(map + linkmap::L_TLS_INITIMAGE, img.bias + tls.vaddr)?;
+        mem.write_u64(map + linkmap::L_TLS_INITIMAGE_SIZE, tls.filesz)?;
+        mem.write_u64(map + linkmap::L_TLS_BLOCKSIZE, tls.memsz)?;
+        mem.write_u64(map + linkmap::L_TLS_ALIGN, tls.align)?;
+        mem.write_u64(map + linkmap::L_TLS_FIRSTBYTE_OFFSET, tls.gap)?;
+        mem.write_u64(map + linkmap::L_TLS_OFFSET, tls.tp_offset)?;
+        mem.write_u64(map + linkmap::L_TLS_MODID, modid)?;
+        tls_maps.push((modid, map));
+    }
+    if let Some(&(max_modid, _)) = tls_maps.last() {
+        let len = max_modid + 1;
+        let size = (dtv_slotinfo::SLOTINFO + len * dtv_slotinfo::ENTRY_SIZE) as usize;
+        let node = mem.alloc(size)?;
+        mem.write_u64(node + dtv_slotinfo::LEN, len)?;
+        mem.write_u64(node + dtv_slotinfo::NEXT, 0)?;
+        for (modid, map) in tls_maps {
+            let at = node + dtv_slotinfo::SLOTINFO + modid * dtv_slotinfo::ENTRY_SIZE;
+            mem.write_u64(at + dtv_slotinfo::GEN, 1)?;
+            mem.write_u64(at + dtv_slotinfo::MAP, map)?;
+        }
+        mem.write_u64(rtld_global + rtld::TLS_MAX_DTV_IDX, max_modid)?;
+        mem.write_u64(rtld_global + rtld::TLS_DTV_SLOTINFO_LIST, node)?;
+        mem.write_u64(rtld_global + rtld::TLS_GENERATION, 1)?;
+    }
+
+    // The thread-stack lists, empty. `pthread_create` scans `_dl_stack_cache`
+    // for a stack it can reuse and links the new thread into `_dl_stack_used`;
+    // a zeroed head is a NULL `next`, not an empty list.
+    for at in rtld::STACK_LISTS {
+        mem.write_u64(rtld_global + at, rtld_global + at)?;
+        mem.write_u64(rtld_global + at + 8, rtld_global + at)?;
+    }
 
     // The rest of what libc imports from ld.so. `__libc_enable_secure` is 0
     // because nothing here is setuid; the two guards stay 0, which is a valid
@@ -1467,7 +1769,7 @@ pub(crate) fn setup_rtld_global(
     if let Some(p) = sym_addr(images, scope, "__libc_enable_secure") {
         mem.write_u32(p, 0)?;
     }
-    Ok(RtldGlobal { addr: rtld_global, main_map: map, slots })
+    Ok(RtldGlobal { addr: rtld_global, main_map, slots })
 }
 
 
@@ -1487,6 +1789,7 @@ fn apply_relr_table(
     img_idx: usize,
     off: u64,
     size: u64,
+    tp: u64,
     mem: &mut dyn Mem,
 ) -> Result<usize, String> {
     let img = &images[img_idx];
@@ -1496,7 +1799,7 @@ fn apply_relr_table(
     while (r.pos() as u64) < off + size {
         let entry = r.u64()?;
         if entry & 1 == 0 {
-            n += apply_relr_one(img, entry, mem)?;
+            n += apply_relr_one(img, entry, tp, mem)?;
             next = entry.wrapping_add(8);
             continue;
         }
@@ -1504,7 +1807,7 @@ fn apply_relr_table(
         let mut bit = 0;
         while bitmap != 0 {
             if bitmap & 1 != 0 {
-                n += apply_relr_one(img, next + bit * 8, mem)?;
+                n += apply_relr_one(img, next + bit * 8, tp, mem)?;
             }
             bitmap >>= 1;
             bit += 1;
@@ -1516,7 +1819,7 @@ fn apply_relr_table(
 
 /// One `DT_RELR` target: `*place += bias`. The stored value is the link-time
 /// address, so it is the addend.
-fn apply_relr_one(img: &Image, offset: u64, mem: &mut dyn Mem) -> Result<usize, String> {
+fn apply_relr_one(img: &Image, offset: u64, tp: u64, mem: &mut dyn Mem) -> Result<usize, String> {
     if offset < img.min_vaddr() || offset >= img.min_vaddr() + img.span() {
         return Err(format!(
             "{}: DT_RELR target {offset:#x} is outside the image ({:#x}..{:#x})",
@@ -1525,7 +1828,7 @@ fn apply_relr_one(img: &Image, offset: u64, mem: &mut dyn Mem) -> Result<usize, 
             img.min_vaddr() + img.span()
         ));
     }
-    let target = img.bias + offset;
+    let target = reloc_target(img.tls.as_ref(), img.bias, offset, tp);
     let addend = mem.read_u64(target)?;
     mem.write_u64(target, img.bias.wrapping_add(addend))?;
     Ok(1)
@@ -1600,7 +1903,6 @@ pub(crate) fn patch_and_seal(
     images: &[Image],
     group: Range<usize>,
     arch: ArchKind,
-    tp: u64,
     mem: &mut dyn Mem,
 ) -> Result<(usize, usize), String> {
     if arch != ArchKind::AArch64 {
@@ -1615,7 +1917,7 @@ pub(crate) fn patch_and_seal(
             // Still writable here: the seal below happens after the patch.
             let code = mem.bytes_mut(seg, p.filesz as usize)?;
             patched += aarch64::patch_syscalls(code);
-            tp_patched += aarch64::patch_thread_pointer(code, seg, tp)?;
+            tp_patched += aarch64::patch_thread_pointer(code);
         }
     }
     for img in &images[group] {
@@ -1888,6 +2190,41 @@ impl std::fmt::Display for LoadReport {
 mod tests {
     use super::*;
 
+    /// A `PT_TLS` segment is mapped twice, and only the copy inside the TLS
+    /// region is live. A relocation that targets `.tdata` therefore has to be
+    /// written at `tp + tp_offset + (offset - vaddr)`, not at `bias + offset`.
+    /// glibc's `.tdata` holds `_nl_current_default_domain`, so getting this
+    /// wrong leaves a link-time address in a pointer the guest dereferences.
+    #[test]
+    fn a_tdata_relocation_lands_in_the_tls_block() {
+        let tls = TlsSeg {
+            offset: 0x7e0,
+            vaddr: 0x107e0,
+            filesz: 0x10,
+            memsz: 0x18,
+            align: 8,
+            gap: 0x10,
+            tp_offset: 0x20,
+        };
+        let tp = 0x1000_0000;
+        let bias = 0x2000_0000;
+        // Inside `.tdata`: the block, at the same distance from `tp` the linker
+        // assumed.
+        assert_eq!(
+            reloc_target(Some(&tls), bias, 0x107e8, tp),
+            tp + 0x28,
+            "a .tdata relocation must land in the TLS block"
+        );
+        // Past `filesz` is `.tbss`, which the block zeroes; the `PT_LOAD` copy
+        // is the only thing there, so the plain bias applies.
+        assert_eq!(reloc_target(Some(&tls), bias, 0x107f0, tp), bias + 0x107f0);
+        // Outside the segment entirely.
+        assert_eq!(reloc_target(Some(&tls), bias, 0x1000, tp), bias + 0x1000);
+        // No block (the image has no `PT_TLS`, or the region was not built).
+        assert_eq!(reloc_target(None, bias, 0x107e8, tp), bias + 0x107e8);
+        assert_eq!(reloc_target(Some(&tls), bias, 0x107e8, 0), bias + 0x107e8);
+    }
+
     /// The offsets in `linkmap` are glibc 2.36 aarch64, read off the code that
     /// dereferences them. This pins the one fact the whole `_rtld_global` build
     /// rests on: `__libc_start_main` loads `l_info[DT_INIT]` from `+0xa0`.
@@ -1935,6 +2272,13 @@ mod tests {
             ("l_phdr", linkmap::L_PHDR, 8),
             ("l_entry", linkmap::L_ENTRY, 8),
             ("l_phnum", linkmap::L_PHNUM, 2),
+            ("l_tls_initimage", linkmap::L_TLS_INITIMAGE, 8),
+            ("l_tls_initimage_size", linkmap::L_TLS_INITIMAGE_SIZE, 8),
+            ("l_tls_blocksize", linkmap::L_TLS_BLOCKSIZE, 8),
+            ("l_tls_align", linkmap::L_TLS_ALIGN, 8),
+            ("l_tls_firstbyte_offset", linkmap::L_TLS_FIRSTBYTE_OFFSET, 8),
+            ("l_tls_offset", linkmap::L_TLS_OFFSET, 8),
+            ("l_tls_modid", linkmap::L_TLS_MODID, 8),
             ("name", linkmap::NAME, 1),
         ];
         for (i, (an, ao, al)) in fields.iter().enumerate() {

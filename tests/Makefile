@@ -46,9 +46,9 @@ GLIBCSTART := $(ASM)/glibcstart_aarch64.s
 # Freestanding C fixtures that are complete programs: linked with the shims.
 FREE_EXE := sum args brk badsys badptr bss align tp \
             threads threads3 threadsig tgkill settid \
-            clonerefuse clonenested wx sigfatal init dtinit \
+            clonerefuse clonenested clonesettls wx sigfatal init dtinit \
             futexwait futexeagain futextimeout futexjoin futexrequeue \
-            futexbitset
+            futexbitset syscalls
 # Freestanding C fixtures that are only ever linked into something else, so they
 # are built as objects and the test does the linking.
 FREE_OBJ := main lib weak weaklib
@@ -60,7 +60,7 @@ FREE_ASM := cloneregs weakabs
 FREE_SO := libnative libfoo libinit
 # libc fixtures.
 LIBC_C := hello_glibc identity fileio guestmmap signal signal-external \
-          sigaltstack ioctl crash dlopenmain dlopenrefuse
+          sigaltstack ioctl crash dlopenmain dlopenrefuse pthreads
 
 OBJ := $(addprefix $(BUILD)/,$(addsuffix .o,$(FREE_EXE) $(FREE_OBJ) $(LIB_EXE)))
 ELF := $(addprefix $(BUILD)/,$(addsuffix .elf,$(FREE_EXE) $(FREE_ASM)))

@@ -290,6 +290,10 @@ static inline int wait_zero(volatile u32 *word) {
 // a fixture that wants to vary it (say, to leave out `CLONE_CHILD_SETTID`) uses.
 i64 clone_thread_flags(void *stack, u32 *parent_tid, u32 *child_tid,
                        void (*fn)(void *), void *arg, u64 flags);
+// The same, plus the child's thread pointer for `CLONE_SETTLS`. `clone` takes it
+// in x3, before `child_tid` in x4 — aarch64's order, not x86_64's.
+i64 clone_thread_tls(void *stack, u32 *parent_tid, u32 *child_tid,
+                     void (*fn)(void *), void *arg, u64 flags, void *tls);
 i64 clone3_thread_flags(void *stack, u64 size, u32 *parent_tid, u32 *child_tid,
                         void (*fn)(void *), void *arg, u64 flags);
 

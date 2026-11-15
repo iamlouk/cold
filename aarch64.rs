@@ -50,6 +50,10 @@ pub const BRK_NATIVE: u16 = 0x300;
 /// value rather than a table index: the stub has nothing to encode, because the
 /// register file it needs is already in the thread's own state.
 pub const BRK_THREAD_START: u16 = 0x400;
+/// The `brk` range a rewritten `mrs x<rt>, tpidr_el0` uses: `BRK_TPIDR + rt` is
+/// "put the current thread's thread pointer in x<rt>". One immediate per
+/// register, because the trap has to name the destination.
+pub const BRK_TPIDR: u16 = 0x500;
 
 /// `add sp, x<rn>, #0`, which is how a stub installs a stack pointer.
 const fn mov_sp_x(rn: u32) -> u32 {
@@ -198,47 +202,35 @@ fn page_delta(pc: u64, target: u64) -> Option<i64> {
         .map(|d| d / ADRP_PAGE as i64)
 }
 
-/// `adrp x<rd>, <page of target>`, or `None` if the page is more than 4 GiB away
-/// from the page containing `pc`.
-fn adrp(rd: u32, pc: u64, target: u64) -> Option<u32> {
-    let pages = page_delta(pc, target)?;
-    if !(-(1 << 20)..(1 << 20)).contains(&pages) {
-        return None;
-    }
-    let imm = pages as u32 & 0x1f_ffff;
-    Some(0x9000_0000 | ((imm & 3) << 29) | ((imm >> 2) << 5) | rd)
-}
-
-/// Rewrite every `mrs x<rt>, tpidr_el0` in `code` into `adrp x<rt>, <tp page>`,
-/// and every `msr tpidr_el0, x<rt>` into a `nop`. `pc_base` is the runtime
-/// address of `code[0]`.
+/// Rewrite every `mrs x<rt>, tpidr_el0` in `code` into `brk #(BRK_TPIDR + rt)`,
+/// and every `msr tpidr_el0, x<rt>` into a `nop`.
 ///
 /// macOS reserves `TPIDR_EL0`. EL0 can write it, but the kernel restores its own
 /// value whenever the thread is rescheduled — preemption included, not just
 /// blocking syscalls — so a guest that reads it after being descheduled gets a
-/// small integer instead of its thread pointer. `adrp` reproduces the thread
-/// pointer exactly, because the TLS block is page-aligned: same four bytes, same
-/// register clobbered, no flags touched.
+/// small integer instead of its thread pointer.
+///
+/// The thread pointer is *per thread*, so it cannot be baked into the
+/// instruction the way an `adrp` immediate would be. The trap carries the
+/// destination register in its immediate and the handler writes the current
+/// thread's pointer into that register slot. `rt == 31` is `xzr`, which has no
+/// slot to write, so it becomes a `nop`.
 ///
 /// `msr` becomes a `nop` because the loader owns the thread pointer; a guest that
 /// installs its own (glibc's `TLS_INIT_TP`) would otherwise point it at a block
 /// the loader never filled in.
-pub fn patch_thread_pointer(code: &mut [u8], pc_base: u64, tp: u64) -> Result<usize, String> {
-    if tp & 0xfff != 0 {
-        return Err(format!("TLS block {tp:#x} is not page-aligned"));
-    }
+pub fn patch_thread_pointer(code: &mut [u8]) -> usize {
     let mut patched = 0;
     let mut off = 0usize;
     while off + INSN_SIZE <= code.len() {
         let word = u32::from_le_bytes(code[off..off + INSN_SIZE].try_into().unwrap());
         let rt = word & 0x1f;
         let new = if word & 0xffff_ffe0 == AARCH64_MRS_TPIDR_EL0 {
-            adrp(rt, pc_base + off as u64, tp).ok_or_else(|| {
-                format!(
-                    "TLS block {tp:#x} is more than 4 GiB from the code at {:#x}, so adrp cannot reach it",
-                    pc_base + off as u64
-                )
-            })?
+            if rt == 31 {
+                AARCH64_NOP
+            } else {
+                brk(BRK_TPIDR + rt as u16)
+            }
         } else if word & 0xffff_ffe0 == AARCH64_MSR_TPIDR_EL0 {
             AARCH64_NOP
         } else {
@@ -249,7 +241,7 @@ pub fn patch_thread_pointer(code: &mut [u8], pc_base: u64, tp: u64) -> Result<us
         patched += 1;
         off += INSN_SIZE;
     }
-    Ok(patched)
+    patched
 }
 
 /// `brk #<imm16>`.
@@ -501,45 +493,28 @@ mod tests {
         assert_eq!(brk_imm(0xd65f_03c0), None, "ret");
     }
 
-    /// Where does the `adrp` at word `i` point, given the runtime address of
-    /// `code[0]`?
-    fn adrp_target(code: &[u8], i: usize, pc_base: u64) -> u64 {
-        let w = word(code, i);
-        assert_eq!(w & 0x9f00_0000, 0x9000_0000, "word {i} is not an adrp");
-        let imm = (((w >> 5) & 0x7_ffff) << 2) | ((w >> 29) & 3);
-        let imm = ((imm as i64) << 43) >> 43; // sign-extend from bit 20
-        ((pc_base + (i * 4) as u64) & !0xfff).wrapping_add((imm << 12) as u64)
-    }
-
     #[test]
-    fn patch_thread_pointer_rewrites_mrs_into_adrp() {
-        let tp = 0x1_2345_6000u64;
-        let pc_base = 0x1_0000_0000u64;
+    fn patch_thread_pointer_rewrites_mrs_into_a_trap() {
         let mut code = Vec::new();
         for w in [AARCH64_MRS_TPIDR_EL0 | 8, AARCH64_MSR_TPIDR_EL0 | 31, 0xd65f_03c0] {
             code.extend_from_slice(&w.to_le_bytes());
         }
-        assert_eq!(patch_thread_pointer(&mut code, pc_base, tp).unwrap(), 2);
-        // The `mrs x8` became an `adrp x8` that lands on the block.
-        assert_eq!(word(&code, 0) & 0x1f, 8, "same register");
-        assert_eq!(adrp_target(&code, 0, pc_base), tp);
+        assert_eq!(patch_thread_pointer(&mut code), 2);
+        // The `mrs x8` became a trap that names x8, so the handler knows which
+        // register slot to fill.
+        assert_eq!(brk_imm(word(&code, 0)), Some(BRK_TPIDR + 8));
         // The `msr` became a nop, and the `ret` survived.
         assert_eq!(word(&code, 1), AARCH64_NOP);
         assert_eq!(word(&code, 2), 0xd65f_03c0);
     }
 
+    /// `mrs xzr, tpidr_el0` reads the pointer and throws it away. There is no
+    /// register slot to write, and `UC_X0 + 8*31` is `sp`, so it must not trap.
     #[test]
-    fn patch_thread_pointer_rejects_an_unaligned_block() {
-        let mut code = (AARCH64_MRS_TPIDR_EL0 | 8).to_le_bytes().to_vec();
-        let err = patch_thread_pointer(&mut code, 0x1_0000_0000, 0x1_2345_6008).unwrap_err();
-        assert!(err.contains("not page-aligned"), "{err}");
-    }
-
-    #[test]
-    fn patch_thread_pointer_rejects_a_block_out_of_adrp_range() {
-        let mut code = (AARCH64_MRS_TPIDR_EL0 | 8).to_le_bytes().to_vec();
-        let err = patch_thread_pointer(&mut code, 0x1_0000_0000, 0x100_0000_0000).unwrap_err();
-        assert!(err.contains("more than 4 GiB"), "{err}");
+    fn patch_thread_pointer_turns_a_read_into_xzr_into_a_nop() {
+        let mut code = (AARCH64_MRS_TPIDR_EL0 | 31).to_le_bytes().to_vec();
+        assert_eq!(patch_thread_pointer(&mut code), 1);
+        assert_eq!(word(&code, 0), AARCH64_NOP);
     }
 
     /// The stub must not write `TPIDR_EL0`: while the guest runs, that register

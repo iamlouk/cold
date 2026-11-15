@@ -59,9 +59,9 @@ _start:
     movz x0, #CLONE_FLAGS & 0xffff
     movk x0, #CLONE_FLAGS >> 16, lsl #16
     mov  x2, #0
-    adrp x3, child_word
-    add  x3, x3, :lo12:child_word
-    mov  x4, #0
+    mov  x3, #0             // tls: aarch64 puts it before child_tid
+    adrp x4, child_word
+    add  x4, x4, :lo12:child_word
     mov  x8, #220           // SYS_clone
     svc  #0
     tbnz x0, #63, clone_failed
