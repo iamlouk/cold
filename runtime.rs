@@ -14,8 +14,14 @@
 //! handler (native) or the interpreter's `ecall` hook (rv64), and leaves as a
 //! Darwin one. A syscall that can block does not perform its host call here: it
 //! returns a [`BlockingOp`] so the caller can drop the runtime lock first.
+//!
+//! A guest thread is a host thread. `clone` is emulated inside the SIGTRAP
+//! handler, but `pthread_create` is not async-signal-safe, so the handler jumps
+//! out to `run_guest_body`, which creates the thread in ordinary context and
+//! jumps back. `exit` ends one thread and `exit_group` ends the process.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -76,6 +82,8 @@ const LINUX_SYS_BRK: u64 = 214;
 const LINUX_SYS_MUNMAP: u64 = 215;
 const LINUX_SYS_MMAP: u64 = 222;
 const LINUX_SYS_MPROTECT: u64 = 226;
+const LINUX_SYS_CLONE: u64 = 220;
+const LINUX_SYS_CLONE3: u64 = 435;
 const LINUX_SYS_PRLIMIT64: u64 = 261;
 const LINUX_SYS_GETRANDOM: u64 = 278;
 
@@ -83,6 +91,7 @@ const LINUX_SYS_GETRANDOM: u64 = 278;
 // every other Darwin number through unchanged, because the two systems agree on
 // it.
 const LINUX_ENOENT: u64 = 2;
+const LINUX_ESRCH: u64 = 3;
 const LINUX_EBADF: u64 = 9;
 const LINUX_EAGAIN: u64 = 11;
 const LINUX_ENOMEM: u64 = 12;
@@ -232,6 +241,33 @@ const MAX_GUEST_FDS: usize = 1024;
 const EXIT_UNSUPPORTED_SYSCALL: i32 = 127;
 /// The guest executed a `brk` that is not one of our syscall traps.
 const EXIT_GUEST_TRAP: i32 = 126;
+
+/// The main thread's tid. Linux numbers threads from the process id, and cold
+/// has one process, so the main thread is 1 — which is what `set_tid_address`
+/// has always reported. `clone` hands out 2, 3, ...
+const MAIN_TID: u64 = 1;
+
+// `clone` flags. Only the thread case is supported: a `fork` would need a second
+// address space, which cold does not have.
+const LINUX_CLONE_VM: u64 = 0x100;
+const LINUX_CLONE_VFORK: u64 = 0x4000;
+const LINUX_CLONE_THREAD: u64 = 0x1_0000;
+const LINUX_CLONE_PARENT_SETTID: u64 = 0x10_0000;
+const LINUX_CLONE_CHILD_CLEARTID: u64 = 0x20_0000;
+const LINUX_CLONE_CHILD_SETTID: u64 = 0x100_0000;
+
+/// `struct clone_args`: eleven `__aligned_u64` fields, 88 bytes. `clone3` takes
+/// a size so the kernel can grow it; cold reads through `stack_size` and refuses
+/// a larger struct rather than silently ignoring a field it does not know.
+const CLONE_ARGS_SIZE: u64 = 88;
+const CLONE_ARGS_FLAGS: u64 = 0;
+const CLONE_ARGS_CHILD_TID: u64 = 16;
+const CLONE_ARGS_PARENT_TID: u64 = 24;
+const CLONE_ARGS_EXIT_SIGNAL: u64 = 32;
+const CLONE_ARGS_STACK: u64 = 40;
+const CLONE_ARGS_STACK_SIZE: u64 = 48;
+/// The smallest `size` that covers every field cold reads.
+const CLONE_ARGS_MIN: u64 = CLONE_ARGS_STACK_SIZE + 8;
 
 /// Set by the loader before running: mirror COLD_DEBUG into a flag the signal
 /// handler can read (getenv is not async-signal-safe).
@@ -391,6 +427,23 @@ pub(crate) struct Process {
     /// The `rt_sigreturn` restorer stub, allocated on the first `rt_sigaction`.
     /// One stub serves every thread: it is code, not state.
     sig_restorer: u64,
+    /// The next guest tid to hand out. The main thread is [`MAIN_TID`], so this
+    /// starts one past it.
+    next_tid: u64,
+    /// Live guest threads: guest tid -> host `pthread_t`, as an integer because
+    /// `pthread_t` is a pointer and `Process` lives behind a `Mutex`.
+    ///
+    /// A thread stays here after it has finished, until the main thread joins
+    /// it: `pthread_kill` on a terminated but unjoined thread is well defined,
+    /// and dropping the entry early would leak the host thread.
+    threads: HashMap<u64, usize>,
+    /// Set by `exit_group`, which ends the process rather than one thread. It is
+    /// how `run_guest` knows not to wait for the threads the guest abandoned.
+    exit_code: Option<i32>,
+    /// The stub a new guest thread starts on, allocated on the first `clone`.
+    /// One stub serves every thread: the stack pointer and entry pc arrive as
+    /// arguments.
+    thread_stub: u64,
 }
 
 /// The half of the loader's state that belongs to one thread.
@@ -400,12 +453,19 @@ pub(crate) struct Process {
 /// half. There is one of these per host thread, in a thread-local, so a guest
 /// thread's `rt_sigprocmask` cannot change another's.
 ///
-/// `tp` is deliberately *not* here yet. It is baked into the guest's code as an
-/// `adrp` immediate at load time, so it is one value for the whole process until
-/// the patching learns to be per-thread; see the multithreading plan in the
-/// project memory.
+/// The thread pointer is deliberately *not* here yet. It is baked into the
+/// guest's code as an `adrp` immediate at load time, so it is one value for the
+/// whole process until the patching learns to be per-thread; see the
+/// multithreading plan in the project memory.
 #[derive(Clone, Copy)]
 pub(crate) struct Thread {
+    /// This thread's guest tid. [`MAIN_TID`] for the thread that started the
+    /// guest, which is what a thread-local starts as.
+    tid: u64,
+    /// Where to clear this thread's tid when it exits: `set_tid_address`, or
+    /// `clone`'s `CLONE_CHILD_CLEARTID`. `pthread_join` waits on this word, so
+    /// a thread that never clears it hangs its joiner.
+    clear_tid: u64,
     /// The guest's blocked mask, one bit per Linux signal number. Advisory in
     /// the sense that cold's own handlers are never blocked, but a signal the
     /// guest blocked is held in `sig_pending` rather than delivered.
@@ -420,10 +480,12 @@ pub(crate) struct Thread {
 }
 
 impl Thread {
-    /// A thread that has not run any guest code yet: nothing blocked, nothing
-    /// pending, no handler frame.
+    /// The main thread's state, which is what a thread-local starts as. A thread
+    /// `clone` creates overwrites it with its own tid and clear address.
     const fn new() -> Thread {
         Thread {
+            tid: MAIN_TID,
+            clear_tid: 0,
             sig_blocked: 0,
             sig_pending: 0,
             sig_altstack: None,
@@ -471,14 +533,54 @@ struct Pending {
 pub(crate) enum SysResult {
     /// The value the guest sees in a0 (a negative errno on failure).
     Value(u64),
-    /// The guest asked to exit.
+    /// This thread asked to exit. The caller jumps out of its own
+    /// `run_guest_body`, so one thread's exit does not take the process down.
     Exit(i32),
+    /// `exit_group` from a thread that is not the main one. There is no frame
+    /// that leads back to the report, so the process ends here.
+    ExitProcess(i32),
     /// `rt_sigreturn`: restore the machine from the frame a handler left. Only
     /// the native engine can, because only it has the interrupted context.
     Sigreturn,
     /// The syscall needs a host call that may block. The caller drops the
     /// runtime lock, performs it, and commits the result.
     Blocking(BlockingOp),
+    /// `clone`: a new guest thread. The caller creates it outside the trap
+    /// handler, because `pthread_create` is not async-signal-safe.
+    Clone(CloneOp),
+}
+
+/// A `clone` that needs a host thread.
+///
+/// Everything here is copied out of the guest in `translate`, so the thread can
+/// be created with no lock held and no guest memory to read.
+pub(crate) struct CloneOp {
+    /// The child's stack pointer.
+    sp: u64,
+    /// Where the parent writes the child's tid (`CLONE_PARENT_SETTID`), or 0.
+    parent_tid: u64,
+    /// Where the child writes its own tid (`CLONE_CHILD_SETTID`), or 0.
+    child_tid: u64,
+    /// Where the child clears its tid on exit (`CLONE_CHILD_CLEARTID`), or 0.
+    clear_tid: u64,
+    /// The signal mask the child inherits, which is the parent's.
+    sig_blocked: u64,
+}
+
+/// What a new guest thread needs to start, handed to it through
+/// `pthread_create`'s argument.
+struct ChildStart {
+    tid: u64,
+    /// The guest pc to start at: the instruction after the parent's `brk`.
+    pc: u64,
+    sp: u64,
+    /// Where the parent writes the child's tid (`CLONE_PARENT_SETTID`), or 0.
+    parent_tid: u64,
+    child_tid: u64,
+    clear_tid: u64,
+    sig_blocked: u64,
+    /// The shared entry stub, filled in by `create_thread`.
+    stub: u64,
 }
 
 /// A host call a syscall needs, with everything it needs already copied out of
@@ -508,6 +610,11 @@ pub(crate) enum BlockingOp {
     /// `close`: the entry was already taken out of the table, so no other thread
     /// can reach the descriptor while the host call is in flight.
     Close { host: i32 },
+    /// `tgkill` for another thread. It does not block, but it must not run under
+    /// the runtime lock: the target's `guest_signal_handler` needs that lock to
+    /// build the frame, so signalling it while holding the lock would only park
+    /// the signal until the target's next trap.
+    Signal { handle: usize, sig: i32 },
 }
 
 /// What a [`BlockingOp`] produced.
@@ -561,6 +668,10 @@ impl BlockingOp {
                 Err(e) => Outcome::Err(guest_errno(e)),
             },
             BlockingOp::Close { host } => match sys::close_fd(*host) {
+                Ok(()) => Outcome::Value(0),
+                Err(e) => Outcome::Err(guest_errno(e)),
+            },
+            BlockingOp::Signal { handle, sig } => match sys::signal_host_thread(*handle, *sig) {
                 Ok(()) => Outcome::Value(0),
                 Err(e) => Outcome::Err(guest_errno(e)),
             },
@@ -690,6 +801,21 @@ fn try_runtime() -> Option<MutexGuard<'static, Process>> {
     }
 }
 
+thread_local! {
+    /// The `clone` that jumped out of the trap handler, waiting for
+    /// `pthread_create`. `run_guest_body` takes it and hands the box to the
+    /// child, which is why it is a `Box` and not a value.
+    static PENDING_CLONE: RefCell<Option<Box<ChildStart>>> = const { RefCell::new(None) };
+
+    /// What `create_thread` produced, for the trap handler to put in x0: the
+    /// child's tid, or a negative errno.
+    static CLONE_RESULT: Cell<u64> = const { Cell::new(0) };
+
+    /// The stub and its two arguments, for `enter_child`. A thread-local because
+    /// `run_guest_body` takes a plain `extern "C" fn()`.
+    static CHILD_ENTRY: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
+}
+
 impl Process {
     /// A runtime with no guest in it: the state a syscall can reach before
     /// `run_guest` publishes the real one.
@@ -710,6 +836,10 @@ impl Process {
             heap_brk: 0,
             sigactions: vec![None; LINUX_NSIG as usize],
             sig_restorer: 0,
+            next_tid: MAIN_TID + 1,
+            threads: HashMap::new(),
+            exit_code: None,
+            thread_stub: 0,
         }
     }
 
@@ -1673,17 +1803,39 @@ impl Process {
                     Err(e) => SysResult::Value(guest_errno(e)),
                 }
             }
-            LINUX_SYS_EXIT | LINUX_SYS_EXIT_GROUP => SysResult::Exit(a[0] as i32),
-            // Thread bookkeeping: we are single-threaded, so report a fixed tid.
-            LINUX_SYS_SET_TID_ADDRESS => SysResult::Value(1),
+            // `exit` ends one thread; `exit_group` ends the process. Only the
+            // main thread has a frame that leads back to the report, so
+            // `exit_group` from a worker has to end the process outright.
+            LINUX_SYS_EXIT => SysResult::Exit(a[0] as i32),
+            LINUX_SYS_EXIT_GROUP => {
+                self.exit_code = Some(a[0] as i32);
+                if thread.tid == MAIN_TID {
+                    SysResult::Exit(a[0] as i32)
+                } else {
+                    SysResult::ExitProcess(a[0] as i32)
+                }
+            }
+            // The word is cleared when this thread exits, which is what
+            // `pthread_join` waits on. `clone`'s `CLONE_CHILD_CLEARTID` is the
+            // same mechanism, so both write `clear_tid`.
+            LINUX_SYS_SET_TID_ADDRESS => {
+                thread.clear_tid = a[0];
+                SysResult::Value(thread.tid)
+            }
             LINUX_SYS_SET_ROBUST_LIST => SysResult::Value(0),
             LINUX_SYS_GETPID => SysResult::Value(sys::pid()),
             LINUX_SYS_GETUID => SysResult::Value(sys::uid()),
             LINUX_SYS_GETEUID => SysResult::Value(sys::euid()),
             LINUX_SYS_GETGID => SysResult::Value(sys::gid()),
             LINUX_SYS_GETEGID => SysResult::Value(sys::egid()),
-            // Single-threaded, so the thread id is the process id.
-            LINUX_SYS_GETTID => SysResult::Value(sys::pid()),
+            // The guest's own tid, not the host's: `tgkill` has to be able to
+            // address it, and `set_tid_address` already reports this number.
+            LINUX_SYS_GETTID => SysResult::Value(thread.tid),
+            LINUX_SYS_CLONE => {
+                let (flags, stack, parent_tid, child_tid, tls) = (a[0], a[1], a[2], a[3], a[4]);
+                self.clone_thread(thread, flags, stack, parent_tid, child_tid, tls)
+            }
+            LINUX_SYS_CLONE3 => self.clone3_thread(thread, a[0], a[1], mem),
             // brk(): hand out a lazily-allocated heap region and bump it. The
             // bound is measured from the heap base, not from the current break,
             // or repeated calls (which is what malloc does) would walk past the
@@ -1779,9 +1931,15 @@ impl Process {
             // The restorer stub trapped here; the engine restores the machine.
             LINUX_SYS_RT_SIGRETURN => SysResult::Sigreturn,
             LINUX_SYS_KILL | LINUX_SYS_TGKILL => {
-                // `kill(pid, sig)` and `tgkill(tgid, tid, sig)`: single-threaded,
-                // so the target is always this process.
-                let sig = if nr == LINUX_SYS_KILL { a[1] } else { a[2] };
+                // `kill(pid, sig)` names a process and `tgkill(tgid, tid, sig)`
+                // a thread. cold has one process, so `kill` always means this
+                // one; `tgkill` with a tid that is not the caller's has to reach
+                // that thread.
+                let (tid, sig) = if nr == LINUX_SYS_KILL {
+                    (0, a[1])
+                } else {
+                    (a[1], a[2])
+                };
                 if sig == 0 {
                     // Signal 0 is an existence check, not a delivery.
                     return SysResult::Value(0);
@@ -1790,6 +1948,9 @@ impl Process {
                 // 64 and alias 65.. onto a different signal.
                 if sig >= LINUX_NSIG {
                     return SysResult::Value(errno(LINUX_EINVAL));
+                }
+                if tid != 0 && tid != thread.tid {
+                    return self.signal_thread(tid, sig);
                 }
                 // A signal the guest has no handler for takes its default
                 // action, and the host already knows how to perform that:
@@ -1889,6 +2050,120 @@ impl Process {
                 SysResult::Exit(EXIT_UNSUPPORTED_SYSCALL)
             }
         }
+    }
+
+    /// `clone`: a new guest thread.
+    ///
+    /// Only the thread case is supported. A `fork` would need a second address
+    /// space, which cold does not have, so anything without `CLONE_VM` and
+    /// `CLONE_THREAD` is refused rather than half-implemented.
+    fn clone_thread(
+        &mut self,
+        thread: &Thread,
+        flags: u64,
+        sp: u64,
+        parent_tid: u64,
+        child_tid: u64,
+        tls: u64,
+    ) -> SysResult {
+        if !clone_flags_ok(flags) {
+            return SysResult::Value(errno(LINUX_ENOSYS));
+        }
+        if sp == 0 {
+            // A thread with no stack of its own would run on the parent's.
+            return SysResult::Value(errno(LINUX_EINVAL));
+        }
+        if !self.native() {
+            // The interpreter has no signal handler to leave and no way to run
+            // two harts, so threads are the native engine's alone for now.
+            return SysResult::Value(errno(LINUX_ENOSYS));
+        }
+        // TODO(tls): `CLONE_SETTLS`'s `tls` is accepted and dropped. The guest
+        // reads its thread pointer from an `adrp` immediate baked in at load
+        // time, so every thread still sees the main thread's block, and a guest
+        // that uses TLS from a second thread will corrupt it. Making the thread
+        // pointer per-thread is the TLS phase.
+        let _ = tls;
+        SysResult::Clone(CloneOp {
+            sp,
+            parent_tid: if flags & LINUX_CLONE_PARENT_SETTID != 0 { parent_tid } else { 0 },
+            child_tid: if flags & LINUX_CLONE_CHILD_SETTID != 0 { child_tid } else { 0 },
+            clear_tid: if flags & LINUX_CLONE_CHILD_CLEARTID != 0 { child_tid } else { 0 },
+            sig_blocked: thread.sig_blocked,
+        })
+    }
+
+    /// `clone3`: the same thread, described by a `struct clone_args`.
+    ///
+    /// glibc prefers this over `clone` when the kernel has it, so refusing it
+    /// would mean relying on the guest's `ENOSYS` fallback.
+    fn clone3_thread(&mut self, thread: &Thread, args: u64, size: u64, mem: &mut dyn Mem) -> SysResult {
+        if !(CLONE_ARGS_MIN..=CLONE_ARGS_SIZE).contains(&size) {
+            return SysResult::Value(errno(LINUX_EINVAL));
+        }
+        let field = |off: u64| mem.read_u64(args + off);
+        let (flags, child_tid, parent_tid, exit_signal, stack, stack_size) = match (
+            field(CLONE_ARGS_FLAGS),
+            field(CLONE_ARGS_CHILD_TID),
+            field(CLONE_ARGS_PARENT_TID),
+            field(CLONE_ARGS_EXIT_SIGNAL),
+            field(CLONE_ARGS_STACK),
+            field(CLONE_ARGS_STACK_SIZE),
+        ) {
+            (Ok(f), Ok(c), Ok(p), Ok(e), Ok(s), Ok(ss)) => (f, c, p, e, s, ss),
+            _ => return SysResult::Value(errno(LINUX_EFAULT)),
+        };
+        if exit_signal != 0 {
+            // A non-zero exit signal means a process, not a thread.
+            return SysResult::Value(errno(LINUX_ENOSYS));
+        }
+        // `clone3` names the base of the stack and its size; `clone` names the
+        // top. glibc passes the size as 0 and the top as the base.
+        let sp = match stack.checked_add(stack_size) {
+            Some(sp) => sp,
+            None => return SysResult::Value(errno(LINUX_EINVAL)),
+        };
+        self.clone_thread(thread, flags, sp, parent_tid, child_tid, 0)
+    }
+
+    /// `tgkill` for a thread that is not the caller: the host delivers the
+    /// signal to that thread, whose `guest_signal_handler` builds the frame or
+    /// parks it, exactly as it does for one from outside the process.
+    ///
+    /// Returned as a [`BlockingOp`] rather than performed here, because the
+    /// target needs the runtime lock to build the frame and `translate` holds it.
+    fn signal_thread(&self, tid: u64, sig: u64) -> SysResult {
+        let Some(handle) = self.threads.get(&tid).copied() else {
+            return SysResult::Value(errno(LINUX_ESRCH));
+        };
+        let Some(host) = sys::linux_to_darwin_signal(sig) else {
+            return SysResult::Value(errno(LINUX_EINVAL));
+        };
+        SysResult::Blocking(BlockingOp::Signal { handle, sig: host })
+    }
+
+    /// The next guest tid. The main thread is [`MAIN_TID`], so the first thread
+    /// `clone` creates is one past it.
+    fn take_tid(&mut self) -> u64 {
+        let tid = self.next_tid;
+        self.next_tid += 1;
+        tid
+    }
+
+    /// The stub a new guest thread starts on, allocated on the first `clone`.
+    ///
+    /// One stub serves every thread: the stack pointer and the entry pc arrive
+    /// as arguments, so nothing about it is per-thread.
+    fn thread_stub(&mut self) -> Result<u64, String> {
+        if self.thread_stub != 0 {
+            return Ok(self.thread_stub);
+        }
+        let addr = HostMem.alloc_code(sys::host_page_size())?;
+        let code = aarch64::thread_stub();
+        HostMem.copy_to(addr, &code)?;
+        HostMem.seal_exec(addr, code.len() as u64)?;
+        self.thread_stub = addr;
+        Ok(addr)
     }
 }
 
@@ -2136,7 +2411,128 @@ pub(crate) fn run_guest(
     sys::install_trap_handler(trap_handler)?;
     runtime().start(rt);
     let f: extern "C" fn() = unsafe { std::mem::transmute(stub_addr as usize) };
-    Ok((sys::run_guest_body(f)?, rtld.slots))
+    let code = sys::run_guest_body(f, create_thread)?;
+    clear_tid_on_exit();
+    // The main thread is done. If it left through `exit_group` the process is
+    // over; otherwise the guest's other threads are still running, and the
+    // process lives until the last one exits, which is what Linux does.
+    if runtime().exit_code.is_none() {
+        join_guest_threads();
+    }
+    Ok((code, rtld.slots))
+}
+
+/// Create the guest thread a `clone` jumped out of the trap handler for, and
+/// record the value the guest should see in x0.
+///
+/// Runs in `run_guest_body`'s frame, which is ordinary context: that is the
+/// whole point, because `pthread_create` is not async-signal-safe.
+fn create_thread() {
+    let Some(mut start) = PENDING_CLONE.with(|p| p.borrow_mut().take()) else {
+        return;
+    };
+    let stub = match runtime().thread_stub() {
+        Ok(stub) => stub,
+        Err(_) => {
+            CLONE_RESULT.with(|r| r.set(errno(LINUX_ENOMEM)));
+            return;
+        }
+    };
+    start.stub = stub;
+    let (tid, parent_tid) = (start.tid, start.parent_tid);
+    let arg = Box::into_raw(start);
+    // SAFETY: the box is leaked for the child, which takes ownership of it in
+    // `child_entry` and drops it there.
+    match unsafe { sys::spawn_host_thread(child_entry, arg as *mut c_void) } {
+        Ok(handle) => {
+            runtime().threads.insert(tid, handle);
+            // `CLONE_PARENT_SETTID`: the parent writes the child's tid, and this
+            // is the parent's thread. Written only once the thread exists, so a
+            // failed `pthread_create` does not leave a tid behind.
+            if parent_tid != 0 {
+                let _ = HostMem.write_u32(parent_tid, tid as u32);
+            }
+            CLONE_RESULT.with(|r| r.set(tid));
+        }
+        Err(e) => {
+            // The box never reached the child, so reclaim it.
+            drop(unsafe { Box::from_raw(arg) });
+            CLONE_RESULT.with(|r| r.set(guest_errno(e)));
+        }
+    }
+}
+
+/// A new guest thread's first frame.
+///
+/// It runs on the host thread `pthread_create` made, so it is ordinary context.
+/// Its own `run_guest_body` is what `_exit` jumps back to, which is what keeps
+/// one thread's exit from taking the process down.
+extern "C" fn child_entry(arg: *mut c_void) -> *mut c_void {
+    // SAFETY: `create_thread` leaked this box for exactly this thread.
+    let start = unsafe { Box::from_raw(arg as *mut ChildStart) };
+    THREAD.with(|t| {
+        *t.borrow_mut() = Thread {
+            tid: start.tid,
+            clear_tid: start.clear_tid,
+            sig_blocked: start.sig_blocked,
+            ..Thread::new()
+        }
+    });
+    if start.child_tid != 0 {
+        let _ = HostMem.write_u32(start.child_tid, start.tid as u32);
+    }
+    CHILD_ENTRY.with(|c| c.set((start.stub, start.sp, start.pc)));
+    let code = match sys::run_guest_body(enter_child, create_thread) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: guest thread {}: {e}", start.tid);
+            1
+        }
+    };
+    clear_tid_on_exit();
+    code as *mut c_void
+}
+
+/// The child thread's entry stub, reached through `run_guest_body`'s
+/// `extern "C" fn()` parameter.
+extern "C" fn enter_child() {
+    let (stub, sp, pc) = CHILD_ENTRY.with(|c| c.get());
+    // SAFETY: `Process::thread_stub` sealed this stub executable, and it never
+    // returns — it installs `sp` and branches into the guest.
+    let enter: extern "C" fn(u64, u64) -> ! = unsafe { std::mem::transmute(stub as usize) };
+    enter(sp, pc)
+}
+
+/// Clear this thread's `clear_child_tid` word, which is what `pthread_join`
+/// waits on.
+///
+/// Linux also futex-wakes the word; that is the futex phase, so until then a
+/// joiner spins instead of sleeping.
+fn clear_tid_on_exit() {
+    let addr = with_thread(|t| t.clear_tid);
+    if addr != 0 {
+        let _ = HostMem.write_u32(addr, 0);
+    }
+}
+
+/// Wait for every guest thread the main thread left behind.
+///
+/// A guest whose main thread calls `exit` rather than `exit_group` keeps running
+/// until its last thread exits, so the loader cannot print the report yet. A
+/// thread blocked in a host call keeps the loader waiting, which is what Linux
+/// does too.
+fn join_guest_threads() {
+    loop {
+        let next = {
+            let mut rt = runtime();
+            let tid = rt.threads.keys().next().copied();
+            tid.map(|tid| rt.threads.remove(&tid).expect("tid from the same map"))
+        };
+        let Some(handle) = next else {
+            return;
+        };
+        sys::join_host_thread(handle);
+    }
 }
 
 /// The interpreted guest's syscall handler: the same `translate` table the
@@ -2151,7 +2547,7 @@ impl SyscallHandler for InterpHost {
         let result = with_thread(|thread| runtime().translate(thread, nr, args, mem));
         match result {
             SysResult::Value(v) => EcallOutcome::Return(v),
-            SysResult::Exit(code) => EcallOutcome::Exit(code),
+            SysResult::Exit(code) | SysResult::ExitProcess(code) => EcallOutcome::Exit(code),
             // The interpreter never installs a host handler, so no frame can be
             // pending and nothing can be delivered. An honest refusal rather
             // than a silent success.
@@ -2160,6 +2556,8 @@ impl SyscallHandler for InterpHost {
             // lock is free either way; going through the same two steps keeps
             // one implementation of each syscall.
             SysResult::Blocking(op) => EcallOutcome::Return(commit(op.perform(), mem)),
+            // `clone_thread` refuses on the interpreter, so this is unreachable.
+            SysResult::Clone(_) => EcallOutcome::Return(errno(LINUX_ENOSYS)),
         }
     }
 }
@@ -2251,12 +2649,14 @@ pub(crate) fn run_guest_interp(
 /// Neither branch is async-signal-safe in the strict sense: the `dlfcn` one
 /// allocates, opens files and takes a mutex, and the syscall one allocates the
 /// first time the fd table is seeded and whenever the mapping registry grows.
-/// That is sound only because the guest is single-threaded and the loader never
-/// traps while it holds allocator state — guest code runs only from the entry
-/// stub, `apply_irelative` and `run_pending`, and none of those are inside
-/// `malloc`. It also depends on `TPIDR_EL0` holding the *host's* thread pointer,
-/// which is why the entry stub never writes it. Keep the allocation to those two
-/// places: a `Vec` that grows is fine, a `format!` on the hot path is not.
+/// That is sound because the interrupted thread was running *guest* code, so it
+/// held no host lock and no host allocator state — the guest's `malloc` is the
+/// guest's own. It also depends on `TPIDR_EL0` holding the *host's* thread
+/// pointer, which is why the entry stub never writes it. Keep the allocation to
+/// these places: a `Vec` that grows is fine, a `format!` on the hot path is not.
+///
+/// The one thing that is *not* safe here is `pthread_create`, which is why
+/// `clone` leaves the handler before creating the thread.
 pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_void) {
     let pc = sys::uc_get(uc, sys::UC_PC);
     let imm = HostMem.read_u32(pc).ok().and_then(aarch64::brk_imm);
@@ -2292,6 +2692,9 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
                 sys::uc_set(uc, sys::UC_PC, pc + 4);
             }
             SysResult::Exit(code) => sys::jump_out(code),
+            // `exit_group` from a worker: no frame here leads back to the
+            // report, so the process ends the way the kernel would end it.
+            SysResult::ExitProcess(code) => sys::exit_now(code),
             // The restorer stub trapped here. Resume at the restored pc, not
             // after the `brk`, because the pc came out of the frame.
             SysResult::Sigreturn => {
@@ -2307,6 +2710,36 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
             SysResult::Blocking(op) => {
                 let value = commit(op.perform(), &mut HostMem);
                 sys::uc_set(uc, sys::UC_X0, value);
+                sys::uc_set(uc, sys::UC_PC, pc + 4);
+            }
+            // `clone` returns twice: the parent resumes after the `brk` with the
+            // child's tid, the child starts at the same pc with 0.
+            //
+            // `pthread_create` is not async-signal-safe, so the thread is made
+            // outside this handler: `sigsetjmp` here, `siglongjmp` back to
+            // `run_guest_body`, which creates it and jumps forward into this
+            // frame again. `sigsetjmp` has to run in *this* frame — `siglongjmp`
+            // restores the stack pointer it saved — so it cannot be factored
+            // into a helper.
+            SysResult::Clone(op) => {
+                let buf = sys::jump_back_buffer();
+                // SAFETY: the buffer is thread-local, so it outlives the jump,
+                // and `savemask` is 1 so the mask is restored on the way back.
+                if unsafe { sys::sigsetjmp(buf, 1) } == 0 {
+                    let start = Box::new(ChildStart {
+                        tid: runtime().take_tid(),
+                        pc: pc + 4,
+                        sp: op.sp,
+                        parent_tid: op.parent_tid,
+                        child_tid: op.child_tid,
+                        clear_tid: op.clear_tid,
+                        sig_blocked: op.sig_blocked,
+                        stub: 0,
+                    });
+                    PENDING_CLONE.with(|p| *p.borrow_mut() = Some(start));
+                    sys::jump_out_for_clone();
+                }
+                sys::uc_set(uc, sys::UC_X0, CLONE_RESULT.with(|r| r.get()));
                 sys::uc_set(uc, sys::UC_PC, pc + 4);
             }
         }
@@ -2433,6 +2866,16 @@ fn guest_errno(host: i32) -> u64 {
         other => other as u64,
     };
     errno(linux)
+}
+
+/// Whether `clone`'s flags describe a thread cold can create.
+///
+/// A thread shares the address space and the signal handlers; anything else is a
+/// process, which cold cannot create. `CLONE_VFORK` suspends the parent until
+/// the child execs, which cold cannot do either.
+fn clone_flags_ok(flags: u64) -> bool {
+    flags & (LINUX_CLONE_VM | LINUX_CLONE_THREAD) == LINUX_CLONE_VM | LINUX_CLONE_THREAD
+        && flags & LINUX_CLONE_VFORK == 0
 }
 
 /// Copy a NUL-terminated guest path into `buf`, terminator included, and return
@@ -2843,5 +3286,101 @@ mod tests {
         let mut uc = fake_context();
         let ucp = uc.as_mut_ptr() as *mut c_void;
         assert!(!rt.sigreturn(&mut thread, ucp, &mut mem));
+    }
+
+    /// A thread-local starts as the main thread, because that is the thread that
+    /// exists before any `clone`. `set_tid_address` has always reported 1, and
+    /// `gettid` now agrees with it.
+    #[test]
+    fn a_fresh_thread_is_the_main_thread() {
+        let thread = Thread::new();
+        assert_eq!(thread.tid, MAIN_TID);
+        assert_eq!(thread.clear_tid, 0);
+    }
+
+    /// Tids are handed out from one past the main thread's, so `clone`'s return
+    /// value, `gettid` and `tgkill`'s target all name the same thread.
+    #[test]
+    fn guest_tids_start_after_the_main_thread() {
+        let mut rt = Process::empty();
+        assert_eq!(rt.take_tid(), MAIN_TID + 1);
+        assert_eq!(rt.take_tid(), MAIN_TID + 2);
+    }
+
+    /// `clone` refuses anything that is not a thread. A `fork` would need a
+    /// second address space, which cold does not have, so it is `ENOSYS` rather
+    /// than a half-implemented process.
+    #[test]
+    fn clone_refuses_anything_but_a_thread() {
+        let thread_flags = LINUX_CLONE_VM | LINUX_CLONE_THREAD;
+        assert!(clone_flags_ok(thread_flags));
+        // glibc's and musl's real `pthread_create` flags, which must pass.
+        assert!(clone_flags_ok(
+            thread_flags
+                | LINUX_CLONE_PARENT_SETTID
+                | LINUX_CLONE_CHILD_SETTID
+                | LINUX_CLONE_CHILD_CLEARTID
+        ));
+        // No `CLONE_VM`: that is `fork`.
+        assert!(!clone_flags_ok(LINUX_CLONE_THREAD));
+        // No `CLONE_THREAD`: a separate process.
+        assert!(!clone_flags_ok(LINUX_CLONE_VM));
+        // `CLONE_VFORK` suspends the parent until the child execs.
+        assert!(!clone_flags_ok(thread_flags | LINUX_CLONE_VFORK));
+
+        // A thread with no stack of its own would run on the parent's.
+        let mut rt = Process::empty();
+        let thread = Thread::new();
+        assert!(matches!(
+            rt.clone_thread(&thread, thread_flags, 0, 0, 0, 0),
+            SysResult::Value(v) if v == errno(LINUX_EINVAL)
+        ));
+        // A well-formed thread on a runtime with no guest: the interpreter has
+        // no handler to leave, so threads are the native engine's alone.
+        assert!(matches!(
+            rt.clone_thread(&thread, thread_flags, 0x1000, 0, 0, 0),
+            SysResult::Value(v) if v == errno(LINUX_ENOSYS)
+        ));
+    }
+
+    /// `clone3` takes a size so the kernel can grow `struct clone_args`. A size
+    /// that does not cover the fields cold reads, or one larger than the struct
+    /// it knows, is `EINVAL` rather than a silent misread.
+    #[test]
+    fn clone3_refuses_a_size_it_cannot_read() {
+        let mut rt = Process::empty();
+        let thread = Thread::new();
+        let mut mem = HostMem;
+        let args = mem.alloc(CLONE_ARGS_SIZE as usize).unwrap();
+        for size in [0, CLONE_ARGS_MIN - 1, CLONE_ARGS_SIZE + 1] {
+            assert!(
+                matches!(
+                    rt.clone3_thread(&thread, args, size, &mut mem),
+                    SysResult::Value(v) if v == errno(LINUX_EINVAL)
+                ),
+                "size {size} was accepted"
+            );
+        }
+    }
+
+    /// `clone3` names the *base* of the child's stack and its size, where
+    /// `clone` names the top. Getting that wrong puts the child's stack pointer
+    /// at the bottom of its own stack, so it faults on the first push — which is
+    /// what `threads3-aarch64.test` catches, because its child writes to the
+    /// stack before it does anything else.
+    #[test]
+    fn clone3_refuses_a_stack_that_wraps() {
+        let mut rt = Process::empty();
+        let thread = Thread::new();
+        let mut mem = HostMem;
+        let args = mem.alloc(CLONE_ARGS_SIZE as usize).unwrap();
+        mem.write_u64(args + CLONE_ARGS_FLAGS, LINUX_CLONE_VM | LINUX_CLONE_THREAD)
+            .unwrap();
+        mem.write_u64(args + CLONE_ARGS_STACK, u64::MAX - 8).unwrap();
+        mem.write_u64(args + CLONE_ARGS_STACK_SIZE, 0x1000).unwrap();
+        assert!(matches!(
+            rt.clone3_thread(&thread, args, CLONE_ARGS_SIZE, &mut mem),
+            SysResult::Value(v) if v == errno(LINUX_EINVAL)
+        ));
     }
 }

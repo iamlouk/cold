@@ -238,10 +238,13 @@ and the trap that was interrupted may still hold it, so waiting would deadlock
 against the very thread the signal interrupted.
 
 The lock is *not* held across a host call that can block. `read`, `write`,
-`writev`, `openat` and `close` return a `BlockingOp` from `translate` instead of
-performing the call, and the trap handler drops the guard, performs it, and
-commits the result. That is what will let a second guest thread make a syscall
-while the first is blocked; single-threaded it changes nothing observable.
+`writev`, `openat`, `close` and a cross-thread `tgkill` return a `BlockingOp`
+from `translate` instead of performing the call, and the trap handler drops the
+guard, performs it, and commits the result. That is what lets a second guest
+thread make a syscall while the first is blocked. `tgkill` is there for a
+different reason: the target's `guest_signal_handler` needs the lock to build the
+frame, so signalling it while holding the lock would only park the signal until
+that thread's next trap.
 
 `SIGTRAP`, `SIGSEGV` and `SIGBUS` are refused with `EINVAL` rather than accepted
 and never delivered — cold owns all three — and so are `SIGKILL` and `SIGSTOP`,
@@ -260,6 +263,46 @@ cold's shim with no action to run.
 The rv64 interpreter has none of this — it installs no host handler, so
 `rt_sigaction` with a real handler is `ENOSYS` there rather than accepted and
 silently never delivered.
+
+## Guest threads
+
+A guest thread is a host thread. `clone` and `clone3` are the only way to make
+one, and only the thread case is supported: anything without `CLONE_VM` and
+`CLONE_THREAD` is a process, which would need a second address space, so it is
+`ENOSYS` rather than half-implemented. `CLONE_VFORK` is refused for the same
+reason.
+
+The awkward part is that `clone` is emulated inside the SIGTRAP handler, and
+`pthread_create` is not async-signal-safe. So the handler does not create the
+thread: it `sigsetjmp`s its own frame, `siglongjmp`s back to `run_guest_body`,
+which calls `pthread_create` in ordinary context, and then `siglongjmp`s forward
+into the handler again, which returns and resumes the guest. That is why there are
+two jump buffers per thread — `JUMP` targets the frame that called the guest, and
+`JUMP_BACK` targets the handler. The guest stack is untouched throughout because
+the handler runs on the alternate stack.
+
+The child enters guest code through a three-instruction stub that takes the stack
+pointer and the entry pc as arguments, so one stub serves every thread. It zeroes
+`x0` because that is what `clone` returns in the child, and glibc's `clone`
+wrapper branches on it.
+
+`exit` ends one thread and `exit_group` ends the process. Only the main thread has
+a frame that leads back to the report, so `exit_group` from a worker calls the
+host's `_exit` instead — the report is lost, which is what the kernel would do
+anyway. A guest whose main thread calls `exit` keeps running until its last thread
+exits, so `run_guest` joins the rest before returning.
+
+`CLONE_CHILD_CLEARTID` and `set_tid_address` are the same mechanism: the word is
+cleared when the thread exits, which is what `pthread_join` waits on. Linux also
+futex-wakes it; cold's `futex` still answers 0 immediately, so a joiner spins
+rather than sleeping.
+
+**Thread-local storage is not per-thread yet.** The guest reads its thread pointer
+from an `adrp` immediate baked in at load time, so every thread still sees the
+main thread's block, and `CLONE_SETTLS`'s argument is accepted and dropped. A
+guest that uses TLS from a second thread will corrupt it. That is the next phase;
+until then the thread tests are written against raw syscalls so they need no libc
+and therefore no TLS.
 
 ## How cold calls ifunc resolvers
 
@@ -449,7 +492,7 @@ tests/lit/    lit + FileCheck suite (run via `cargo test`)
 examples/asm/ guest programs: aarch64 in .s, rv64 in .rs (sum, args, brk,
               badsys, badptr, bss, weak, weaklib, weakabs, lib, libfoo, main,
               dynmain, init, dtinit, initlib, initmain, align, tp, trap, tls,
-              glibcstart)
+              glibcstart, sigfatal, threads, threads3, threadsig)
 examples/tls.c + tlslib.c + tlsuser.c   thread-local storage, both models
 examples/tlsclobber.c + tlsspin.c       the TPIDR_EL0 rewrite, two ways
 examples/tlshidden.c + tlshiddenuser.c  a hidden __thread var (TPREL64, sym 0)
@@ -499,7 +542,8 @@ end-to-end run — so a failure names the step that broke:
 | linking (rv64) | `link-load-rv64`, `rv64-multi-object`, `rv64-weak-symbol`, `rv64-bss`, `rv64-reloc-encoding`, `rv64-relax` |
 | loading | `load-run-aarch64`, `run-aarch64`, `run-riscv64`, `inspect-object`, `rv64-inspect-object`, `inspect-linked`, `malformed`, `negative`, `seal-overlap` |
 | syscalls | `unknown-syscall`, `bad-pointer-aarch64`, `guest-trap`, `guest-crash` (a faulting guest is reported as `128 + signal`, not a dead loader), `args-auxv-aarch64`, `big-env`, `identity` (the guest is told the host's pid and ids), `ioctl` (the forwarded requests, and `ENOTTY` for the rest), `file-io` (the fd table on real files), `guest-mmap` (`mmap`/`mprotect`/`MAP_FIXED`/`munmap`) |
-| signals | `signal` (a handler runs and the guest carries on, twice; a second signal; `oldact`; `kill(getpid())` and a signal-0 probe; `SA_RESETHAND` and the reset it leaves behind; the action's own `sa_mask` holding a raise from inside the handler; `SA_SIGINFO`; `SIG_IGN` and `SIG_DFL`; block, unblock and `SIG_SETMASK`; the signals cold refuses, with `EINVAL`), `signal-external` (a signal from outside the process, both while the guest is running its own code and while it is blocked in a syscall), `sigaltstack` |
+| signals | `signal` (a handler runs and the guest carries on, twice; a second signal; `oldact`; `kill(getpid())` and a signal-0 probe; `SA_RESETHAND` and the reset it leaves behind; the action's own `sa_mask` holding a raise from inside the handler; `SA_SIGINFO`; `SIG_IGN` and `SIG_DFL`; block, unblock and `SIG_SETMASK`; the signals cold refuses, with `EINVAL`), `signal-external` (a signal from outside the process, both while the guest is running its own code and while it is blocked in a syscall), `sigaltstack`, `sigfatal` (a signal with no handler takes its default action, and the status is `128 + the Darwin number`) |
+| threads | `threads-aarch64` (`clone`, the child starts with `x0 == 0`, both threads syscall, the child's `exit` leaves the process alive, `CLONE_CHILD_CLEARTID` releases the parent's wait, `gettid` differs), `threads3-aarch64` (the same through `clone3`, whose stack argument is the base plus a size), `threadsig-aarch64` (`tgkill` reaching another thread, checked by comparing the handler's `gettid` against the tid `clone` returned) |
 | syscalls (rv64) | `rv64-unknown-syscall`, `rv64-guest-trap`, `rv64-errno` |
 | dynamic | `dynamic-aarch64` (freestanding `.so` + PLT), `rv64-dynamic`, `relr` (`DT_RELR` bitmap relocations) |
 | shared libraries | `so-chain` (`DT_NEEDED` two deep), `so-versions` (`DT_VERSYM`/`DT_VERNEED`), `library-path` (`-L` before the sysroot) |

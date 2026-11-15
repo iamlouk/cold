@@ -90,9 +90,24 @@ extern "C" {
     #[cfg(target_os = "macos")]
     fn sigaltstack(ss: *const stack_t, old: *mut stack_t) -> i32;
     fn raise(sig: i32) -> i32;
-    fn sigsetjmp(env: *mut c_void, savemask: i32) -> i32;
+    /// Save the calling frame into `env`. **Must be called in the frame that
+    /// will be returned to**: `siglongjmp` restores the stack pointer it saved,
+    /// and a frame that has since returned is not a valid target. That is why
+    /// this is exported raw rather than wrapped in a helper.
+    pub fn sigsetjmp(env: *mut c_void, savemask: i32) -> i32;
     fn siglongjmp(env: *mut c_void, val: i32) -> !;
     pub fn _exit(code: i32) -> !;
+    // Guest threads are host threads. `pthread_t` is a pointer, so the runtime
+    // keeps it as a `usize`: `Process` lives behind a `Mutex`, and a raw pointer
+    // is not `Send`.
+    fn pthread_create(
+        thread: *mut *mut c_void,
+        attr: *const c_void,
+        start: extern "C" fn(*mut c_void) -> *mut c_void,
+        arg: *mut c_void,
+    ) -> i32;
+    fn pthread_join(thread: *mut c_void, ret: *mut *mut c_void) -> i32;
+    fn pthread_kill(thread: *mut c_void, sig: i32) -> i32;
     // The guest's file descriptors are host descriptors, so the guest's
     // open/read/write/lseek/close are these, one for one. `openat` rather than
     // `open`: aarch64 Linux has no `open` syscall, so every guest path arrives
@@ -515,6 +530,31 @@ thread_local! {
     /// False until `run_guest_body` has a target to jump to. A fault during the
     /// ifunc window has none, so it still ends the process.
     static JUMP_ARMED: Cell<bool> = const { Cell::new(false) };
+
+    /// Where the trap handler saved its own frame, so a `clone` can leave the
+    /// handler, create the thread in ordinary context, and come back.
+    ///
+    /// A second buffer rather than reusing `JUMP`: `JUMP` targets the frame that
+    /// called the guest, and a `clone` has to return into the handler, not past
+    /// it. Same `const` init and no destructor, for the same reason.
+    static JUMP_BACK: UnsafeCell<SigJmpBuf> = const { UnsafeCell::new([0; 49]) };
+
+    /// Set by `jump_out_for_clone`, so `run_guest_body` can tell a `clone` that
+    /// needs work done from a guest that has finished.
+    static CLONE_PENDING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The buffer the trap handler must `sigsetjmp` into before a `clone` jumps out.
+///
+/// A pointer rather than a `sigsetjmp` wrapper because `sigsetjmp` has to run in
+/// the frame that will be returned to, and a wrapper's frame is gone by then.
+pub fn jump_back_buffer() -> *mut c_void {
+    JUMP_BACK.with(|j| j.get() as *mut c_void)
+}
+
+/// Whether `run_guest_body` has a frame to jump to.
+pub fn jump_armed() -> bool {
+    JUMP_ARMED.with(|a| a.get())
 }
 
 /// Jump back to `run_guest_body` with `code`. Never returns.
@@ -532,6 +572,34 @@ pub fn jump_out(code: i32) -> ! {
     unsafe { siglongjmp(buf, 1) }
 }
 
+/// Jump back to `run_guest_body` because a `clone` needs `pthread_create`, which
+/// is not async-signal-safe. Never returns.
+///
+/// `JUMP_ARMED` is left set: the guest is not finished, it is waiting for a
+/// thread, and `run_guest_body` jumps forward into the handler again.
+pub fn jump_out_for_clone() -> ! {
+    CLONE_PENDING.with(|c| c.set(true));
+    let buf = JUMP.with(|j| j.get() as *mut c_void);
+    unsafe { siglongjmp(buf, 1) }
+}
+
+/// Return to the trap handler that called [`jump_out_for_clone`]. Never returns.
+pub fn jump_back() -> ! {
+    let buf = JUMP_BACK.with(|j| j.get() as *mut c_void);
+    unsafe { siglongjmp(buf, 1) }
+}
+
+/// Take the `clone` flag, leaving it clear.
+pub fn take_clone_pending() -> bool {
+    CLONE_PENDING.with(|c| c.replace(false))
+}
+
+/// End the process without unwinding. `exit_group` from a thread that is not the
+/// main one has no frame that leads back to the report.
+pub fn exit_now(code: i32) -> ! {
+    unsafe { _exit(code) }
+}
+
 /// Run `f` — the guest's entry stub — and return the code the guest exited with.
 ///
 /// The guest ends by calling `_exit`, which `translate` turns into
@@ -539,10 +607,14 @@ pub fn jump_out(code: i32) -> ! {
 /// signal handler, so it jumps back here instead. A guest crash does the same
 /// with `128 + signal`, which is the code a shell would report.
 ///
+/// `on_clone` runs when a `clone` jumped out of the trap handler: it creates the
+/// host thread and records the value the guest should see in x0. It runs here
+/// because `pthread_create` is not async-signal-safe.
+///
 /// This is why the loader survives the guest at all: without the jump, the
 /// guest's `_exit` would take the process down and the report that follows it
 /// would never be printed.
-pub fn run_guest_body(f: extern "C" fn()) -> Result<i32, String> {
+pub fn run_guest_body(f: extern "C" fn(), on_clone: fn()) -> Result<i32, String> {
     install_crash_handlers()?;
     // The pointer comes out of the thread-local first: `sigsetjmp` has to be
     // called in *this* frame, because `siglongjmp` restores the stack pointer it
@@ -556,6 +628,9 @@ pub fn run_guest_body(f: extern "C" fn()) -> Result<i32, String> {
         // The guest returned instead of exiting, which is a loader bug.
         JUMP_ARMED.with(|a| a.set(false));
         Ok(EXIT_GUEST_RETURNED)
+    } else if take_clone_pending() {
+        on_clone();
+        jump_back()
     } else {
         JUMP_ARMED.with(|a| a.set(false));
         Ok(JUMP_CODE.with(|c| c.get()))
@@ -757,6 +832,47 @@ pub fn gid() -> u64 {
 
 pub fn egid() -> u64 {
     unsafe { getegid() as u64 }
+}
+
+/// Create a host thread and return its handle as an integer.
+///
+/// Not async-signal-safe, which is why `clone` leaves the trap handler before
+/// calling this: see `run_guest_body`'s `on_clone`.
+///
+/// # Safety
+///
+/// `arg` is handed to `start` unchanged and never touched here, so it is the
+/// caller's to keep valid: it must outlive the thread, and `start` must take
+/// ownership of it.
+pub unsafe fn spawn_host_thread(
+    start: extern "C" fn(*mut c_void) -> *mut c_void,
+    arg: *mut c_void,
+) -> Result<usize, i32> {
+    let mut handle: *mut c_void = std::ptr::null_mut();
+    let rc = unsafe { pthread_create(&mut handle, std::ptr::null(), start, arg) };
+    if rc == 0 {
+        Ok(handle as usize)
+    } else {
+        Err(rc)
+    }
+}
+
+/// Wait for a host thread to finish. `pthread_join` returns an errno rather than
+/// setting `errno`, and there is nothing useful to do with a failure here.
+pub fn join_host_thread(handle: usize) {
+    unsafe { pthread_join(handle as *mut c_void, std::ptr::null_mut()) };
+}
+
+/// Send `sig` to a host thread, which is how `tgkill` reaches a guest thread
+/// other than the caller. The target's `guest_signal_handler` then builds the
+/// frame or parks the signal, exactly as it does for one from outside.
+pub fn signal_host_thread(handle: usize, sig: i32) -> Result<(), i32> {
+    let rc = unsafe { pthread_kill(handle as *mut c_void, sig) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
 }
 
 /// Darwin's `struct stat` on arm64: 144 bytes, with `st_birthtimespec` between

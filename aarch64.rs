@@ -36,9 +36,11 @@ pub const BRK_SYSCALL: u16 = 0x100;
 /// syscall does — by trapping.
 pub const BRK_LOADER: u16 = 0x200;
 const AARCH64_MOV_SP_X17: u32 = 0x9100_023F; // mov sp, x17
+const AARCH64_MOV_SP_X0: u32 = 0x9100_001F; // mov sp, x0
 const AARCH64_MOV_X0_ZERO: u32 = movz_x(0, 0); // movz x0, #0
 const AARCH64_BLR_X9: u32 = 0xD63F_0120; // blr x9
 const AARCH64_BR_X9: u32 = 0xD61F_0120; // br x9
+const AARCH64_BR_X1: u32 = 0xD61F_0020; // br x1
 const INSN_SIZE: usize = 4;
 
 /// LDR (literal) 64-bit: `ldr x<rt>, <byte_off>` (byte_off must be 4-aligned).
@@ -46,6 +48,41 @@ fn ldr_literal(rt: u32, byte_off: i64) -> u32 {
     debug_assert!(byte_off % 4 == 0);
     let imm19 = ((byte_off / 4) as u32) & 0x7_ffff;
     0x5800_0000 | (imm19 << 5) | rt
+}
+
+/// `ldr x<rt>, <literal>` where the literals sit after the code. `lit_base` is
+/// the byte offset of the first literal and `lit_index` picks one.
+///
+/// Both stubs need to reach a 64-bit constant, and `ldr` (literal) is the only
+/// single instruction that can.
+fn ldr_literal_at(code: &mut Vec<u32>, rt: u32, lit_base: usize, lit_index: usize) {
+    let word = code.len();
+    let off = (lit_base + lit_index * 8) as i64 - (word * INSN_SIZE) as i64;
+    code.push(ldr_literal(rt, off));
+}
+
+/// The stub every new guest thread starts on: `x0` is the stack pointer the
+/// parent asked for, `x1` the pc to start at.
+///
+/// One stub serves every thread, because nothing about it is per-thread — the
+/// two values that are arrive as arguments. `x0` is zeroed because that is what
+/// `clone` returns in the child, and glibc's `clone` wrapper branches on it.
+///
+/// A stub rather than a hand-built signal frame: the child has no interrupted
+/// context to resume, so setting `sp` and branching is the only way in. It never
+/// returns, so the host stack frame that called it is abandoned — which is fine,
+/// because `run_guest_body` saved the stack pointer the guest's exit restores.
+pub fn thread_stub() -> Vec<u8> {
+    const WORDS: usize = 3;
+    let mut code = Vec::with_capacity(WORDS);
+    code.push(AARCH64_MOV_SP_X0);
+    code.push(AARCH64_MOV_X0_ZERO);
+    code.push(AARCH64_BR_X1);
+    let mut out = Vec::with_capacity(WORDS * INSN_SIZE);
+    for w in code {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out
 }
 
 /// The entry stub: install the guest stack pointer, run the image's
@@ -76,9 +113,7 @@ pub fn entry_stub(entry: u64, sp: u64, inits: &[u64]) -> Vec<u8> {
     let mut code = Vec::with_capacity(code_words);
     let mut lits = Vec::with_capacity(inits.len() + 2);
     let ldr = |code: &mut Vec<u32>, rt: u32, lit_index: usize| {
-        let word = code.len();
-        let off = (lit_base + lit_index * 8) as i64 - (word * INSN_SIZE) as i64;
-        code.push(ldr_literal(rt, off));
+        ldr_literal_at(code, rt, lit_base, lit_index)
     };
 
     ldr(&mut code, 17, 0);
@@ -499,4 +534,15 @@ mod tests {
         assert_eq!(stub[1], AARCH64_RET);
     }
 
+    /// A new guest thread enters through this stub, so the three instructions
+    /// are the whole contract: `sp` from x0, `x0` zeroed (which is what `clone`
+    /// returns in the child), and a branch to x1.
+    #[test]
+    fn thread_stub_takes_sp_and_pc_as_arguments() {
+        let stub = thread_stub();
+        assert_eq!(stub.len(), 3 * INSN_SIZE);
+        assert_eq!(word(&stub, 0), AARCH64_MOV_SP_X0);
+        assert_eq!(word(&stub, 1), AARCH64_MOV_X0_ZERO);
+        assert_eq!(word(&stub, 2), AARCH64_BR_X1);
+    }
 }

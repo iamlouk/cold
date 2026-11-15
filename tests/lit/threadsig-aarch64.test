@@ -1,0 +1,19 @@
+; A guest that signals another one of its own threads.
+;
+; `tgkill` with a tid that is not the caller's cannot be delivered locally: the
+; caller has no interrupted context for the target. cold hands the signal to the
+; host thread instead, whose `guest_signal_handler` builds the frame exactly as
+; it does for a signal from outside the process.
+;
+; The handler records its own `gettid` and the parent compares that against the
+; tid `clone` returned, so a signal delivered to the parent instead of the child
+; is reported as "wrong thread" rather than passing.
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/threadsig_aarch64.s -o %t.d/threadsig.o
+; RUN: %cold link --arch aarch64 -o %t.d/threadsig.elf %t.d/threadsig.o
+; RUN: %cold load --arch aarch64 --run %t.d/threadsig.elf 2>&1 | %FileCheck %s
+
+; CHECK: signalled
+; CHECK-NOT: wrong thread
+; CHECK-NOT: missed
+; CHECK: guest exit code: 0

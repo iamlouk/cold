@@ -1,0 +1,19 @@
+; A guest with two threads, written against raw syscalls so it needs no libc and
+; therefore no TLS.
+;
+; This is the whole `clone` path in one run: the child starts at the instruction
+; after the parent's `brk` with x0 == 0, both threads make syscalls, the child's
+; `exit` ends only that thread, `CLONE_CHILD_CLEARTID` clears the word the parent
+; spins on (which is what `pthread_join` waits for), and `gettid` differs.
+;
+; The output order is deterministic: the child writes before it exits, and the
+; parent only writes once the child has cleared the word.
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/threads_aarch64.s -o %t.d/threads.o
+; RUN: %cold link --arch aarch64 -o %t.d/threads.elf %t.d/threads.o
+; RUN: %cold load --arch aarch64 --run %t.d/threads.elf 2>&1 | %FileCheck %s
+
+; CHECK: child
+; CHECK-NEXT: main
+; CHECK: guest exit code: 0
+; CHECK-NOT: same tid

@@ -1,0 +1,14 @@
+; The same two-thread guest as `threads-aarch64.test`, created with `clone3`.
+;
+; glibc prefers `clone3` over `clone` when the kernel has it, so refusing it
+; would mean relying on the guest's `ENOSYS` fallback. The difference that
+; matters: `clone3` names the *base* of the child's stack and its size, where
+; `clone` names the top.
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -c %examples/asm/threads3_aarch64.s -o %t.d/threads3.o
+; RUN: %cold link --arch aarch64 -o %t.d/threads3.elf %t.d/threads3.o
+; RUN: %cold load --arch aarch64 --run %t.d/threads3.elf 2>&1 | %FileCheck %s
+
+; CHECK: child
+; CHECK-NEXT: main
+; CHECK: guest exit code: 0
