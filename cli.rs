@@ -39,12 +39,63 @@ impl From<FsModeArg> for FsMode {
     }
 }
 
+impl FsModeArg {
+    /// The `--fs-mode` spelling, for re-execing cold.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Passthrough => "passthrough",
+            Self::Chroot => "chroot",
+            Self::Deny => "deny",
+        }
+    }
+}
+
 /// Educational multi-arch (aarch64/rv64) ELF linker and loader
 #[derive(Parser)]
 #[command(name = "cold", version, about)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+/// Everything about a guest except its ISA: the flags `load` and `run` share.
+#[derive(clap::Args)]
+struct GuestArgs {
+    /// where to look for DT_NEEDED libraries; default: the sysroot under examples/
+    #[arg(long)]
+    sysroot: Option<PathBuf>,
+    /// extra directory to search for libraries, before the sysroot (repeatable)
+    #[arg(short = 'L', long = "library-path", value_name = "DIR")]
+    library_path: Vec<PathBuf>,
+    /// how the guest's paths map onto the host's
+    #[arg(long, value_enum, default_value = "passthrough")]
+    fs_mode: FsModeArg,
+    /// the directory the guest is confined to; default: the sysroot
+    #[arg(long, value_name = "DIR")]
+    fs_root: Option<PathBuf>,
+    /// drop all host environment variables before applying --env
+    #[arg(long)]
+    clear_env: bool,
+    /// set/override one guest env var (KEY=VAL, repeatable)
+    #[arg(long = "env", value_name = "KEY=VAL")]
+    env: Vec<String>,
+    /// the guest's argv[0]; default: the ELF path
+    #[arg(long, value_name = "ARG")]
+    argv0: Option<String>,
+    /// seed the guest's descriptor table from these host descriptors (GUEST=HOST)
+    #[arg(long = "inherit-fd", value_name = "GUEST=HOST")]
+    inherit_fd: Vec<String>,
+    /// the guest's working directory; only meaningful with --fs-mode chroot
+    #[arg(long, value_name = "DIR")]
+    guest_cwd: Option<PathBuf>,
+    /// how much to say: 0 nothing, 1 the load report, 2 a line per syscall
+    #[arg(long, value_name = "N")]
+    verbose: Option<u8>,
+    /// ELF file (also becomes the guest's argv[0])
+    file: PathBuf,
+    /// extra guest command-line arguments
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    args: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -71,79 +122,13 @@ enum Cmd {
         /// run the guest and exit with its status
         #[arg(long)]
         run: bool,
-        /// where to look for DT_NEEDED libraries; default: the sysroot under examples/
-        #[arg(long)]
-        sysroot: Option<PathBuf>,
-        /// extra directory to search for libraries, before the sysroot (repeatable)
-        #[arg(short = 'L', long = "library-path", value_name = "DIR")]
-        library_path: Vec<PathBuf>,
-        /// how the guest's paths map onto the host's
-        #[arg(long, value_enum, default_value = "passthrough")]
-        fs_mode: FsModeArg,
-        /// the directory the guest is confined to; default: the sysroot
-        #[arg(long, value_name = "DIR")]
-        fs_root: Option<PathBuf>,
-        /// drop all host environment variables before applying --env
-        #[arg(long)]
-        clear_env: bool,
-        /// set/override one guest env var (KEY=VAL, repeatable)
-        #[arg(long = "env", value_name = "KEY=VAL")]
-        env: Vec<String>,
-        /// the guest's argv[0]; default: the ELF path
-        #[arg(long, value_name = "ARG")]
-        argv0: Option<String>,
-        /// seed the guest's descriptor table from these host descriptors (GUEST=HOST)
-        #[arg(long = "inherit-fd", value_name = "GUEST=HOST")]
-        inherit_fd: Vec<String>,
-        /// the guest's working directory; only meaningful with --fs-mode chroot
-        #[arg(long, value_name = "DIR")]
-        guest_cwd: Option<PathBuf>,
-        /// how much to say: 0 nothing, 1 the load report, 2 a line per syscall
-        #[arg(long, value_name = "N")]
-        verbose: Option<u8>,
-        /// ELF file (also becomes the guest's argv[0])
-        file: PathBuf,
-        /// extra guest command-line arguments
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
+        #[command(flatten)]
+        guest: GuestArgs,
     },
     /// Load and run an ELF image, taking its ISA from the header
     Run {
-        /// where to look for DT_NEEDED libraries; default: the sysroot under examples/
-        #[arg(long)]
-        sysroot: Option<PathBuf>,
-        /// extra directory to search for libraries, before the sysroot (repeatable)
-        #[arg(short = 'L', long = "library-path", value_name = "DIR")]
-        library_path: Vec<PathBuf>,
-        /// how the guest's paths map onto the host's
-        #[arg(long, value_enum, default_value = "passthrough")]
-        fs_mode: FsModeArg,
-        /// the directory the guest is confined to; default: the sysroot
-        #[arg(long, value_name = "DIR")]
-        fs_root: Option<PathBuf>,
-        /// drop all host environment variables before applying --env
-        #[arg(long)]
-        clear_env: bool,
-        /// set/override one guest env var (KEY=VAL, repeatable)
-        #[arg(long = "env", value_name = "KEY=VAL")]
-        env: Vec<String>,
-        /// the guest's argv[0]; default: the ELF path
-        #[arg(long, value_name = "ARG")]
-        argv0: Option<String>,
-        /// seed the guest's descriptor table from these host descriptors (GUEST=HOST)
-        #[arg(long = "inherit-fd", value_name = "GUEST=HOST")]
-        inherit_fd: Vec<String>,
-        /// the guest's working directory; only meaningful with --fs-mode chroot
-        #[arg(long, value_name = "DIR")]
-        guest_cwd: Option<PathBuf>,
-        /// how much to say: 0 nothing, 1 the load report, 2 a line per syscall
-        #[arg(long, value_name = "N")]
-        verbose: Option<u8>,
-        /// ELF file (also becomes the guest's argv[0])
-        file: PathBuf,
-        /// guest command-line arguments
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
+        #[command(flatten)]
+        guest: GuestArgs,
     },
     /// Dump headers, program headers, sections, dynamic tags, symbols, relocations
     Inspect {
@@ -167,68 +152,8 @@ fn main() -> ExitCode {
 fn run(cli: &Cli) -> Result<u8, String> {
     match &cli.cmd {
         Cmd::Link { arch, output, entry, objects } => cmd_link(*arch, output, entry, objects),
-        Cmd::Load {
-            arch,
-            run,
-            sysroot,
-            library_path,
-            fs_mode,
-            fs_root,
-            clear_env,
-            env,
-            argv0,
-            inherit_fd,
-            guest_cwd,
-            verbose,
-            file,
-            args,
-        } => {
-            let search = SearchPath::new(sysroot.clone(), library_path.clone());
-            let fs = FsSpec { mode: (*fs_mode).into(), root: fs_root.clone(), guest_cwd: guest_cwd.clone() };
-            let opts = LoadOpts {
-                arch: *arch,
-                run: *run,
-                search: &search,
-                fs: &fs,
-                clear_env: *clear_env,
-                env,
-                argv0: argv0.as_deref(),
-                inherit_fd,
-                guest_cwd: guest_cwd.as_deref(),
-                verbose: *verbose,
-            };
-            cmd_load(&opts, file, args)
-        }
-        Cmd::Run {
-            sysroot,
-            library_path,
-            fs_mode,
-            fs_root,
-            clear_env,
-            env,
-            argv0,
-            inherit_fd,
-            guest_cwd,
-            verbose,
-            file,
-            args,
-        } => {
-            let search = SearchPath::new(sysroot.clone(), library_path.clone());
-            let fs = FsSpec { mode: (*fs_mode).into(), root: fs_root.clone(), guest_cwd: guest_cwd.clone() };
-            let opts = LoadOpts {
-                arch: None,
-                run: true,
-                search: &search,
-                fs: &fs,
-                clear_env: *clear_env,
-                env,
-                argv0: argv0.as_deref(),
-                inherit_fd,
-                guest_cwd: guest_cwd.as_deref(),
-                verbose: *verbose,
-            };
-            cmd_load(&opts, file, args)
-        }
+        Cmd::Load { arch, run, guest } => cmd_load(&LoadOpts::new(*arch, *run, guest)),
+        Cmd::Run { guest } => cmd_load(&LoadOpts::new(None, true, guest)),
         Cmd::Inspect { file } => cmd_inspect(file),
     }
 }
@@ -239,9 +164,6 @@ fn cmd_link(
     entry: &str,
     objects: &[PathBuf],
 ) -> Result<u8, String> {
-    if objects.is_empty() {
-        return Err("no input objects".into());
-    }
     // Read every object up front: the linker borrows from these buffers.
     let files: Vec<Vec<u8>> = objects
         .iter()
@@ -270,44 +192,52 @@ fn cmd_link(
 struct LoadOpts<'a> {
     arch: Option<ArchKind>,
     run: bool,
-    search: &'a SearchPath,
-    fs: &'a FsSpec,
-    clear_env: bool,
-    env: &'a [String],
-    argv0: Option<&'a str>,
-    inherit_fd: &'a [String],
-    guest_cwd: Option<&'a Path>,
-    verbose: Option<u8>,
+    guest: &'a GuestArgs,
+    search: SearchPath,
+    fs: FsSpec,
 }
 
-fn cmd_load(opts: &LoadOpts, file: &Path, args: &[String]) -> Result<u8, String> {
+impl<'a> LoadOpts<'a> {
+    fn new(arch: Option<ArchKind>, run: bool, guest: &'a GuestArgs) -> Self {
+        let search = SearchPath::new(guest.sysroot.clone(), guest.library_path.clone());
+        let fs = FsSpec {
+            mode: guest.fs_mode.into(),
+            root: guest.fs_root.clone(),
+            guest_cwd: guest.guest_cwd.clone(),
+        };
+        Self { arch, run, guest, search, fs }
+    }
+}
+
+fn cmd_load(opts: &LoadOpts<'_>) -> Result<u8, String> {
+    let g = opts.guest;
     let mut vars = Vec::new();
-    for kv in opts.env {
+    for kv in &g.env {
         let (k, v) = kv.split_once('=').ok_or_else(|| format!("--env {kv}: want KEY=VAL"))?;
         vars.push((k.to_string(), v.to_string()));
     }
     // The ELF path is the guest's argv[0] unless `--argv0` says otherwise.
-    let mut guest_args = vec![opts
+    let mut guest_args = vec![g
         .argv0
-        .map(str::to_owned)
-        .unwrap_or_else(|| file.to_string_lossy().into_owned())];
-    guest_args.extend(args.iter().cloned());
+        .clone()
+        .unwrap_or_else(|| g.file.to_string_lossy().into_owned())];
+    guest_args.extend(g.args.iter().cloned());
     // The report is the whole output of a load that does not run, so it is on by default.
-    let verbose = opts.verbose.unwrap_or(if opts.run { 0 } else { 1 });
-    let env_spec = EnvSpec { clear: opts.clear_env, vars };
-    let inherit = parse_inherit_fds(opts.inherit_fd)?;
+    let verbose = g.verbose.unwrap_or(if opts.run { 0 } else { 1 });
+    let env_spec = EnvSpec { clear: g.clear_env, vars };
+    let inherit = parse_inherit_fds(&g.inherit_fd)?;
     let exec = exec_spec(opts);
     let cfg = LoadConfig {
         arch: opts.arch,
         run: opts.run,
-        search: opts.search,
+        search: &opts.search,
         env: &env_spec,
-        fs: opts.fs,
+        fs: &opts.fs,
         exec: exec.as_ref(),
         inherit_fds: &inherit,
         verbose,
     };
-    let report = cold::load::load(file, &guest_args, &cfg)?;
+    let report = cold::load::load(&g.file, &guest_args, &cfg)?;
     if verbose >= 1 {
         print!("{report}");
     }
@@ -335,7 +265,8 @@ fn parse_inherit_fds(specs: &[String]) -> Result<Vec<(u64, i32)>, String> {
 }
 
 /// How to re-exec cold, for a guest `execve`; the flags are rebuilt from this invocation.
-fn exec_spec(opts: &LoadOpts) -> Option<ExecSpec> {
+fn exec_spec(opts: &LoadOpts<'_>) -> Option<ExecSpec> {
+    let g = opts.guest;
     let exe = std::env::current_exe().ok()?;
     let mut flags = Vec::new();
     if let Some(arch) = opts.arch {
@@ -351,23 +282,16 @@ fn exec_spec(opts: &LoadOpts) -> Option<ExecSpec> {
         flags.push(dir.display().to_string());
     }
     flags.push("--fs-mode".to_string());
-    flags.push(
-        match opts.fs.mode {
-            FsMode::Passthrough => "passthrough",
-            FsMode::Chroot => "chroot",
-            FsMode::Deny => "deny",
-        }
-        .to_string(),
-    );
+    flags.push(g.fs_mode.name().to_string());
     if let Some(root) = &opts.fs.root {
         flags.push("--fs-root".to_string());
         flags.push(root.display().to_string());
     }
-    if let Some(cwd) = opts.guest_cwd {
+    if let Some(cwd) = &g.guest_cwd {
         flags.push("--guest-cwd".to_string());
         flags.push(cwd.display().to_string());
     }
-    if let Some(verbose) = opts.verbose {
+    if let Some(verbose) = g.verbose {
         flags.push("--verbose".to_string());
         flags.push(verbose.to_string());
     }

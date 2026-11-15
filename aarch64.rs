@@ -3,16 +3,20 @@
 use super::arch::{read_u32, write_u32, write_u64, Arch, DynKind, Reloc};
 
 // aarch64 relocation types (ELF for the Arm 64-bit Architecture)
+pub const R_AARCH64_NONE: u32 = 0;
 pub const R_AARCH64_ABS64: u32 = 257;
+pub const R_AARCH64_PREL64: u32 = 260;
+/// `S + A - P` in 32 bits: what `.eh_frame`'s FDE fields use.
+pub const R_AARCH64_PREL32: u32 = 261;
 pub const R_AARCH64_ADR_PREL_PG_HI21: u32 = 275;
 pub const R_AARCH64_ADD_ABS_LO12_NC: u32 = 277;
 pub const R_AARCH64_LDST8_ABS_LO12_NC: u32 = 278;
 pub const R_AARCH64_JUMP26: u32 = 282;
+pub const R_AARCH64_CALL26: u32 = 283;
 pub const R_AARCH64_LDST16_ABS_LO12_NC: u32 = 284;
 pub const R_AARCH64_LDST32_ABS_LO12_NC: u32 = 285;
 pub const R_AARCH64_LDST64_ABS_LO12_NC: u32 = 286;
 pub const R_AARCH64_LDST128_ABS_LO12_NC: u32 = 299;
-pub const R_AARCH64_CALL26: u32 = 283;
 pub const R_AARCH64_COPY: u32 = 1024;
 pub const R_AARCH64_GLOB_DAT: u32 = 1025;
 pub const R_AARCH64_JUMP_SLOT: u32 = 1026;
@@ -310,7 +314,16 @@ impl Arch for AArch64 {
     fn apply(&self, r: &Reloc, image: &mut [u8]) -> Result<(), String> {
         let sa = r.s.wrapping_add(r.addend as u64);
         match r.rtype {
+            R_AARCH64_NONE => Ok(()),
             R_AARCH64_ABS64 => write_u64(image, r.p, sa),
+            R_AARCH64_PREL64 => write_u64(image, r.p, sa.wrapping_sub(r.p)),
+            R_AARCH64_PREL32 => {
+                let delta = sa.wrapping_sub(r.p) as i64;
+                if !(i32::MIN as i64..=i32::MAX as i64).contains(&delta) {
+                    return Err(format!("prel32 out of range: delta {delta:#x}"));
+                }
+                write_u32(image, r.p, delta as u32)
+            }
             R_AARCH64_CALL26 | R_AARCH64_JUMP26 => {
                 let delta = sa.wrapping_sub(r.p) as i64;
                 if delta % 4 != 0 || !(-(1 << 27)..(1 << 27)).contains(&delta) {

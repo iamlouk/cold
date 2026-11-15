@@ -80,6 +80,9 @@ struct Mapping {
 /// A `Vec` because `munmap` has to take entries back out. The lock is never held across guest code
 /// and never nested inside another lock. `RwLock` because every guest memory access reads it and
 /// only `mmap`/`munmap` write it.
+///
+/// TODO: both the lookup and the insert are linear in the number of mappings, so a guest that
+/// maps thousands of ranges pays for it on every syscall. An interval tree would fix both.
 static MAPPINGS: RwLock<Vec<Mapping>> = RwLock::new(Vec::new());
 
 /// The registry for reading, recovering from a poisoned lock: aborting inside a signal handler is
@@ -521,7 +524,8 @@ mod tests {
     #[test]
     fn a_zero_length_access_needs_no_mapping() {
         // Registered first: with an empty registry `mapped_range_ok` answers true for everything.
-        register_mapping(0x4000_0000, 0x1000).unwrap();
+        // Its own range, because the registry is process-global and the tests run in parallel.
+        register_mapping(0x8000_0000, 0x1000).unwrap();
         let mem = HostMem;
         assert!(mapped_range_ok(0, 0), "an empty range is inside anything");
         assert!(mem.contains(0, 0));

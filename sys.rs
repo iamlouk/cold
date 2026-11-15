@@ -93,15 +93,23 @@ const TRAMP_STACK: usize = 64 * 1024;
 /// below.
 const TRAMP_DEPTH: usize = 3;
 
-/// The trampoline stacks, aligned because aarch64 faults on a misaligned sp.
+/// The alternate stack, aligned because aarch64 faults on a misaligned sp and the
+/// kernel builds the signal frame at `ss_sp + ss_size`.
+#[repr(C, align(16))]
+struct AltStack([u8; ALTSTACK_SIZE]);
+
+/// The trampoline stacks, aligned for the same reason.
 #[repr(C, align(16))]
 struct TrampStacks([u8; TRAMP_STACK * TRAMP_DEPTH]);
+
+/// The saved register files, aligned because `uc_set` writes 64-bit slots into them.
+#[repr(C, align(8))]
+struct SavedContexts([[u8; SAVED_UC_SIZE]; TRAMP_DEPTH]);
 
 thread_local! {
     /// The alternate stack cold's own handlers run on. Per thread, because `sigaltstack` is a
     /// per-thread setting. `const` init and no destructor: a handler may reach it.
-    static ALTSTACK: UnsafeCell<[u8; ALTSTACK_SIZE]> =
-        const { UnsafeCell::new([0; ALTSTACK_SIZE]) };
+    static ALTSTACK: UnsafeCell<AltStack> = const { UnsafeCell::new(AltStack([0; ALTSTACK_SIZE])) };
 
     /// True once this thread's alternate stack is installed.
     static ALTSTACK_SET: Cell<bool> = const { Cell::new(false) };
@@ -115,8 +123,8 @@ thread_local! {
         const { UnsafeCell::new(TrampStacks([0; TRAMP_STACK * TRAMP_DEPTH])) };
 
     /// The guest register files saved across the trampoline detour, one per nesting level.
-    static TRAMP_SAVED: UnsafeCell<[[u8; SAVED_UC_SIZE]; TRAMP_DEPTH]> =
-        const { UnsafeCell::new([[0; SAVED_UC_SIZE]; TRAMP_DEPTH]) };
+    static TRAMP_SAVED: UnsafeCell<SavedContexts> =
+        const { UnsafeCell::new(SavedContexts([[0; SAVED_UC_SIZE]; TRAMP_DEPTH])) };
 
     /// How many trampolines are live on this thread.
     static TRAMP_LEVEL: Cell<usize> = const { Cell::new(0) };
@@ -389,7 +397,7 @@ pub fn tramp_enter(uc: *mut c_void, entry: usize) -> bool {
     }
     TRAMP_LEVEL.with(|l| l.set(level + 1));
     TRAMP_SAVED.with(|s| unsafe {
-        let slot = (*s.get())[level].as_mut_ptr();
+        let slot = (*s.get()).0[level].as_mut_ptr();
         std::ptr::copy_nonoverlapping(uc as *const u8, slot, SAVED_UC_SIZE);
     });
     let base = TRAMP_STACKS.with(|s| s.get() as usize);
@@ -403,7 +411,7 @@ pub fn tramp_enter(uc: *mut c_void, entry: usize) -> bool {
 pub fn tramp_saved() -> *mut c_void {
     let level = TRAMP_LEVEL.with(|l| l.get());
     assert!(level > 0, "tramp_saved with no trampoline live");
-    TRAMP_SAVED.with(|s| unsafe { (*s.get())[level - 1].as_mut_ptr() as *mut c_void })
+    TRAMP_SAVED.with(|s| unsafe { (*s.get()).0[level - 1].as_mut_ptr() as *mut c_void })
 }
 
 /// Put the guest back: copy the saved register file into the live context, in place, and clear the
@@ -413,7 +421,7 @@ pub fn tramp_resume(uc: *mut c_void) {
     assert!(level > 0, "tramp_resume with no trampoline live");
     TRAMP_LEVEL.with(|l| l.set(level - 1));
     TRAMP_SAVED.with(|s| unsafe {
-        let slot = (*s.get())[level - 1].as_ptr();
+        let slot = (*s.get()).0[level - 1].as_ptr();
         std::ptr::copy_nonoverlapping(
             slot.add(UC_MC),
             (uc as *mut u8).add(UC_MC),
@@ -455,68 +463,55 @@ pub fn install_crash_handlers() -> Result<(), String> {
     Ok(())
 }
 
-/// Linux's signal numbers (asm-generic, so the same on aarch64 and riscv64) mapped onto Darwin's.
-/// The two disagree for most of the ones a guest uses: `SIGUSR1` is 10 on Linux and 30 here. `None`
-/// for the ones cold keeps for itself, and for `SIGKILL`/`SIGSTOP`.
+/// Linux's signal numbers (asm-generic, so the same on aarch64 and riscv64) and the
+/// Darwin number each one becomes. The two disagree for most of the ones a guest
+/// uses: `SIGUSR1` is 10 on Linux and 30 here.
+///
+/// One table, not two: the inverse lookup is what a host-delivered signal needs, and
+/// a second hand-written table is a chance for the two to disagree. The signals cold
+/// keeps for itself (`SIGTRAP`, `SIGBUS`, `SIGSEGV`) and the uncatchable
+/// `SIGKILL`/`SIGSTOP` are absent, so both lookups refuse them.
+const SIGNAL_NUMBERS: [(u64, i32); 24] = [
+    (1, 1),   // SIGHUP
+    (2, 2),   // SIGINT
+    (3, 3),   // SIGQUIT
+    (4, 4),   // SIGILL
+    (6, 6),   // SIGABRT
+    (8, 8),   // SIGFPE
+    (10, 30), // SIGUSR1
+    (12, 31), // SIGUSR2
+    (13, 13), // SIGPIPE
+    (14, 14), // SIGALRM
+    (15, 15), // SIGTERM
+    (17, 20), // SIGCHLD
+    (18, 19), // SIGCONT
+    (20, 18), // SIGTSTP
+    (21, 21), // SIGTTIN
+    (22, 22), // SIGTTOU
+    (23, 16), // SIGURG
+    (24, 24), // SIGXCPU
+    (25, 25), // SIGXFSZ
+    (26, 26), // SIGVTALRM
+    (27, 27), // SIGPROF
+    (28, 28), // SIGWINCH
+    (29, 23), // SIGIO
+    (31, 12), // SIGSYS
+];
+
+/// The Darwin number for a Linux signal, or `None` for one cold refuses.
 pub fn linux_to_darwin_signal(sig: u64) -> Option<i32> {
-    Some(match sig {
-        1 => 1,   // SIGHUP
-        2 => 2,   // SIGINT
-        3 => 3,   // SIGQUIT
-        4 => 4,   // SIGILL
-        6 => 6,   // SIGABRT
-        8 => 8,   // SIGFPE
-        10 => 30, // SIGUSR1
-        12 => 31, // SIGUSR2
-        13 => 13, // SIGPIPE
-        14 => 14, // SIGALRM
-        15 => 15, // SIGTERM
-        17 => 20, // SIGCHLD
-        18 => 19, // SIGCONT
-        20 => 18, // SIGTSTP
-        21 => 21, // SIGTTIN
-        22 => 22, // SIGTTOU
-        23 => 16, // SIGURG
-        24 => 24, // SIGXCPU
-        25 => 25, // SIGXFSZ
-        26 => 26, // SIGVTALRM
-        27 => 27, // SIGPROF
-        28 => 28, // SIGWINCH
-        29 => 23, // SIGIO
-        31 => 12, // SIGSYS
-        _ => return None,
-    })
+    SIGNAL_NUMBERS
+        .iter()
+        .find(|(linux, _)| *linux == sig)
+        .map(|(_, darwin)| *darwin)
 }
 
-/// The inverse of [`linux_to_darwin_signal`], for a signal the host delivered.
+/// The Linux number for a signal the host delivered.
 pub fn darwin_to_linux_signal(sig: i32) -> Option<u64> {
-    Some(match sig {
-        1 => 1,
-        2 => 2,
-        3 => 3,
-        4 => 4,
-        6 => 6,
-        8 => 8,
-        30 => 10,
-        31 => 12,
-        13 => 13,
-        14 => 14,
-        15 => 15,
-        20 => 17,
-        19 => 18,
-        18 => 20,
-        21 => 21,
-        22 => 22,
-        16 => 23,
-        24 => 24,
-        25 => 25,
-        26 => 26,
-        27 => 27,
-        28 => 28,
-        23 => 29,
-        12 => 31,
-        _ => return None,
-    })
+    SIGNAL_NUMBERS
+        .iter()
+        .find(|(_, darwin)| *darwin == sig)
+        .map(|(linux, _)| *linux)
 }
 
 /// Install `f` for a signal the *guest* asked to catch. `SA_ONSTACK` so this shim runs on cold's
@@ -683,8 +678,9 @@ thread_local! {
     /// undefined.
     static JUMP: UnsafeCell<SigJmpBuf> = const { UnsafeCell::new([0; 49]) };
 
-    /// Why the trap handler left `run_guest_body`'s frame. One cell, so a stale flag cannot exist.
-    static JUMP_REASON: Cell<JumpReason> = const { Cell::new(JumpReason::Exit(0)) };
+    /// The exit status the trap handler left `run_guest_body`'s frame with. One cell, so a stale
+    /// flag cannot exist.
+    static JUMP_EXIT: Cell<i32> = const { Cell::new(0) };
 
     /// Where this thread's signal handler goes when the guest is finished, or `None` when there is
     /// nowhere to go: the guest has not started, so the code becomes the process's own exit status.
@@ -701,29 +697,16 @@ pub enum JumpTarget {
     Thread,
 }
 
-/// Why the trap handler left `run_guest_body`'s frame.
-#[derive(Clone, Copy)]
-pub enum JumpReason {
-    /// The guest finished; the code is its exit status.
-    Exit(i32),
-}
-
-/// Jump back to `run_guest_body` with `reason`. Never returns. Async-signal-safe: nothing here
+/// Jump back to `run_guest_body` with `code`. Never returns. Async-signal-safe: nothing here
 /// allocates.
-fn jump_out_with(reason: JumpReason) -> ! {
+pub fn jump_out(code: i32) -> ! {
     if JUMP_TARGET.with(|t| t.get()).is_none() {
         // No target: the guest has not started, so the code becomes the process's own exit status.
-        let JumpReason::Exit(code) = reason;
         exit_now(code)
     }
-    JUMP_REASON.with(|r| r.set(reason));
+    JUMP_EXIT.with(|c| c.set(code));
     let buf = JUMP.with(|j| j.get() as *mut c_void);
     unsafe { siglongjmp(buf, 1) }
-}
-
-/// Jump back to `run_guest_body` with `code`. Never returns.
-pub fn jump_out(code: i32) -> ! {
-    jump_out_with(JumpReason::Exit(code))
 }
 
 /// End the process without unwinding. A non-main thread has no frame that leads back to the report.
@@ -749,7 +732,7 @@ pub fn run_guest_body(f: extern "C" fn(), target: JumpTarget) -> Result<i32, Str
         JUMP_TARGET.with(|t| t.set(None));
         Ok(EXIT_GUEST_RETURNED)
     } else {
-        let JumpReason::Exit(code) = JUMP_REASON.with(|r| r.get());
+        let code = JUMP_EXIT.with(|c| c.get());
         JUMP_TARGET.with(|t| t.set(None));
         Ok(code)
     }
@@ -1594,6 +1577,16 @@ mod tests {
         assert_eq!(linux_to_darwin_signal(10), Some(30));
         assert_eq!(linux_to_darwin_signal(12), Some(31));
         assert_eq!(linux_to_darwin_signal(17), Some(20));
+    }
+
+    /// aarch64 faults on a misaligned `sp`, and the kernel builds the signal frame at
+    /// `ss_sp + ss_size`. A `[u8; N]` thread-local is only byte-aligned, so the wrapper
+    /// types are what make this true.
+    #[test]
+    fn the_handler_stacks_and_saved_contexts_are_aligned() {
+        ALTSTACK.with(|a| assert_eq!(a.get() as usize % 16, 0, "the alternate stack"));
+        TRAMP_STACKS.with(|s| assert_eq!(s.get() as usize % 16, 0, "the trampoline stacks"));
+        TRAMP_SAVED.with(|s| assert_eq!(s.get() as usize % 8, 0, "the saved contexts"));
     }
 
     /// `sigsetjmp` writes this buffer, so a short one is memory corruption. Darwin's `sigjmp_buf`

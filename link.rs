@@ -40,6 +40,12 @@ const BUCKET_DATA: usize = 2;
 const BUCKET_BSS: usize = 3;
 const BUCKET_COUNT: usize = 4;
 
+/// The section header a bucket becomes: the buckets are emitted in order, right
+/// after the null header.
+const fn bucket_shndx(bucket: usize) -> u16 {
+    (bucket + 1) as u16
+}
+
 /// One contiguous range of the output image.
 #[derive(Clone, Copy)]
 struct Region {
@@ -243,8 +249,9 @@ fn bucket_of(sec: &Section<'_>) -> usize {
     }
 }
 
-/// Whether a symbol's value is an absolute number rather than an image address. An
-/// undefined weak symbol is 0 and a mapping symbol names a section.
+/// Whether a relocation against this symbol denotes an absolute number rather than
+/// an image address: an undefined weak symbol is 0, and a mapping symbol names a
+/// section rather than a target.
 fn is_absolute(sym: &Symbol<'_>) -> bool {
     sym.shndx == SHN_UNDEF || is_mapping_symbol(sym)
 }
@@ -252,6 +259,44 @@ fn is_absolute(sym: &Symbol<'_>) -> bool {
 /// `$d`/`$x` mapping symbols from the assembler carry no link meaning.
 fn is_mapping_symbol(sym: &Symbol<'_>) -> bool {
     sym.name.starts_with('$')
+}
+
+/// A symbol's `(st_shndx, st_value)` in the output image, or `None` when its section
+/// is not in the image at all (`.comment`, `.debug_info`).
+///
+/// `st_shndx` indexes the *output* section table, so an input object's index has to
+/// be translated: every allocatable section lands in one of the four buckets.
+fn sym_place(
+    obj: &Object<'_>,
+    placed: &[u64],
+    globals: &HashMap<&str, (u64, bool)>,
+    sym: &Symbol<'_>,
+) -> Result<Option<(u16, u64)>, String> {
+    if sym.shndx == SHN_UNDEF {
+        // `st_value` is 0 for an undefined symbol; a weak one stays visible as UND,
+        // which is how a guest sees "not provided".
+        return Ok(Some((SHN_UNDEF, 0)));
+    }
+    if sym.shndx == SHN_ABS {
+        return Ok(Some((SHN_ABS, sym.value)));
+    }
+    let sec = obj.sections.get(sym.shndx as usize).ok_or_else(|| {
+        format!(
+            "symbol '{}': section index {} is out of range",
+            sym.name, sym.shndx
+        )
+    })?;
+    if placed[sym.shndx as usize] == u64::MAX {
+        return Ok(None);
+    }
+    // A global resolves through the table, so a weak definition that lost still
+    // reports the winner's address.
+    let value = if sym.bind == STB_LOCAL {
+        local_sym_value(placed, sym)?
+    } else {
+        globals.get(sym.name).map_or(0, |(v, _)| *v)
+    };
+    Ok(Some((bucket_shndx(bucket_of(sec)), value)))
 }
 
 fn local_sym_value(placed: &[u64], sym: &Symbol<'_>) -> Result<u64, String> {
@@ -375,10 +420,9 @@ fn apply_relocations(
         for (target_si, relas) in &obj.relas {
             let base = placed[oi][*target_si];
             if base == u64::MAX {
-                return Err(format!(
-                    "relocations into non-allocatable section '{}'",
-                    obj.sections[*target_si].name
-                ));
+                // A non-allocatable section (`.debug_info`, `.comment`) is not in
+                // the image, so its relocations have nowhere to land.
+                continue;
             }
             // Resolve the whole section first: rv64's low half needs the high half's delta.
             let mut resolved = Vec::with_capacity(relas.len());
@@ -398,6 +442,8 @@ fn apply_relocations(
                     Some(high) => {
                         // The low half's symbol value is the address of the high half's
                         // instruction, not of the target.
+                        // TODO: this scan makes a section with many pairs quadratic;
+                        // an index by place would make it linear.
                         let hi = resolved
                             .iter()
                             .find(|(p, t, _, _, _)| *p == s && *t == high)
@@ -458,13 +504,11 @@ fn build_symtab(
                 if (sym.bind == STB_LOCAL) != want_local {
                     continue;
                 }
-                let value = if is_absolute(sym) {
-                    globals.get(&sym.name).map(|(v, _)| *v).unwrap_or(0)
-                } else {
-                    local_sym_value(&placed[oi], sym)?
+                let Some((shndx, value)) = sym_place(obj, &placed[oi], globals, sym)? else {
+                    continue;
                 };
                 let off = intern(&mut strtab, &mut name_off, sym.name);
-                entries.push((off, sym.bind, sym.shndx, value));
+                entries.push((off, sym.bind, shndx, value));
                 if want_local {
                     first_global += 1;
                 }
@@ -729,6 +773,73 @@ mod tests {
         let objs = vec![object(vec![], vec![sym("maybe", STB_WEAK, SHN_UNDEF, 0)])];
         let placed = vec![Vec::new()];
         assert!(resolve_globals(&objs, &placed).unwrap().is_empty());
+    }
+
+    /// A real object's section 0 is the null header, so a symbol's index is never 0.
+    fn null_section() -> Section<'static> {
+        section("", SHT_NULL, 0, 0, 0)
+    }
+
+    /// `st_shndx` indexes the *output* table, so an input object's index would name
+    /// the wrong section: a `.text` symbol would read as `.rodata`.
+    #[test]
+    fn sym_place_translates_the_section_index() {
+        let objs = vec![object(
+            vec![
+                null_section(),
+                section(".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 4, 0x10),
+                section(".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 8, 0x10),
+                section(".comment", SHT_PROGBITS, 0, 1, 0x10),
+            ],
+            vec![],
+        )];
+        let (_, placed) = layout(&objs, 0).unwrap();
+        let globals = HashMap::new();
+        let place = |s: &Symbol<'_>| sym_place(&objs[0], &placed[0], &globals, s).unwrap();
+
+        // Input section 1 is `.text`, which becomes output section 1.
+        assert_eq!(
+            place(&sym("f", STB_LOCAL, 1, 4)),
+            Some((bucket_shndx(BUCKET_TEXT), placed[0][1] + 4))
+        );
+        // Input section 2 is `.data`, which becomes output section 3.
+        assert_eq!(
+            place(&sym("g", STB_LOCAL, 2, 0)),
+            Some((bucket_shndx(BUCKET_DATA), placed[0][2]))
+        );
+        // A section that is not in the image has no address, so the symbol is dropped.
+        assert_eq!(place(&sym("c", STB_LOCAL, 3, 0)), None);
+        // An undefined symbol is UND with value 0, whatever the table says.
+        assert_eq!(
+            place(&sym("u", STB_GLOBAL, SHN_UNDEF, 0)),
+            Some((SHN_UNDEF, 0))
+        );
+        // SHN_ABS is the value itself.
+        assert_eq!(
+            place(&sym("k", STB_LOCAL, SHN_ABS, 0x99)),
+            Some((SHN_ABS, 0x99))
+        );
+    }
+
+    /// A weak definition that lost must not report its own address: the symbol table
+    /// has to agree with what the relocations resolved to.
+    #[test]
+    fn a_losing_weak_definition_reports_the_winner() {
+        let text = || section(".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 4, 0x10);
+        let objs = vec![
+            object(vec![null_section(), text()], vec![sym("f", STB_WEAK, 1, 0)]),
+            object(vec![null_section(), text()], vec![sym("f", STB_GLOBAL, 1, 0)]),
+        ];
+        let (_, placed) = layout(&objs, 0).unwrap();
+        let globals = resolve_globals(&objs, &placed).unwrap();
+        let value = |oi: usize| {
+            sym_place(&objs[oi], &placed[oi], &globals, &objs[oi].symbols[0])
+                .unwrap()
+                .unwrap()
+                .1
+        };
+        assert_eq!(value(0), value(1), "both entries must name the winner");
+        assert_eq!(value(1), globals["f"].0);
     }
 
     #[test]

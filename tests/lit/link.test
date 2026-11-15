@@ -178,3 +178,31 @@
 
 ; ALIGN_AARCH64: ok
 ; ALIGN_AARCH64: guest exit code: 0
+
+; ---- symtab-shndx.test ----
+; `st_shndx` indexes the *output* section table. Emitting the input object's index
+; instead made `readelf` report a `.text` symbol as `.rodata` and a `.data` symbol
+; as `.bss`, so every tool that resolves a symbol through its section disagreed
+; with the image. An undefined symbol's `st_value` is 0, not the address it
+; resolved to.
+; RUN: mkdir -p %t.d
+; RUN: %cold link --arch aarch64 -o %t.d/sum.elf %fixtures/sum.o %fixtures/shims.o
+; RUN: %cold inspect %t.d/sum.elf | %FileCheck %s --check-prefix=SYMTAB_SHNDX
+
+; SYMTAB_SHNDX: LOCAL ptr shndx 3 value 0x{{[0-9a-f]+}}
+; SYMTAB_SHNDX: GLOBAL guest_main shndx 1 value 0x{{[0-9a-f]+}}
+; SYMTAB_SHNDX: GLOBAL guest_child_sp shndx 4 value 0x{{[0-9a-f]+}}
+; SYMTAB_SHNDX: GLOBAL guest_main shndx 0 value 0x0
+
+; ---- ordinary-object.test ----
+; An object straight out of `clang -c` carries `.eh_frame`, whose FDE fields are
+; `R_AARCH64_PREL32` relocations, and with `-g` it also carries `.debug_*`
+; sections whose relocations have no place in the image. Both used to be a hard
+; error, so `cold link` refused every object a compiler produces by default.
+; RUN: mkdir -p %t.d
+; RUN: %clang --target=aarch64-linux-gnu -O1 -g -nostdlib -fno-stack-protector -I %examples/guest -c %examples/guest/sum.c -o %t.d/sum.o
+; RUN: %cold link --arch aarch64 -o %t.d/sum.elf %t.d/sum.o %fixtures/shims.o
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %t.d/sum.elf | %FileCheck %s --check-prefix=ORDINARY_OBJECT
+
+; ORDINARY_OBJECT: ok
+; ORDINARY_OBJECT: guest exit code: 42
