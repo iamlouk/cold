@@ -749,16 +749,23 @@ pub fn load(
     } else {
         0
     };
-    let (mut relocs_applied, pending_ifunc) = relocate(
-        &images,
-        all.clone(),
-        &scope,
-        &*a,
-        mem,
-        native_base,
-        tp,
-        &mut relocs_skipped,
-    )?;
+    // Whoever runs the initialisers also relocates: a static PIE's own
+    // `__dls2` applies its `DT_RELR`/`DT_RELA` itself, so applying them here
+    // too would add the bias twice.
+    let (mut relocs_applied, pending_ifunc) = if loader_runs_initialisers(&images[0])? {
+        relocate(
+            &images,
+            all.clone(),
+            &scope,
+            &*a,
+            mem,
+            native_base,
+            tp,
+            &mut relocs_skipped,
+        )?
+    } else {
+        (0, Vec::new())
+    };
     let (svc_patched, tp_patched) = patch_and_seal(&images, all.clone(), arch, mem)?;
     // ld.so's own data, filled in after relocation so a RELATIVE relocation
     // cannot overwrite it, and before any guest code: an ifunc resolver or
@@ -1584,16 +1591,24 @@ pub(crate) fn init_functions(images: &[Image], group: Range<usize>, mem: &dyn Me
     Ok(out)
 }
 
-/// Whether cold is the only thing that can run this image's initialisers.
+/// Whether cold plays ld.so for this image, and so relocates it and runs its
+/// initialisers.
 ///
-/// ld.so runs them for a dynamic guest, and cold plays ld.so whenever there is
-/// a `PT_INTERP` to stand in for. A static guest's own libc runs them from
-/// `__libc_start_main`. Only a guest with neither — a freestanding image, like
-/// the ones cold's own linker produces — depends on the loader, and running
-/// them for anyone else means running them twice.
+/// A `PT_INTERP` means cold stands in for ld.so. A static PIE carries its own
+/// `__dls2`/`__dls3` and does both itself. ELF has no flag for "I bring a
+/// dynamic linker", so cold reads it off the shape: `DF_1_PIE`, no interpreter,
+/// nothing to depend on, and initialisers to run. A freestanding PIE — cold's
+/// own fixtures, which lld also marks `DF_1_PIE` — has none of the last three.
 fn loader_runs_initialisers(img: &Image) -> Result<bool, String> {
     if img.phdrs.iter().any(|p| p.p_type == PT_INTERP) {
         return Ok(true);
+    }
+    if let Some(d) = &img.dyninfo {
+        let static_pie =
+            d.flags_1 & DF_1_PIE != 0 && d.needed.is_empty() && (d.init != 0 || d.init_arraysz != 0);
+        if static_pie {
+            return Ok(false);
+        }
     }
     Ok(!img.defines_libc_start_main()?)
 }
@@ -1793,6 +1808,8 @@ pub(crate) struct DynInfo {
     /// `DT_RELR` / `DT_RELRSZ`: `R_*_RELATIVE` relocations in a bitmap form.
     relr: u64,
     relrsz: u64,
+    /// `DT_FLAGS_1`: `DF_1_PIE` marks a position-independent executable.
+    flags_1: u64,
     /// `DT_VERSYM` / `DT_VERNEED` / `DT_VERDEF` and their counts.
     versym: u64,
     verneed: u64,
@@ -1821,6 +1838,7 @@ fn parse_dynamic(file: &'static [u8], phdrs: &[Phdr]) -> Result<Option<DynInfo>,
         hash: 0,
         gnu_hash: 0,
         relr: 0,
+        flags_1: 0,
         relrsz: 0,
         versym: 0,
         verneed: 0,
@@ -1851,6 +1869,7 @@ fn parse_dynamic(file: &'static [u8], phdrs: &[Phdr]) -> Result<Option<DynInfo>,
             DT_GNU_HASH => info.gnu_hash = val,
             DT_RELR => info.relr = val,
             DT_RELRSZ => info.relrsz = val,
+            DT_FLAGS_1 => info.flags_1 = val,
             DT_VERSYM => info.versym = val,
             DT_VERNEED => info.verneed = val,
             DT_VERNEEDNUM => info.verneednum = val,

@@ -167,6 +167,53 @@ fn register_mapping(start: u64, len: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether any part of `start..end` is in the registry.
+fn any_mapped(start: u64, end: u64) -> bool {
+    mappings().iter().any(|m| m.start < end && m.end > start)
+}
+
+/// `MAP_FIXED` at the guest's page size, on a host whose page is larger.
+///
+/// A guest page is 4 KiB and a host page is 16 KiB, so a request that does not
+/// cover whole host pages cannot be honoured as asked: the host would replace
+/// the neighbours the guest did not name. Only host pages the request fully
+/// covers are remapped. A partially covered one that is already mapped is left
+/// alone — contents and protection intact — and the guest is told, because the
+/// protection it asked for is then not in force.
+fn map_fixed(addr: u64, len: u64, prot: u64, host_flags: i32) -> Result<u64, String> {
+    let page = sys::host_page_size() as u64;
+    let end = addr
+        .checked_add(len)
+        .ok_or_else(|| format!("mmap({addr:#x}, {len:#x}) wraps"))?;
+    let (first, last) = sys::seal_range(addr, len);
+    let mut skipped = false;
+    let mut p = first;
+    while p < last {
+        let covered = p.max(addr)..(p + page).min(end);
+        if covered.start >= covered.end {
+            // The request does not reach this host page at all.
+            p += page;
+            continue;
+        }
+        // Only the parts of this host page the request does not name matter:
+        // if one of them is mapped, remapping the page would take it away.
+        let whole = p >= addr && p + page <= end;
+        if !whole && (any_mapped(p, covered.start) || any_mapped(covered.end, p + page)) {
+            skipped = true;
+            p += page;
+            continue;
+        }
+        sys::mmap_at(p, page as usize, host_prot(prot), host_flags | sys::MAP_FIXED)
+            .map_err(|e| format!("mmap({p:#x}, {page:#x}, prot {prot:#x}) failed: errno {e}"))?;
+        register_mapping(covered.start, covered.end - covered.start)?;
+        p += page;
+    }
+    if skipped {
+        warn_partial_fixed(addr, len);
+    }
+    Ok(addr)
+}
+
 fn mapped_range_ok(addr: u64, len: u64) -> bool {
     // An empty range is inside anything, and Linux does not validate the
     // pointer for a zero-length access: `read(fd, NULL, 0)` is 0, not `EFAULT`,
@@ -308,11 +355,11 @@ impl Mem for HostMem {
         if flags & MAP_SHARED != 0 {
             host_flags |= sys::MAP_SHARED;
         }
-        if flags & MAP_FIXED != 0 {
-            host_flags |= sys::MAP_FIXED;
-        }
         if flags & MAP_NORESERVE != 0 {
             host_flags |= sys::MAP_NORESERVE;
+        }
+        if flags & MAP_FIXED != 0 {
+            return map_fixed(addr, len as u64, prot, host_flags);
         }
         let base = sys::mmap_at(addr, len, host_prot(prot), host_flags).map_err(|e| {
             format!("mmap({addr:#x}, {len:#x}, prot {prot:#x}, flags {flags:#x}) failed: errno {e}")
@@ -354,6 +401,17 @@ impl Mem for HostMem {
         sys::mprotect_range(start, (end - start) as usize, host_prot(prot))
             .map_err(|e| format!("mprotect({addr:#x}, {len:#x}, {prot:#x}) failed: errno {e}"))
     }
+}
+
+/// Say that a `MAP_FIXED` request was not honoured for part of its range.
+///
+/// Async-signal-safe, like [`warn_round_out`].
+fn warn_partial_fixed(addr: u64, len: u64) {
+    sys::write_str(2, "warning: guest mmap(");
+    sys::write_hex(2, addr);
+    sys::write_str(2, ", ");
+    sys::write_hex(2, len);
+    sys::write_str(2, ", MAP_FIXED) does not cover whole host pages: the pages it shares with an existing mapping keep that mapping\n");
 }
 
 /// Say that `mprotect` had to be widened past the range the guest named.

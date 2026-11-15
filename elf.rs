@@ -93,6 +93,8 @@ pub const DT_RELRSZ: i64 = 35;
 pub const DT_RELR: i64 = 36;
 pub const DT_RELRENT: i64 = 37;
 pub const DT_FLAGS_1: i64 = 0x6fff_fffb;
+/// `DT_FLAGS_1` bit: the image is a position-independent executable.
+pub const DF_1_PIE: u64 = 0x0800_0000;
 pub const DT_VERSYM: i64 = 0x6fff_fff0;
 pub const DT_GNU_HASH: i64 = 0x6fff_fef5;
 pub const DT_VERDEF: i64 = 0x6fff_fffc;
