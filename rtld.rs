@@ -357,15 +357,21 @@ pub(crate) fn build_link_map(img: &Image, mem: &mut dyn Mem) -> Result<(u64, usi
 pub(crate) struct RtldGlobal {
     /// `_rtld_global`'s address, or 0 for a guest with no ld.so.
     pub(crate) addr: u64,
-    /// The main image's `struct link_map`, or 0.
-    pub(crate) main_map: u64,
-    /// The largest `l_info` fill across the images — a diagnostic, not a total.
+    /// One `struct link_map` per image, indexed like the image list, 0 where
+    /// the image has none. Every image needs its own: `dlopen` hands a map back
+    /// as the handle for a library that is already loaded, so a map left at 0
+    /// makes an image that is plainly there look like a failed load.
+    pub(crate) maps: Vec<u64>,
+    /// How many `l_info` slots were filled, summed over the images.
     pub(crate) slots: usize,
 }
 
 /// Build every image's `struct link_map` and install the namespace in ld.so's
 /// `_rtld_global`, so glibc's `__libc_start_main` can find the main image and
 /// `_dl_allocate_tls_init` can find every module's TLS block.
+///
+/// The maps come back with it rather than being written into the images: the
+/// caller owns the image list, so recording each image's map is its job.
 ///
 /// `stack_top` is the initial `sp`: glibc reads it back through
 /// `__libc_stack_end`, and derives `_dl_argv` from it.
@@ -375,7 +381,7 @@ pub(crate) fn setup_rtld_global(
     stack_top: u64,
     mem: &mut dyn Mem,
 ) -> Result<RtldGlobal, String> {
-    let none = RtldGlobal { addr: 0, main_map: 0, slots: 0 };
+    let none = RtldGlobal { addr: 0, maps: Vec::new(), slots: 0 };
     let Some(rtld_global) = sym_addr(images, scope, "_rtld_global") else {
         return Ok(none);
     };
@@ -386,13 +392,15 @@ pub(crate) fn setup_rtld_global(
     let mut slots = 0;
     for img in images {
         let (map, n) = build_link_map(img, mem)?;
-        slots = slots.max(n);
+        slots += n;
         maps.push(map);
     }
     let live: Vec<u64> = maps.iter().copied().filter(|&m| m != 0).collect();
     // `_ns_loaded` is the *main* image's map, not the first one that happens to
     // exist: the namespace's list starts there.
     let Some(main_map) = maps.first().copied().filter(|&m| m != 0) else {
+        // No namespace, so no maps: a handle is only meaningful for an image
+        // the namespace lists.
         return Ok(none);
     };
     for (i, &map) in live.iter().enumerate() {
@@ -464,5 +472,5 @@ pub(crate) fn setup_rtld_global(
     if let Some(p) = sym_addr(images, scope, "__libc_enable_secure") {
         mem.write_u32(p, 0)?;
     }
-    Ok(RtldGlobal { addr: rtld_global, main_map, slots })
+    Ok(RtldGlobal { addr: rtld_global, maps, slots })
 }

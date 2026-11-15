@@ -1110,7 +1110,12 @@ pub(crate) fn run_guest(
     // glibc's startup reads the main image's link map out of ld.so's
     // `_rtld_global`, which only ld.so's own `_dl_start` would have built.
     let rtld = setup_rtld_global(&rt.images, &rt.global, stack_top, mem)?;
-    rt.images[0].map = rtld.main_map;
+    // Every image's map, not just the main one: `dlopen` hands a map back as the
+    // handle for a library that is already loaded, and reads a 0 there as "a
+    // previous load of this library failed".
+    for (img, &map) in rt.images.iter_mut().zip(&rtld.maps) {
+        img.map = map;
+    }
     rt.rtld_global = rtld.addr;
     rt.stack_top = stack_top;
     // libc's `dlopen` and friends call through `_rtld_global_ro`, which is also
