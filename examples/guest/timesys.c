@@ -182,6 +182,23 @@ int guest_main(u64 *stack) {
         fail("membarrier\n", 24);
     }
 
+    // The two errors a `timespec` can produce are different ones, and each
+    // syscall reports them its own way: `nanosleep` returns -errno, while
+    // `clock_nanosleep` returns the number itself.
+    if (sys2(SYS_NANOSLEEP, (void *)0x1000, 0) != -EFAULT) {
+        fail("nanosleep bad pointer\n", 25);
+    }
+    struct timespec bad = {0, 1000000000};
+    if (sys2(SYS_NANOSLEEP, &bad, 0) != -EINVAL) {
+        fail("nanosleep bad nsec\n", 26);
+    }
+    if (sys4(SYS_CLOCK_NANOSLEEP, CLOCK_MONOTONIC, 0, &bad, 0) != EINVAL) {
+        fail("clock_nanosleep bad nsec\n", 27);
+    }
+    if (sys4(SYS_CLOCK_NANOSLEEP, CLOCK_MONOTONIC, TIMER_ABSTIME, (void *)0x1000, 0) != EFAULT) {
+        fail("clock_nanosleep bad pointer\n", 28);
+    }
+
     puts_raw("timesys\n");
     exit_group(0);
     return 0;

@@ -55,6 +55,22 @@ int main(int argc, char **argv) {
     // that `munmap` and `mprotect` reach the host instead of being no-ops.
     printf("protect_after_unmap=%d\n", mprotect(again, len, PROT_READ) != 0);
 
+    // `munmap` rounds its length up to whole pages, as Linux does, so this takes
+    // the whole first page and the second byte with it. A registry that kept the
+    // tail would hand the loader a slice of memory the host has taken back, and
+    // the `write` below would fault inside the trap handler.
+    char *page = mmap(NULL, 2 * len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED) {
+        printf("page mmap failed\n");
+        return 1;
+    }
+    page[1] = 'x';
+    if (munmap(page, 1) != 0) {
+        printf("short munmap failed\n");
+        return 1;
+    }
+    printf("munmap_rounded=%d\n", write(1, page + 1, 1) == -1);
+
     if (argc < 2) {
         return 0;
     }

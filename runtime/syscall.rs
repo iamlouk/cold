@@ -256,9 +256,12 @@ pub(crate) fn host_open_flags(flags: u64) -> i32 {
     out
 }
 
+/// Darwin's `O_ACCMODE`: the two low bits of an `O_*` word, which are the access mode.
+const DARWIN_O_ACCMODE: i32 = 0o3;
+
 /// Darwin `O_*` bits back to Linux's, which is what `F_GETFL` answers with.
 pub(crate) fn linux_open_flags(flags: i32) -> u64 {
-    let mut out = match flags & 0o3 {
+    let mut out = match flags & DARWIN_O_ACCMODE {
         sys::O_WRONLY => LINUX_O_WRONLY,
         sys::O_RDWR => LINUX_O_RDWR,
         _ => 0,
@@ -596,6 +599,28 @@ pub(crate) const LINUX_STAT_SIZE: usize = 128;
 
 /// `struct timespec`: two 64-bit fields on both systems, so only the values need translating.
 pub(crate) const TIMESPEC_SIZE: usize = 16;
+
+/// `struct utsname`: six 65-byte fields.
+const UTSNAME_SIZE: usize = UTSNAME_FIELD_LEN * UTSNAME_FIELDS;
+
+/// `ru_maxrss` is bytes on Darwin and KiB on Linux.
+const BYTES_PER_KIB: i64 = 1024;
+
+/// `sched_getaffinity`'s mask: Linux refuses less than one word and caps at its own CPU count.
+const AFFINITY_MIN_LEN: u64 = 8;
+const AFFINITY_MAX_LEN: u64 = 128;
+
+/// `struct linux_dirent64`'s `d_reclen`, which is what says where the next record starts.
+const DIRENT_RECLEN_OFFSET: usize = 16;
+
+/// A `struct timespec` as the guest's 16 bytes.
+fn timespec_bytes(ts: &sys::Timespec) -> [u8; TIMESPEC_SIZE] {
+    let mut out = [0u8; TIMESPEC_SIZE];
+    let (sec, nsec) = out.split_at_mut(TIMESPEC_SIZE / 2);
+    sec.copy_from_slice(&ts.tv_sec.to_le_bytes());
+    nsec.copy_from_slice(&ts.tv_nsec.to_le_bytes());
+    out
+}
 
 /// The first signal number `sig_pending` has no bit for: the mask holds 1..=63.
 pub(crate) const PENDING_SIG_MAX: u64 = 64;
@@ -988,7 +1013,7 @@ impl Process {
                 };
                 // The store is unconditional and the second wake is not: the comparison decides
                 // whether to wake `uaddr2`'s waiters, never whether to store.
-                let updated = match futex_op_apply(current, op & 7, op_arg) {
+                let updated = match futex_op_apply(current, op & !FUTEX_OP_OPARG_SHIFT, op_arg) {
                     Some(v) => v,
                     None => return SysResult::Value(errno(LINUX_EINVAL)),
                 };
@@ -1030,17 +1055,12 @@ impl Process {
         if cmd == FUTEX_WAIT {
             return Ok(Some(rel));
         }
-        // Absolute. The monotonic case goes through `HOST_MONOTONIC`, the same host clock
-        // `darwin_clock` answers for the guest's `CLOCK_MONOTONIC`: the deadline and the reading it
-        // is compared against have to come from one clock.
-        let now = if realtime {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-        } else {
-            let ts = host_clock(HOST_MONOTONIC)?;
-            Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
-        };
+        // Absolute. Both cases go through `host_clock`, the same host clock `darwin_clock`
+        // answers for the guest's `CLOCK_MONOTONIC` and `CLOCK_REALTIME`: the deadline and the
+        // reading it is compared against have to come from one clock.
+        let clock = if realtime { HOST_REALTIME } else { HOST_MONOTONIC };
+        let ts = host_clock(clock)?;
+        let now = Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32);
         Ok(Some(rel.saturating_sub(now)))
     }
 
@@ -1159,7 +1179,7 @@ impl Process {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
                 // `rewinddir` is `lseek(fd, 0, SEEK_SET)`: a cached listing moves its cursor.
-                if a[2] as i32 == sys::SEEK_SET && a[1] == 0 {
+                if a[2] as i32 == SEEK_SET && a[1] == 0 {
                     if let Some(d) = self.dir_cache(a[0]) {
                         d.pos = 0;
                         return SysResult::Value(0);
@@ -1189,8 +1209,12 @@ impl Process {
                 let mut n = 0usize;
                 while dir.pos + n < dir.stream.len() {
                     let at = dir.pos + n;
-                    let reclen =
-                        u16::from_le_bytes([dir.stream[at + 16], dir.stream[at + 17]]) as usize;
+                    // `read_dir` writes whole records, so a header always fits.
+                    debug_assert!(at + sys::LINUX_DIRENT_HDR <= dir.stream.len());
+                    let reclen = u16::from_le_bytes([
+                        dir.stream[at + DIRENT_RECLEN_OFFSET],
+                        dir.stream[at + DIRENT_RECLEN_OFFSET + 1],
+                    ]) as usize;
                     if n + reclen > count as usize {
                         break;
                     }
@@ -1205,11 +1229,10 @@ impl Process {
                         0
                     });
                 }
-                let chunk = dir.stream[dir.pos..dir.pos + n].to_vec();
-                dir.pos += n;
-                if mem.copy_to(buf, &chunk).is_err() {
+                if mem.copy_to(buf, &dir.stream[dir.pos..dir.pos + n]).is_err() {
                     return SysResult::Value(errno(LINUX_EFAULT));
                 }
+                dir.pos += n;
                 SysResult::Value(n as u64)
             }
             LINUX_SYS_DUP => {
@@ -1240,6 +1263,10 @@ impl Process {
                     Ok(c) => c,
                     Err(e) => return SysResult::Value(guest_errno(e)),
                 };
+                // `dup` does not carry `FD_CLOEXEC` over, so the flag has to be set on the copy.
+                if flags & LINUX_O_CLOEXEC != 0 {
+                    let _ = sys::fcntl_fd(copy, sys::F_SETFD, sys::FD_CLOEXEC);
+                }
                 if !self.insert_fd_at(new, copy, true) {
                     let _ = sys::close_fd(copy);
                     return SysResult::Value(errno(LINUX_EBADF));
@@ -1329,11 +1356,15 @@ impl Process {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
                 // `lstat` is `fstatat` with `AT_SYMLINK_NOFOLLOW`, the only flag here.
-                let host_flags =
-                    match host_at_flag(flags, LINUX_AT_SYMLINK_NOFOLLOW, sys::AT_SYMLINK_NOFOLLOW) {
-                        Ok(f) => f,
-                        Err(e) => return SysResult::Value(errno(e)),
-                    };
+                // `AT_EMPTY_PATH` is Linux's and has no host meaning: it only mattered above.
+                let host_flags = match host_at_flag(
+                    flags & !LINUX_AT_EMPTY_PATH,
+                    LINUX_AT_SYMLINK_NOFOLLOW,
+                    sys::AT_SYMLINK_NOFOLLOW,
+                ) {
+                    Ok(f) => f,
+                    Err(e) => return SysResult::Value(errno(e)),
+                };
                 match sys::fstatat_path_flags(host_dir, path, host_flags) {
                     Ok(st) => write_stat(mem, buf, &st),
                     Err(e) => SysResult::Value(guest_errno(e)),
@@ -1581,7 +1612,10 @@ impl Process {
                 ];
                 if times != 0 {
                     for (i, slot) in pair.iter_mut().enumerate() {
-                        let at = times + (i as u64) * TIMESPEC_SIZE as u64;
+                        // Checked: `times` is the guest's, and a pair near the top would wrap.
+                        let Some(at) = times.checked_add((i as u64) * TIMESPEC_SIZE as u64) else {
+                            return SysResult::Value(errno(LINUX_EFAULT));
+                        };
                         let Ok(ts) = guest_timespec(mem, at) else {
                             return SysResult::Value(errno(LINUX_EFAULT));
                         };
@@ -1697,7 +1731,7 @@ impl Process {
                 if flags & !(LINUX_O_CLOEXEC | LINUX_O_NONBLOCK) != 0 {
                     return SysResult::Value(errno(LINUX_EINVAL));
                 }
-                if mem.bytes(fds, 8).is_err() {
+                if mem.bytes(fds, 2 * INT_SIZE).is_err() {
                     return SysResult::Value(errno(LINUX_EFAULT));
                 }
                 SysResult::Blocking(BlockingOp::Pipe2 {
@@ -1717,7 +1751,10 @@ impl Process {
                 let mut guest_fds = Vec::with_capacity(nfds as usize);
                 let mut host_fds = Vec::with_capacity(nfds as usize);
                 for i in 0..nfds {
-                    let at = fds + i * POLLFD_SIZE as u64;
+                    // Checked: `fds` is the guest's, and an array near the top would wrap.
+                    let Some(at) = fds.checked_add(i * POLLFD_SIZE as u64) else {
+                        return SysResult::Value(errno(LINUX_EFAULT));
+                    };
                     let Ok(raw) = mem.bytes(at, POLLFD_SIZE) else {
                         return SysResult::Value(errno(LINUX_EFAULT));
                     };
@@ -1734,8 +1771,9 @@ impl Process {
                 let timeout_ms = if timeout == 0 {
                     -1
                 } else {
-                    let Ok(d) = guest_duration(mem, timeout) else {
-                        return SysResult::Value(errno(LINUX_EINVAL));
+                    let d = match guest_duration(mem, timeout) {
+                        Ok(d) => d,
+                        Err(e) => return SysResult::Value(errno(e)),
                     };
                     // Rounded up: a sub-millisecond timeout must not return immediately.
                     let ms = d.as_millis().max(1);
@@ -1763,8 +1801,9 @@ impl Process {
             }
             LINUX_SYS_NANOSLEEP => {
                 let (req, rem) = (a[0], a[1]);
-                let Ok(dur) = guest_duration(mem, req) else {
-                    return SysResult::Value(errno(LINUX_EINVAL));
+                let dur = match guest_duration(mem, req) {
+                    Ok(d) => d,
+                    Err(e) => return SysResult::Value(errno(e)),
                 };
                 SysResult::Blocking(BlockingOp::Sleep { dur, rem })
             }
@@ -1774,19 +1813,16 @@ impl Process {
                     // `clock_nanosleep` returns the error number itself, not -1 with `errno`.
                     return SysResult::Value(LINUX_EINVAL);
                 };
-                let Ok(dur) = guest_duration(mem, req) else {
-                    return SysResult::Value(LINUX_EFAULT);
+                let dur = match guest_duration(mem, req) {
+                    Ok(d) => d,
+                    Err(e) => return SysResult::Value(e),
                 };
                 let dur = if flags & LINUX_TIMER_ABSTIME != 0 {
                     let Ok(now) = host_clock(clock) else {
                         return SysResult::Value(LINUX_EINVAL);
                     };
                     let now = Duration::new(now.tv_sec as u64, now.tv_nsec as u32);
-                    let want = Duration::new(
-                        mem.read_u64(req).unwrap_or(0),
-                        mem.read_u64(req + 8).unwrap_or(0) as u32,
-                    );
-                    want.saturating_sub(now)
+                    dur.saturating_sub(now)
                 } else {
                     dur
                 };
@@ -1804,23 +1840,23 @@ impl Process {
                 if unsafe { sys::clock_getres(clock, &mut ts) } != 0 {
                     return SysResult::Value(guest_errno(sys::last_errno()));
                 }
-                let mut out = [0u8; TIMESPEC_SIZE];
-                out[..8].copy_from_slice(&ts.tv_sec.to_le_bytes());
-                out[8..].copy_from_slice(&ts.tv_nsec.to_le_bytes());
-                match mem.copy_to(res, &out) {
+                match mem.copy_to(res, &timespec_bytes(&ts)) {
                     Ok(()) => SysResult::Value(0),
                     Err(_) => SysResult::Value(errno(LINUX_EFAULT)),
                 }
             }
             LINUX_SYS_GETTIMEOFDAY => {
                 let (tv, tz) = (a[0], a[1]);
-                let Ok((sec, usec)) = sys::gettimeofday_host() else {
-                    return SysResult::Value(errno(LINUX_EINVAL));
+                let (sec, usec) = match sys::gettimeofday_host() {
+                    Ok(v) => v,
+                    Err(e) => return SysResult::Value(guest_errno(e)),
                 };
                 if tv != 0 {
-                    let mut out = [0u8; 16];
-                    out[..8].copy_from_slice(&sec.to_le_bytes());
-                    out[8..].copy_from_slice(&usec.to_le_bytes());
+                    // `struct timeval` is `struct timespec` with microseconds in the second word.
+                    let out = timespec_bytes(&sys::Timespec {
+                        tv_sec: sec,
+                        tv_nsec: usec,
+                    });
                     if mem.copy_to(tv, &out).is_err() {
                         return SysResult::Value(errno(LINUX_EFAULT));
                     }
@@ -1832,8 +1868,9 @@ impl Process {
                 SysResult::Value(0)
             }
             LINUX_SYS_TIMES => {
-                let Ok((ticks, tms)) = sys::times_host() else {
-                    return SysResult::Value(errno(LINUX_EINVAL));
+                let (ticks, tms) = match sys::times_host() {
+                    Ok(v) => v,
+                    Err(e) => return SysResult::Value(guest_errno(e)),
                 };
                 if a[0] != 0 {
                     let mut out = [0u8; TMS_SIZE];
@@ -1854,11 +1891,12 @@ impl Process {
                     LINUX_RUSAGE_THREAD => 1,
                     _ => return SysResult::Value(errno(LINUX_EINVAL)),
                 };
-                let Ok(mut ru) = sys::getrusage_host(host_who) else {
-                    return SysResult::Value(errno(LINUX_EINVAL));
+                let mut ru = match sys::getrusage_host(host_who) {
+                    Ok(v) => v,
+                    Err(e) => return SysResult::Value(guest_errno(e)),
                 };
                 // `ru_maxrss` is bytes here and KiB on Linux.
-                ru[2] /= 1024;
+                ru[2] /= BYTES_PER_KIB;
                 let mut out = [0u8; RUSAGE_SIZE];
                 for (i, v) in ru.iter().enumerate() {
                     out[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
@@ -1877,10 +1915,10 @@ impl Process {
                 if pid != 0 && pid != sys::pid() {
                     return SysResult::Value(errno(LINUX_ESRCH));
                 }
-                if len < 8 {
+                if len < AFFINITY_MIN_LEN {
                     return SysResult::Value(errno(LINUX_EINVAL));
                 }
-                let len = len.min(128) as usize;
+                let len = len.min(AFFINITY_MAX_LEN) as usize;
                 let mut out = vec![0u8; len];
                 for cpu in 0..sys::online_cpus().min(len as u64 * 8) {
                     out[(cpu / 8) as usize] |= 1 << (cpu % 8);
@@ -1891,11 +1929,13 @@ impl Process {
                 }
             }
             LINUX_SYS_SYSINFO => {
-                let Ok(uptime) = sys::uptime_secs() else {
-                    return SysResult::Value(errno(LINUX_EINVAL));
+                let uptime = match sys::uptime_secs() {
+                    Ok(v) => v,
+                    Err(e) => return SysResult::Value(guest_errno(e)),
                 };
-                let Ok(total) = sys::total_memory() else {
-                    return SysResult::Value(errno(LINUX_EINVAL));
+                let total = match sys::total_memory() {
+                    Ok(v) => v,
+                    Err(e) => return SysResult::Value(guest_errno(e)),
                 };
                 // Free memory would need the mach host statistics API, a second FFI surface.
                 self.warn_once(nr, "sysinfo: freeram, sharedram, bufferram and swap are reported as zero");
@@ -1935,14 +1975,13 @@ impl Process {
                 // Every guest thread is a host thread in one address space, so the host's memory
                 // model already provides the ordering. Answering zero to the query says "no command
                 // is supported", which stops glibc asking for the rest.
-                let _ = a[0];
                 SysResult::Value(0)
             }
             LINUX_SYS_PRCTL => {
-                let (op, a2, a3, a4, a5) = (a[0], a[1], a[2], a[3], a[4]);
+                let (op, a2) = (a[0], a[1]);
                 match op {
                     LINUX_PR_SET_NAME => {
-                        let Ok(name) = mem.bytes(a2, 16) else {
+                        let Ok(name) = mem.bytes(a2, self.comm.len()) else {
                             return SysResult::Value(errno(LINUX_EFAULT));
                         };
                         self.comm.copy_from_slice(name);
@@ -1972,7 +2011,6 @@ impl Process {
                         }
                     }
                     _ => {
-                        let _ = (a3, a4, a5);
                         self.warn_once(
                             nr | (op << 32),
                             "prctl: this operation is not implemented",
@@ -2139,6 +2177,13 @@ impl Process {
                 if len == 0 {
                     return SysResult::Value(0);
                 }
+                // Rounded up to whole guest pages, as Linux does: the host unmaps whole pages
+                // either way, and a registry that kept the tail of one would hand out a slice of
+                // memory the host has already taken back.
+                let len = match len.checked_add(PAGE_SIZE - 1) {
+                    Some(l) => l & !(PAGE_SIZE - 1),
+                    None => return SysResult::Value(errno(LINUX_ENOMEM)),
+                };
                 match mem.unmap_guest(addr, len as usize) {
                     Ok(()) => SysResult::Value(0),
                     Err(_) => SysResult::Value(errno(LINUX_EINVAL)),
@@ -2268,27 +2313,22 @@ impl Process {
                 };
                 // A local buffer, not a `Vec`: the guest's buffer is not a host address on the
                 // interpreter path, and this runs in a signal handler.
-                let mut bytes = [0u8; TIMESPEC_SIZE];
-                bytes[..8].copy_from_slice(&ts.tv_sec.to_le_bytes());
-                bytes[8..].copy_from_slice(&ts.tv_nsec.to_le_bytes());
-                if mem.copy_to(a[1], &bytes).is_err() {
+                if mem.copy_to(a[1], &timespec_bytes(&ts)).is_err() {
                     return SysResult::Value(errno(LINUX_EFAULT));
                 }
                 SysResult::Value(0)
             }
             LINUX_SYS_GETRANDOM => {
                 let (buf, len) = (a[0], a[1]);
-                if !mem.contains(buf, len) {
+                // Filled in place: the guest's buffer is the destination, so there is nothing to
+                // copy and nothing to allocate.
+                let Ok(dst) = mem.bytes_mut(buf, len as usize) else {
                     return SysResult::Value(errno(LINUX_EFAULT));
+                };
+                match sys::getentropy_buf(dst) {
+                    Ok(()) => SysResult::Value(len),
+                    Err(e) => SysResult::Value(guest_errno(e)),
                 }
-                let mut out = vec![0u8; len as usize];
-                if let Err(e) = sys::getentropy_buf(&mut out) {
-                    return SysResult::Value(guest_errno(e));
-                }
-                if mem.copy_to(buf, &out).is_err() {
-                    return SysResult::Value(errno(LINUX_EFAULT));
-                }
-                SysResult::Value(len)
             }
             LINUX_SYS_IOCTL => {
                 let (fd, request, arg) = (a[0], a[1], a[2]);
@@ -2307,8 +2347,11 @@ impl Process {
                 if len == 0 {
                     return SysResult::Value(errno(LINUX_EINVAL));
                 }
-                let mut out = vec![0u8; len as usize];
-                match sys::readlink_at(host_dir, &path, &mut out) {
+                // A symlink target is at most `PATH_MAX`, so the guest's length only ever caps
+                // the answer: allocating it would let a guest ask for a terabyte.
+                let mut out = [0u8; GUEST_PATH_MAX];
+                let cap = (len as usize).min(GUEST_PATH_MAX);
+                match sys::readlink_at(host_dir, &path, &mut out[..cap]) {
                     Ok(n) => {
                         if mem.copy_to(buf, &out[..n]).is_err() {
                             return SysResult::Value(errno(LINUX_EFAULT));
@@ -2323,7 +2366,8 @@ impl Process {
                 if len == 0 {
                     return SysResult::Value(errno(LINUX_EINVAL));
                 }
-                let mut out = vec![0u8; len as usize];
+                // As `readlinkat`: the guest's length caps the answer, it does not size a buffer.
+                let mut out = [0u8; PATH_BUF];
                 let n = match self.fs().mode() {
                     // The guest's cwd is the host's, so ask the host.
                     FsMode::Passthrough => match sys::getcwd_host(&mut out) {
@@ -2342,41 +2386,31 @@ impl Process {
                 };
                 // Linux returns the length including the NUL.
                 let n = n + 1;
+                if n > len as usize {
+                    return SysResult::Value(errno(LINUX_ERANGE));
+                }
                 if mem.copy_to(buf, &out[..n]).is_err() {
                     return SysResult::Value(errno(LINUX_EFAULT));
                 }
                 SysResult::Value(n as u64)
             }
             LINUX_SYS_UNAME => {
-                let buf = a[0];
-                let len = (UTSNAME_FIELDS * UTSNAME_FIELD_LEN) as u64;
-                if !mem.contains(buf, len) {
-                    return SysResult::Value(errno(LINUX_EFAULT));
-                }
-                for i in 0..len {
-                    if mem.write_u8(buf + i, 0).is_err() {
-                        return SysResult::Value(errno(LINUX_EFAULT));
-                    }
-                }
                 let machine = match self.images.first().map(|i| i.ehdr.machine) {
                     Some(crate::elf::EM_RISCV) => "riscv64",
                     _ => "aarch64",
                 };
-                let fields = [
-                    "Linux",
-                    "cold",
-                    "6.0.0-cold",
-                    "#1 cold",
-                    machine,
-                    "",
-                ];
+                let fields = ["Linux", "cold", "6.0.0-cold", "#1 cold", machine, ""];
+                // Built here and copied once: the guest's buffer is not a host address on the
+                // interpreter path, and every field is NUL-padded to its full width.
+                let mut out = [0u8; UTSNAME_SIZE];
                 for (i, s) in fields.iter().enumerate() {
-                    let off = i as u64 * UTSNAME_FIELD_LEN as u64;
-                    if mem.copy_to(buf + off, s.as_bytes()).is_err() {
-                        return SysResult::Value(errno(LINUX_EFAULT));
-                    }
+                    let off = i * UTSNAME_FIELD_LEN;
+                    out[off..off + s.len()].copy_from_slice(s.as_bytes());
                 }
-                SysResult::Value(0)
+                match mem.copy_to(a[0], &out) {
+                    Ok(()) => SysResult::Value(0),
+                    Err(_) => SysResult::Value(errno(LINUX_EFAULT)),
+                }
             }
             LINUX_SYS_PRLIMIT64 => {
                 let (pid, resource, new, old) = (a[0], a[1], a[2], a[3]);

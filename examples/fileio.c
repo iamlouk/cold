@@ -18,6 +18,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+// `dup3` is `_GNU_SOURCE` in glibc, and this sysroot's headers do not offer it.
+int dup3(int oldfd, int newfd, int flags);
+
 // `<dirent.h>` pulls in `linux/limits.h`, which this sysroot does not ship, so
 // the interface is declared here. `struct dirent` is a stable ABI.
 typedef struct __dirstream DIR;
@@ -124,6 +127,14 @@ int main(int argc, char **argv) {
     int cloexec = fcntl(f, F_DUPFD_CLOEXEC, 0);
     printf("dupfd_cloexec=%d\n", cloexec >= 0 && (fcntl(cloexec, F_GETFD) & FD_CLOEXEC));
     close(cloexec);
+
+    // `dup3` is `dup2` with a flags word, and `O_CLOEXEC` is the only flag. The
+    // copy is a fresh host descriptor, so the flag has to be set on it: `dup`
+    // does not carry `FD_CLOEXEC` over.
+    int d3 = dup3(f, 30, O_CLOEXEC);
+    printf("dup3=%d\n", d3 == 30);
+    printf("dup3 cloexec=%d\n", (fcntl(d3, F_GETFD) & FD_CLOEXEC) != 0);
+    close(d3);
 
     // A command cold does not implement is refused rather than answered wrongly.
     printf("unknown=%d\n", fcntl(f, 9999, 0) < 0);

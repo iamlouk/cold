@@ -32,6 +32,11 @@
 ; check that tells a real `munmap`/`mprotect` from a pair of no-ops.
 ; GUEST_MMAP: {{^}}protect_after_unmap=1{{$}}
 
+; `munmap` rounds its length up to whole pages, so a one-byte `munmap` takes the
+; whole page. The second byte is gone, and the loader says `EFAULT` rather than
+; reading memory the host has taken back.
+; GUEST_MMAP: {{^}}munmap_rounded=1{{$}}
+
 ; A file-backed mapping: cold maps anonymous memory and fills it from the
 ; descriptor, because a flat address space has no way to map a file.
 ; GUEST_MMAP: {{^}}file=hello from a file{{$}}
@@ -44,6 +49,7 @@
 ; that runs on both engines.
 ; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/guestmmap.elf 2>&1 | %FileCheck %s --check-prefix=GUEST_MMAP_NOFILE
 ; GUEST_MMAP_NOFILE: {{^}}protect_after_unmap=1{{$}}
+; GUEST_MMAP_NOFILE: {{^}}munmap_rounded=1{{$}}
 ; GUEST_MMAP_NOFILE-NOT: {{^}}file=
 ; GUEST_MMAP_NOFILE: guest exit code: 0
 

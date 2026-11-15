@@ -44,6 +44,12 @@ int guest_main(u64 *stack) {
         fail("getcwd\n", 1);
     }
 
+    // A length past any path is a cap on the answer, not a buffer size: Linux
+    // answers the cwd, and cold must not allocate what the guest asked for.
+    if (sys2(SYS_GETCWD, cwd, 0x7fffffffffffULL) <= 2) {
+        fail("getcwd huge\n", 13);
+    }
+
     // `readlinkat` resolves a real symlink, and a missing one is ENOENT.
     if (argc >= 2) {
         char target[256];
@@ -54,6 +60,10 @@ int guest_main(u64 *stack) {
         target[m] = 0;
         if (!same(target, "/tmp")) {
             fail("readlinkat target\n", 3);
+        }
+        // The same cap: a huge length must not turn the answer into EINVAL.
+        if (sys4(SYS_READLINKAT, AT_FDCWD, argv[1], target, 0x7fffffffffffULL) != m) {
+            fail("readlinkat huge\n", 14);
         }
     }
     if (sys4(SYS_READLINKAT, AT_FDCWD, "/no/such/link", cwd, sizeof cwd) != -2) {
