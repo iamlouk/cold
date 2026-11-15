@@ -54,7 +54,7 @@ pub(crate) fn deliver_pending(uc: *mut c_void) -> Result<(), u64> {
         let Some(sig) = rt.take_pending(thread) else {
             return Ok(());
         };
-        if rt.deliver(thread, sig, uc, &mut HostMem) {
+        if rt.deliver(thread, sig, &mut UcontextRegs::new(uc), &mut HostMem) {
             Ok(())
         } else {
             Err(sig)
@@ -83,7 +83,9 @@ extern "C" fn guest_signal_handler(sig: i32, _info: *mut c_void, uc: *mut c_void
     // guest's means cold is mid-trap, with no stack to build on.
     let guest_code = HostMem.read_u32(sys::uc_get(uc, sys::UC_PC)).is_ok();
     if let Some(mut rt) = try_runtime().filter(|_| guest_code) {
-        match try_with_thread(|thread| rt.deliver(thread, linux, uc, &mut HostMem)) {
+        match try_with_thread(|thread| {
+            rt.deliver(thread, linux, &mut UcontextRegs::new(uc), &mut HostMem)
+        }) {
             Some(true) => return,
             Some(false) => {
                 // Nothing to run: leave the way a crash does. The guard is dropped first, or the
@@ -100,15 +102,6 @@ extern "C" fn guest_signal_handler(sig: i32, _info: *mut c_void, uc: *mut c_void
 
 /// The host handler for a guest `SIG_IGN`: the signal is discarded.
 extern "C" fn ignore_signal(_sig: i32, _info: *mut c_void, _uc: *mut c_void) {}
-
-/// The guest's x0-x5, where both a syscall's and a `dlfcn` hook call's arguments live.
-pub(crate) fn guest_args(uc: *mut c_void) -> [u64; 6] {
-    let mut a = [0u64; 6];
-    for (i, slot) in a.iter_mut().enumerate() {
-        *slot = sys::uc_get(uc, sys::UC_X0 + 8 * i);
-    }
-    a
-}
 
 impl Process {
     /// `rt_sigaction`: record the guest's handler and install cold's own for the same signal, so
@@ -313,7 +306,7 @@ impl Process {
         &mut self,
         thread: &mut Thread,
         sig: u64,
-        uc: *mut c_void,
+        regs: &mut dyn RegFile,
         mem: &mut dyn Mem,
     ) -> bool {
         // Checked here rather than at each caller: a blocked signal is held for `rt_sigprocmask` to
@@ -330,7 +323,7 @@ impl Process {
         }
         // Saturating: `sp` is the guest's own register, and a guest that sets it below the frame
         // size must get a failed mapping check, not a panic.
-        let sp = sys::uc_get(uc, sys::UC_SP);
+        let sp = regs.sp();
         let frame = sp.saturating_sub(SIGFRAME_SIZE) & !(SIGFRAME_ALIGN - 1);
         let mut info = [0u8; SIGINFO_SIZE];
         info[SIGINFO_SIGNO as usize..][..4].copy_from_slice(&(sig as u32).to_le_bytes());
@@ -340,29 +333,29 @@ impl Process {
             // A placeholder, not Linux's `ucontext_t`: dereferencing it gets zeroes.
             .and_then(|()| mem.copy_to(frame + SIGFRAME_UCONTEXT, &[0u8; SIGINFO_SIZE]))
             .and_then(|()| {
-                for i in 0..31usize {
-                    let v = sys::uc_get(uc, sys::UC_X0 + 8 * i);
-                    mem.write_u64(frame + SIGFRAME_REGS + i as u64 * 8, v)?;
+                for i in 0..NREGS {
+                    mem.write_u64(frame + SIGFRAME_REGS + i as u64 * 8, regs.get(i))?;
                 }
                 Ok(())
             })
             .and_then(|()| mem.write_u64(frame + SIGFRAME_SP, sp))
-            .and_then(|()| mem.write_u64(frame + SIGFRAME_PC, sys::uc_get(uc, sys::UC_PC)))
-            .and_then(|()| mem.write_u64(frame + SIGFRAME_PSTATE, sys::uc_get(uc, sys::UC_CPSR)))
+            .and_then(|()| mem.write_u64(frame + SIGFRAME_PC, regs.pc()))
+            .and_then(|()| mem.write_u64(frame + SIGFRAME_PSTATE, regs.pstate()))
             .and_then(|()| mem.write_u64(frame + SIGFRAME_MASK, thread.sig_blocked))
             .and_then(|()| mem.write_u64(frame + SIGFRAME_PREV, thread.sig_frame));
         if written.is_err() {
             return false;
         }
         thread.sig_frame = frame;
-        sys::uc_set(uc, sys::UC_PC, action.handler);
-        sys::uc_set(uc, sys::UC_SP, frame);
-        sys::uc_set(uc, sys::UC_X0, sig);
+        regs.set_pc(action.handler);
+        regs.set_sp(frame);
+        regs.set_ret(sig);
         if action.flags & LINUX_SA_SIGINFO != 0 {
-            sys::uc_set(uc, sys::UC_X0 + 8, frame + SIGFRAME_INFO);
-            sys::uc_set(uc, sys::UC_X0 + 16, frame + SIGFRAME_UCONTEXT);
+            regs.set(1, frame + SIGFRAME_INFO);
+            regs.set(2, frame + SIGFRAME_UCONTEXT);
         }
-        sys::uc_set(uc, sys::UC_LR, self.sig_restorer);
+        // x30: where the handler returns to.
+        regs.set(30, self.sig_restorer);
         // Linux blocks the signal for the handler unless SA_NODEFER, plus the action's mask.
         if action.flags & LINUX_SA_NODEFER == 0 {
             thread.sig_blocked |= 1 << sig;
@@ -381,13 +374,18 @@ impl Process {
 
     /// `rt_sigreturn`: put the machine back the way `deliver` found it. `false` means the guest
     /// executed the restorer stub with no handler running.
-    pub(crate) fn sigreturn(&mut self, thread: &mut Thread, uc: *mut c_void, mem: &mut dyn Mem) -> bool {
+    pub(crate) fn sigreturn(
+        &mut self,
+        thread: &mut Thread,
+        regs: &mut dyn RegFile,
+        mem: &mut dyn Mem,
+    ) -> bool {
         let frame = thread.sig_frame;
         if frame == 0 {
             return false;
         }
-        let mut regs = [0u64; 31];
-        for (i, slot) in regs.iter_mut().enumerate() {
+        let mut saved = [0u64; NREGS];
+        for (i, slot) in saved.iter_mut().enumerate() {
             let Ok(v) = mem.read_u64(frame + SIGFRAME_REGS + i as u64 * 8) else {
                 return false;
             };
@@ -402,12 +400,12 @@ impl Process {
         ) else {
             return false;
         };
-        for (i, v) in regs.into_iter().enumerate() {
-            sys::uc_set(uc, sys::UC_X0 + 8 * i, v);
+        for (i, v) in saved.into_iter().enumerate() {
+            regs.set(i, v);
         }
-        sys::uc_set(uc, sys::UC_SP, sp);
-        sys::uc_set(uc, sys::UC_PC, pc);
-        sys::uc_set(uc, sys::UC_CPSR, pstate);
+        regs.set_sp(sp);
+        regs.set_pc(pc);
+        regs.set_pstate(pstate);
         thread.sig_blocked = mask;
         thread.sig_frame = prev;
         true

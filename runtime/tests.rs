@@ -180,7 +180,7 @@ fn a_handler_frame_round_trips_through_sigreturn() {
     sys::uc_set(ucp, sys::UC_PC, 0xdead_0000);
     sys::uc_set(ucp, sys::UC_CPSR, 0x4000_0000);
 
-    assert!(rt.deliver(&mut thread, 10, ucp, &mut mem));
+    assert!(rt.deliver(&mut thread, 10, &mut UcontextRegs::new(ucp), &mut mem));
 
     // The guest resumes *at* the handler, with the signal in x0 and the
     // restorer in lr, on a frame below the interrupted sp.
@@ -193,7 +193,7 @@ fn a_handler_frame_round_trips_through_sigreturn() {
     assert_eq!(thread.sig_blocked, 1 << 10);
 
     // `rt_sigreturn` puts every register back, condition flags included.
-    assert!(rt.sigreturn(&mut thread, ucp, &mut mem));
+    assert!(rt.sigreturn(&mut thread, &mut UcontextRegs::new(ucp), &mut mem));
     for i in 0..31 {
         assert_eq!(sys::uc_get(ucp, sys::UC_X0 + 8 * i), 0x1000 + i as u64);
     }
@@ -225,24 +225,24 @@ fn a_nested_handler_returns_to_the_outer_one() {
     sys::uc_set(ucp, sys::UC_SP, stack + 4096);
     sys::uc_set(ucp, sys::UC_PC, 0xdead_0000);
 
-    assert!(rt.deliver(&mut thread, 10, ucp, &mut mem));
+    assert!(rt.deliver(&mut thread, 10, &mut UcontextRegs::new(ucp), &mut mem));
     let outer = sys::uc_get(ucp, sys::UC_SP);
     // The guest is now running the outer handler, on its own frame.
     assert_eq!(sys::uc_get(ucp, sys::UC_PC), 0xbeef_0000);
 
-    assert!(rt.deliver(&mut thread, 12, ucp, &mut mem));
+    assert!(rt.deliver(&mut thread, 12, &mut UcontextRegs::new(ucp), &mut mem));
     let inner = sys::uc_get(ucp, sys::UC_SP);
     assert!(inner < outer, "the inner frame must sit below the outer one");
     assert_eq!(sys::uc_get(ucp, sys::UC_PC), 0xbeef_1000);
 
     // The inner handler returns to the outer one, not to the interrupted guest.
-    assert!(rt.sigreturn(&mut thread, ucp, &mut mem));
+    assert!(rt.sigreturn(&mut thread, &mut UcontextRegs::new(ucp), &mut mem));
     assert_eq!(sys::uc_get(ucp, sys::UC_PC), 0xbeef_0000);
     assert_eq!(sys::uc_get(ucp, sys::UC_SP), outer);
     assert_eq!(thread.sig_frame, outer);
 
     // And the outer one returns to the guest.
-    assert!(rt.sigreturn(&mut thread, ucp, &mut mem));
+    assert!(rt.sigreturn(&mut thread, &mut UcontextRegs::new(ucp), &mut mem));
     assert_eq!(sys::uc_get(ucp, sys::UC_PC), 0xdead_0000);
     assert_eq!(sys::uc_get(ucp, sys::UC_SP), stack + 4096);
     assert_eq!(thread.sig_frame, 0);
@@ -260,7 +260,7 @@ fn a_siginfo_handler_gets_the_signal_in_x1() {
     let ucp = uc.as_mut_ptr() as *mut c_void;
     sys::uc_set(ucp, sys::UC_SP, stack + 4096);
 
-    assert!(rt.deliver(&mut thread, 12, ucp, &mut mem));
+    assert!(rt.deliver(&mut thread, 12, &mut UcontextRegs::new(ucp), &mut mem));
 
     let info = sys::uc_get(ucp, sys::UC_X0 + 8);
     let ucontext = sys::uc_get(ucp, sys::UC_X0 + 16);
@@ -293,7 +293,7 @@ fn sa_nodefer_leaves_the_signal_unblocked_inside_the_handler() {
     let ucp = uc.as_mut_ptr() as *mut c_void;
     sys::uc_set(ucp, sys::UC_SP, stack + 4096);
 
-    assert!(rt.deliver(&mut thread, 10, ucp, &mut mem));
+    assert!(rt.deliver(&mut thread, 10, &mut UcontextRegs::new(ucp), &mut mem));
     assert_eq!(thread.sig_blocked, 0);
 }
 
@@ -308,7 +308,7 @@ fn a_frame_below_a_low_stack_pointer_fails_rather_than_panicking() {
     let ucp = uc.as_mut_ptr() as *mut c_void;
     sys::uc_set(ucp, sys::UC_SP, 0x100);
 
-    assert!(!rt.deliver(&mut thread, 10, ucp, &mut mem));
+    assert!(!rt.deliver(&mut thread, 10, &mut UcontextRegs::new(ucp), &mut mem));
 }
 
 /// `rt_sigaction` takes the *kernel* `struct sigaction` — handler, flags,
@@ -397,7 +397,7 @@ fn sigreturn_without_a_frame_is_refused() {
     let mut mem = HostMem;
     let mut uc = fake_context();
     let ucp = uc.as_mut_ptr() as *mut c_void;
-    assert!(!rt.sigreturn(&mut thread, ucp, &mut mem));
+    assert!(!rt.sigreturn(&mut thread, &mut UcontextRegs::new(ucp), &mut mem));
 }
 
 /// A signal with no handler takes its default action, which is to die from it.

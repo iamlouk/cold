@@ -22,21 +22,27 @@ use crate::load::{
     RelocCtx, Scope, STACK_SIZE,
 };
 use crate::rtld::{build_link_map, global, linkmap, setup_rtld_global};
-use crate::mem::{HostMem, Mem, MAP_ANONYMOUS, PROT_EXEC, PROT_WRITE};
+use crate::mem::{HostMem, Mem, MemAccess, MAP_ANONYMOUS, PROT_EXEC, PROT_WRITE};
+#[cfg(feature = "rv64")]
+use crate::mem::MemMap;
 use crate::sys;
 use crate::sys::HostThread;
 
 #[cfg(feature = "rv64")]
 use simrv64i::cpu::{EcallOutcome, SyscallHandler, CPU};
 #[cfg(feature = "rv64")]
-use simrv64i::insts::{Error as InterpError, REG_SP, REG_TP};
+use simrv64i::insts::{
+    Error as InterpError, REG_A0, REG_A1, REG_A2, REG_A3, REG_A4, REG_A5, REG_A7, REG_SP, REG_TP,
+};
 #[cfg(feature = "rv64")]
 use simrv64i::Memory;
 
 // Split by what owns the state. These reach back through `super::*`.
 mod dlopen;
+mod engine;
 mod fs;
 mod native;
+mod regs;
 
 pub use fs::{FsMode, FsRoot};
 mod signal;
@@ -45,7 +51,9 @@ mod sysnames;
 mod thread;
 
 pub(crate) use dlopen::*;
+pub(crate) use engine::*;
 pub(crate) use native::*;
+pub(crate) use regs::*;
 pub(crate) use signal::*;
 pub(crate) use syscall::*;
 pub(crate) use sysnames::*;
@@ -787,11 +795,7 @@ pub(crate) const THREAD_REGS_PC: usize = 32;
 /// passed in: the child's stack is the one `clone` was given.
 pub(crate) fn snapshot_regs(uc: *mut c_void, sp: u64, pc: u64) -> [u64; THREAD_REGS] {
     let mut regs = [0u64; THREAD_REGS];
-    for (i, slot) in regs.iter_mut().enumerate().take(29) {
-        *slot = sys::uc_get(uc, sys::UC_X0 + 8 * i);
-    }
-    regs[29] = sys::uc_get(uc, sys::UC_FP);
-    regs[30] = sys::uc_get(uc, sys::UC_LR);
+    regs[..NREGS].copy_from_slice(&UcontextRegs::new(uc).snapshot());
     regs[THREAD_REGS_SP] = sp;
     regs[THREAD_REGS_PC] = pc;
     // What `clone` returns in the child, and what glibc's wrapper branches on.
@@ -811,13 +815,12 @@ pub(crate) fn install_start_regs(thread: &mut Thread, uc: *mut c_void) {
     // SAFETY: `block` is the `[u64; THREAD_REGS]` `clone` leaked for this thread, and
     // this is the only reader — the field is cleared above. Taking the box back frees it.
     let regs = unsafe { Box::from_raw(block as *mut [u64; THREAD_REGS]) };
-    for (i, value) in regs.iter().enumerate().take(29) {
-        sys::uc_set(uc, sys::UC_X0 + 8 * i, *value);
+    let mut rf = UcontextRegs::new(uc);
+    for (i, value) in regs.iter().enumerate().take(NREGS) {
+        rf.set(i, *value);
     }
-    sys::uc_set(uc, sys::UC_FP, regs[29]);
-    sys::uc_set(uc, sys::UC_LR, regs[30]);
-    sys::uc_set(uc, sys::UC_SP, regs[THREAD_REGS_SP]);
-    sys::uc_set(uc, sys::UC_PC, regs[THREAD_REGS_PC]);
+    rf.set_sp(regs[THREAD_REGS_SP]);
+    rf.set_pc(regs[THREAD_REGS_PC]);
 }
 
 /// A host call a syscall needs, with everything it needs already copied out of the guest.
@@ -1439,19 +1442,11 @@ pub(crate) struct InterpHost;
 #[cfg(feature = "rv64")]
 impl SyscallHandler for InterpHost {
     fn ecall(&mut self, nr: u64, args: [u64; 6], mem: &mut Memory) -> EcallOutcome {
-        let result = with_thread(|thread| runtime().translate(thread, nr, args, mem));
-        match result {
-            SysResult::Value(v) => EcallOutcome::Return(v),
-            SysResult::Exit(code) | SysResult::ExitProcess(code) => EcallOutcome::Exit(code),
-            // The interpreter never installs a host handler, so nothing can be delivered.
-            SysResult::Sigreturn => EcallOutcome::Return(errno(LINUX_ENOSYS)),
-            // No signal handler can interrupt the interpreter, but the same two steps
-            // keep one implementation of each syscall.
-            SysResult::Blocking(op) => EcallOutcome::Return(commit(op.perform(), mem)),
-            // `clone_thread`, `fork_guest` and `exec_op` all refuse on the interpreter.
-            SysResult::Clone(_) | SysResult::Fork | SysResult::Exec(_) => {
-                EcallOutcome::Return(errno(LINUX_ENOSYS))
-            }
+        match drive(&mut InterpEngine::new(mem), nr, args) {
+            Resume::Continue(v) => EcallOutcome::Return(v),
+            // Unreachable: `InterpEngine::sigreturn` always refuses.
+            Resume::Resumed => EcallOutcome::Return(0),
+            Resume::Exit(code) | Resume::ExitProcess(code) => EcallOutcome::Exit(code),
         }
     }
 }
@@ -1474,7 +1469,7 @@ pub(crate) fn run_guest_interp(
     env: &EnvSpec,
 ) -> Result<(i32, usize), String> {
     let main = &images[0];
-    let stack_base = Mem::alloc(&mut flat, STACK_SIZE)?;
+    let stack_base = MemMap::alloc(&mut flat, STACK_SIZE)?;
     let stack_top = build_initial_stack(
         stack_base,
         guest_args,
@@ -1487,8 +1482,12 @@ pub(crate) fn run_guest_interp(
     let rtld = setup_rtld_global(images, scope, stack_top, &mut flat)?;
 
     let mut cpu = CPU::with_memory(flat);
-    cpu.set_pc(entry);
-    cpu.set_reg(REG_SP, stack_top);
+    {
+        let mut regs = CpuRegs::new(&mut cpu);
+        regs.set_pc(entry);
+        regs.set_sp(stack_top);
+    }
+    // Not a general-purpose register, so not part of `RegFile`.
     cpu.set_reg(REG_TP, tp);
     if sys::debug_enabled() {
         eprintln!(
@@ -1545,19 +1544,22 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
         return;
     }
     if let Some(call) = imm.and_then(DlCall::from_imm) {
-        let ret = dispatch(call, &guest_args(uc), &mut HostMem);
-        sys::uc_set(uc, sys::UC_X0, ret);
-        sys::uc_set(uc, sys::UC_PC, pc + 4);
+        let mut regs = UcontextRegs::new(uc);
+        let ret = dispatch(call, &regs.args(), &mut HostMem);
+        regs.set_ret(ret);
+        regs.set_pc(pc + 4);
     } else if let Some(rt) = imm.and_then(tpidr_reg) {
         // A rewritten `mrs x<rt>, tpidr_el0`. The pointer is per-thread, so the trap names the destination.
         let tp = with_thread(|thread| thread_tp(&runtime(), thread));
-        sys::uc_set(uc, sys::UC_X0 + 8 * rt as usize, tp);
-        sys::uc_set(uc, sys::UC_PC, pc + 4);
+        let mut regs = UcontextRegs::new(uc);
+        regs.set(rt as usize, tp);
+        regs.set_pc(pc + 4);
     } else if let Some(rt) = imm.and_then(tpidr_set_reg) {
         // A rewritten `msr tpidr_el0, x<rt>`: a static libc installs its own thread pointer once per thread.
-        let tp = sys::uc_get(uc, sys::UC_X0 + 8 * rt as usize);
+        let mut regs = UcontextRegs::new(uc);
+        let tp = regs.get(rt as usize);
         set_thread_tp(tp);
-        sys::uc_set(uc, sys::UC_PC, pc + 4);
+        regs.set_pc(pc + 4);
     } else if imm == Some(aarch64::BRK_THREAD_START) {
         // A new guest thread's first instruction. The pc comes out of the register file,
         // so this does not resume at pc + 4.
@@ -1592,79 +1594,23 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
 /// because the frame it was entered from is the kernel's.
 extern "C" fn syscall_trampoline() -> ! {
     let saved = sys::tramp_saved();
-    let pc = sys::uc_get(saved, sys::UC_PC);
-    let nr = sys::uc_get(saved, sys::UC_X8);
-    let a = guest_args(saved);
+    let mut regs = UcontextRegs::new(saved);
+    let pc = regs.pc();
+    let nr = regs.nr();
+    let a = regs.args();
     if sys::verbose() >= 2 {
         trace_syscall(nr, &a);
     }
-    // Bound first: a temporary in a `match` scrutinee lives for the whole match, which
-    // would hold the lock across the `Sigreturn` arm.
-    let result = with_thread(|thread| runtime().translate(thread, nr, a, &mut HostMem));
-    match result {
-        SysResult::Value(v) => {
-            sys::uc_set(saved, sys::UC_X0, v);
-            sys::uc_set(saved, sys::UC_PC, pc + 4);
+    match drive(&mut NativeEngine::new(saved), nr, a) {
+        Resume::Continue(v) => {
+            regs.set_ret(v);
+            regs.set_pc(pc + 4);
         }
-        SysResult::Exit(code) => sys::jump_out(code),
+        // `rt_sigreturn` restored the pc from the frame; resuming after the `brk` would be wrong.
+        Resume::Resumed => {}
+        Resume::Exit(code) => sys::jump_out(code),
         // `exit_group` from a worker: no frame here leads back to the report.
-        SysResult::ExitProcess(code) => sys::exit_now(code),
-        // The restorer stub trapped here. Resume at the restored pc, not after the `brk`.
-        SysResult::Sigreturn => {
-            if !with_thread(|thread| runtime().sigreturn(thread, saved, &mut HostMem)) {
-                sys::uc_set(saved, sys::UC_X0, errno(LINUX_ENOSYS));
-                sys::uc_set(saved, sys::UC_PC, pc + 4);
-            }
-        }
-        // The guard from `translate` is gone: `op` owns copies of everything it needs, so nothing
-        // is locked here.
-        SysResult::Blocking(op) => {
-            let value = commit(op.perform(), &mut HostMem);
-            sys::uc_set(saved, sys::UC_X0, value);
-            sys::uc_set(saved, sys::UC_PC, pc + 4);
-        }
-        // `clone` returns twice: the parent resumes after the `brk` with the child's tid, the child with 0.
-        SysResult::Clone(op) => {
-            // The child's register file is the parent's, taken here because this is the
-            // last point the parent's context is in hand. Leaked: `install_start_regs` frees it.
-            let regs = Box::into_raw(Box::new(snapshot_regs(saved, op.sp, pc + 4)));
-            let start = Box::new(ChildStart {
-                tid: runtime().take_tid(),
-                op,
-                stub: 0,
-                regs: regs as u64,
-            });
-            let value = create_thread(start);
-            sys::uc_set(saved, sys::UC_X0, value);
-            sys::uc_set(saved, sys::UC_PC, pc + 4);
-        }
-        // `fork` returns twice: the parent resumes with the child's pid, the child with 0.
-        SysResult::Fork => {
-            let pid = sys::fork_host();
-            if pid == 0 {
-                // The child's main thread is this one, and it has no joiner waiting on a
-                // `clear_child_tid` word.
-                let mut rt = runtime();
-                rt.main_handle = sys::current_host_thread();
-                rt.forked = true;
-                drop(rt);
-                with_thread(|thread| thread.clear_tid = 0);
-            }
-            let value = if pid < 0 {
-                guest_errno(sys::last_errno())
-            } else {
-                pid as u64
-            };
-            sys::uc_set(saved, sys::UC_X0, value);
-            sys::uc_set(saved, sys::UC_PC, pc + 4);
-        }
-        // `execve` replaces the process image, so it never returns on success.
-        SysResult::Exec(op) => {
-            let err = sys::execv(&op.exe, &op.argv, &op.envp);
-            // Only reached on failure.
-            sys::uc_set(saved, sys::UC_X0, guest_errno(err));
-            sys::uc_set(saved, sys::UC_PC, pc + 4);
-        }
+        Resume::ExitProcess(code) => sys::exit_now(code),
     }
     sys::brk_resume()
 }

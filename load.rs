@@ -1488,7 +1488,7 @@ pub(crate) fn patch_and_seal(
     if arch != ArchKind::AArch64 {
         return Ok((0, 0));
     }
-    check_seal_ranges(&images[group.clone()])?;
+    check_seal_ranges(&images[group.clone()], mem)?;
     let mut patched = 0;
     let mut tp_patched = 0;
     for img in &images[group.clone()] {
@@ -1508,15 +1508,16 @@ pub(crate) fn patch_and_seal(
     Ok((patched, tp_patched))
 }
 
-/// `mprotect` rounds the range *out* to whole host pages (16 KiB on Apple
-/// Silicon), so an executable segment's seal can reach into the next segment. A
-/// *writable* segment inside that rounding would fault on the guest's first
-/// store, so reject the image up front. The rounding must match `sys::seal_range`.
-fn check_seal_ranges(images: &[Image]) -> Result<(), String> {
-    let page = sys::host_page_size() as u64;
+/// `mprotect` rounds the range *out* to whole pages of the address space's own
+/// granularity (16 KiB on Apple Silicon), so an executable segment's seal can reach
+/// into the next segment. A *writable* segment inside that rounding would fault on
+/// the guest's first store, so reject the image up front. The rounding must match
+/// `Mem::page_range`.
+fn check_seal_ranges(images: &[Image], mem: &dyn Mem) -> Result<(), String> {
+    let page = mem.page_size();
     for img in images {
         for x in img.exec_loads() {
-            let (seal_start, seal_end) = sys::seal_range(img.addr(x.vaddr), x.memsz);
+            let (seal_start, seal_end) = mem.page_range(img.addr(x.vaddr), x.memsz);
             for p in img.loads().filter(|p| p.flags & PF_W != 0) {
                 let start = img.addr(p.vaddr);
                 let end = start + p.memsz;
@@ -1778,6 +1779,7 @@ impl std::fmt::Display for LoadReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mem::MemMap;
     use crate::rtld::{dtv_slotinfo, global, linkmap, rtld_hooks};
     #[cfg(feature = "rv64")]
     use crate::rtld::build_link_map;
@@ -1843,7 +1845,7 @@ mod tests {
             file[at..at + 8].copy_from_slice(&e.to_le_bytes());
         }
         let mut mem = simrv64i::Memory::with_size(1 << 18);
-        let base = Mem::alloc(&mut mem, MEMSZ as usize).unwrap();
+        let base = MemMap::alloc(&mut mem, MEMSZ as usize).unwrap();
         let bias = base - VADDR;
         // Every word holds its own offset as the addend, so a misplaced write shows up.
         let named = [0u64, 8, 0x10, 0x20, 0x208];
@@ -2182,7 +2184,7 @@ mod tests {
     #[test]
     fn the_auxv_reports_the_hosts_identity() {
         let mut mem = simrv64i::Memory::with_size(1 << 18);
-        let base = Mem::alloc(&mut mem, STACK_SIZE).unwrap();
+        let base = MemMap::alloc(&mut mem, STACK_SIZE).unwrap();
         let args = ["cold".to_string()];
         let sp = build_initial_stack(base, &args, &[], 0, 0, 0, &mut mem).unwrap();
         // argc, argv[0], the argv NULL, the envp NULL, then the auxv pairs.

@@ -25,17 +25,10 @@ pub const MAP_FIXED: u64 = 0x10;
 pub const MAP_ANONYMOUS: u64 = 0x20;
 pub const MAP_NORESERVE: u64 = 0x4000;
 
-/// One address space the loader can place things in.
+/// Reading and writing guest memory.
 ///
 /// Reads and writes are fallible because a flat address space is bounds-checked.
-pub trait Mem {
-    /// Reserve `len` zeroed bytes and return their address.
-    fn alloc(&mut self, len: usize) -> Result<u64, String>;
-    /// Like [`Mem::alloc`], but the result will be sealed executable later.
-    fn alloc_code(&mut self, len: usize) -> Result<u64, String>;
-    /// Place `len` bytes at exactly `addr`. Only the flat address space can: a native `ET_EXEC`
-    /// would need `MAP_FIXED`, which XNU rejects for JIT memory.
-    fn reserve(&mut self, addr: u64, len: usize) -> Result<u64, String>;
+pub trait MemAccess {
     fn read_u32(&self, addr: u64) -> Result<u32, String>;
     fn read_u64(&self, addr: u64) -> Result<u64, String>;
     fn write_u64(&mut self, addr: u64, v: u64) -> Result<(), String>;
@@ -48,6 +41,24 @@ pub trait Mem {
     /// Is `addr..addr+len` entirely inside something we handed out? A bad guest pointer becomes
     /// `EFAULT` rather than a fault.
     fn contains(&self, addr: u64, len: u64) -> bool;
+}
+
+/// Placing and protecting guest memory.
+///
+/// Separate from [`MemAccess`] because the two halves answer different questions: this one is
+/// about the address space's shape, the other about its contents. Nothing above the seam may
+/// assume a particular page size or that a protection is enforced.
+pub trait MemMap {
+    /// The granularity this address space maps and protects in. Not the guest's 4 KiB: the native
+    /// host is 16 KiB, and `mprotect` refuses anything else.
+    fn page_size(&self) -> u64;
+    /// Reserve `len` zeroed bytes and return their address.
+    fn alloc(&mut self, len: usize) -> Result<u64, String>;
+    /// Like [`MemMap::alloc`], but the result will be sealed executable later.
+    fn alloc_code(&mut self, len: usize) -> Result<u64, String>;
+    /// Place `len` bytes at exactly `addr`. Only the flat address space can: a native `ET_EXEC`
+    /// would need `MAP_FIXED`, which XNU rejects for JIT memory.
+    fn reserve(&mut self, addr: u64, len: usize) -> Result<u64, String>;
     /// Make `addr..addr+len` executable and no longer writable. May be a no-op; nothing above the
     /// seam may rely on a write to sealed memory failing.
     fn seal_exec(&mut self, addr: u64, len: u64) -> Result<(), String>;
@@ -58,6 +69,17 @@ pub trait Mem {
     fn unmap_guest(&mut self, addr: u64, len: usize) -> Result<(), String>;
     /// The guest's `mprotect`.
     fn protect_guest(&mut self, addr: u64, len: usize, prot: u64) -> Result<(), String>;
+}
+
+/// One address space the loader can place things in.
+pub trait Mem: MemAccess + MemMap {
+    /// Round `addr..addr+len` out to whole [`MemMap::page_size`] pages: the range a protection or
+    /// an unmap actually touches. Saturating, because `len` can come from the guest.
+    fn page_range(&self, addr: u64, len: u64) -> (u64, u64) {
+        let page = self.page_size();
+        let end = addr.saturating_add(len).saturating_add(page - 1) & !(page - 1);
+        (addr & !(page - 1), end)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -145,12 +167,11 @@ fn any_mapped(start: u64, end: u64) -> bool {
 /// Only host pages the request fully covers are remapped: remapping a partially covered one would
 /// replace neighbours the guest did not name. Such a page is left alone and the guest is warned,
 /// because the protection it asked for is then not in force.
-fn map_fixed(addr: u64, len: u64, prot: u64, host_flags: i32) -> Result<u64, String> {
-    let page = sys::host_page_size() as u64;
+fn map_fixed(addr: u64, len: u64, prot: u64, host_flags: i32, page: u64) -> Result<u64, String> {
     let end = addr
         .checked_add(len)
         .ok_or_else(|| format!("mmap({addr:#x}, {len:#x}) wraps"))?;
-    let (first, last) = sys::seal_range(addr, len);
+    let (first, last) = HostMem.page_range(addr, len);
     let mut skipped = false;
     let mut p = first;
     while p < last {
@@ -217,7 +238,11 @@ fn host_prot(prot: u64) -> i32 {
     out
 }
 
-impl Mem for HostMem {
+impl MemMap for HostMem {
+    fn page_size(&self) -> u64 {
+        sys::host_page_size() as u64
+    }
+
     fn alloc(&mut self, len: usize) -> Result<u64, String> {
         let base = sys::mmap_rw(len)?;
         register_mapping(base as u64, len as u64)?;
@@ -237,6 +262,59 @@ impl Mem for HostMem {
         ))
     }
 
+    fn seal_exec(&mut self, addr: u64, len: u64) -> Result<(), String> {
+        sys::mprotect_exec_page(addr as usize, len)
+    }
+
+    fn map_guest(&mut self, addr: u64, len: usize, prot: u64, flags: u64) -> Result<u64, String> {
+        let mut host_flags = sys::MAP_ANON;
+        if flags & MAP_PRIVATE != 0 {
+            host_flags |= sys::MAP_PRIVATE;
+        }
+        if flags & MAP_SHARED != 0 {
+            host_flags |= sys::MAP_SHARED;
+        }
+        if flags & MAP_NORESERVE != 0 {
+            host_flags |= sys::MAP_NORESERVE;
+        }
+        if flags & MAP_FIXED != 0 {
+            return map_fixed(addr, len as u64, prot, host_flags, self.page_size());
+        }
+        let base = sys::mmap_at(addr, len, host_prot(prot), host_flags).map_err(|e| {
+            format!("mmap({addr:#x}, {len:#x}, prot {prot:#x}, flags {flags:#x}) failed: errno {e}")
+        })?;
+        register_mapping(base, len as u64)?;
+        Ok(base)
+    }
+
+    fn unmap_guest(&mut self, addr: u64, len: usize) -> Result<(), String> {
+        // Checked: both come from the guest, and a wrap would panic rather than fail.
+        let end = addr
+            .checked_add(len as u64)
+            .ok_or_else(|| format!("munmap({addr:#x}, {len:#x}) wraps"))?;
+        // `munmap` of a hole is a no-op on Linux, so the registry is updated even when the host
+        // refuses.
+        let _ = sys::munmap_range(addr, len);
+        replace_range(addr, end, None);
+        Ok(())
+    }
+
+    fn protect_guest(&mut self, addr: u64, len: usize, prot: u64) -> Result<(), String> {
+        // Darwin's `mprotect` refuses a range that is not whole host pages (`ENOMEM`) or a start
+        // that is not host-page-aligned (`EINVAL`).
+        let (start, end) = self.page_range(addr, len as u64);
+        // Rounding out protects guest pages the guest did not name. Darwin's `mmap` is
+        // host-page-aligned, so the extra range can only be the guest's own mapping or a hole,
+        // never a different mapping — but say so.
+        if start < addr || end > addr.saturating_add(len as u64) {
+            warn_round_out(addr, len as u64, start, end);
+        }
+        sys::mprotect_range(start, (end - start) as usize, host_prot(prot))
+            .map_err(|e| format!("mprotect({addr:#x}, {len:#x}, {prot:#x}) failed: errno {e}"))
+    }
+}
+
+impl MemAccess for HostMem {
     fn read_u32(&self, addr: u64) -> Result<u32, String> {
         self.bytes(addr, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
     }
@@ -298,58 +376,9 @@ impl Mem for HostMem {
     fn contains(&self, addr: u64, len: u64) -> bool {
         mapped_range_ok(addr, len)
     }
-
-    fn seal_exec(&mut self, addr: u64, len: u64) -> Result<(), String> {
-        sys::mprotect_exec_page(addr as usize, len)
-    }
-
-    fn map_guest(&mut self, addr: u64, len: usize, prot: u64, flags: u64) -> Result<u64, String> {
-        let mut host_flags = sys::MAP_ANON;
-        if flags & MAP_PRIVATE != 0 {
-            host_flags |= sys::MAP_PRIVATE;
-        }
-        if flags & MAP_SHARED != 0 {
-            host_flags |= sys::MAP_SHARED;
-        }
-        if flags & MAP_NORESERVE != 0 {
-            host_flags |= sys::MAP_NORESERVE;
-        }
-        if flags & MAP_FIXED != 0 {
-            return map_fixed(addr, len as u64, prot, host_flags);
-        }
-        let base = sys::mmap_at(addr, len, host_prot(prot), host_flags).map_err(|e| {
-            format!("mmap({addr:#x}, {len:#x}, prot {prot:#x}, flags {flags:#x}) failed: errno {e}")
-        })?;
-        register_mapping(base, len as u64)?;
-        Ok(base)
-    }
-
-    fn unmap_guest(&mut self, addr: u64, len: usize) -> Result<(), String> {
-        // Checked: both come from the guest, and a wrap would panic rather than fail.
-        let end = addr
-            .checked_add(len as u64)
-            .ok_or_else(|| format!("munmap({addr:#x}, {len:#x}) wraps"))?;
-        // `munmap` of a hole is a no-op on Linux, so the registry is updated even when the host
-        // refuses.
-        let _ = sys::munmap_range(addr, len);
-        replace_range(addr, end, None);
-        Ok(())
-    }
-
-    fn protect_guest(&mut self, addr: u64, len: usize, prot: u64) -> Result<(), String> {
-        // Darwin's `mprotect` refuses a range that is not whole host pages (`ENOMEM`) or a start
-        // that is not host-page-aligned (`EINVAL`).
-        let (start, end) = sys::seal_range(addr, len as u64);
-        // Rounding out protects guest pages the guest did not name. Darwin's `mmap` is
-        // host-page-aligned, so the extra range can only be the guest's own mapping or a hole,
-        // never a different mapping — but say so.
-        if start < addr || end > addr.saturating_add(len as u64) {
-            warn_round_out(addr, len as u64, start, end);
-        }
-        sys::mprotect_range(start, (end - start) as usize, host_prot(prot))
-            .map_err(|e| format!("mprotect({addr:#x}, {len:#x}, {prot:#x}) failed: errno {e}"))
-    }
 }
+
+impl Mem for HostMem {}
 
 /// Say that a `MAP_FIXED` request was not honoured for part of its range. Async-signal-safe.
 fn warn_partial_fixed(addr: u64, len: u64) {
@@ -381,7 +410,11 @@ fn warn_round_out(addr: u64, len: u64, start: u64, end: u64) {
 /// Guest memory that is a plain byte array: what an interpreted guest sees. There is no protection
 /// to enforce, so `seal_exec` is a no-op.
 #[cfg(feature = "rv64")]
-impl Mem for Memory {
+impl MemMap for Memory {
+    fn page_size(&self) -> u64 {
+        PAGE_SIZE
+    }
+
     fn alloc(&mut self, len: usize) -> Result<u64, String> {
         Memory::alloc(self, len, PAGE_SIZE).ok_or_else(|| {
             format!("guest memory exhausted: no room for {len:#x} more bytes")
@@ -389,7 +422,7 @@ impl Mem for Memory {
     }
 
     fn alloc_code(&mut self, len: usize) -> Result<u64, String> {
-        Mem::alloc(self, len)
+        MemMap::alloc(self, len)
     }
 
     fn reserve(&mut self, addr: u64, len: usize) -> Result<u64, String> {
@@ -398,6 +431,28 @@ impl Mem for Memory {
         })
     }
 
+    fn seal_exec(&mut self, _addr: u64, _len: u64) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn map_guest(&mut self, _addr: u64, len: usize, _prot: u64, _flags: u64) -> Result<u64, String> {
+        // The flat space is a bump allocator: a guest `mmap` is just an allocation.
+        MemMap::alloc(self, len)
+    }
+
+    fn unmap_guest(&mut self, _addr: u64, _len: usize) -> Result<(), String> {
+        // Nothing to give back: the bump pointer only moves forward.
+        Ok(())
+    }
+
+    fn protect_guest(&mut self, _addr: u64, _len: usize, _prot: u64) -> Result<(), String> {
+        // No protection to enforce: the interpreter only writes where the guest told it to.
+        Ok(())
+    }
+}
+
+#[cfg(feature = "rv64")]
+impl MemAccess for Memory {
     fn read_u32(&self, addr: u64) -> Result<u32, String> {
         Memory::read_u32(self, addr).map_err(|e| format!("{e:?}"))
     }
@@ -449,26 +504,10 @@ impl Mem for Memory {
             || (addr >= MEMORY_BASE
                 && addr.checked_add(len).is_some_and(|end| end <= self.size() as u64))
     }
-
-    fn seal_exec(&mut self, _addr: u64, _len: u64) -> Result<(), String> {
-        Ok(())
-    }
-
-    fn map_guest(&mut self, _addr: u64, len: usize, _prot: u64, _flags: u64) -> Result<u64, String> {
-        // The flat space is a bump allocator: a guest `mmap` is just an allocation.
-        Mem::alloc(self, len)
-    }
-
-    fn unmap_guest(&mut self, _addr: u64, _len: usize) -> Result<(), String> {
-        // Nothing to give back: the bump pointer only moves forward.
-        Ok(())
-    }
-
-    fn protect_guest(&mut self, _addr: u64, _len: usize, _prot: u64) -> Result<(), String> {
-        // No protection to enforce: the interpreter only writes where the guest told it to.
-        Ok(())
-    }
 }
+
+#[cfg(feature = "rv64")]
+impl Mem for Memory {}
 
 #[cfg(test)]
 mod tests {
@@ -517,6 +556,37 @@ mod tests {
         replace_range(base, base + 0x3000, None);
         assert!(!mapped_range_ok(base, 1), "the head is gone");
         assert!(!mapped_range_ok(base + 0x2000, 1), "the tail is gone");
+    }
+
+    /// `page_range` rounds out to the address space's own granularity, which is *not* the guest's
+    /// 4 KiB on the native host. A protection or an unmap uses this, so getting it wrong either
+    /// leaves a page unprotected or takes away a neighbour's.
+    #[test]
+    fn page_range_rounds_out_to_the_address_spaces_granularity() {
+        let host = HostMem;
+        let page = host.page_size();
+        assert!(page.is_power_of_two(), "a page size must be a power of two");
+        assert_eq!(page, sys::host_page_size() as u64, "the host's own page size");
+
+        // A range inside one page rounds out to that whole page.
+        assert_eq!(host.page_range(page + 1, 1), (page, 2 * page));
+        // An aligned range is left alone.
+        assert_eq!(host.page_range(page, page), (page, 2 * page));
+        // A zero-length range still names the page it starts in.
+        assert_eq!(host.page_range(page, 0), (page, page));
+        // A range that runs off the end saturates on the last page instead of wrapping to zero.
+        let last = u64::MAX & !(page - 1);
+        assert_eq!(host.page_range(u64::MAX - 1, 8), (last, last));
+    }
+
+    /// The flat address space maps in the guest's own 4 KiB, so the same rounding is a no-op there.
+    #[cfg(feature = "rv64")]
+    #[test]
+    fn the_flat_address_space_rounds_in_guest_pages() {
+        let flat = simrv64i::Memory::with_size(1 << 18);
+        assert_eq!(flat.page_size(), PAGE_SIZE);
+        assert_eq!(flat.page_range(0x1001, 1), (0x1000, 0x2000));
+        assert_eq!(flat.page_range(0x1000, 0x1000), (0x1000, 0x2000));
     }
 
     /// A zero-length access does not validate the pointer: musl's `__stdio_write` passes a `{NULL,
