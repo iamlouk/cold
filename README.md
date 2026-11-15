@@ -46,14 +46,18 @@ loader.
    `_rtld_global_ro`, `struct link_map`, the DTV slotinfo table and the
    `dlfcn_hook` table itself, at offsets read off glibc 2.36 aarch64. They live
    in one file so a glibc bump is one file's work.
-6. `runtime/` — what happens once the guest is running. It is split the way
-   Linux splits it: `Process` holds what every thread shares (the `dlopen` state,
-   the file descriptors, the heap, the signal actions, the guest thread table) and
-   `Thread` holds what each thread owns (the signal mask, the pending set, the
-   alternate stack, the handler frame, the tid, the clear-on-exit word, the
-   register file it starts with). The `impl Process` block is the syscall table;
-   the free functions below it are the lock boundary, the two host signal
-   handlers, the thread entry path and the number translation.
+6. `runtime/` — what happens once the guest is running. `mod.rs` is the hub: the
+   two halves of the state, the trap handler, and the two ways to start a guest.
+   It is split the way Linux splits it: `Process` holds what every thread shares
+   (the `dlopen` state, the file descriptors, the heap, the signal actions, the
+   futex table, the guest thread table) and `Thread` holds what each thread owns
+   (the signal mask, the pending set, the alternate stack, the handler frame, the
+   tid, the clear-on-exit word, the thread pointer, the register file it starts
+   with). The rest is one file per concern: `syscall.rs` is the translation
+   table, `signal.rs` the delivery path, `thread.rs` `clone` and the handover
+   that lets `pthread_create` run outside a signal handler, `dlopen.rs` the
+   `dlfcn` hook and its lock boundary, `native.rs` the guest-callable functions
+   cold implements itself.
 7. `aarch64.rs` / `riscv64.rs` — the per-arch bits, now that you know who calls
    them.
 8. `mem.rs` — the one trait that separates "runs on the CPU" from "interpreted".
@@ -93,8 +97,8 @@ own address space: `alloc` is `mmap`, `seal_exec` is `mprotect`, and the loader
 keeps a registry of the mappings it made so it can find the image again.
 `impl Mem for Memory` is the rv64 interpreter's flat array, where `alloc` is a
 bump pointer and `seal_exec` is a no-op because nothing is ever executed by the
-CPU. Everything above the trait — phdr walking, relocation, TLS, initialisers,
-the syscall table — is shared, so the two paths cannot drift apart. The one
+CPU. Everything above the trait — phdr walking, relocation, TLS, the initialiser
+list, the syscall table — is shared, so the two paths cannot drift apart. The one
 thing that does not abstract is the syscall *mechanism*: a native guest traps
 into a signal handler, an interpreted guest calls a Rust function. Both end up
 in the same `translate` with the same Linux numbers.
@@ -113,15 +117,19 @@ a guest with neither — a freestanding image, like the ones cold's own linker
 produces — depends on the loader. Running them for anyone else would run them
 twice, so the rest are counted and left alone.
 
+The rv64 interpreter runs none of them: it has no way to hand the guest a pc
+before `e_entry` and get control back, so the report says "not run on the flat
+path" rather than pretending otherwise.
+
 **Thread-local storage** (`setup_tls_region`): every module's `PT_TLS` segment
-is copied into one region, and the thread pointer is set to its base. The region
-is allocated even when no module has a `PT_TLS`: a Linux process always has a
-thread pointer, and libc reaches `errno` through it at a *negative* offset
+is copied into one region, and the main thread's pointer is set to its base. The
+region is allocated even when no module has a `PT_TLS`: a Linux process always
+has a thread pointer, and libc reaches `errno` through it at a *negative* offset
 (musl's `__errno_location` is `TP - 0xa4`). With `TP = 0` a guest that never
 touches TLS still faults on its first failed syscall — which is how that bug hid
-behind a passing hello world and surfaced as a rare `SIGSEGV` at exit. The two ways a
-guest reaches its TLS constrain placement differently. The main executable uses
-the local-exec model, so the linker baked `st_value + gap` straight into its
+behind a passing hello world and surfaced as a rare `SIGSEGV` at exit. The two
+ways a guest reaches its TLS constrain placement differently. The main executable
+uses the local-exec model, so the linker baked `st_value + gap` straight into its
 instructions and its block must sit at exactly `gap`. A shared library cannot
 use local-exec (its offset is unknown at link time), so it reaches its block
 through an `R_*_TLS_TPREL64` dynamic relocation that the loader fills in, and
@@ -130,25 +138,48 @@ any offset congruent to its gap modulo its alignment works. The gap itself is
 uses, so a guest linked by lld and loaded by cold agrees with one linked and
 loaded by glibc.
 
+That region is the *main* thread's. A `clone` child gets its own pointer from
+`CLONE_SETTLS`, or inherits the parent's when the flag is absent, and a libc that
+builds its own thread control block installs it with `msr tpidr_el0`, which cold
+records rather than drops. So the pointer is per thread, and the guest reads it
+through a trap rather than a register.
+
 **Why the thread pointer is rewritten** (`aarch64::patch_thread_pointer`):
 macOS reserves `TPIDR_EL0`. EL0 can write it, but the kernel restores its own
 value on every context switch — preemption included, not just blocking syscalls.
 A guest that reads it after being descheduled gets a small integer, which is why
 the glibc crashes were nondeterministic and landed at different pcs across runs.
 So cold patches the guest's code instead of trusting the register: every
-`mrs x<rt>, tpidr_el0` becomes `adrp x<rt>, <tp page>` (the TLS block is
-page-aligned, so `adrp` reproduces the thread pointer exactly — same four bytes,
-same register, no flags) and every `msr tpidr_el0, x<rt>` becomes a `nop` (the
-loader owns the thread pointer; glibc's `TLS_INIT_TP` would point it at a block
-cold never filled).
+`mrs x<rt>, tpidr_el0` becomes `brk #(0x500 + rt)` and every
+`msr tpidr_el0, x<rt>` becomes `brk #(0x600 + rt)`. The trap names the register
+in its immediate, and the handler moves the pointer between that register and the
+calling thread's state — which is the only way to answer with a *per-thread*
+value, since an immediate baked into the instruction would be the same for every
+thread. `rt == 31` is `xzr`, which has no slot to write and no value to read, so
+both forms become a `nop`.
 
-Because the guest reads its thread pointer from that `adrp`, it never needs the
+The `msr` trap is what makes a static libc work. musl's `__init_tp` builds its
+`struct pthread` in the image's own `PT_TLS` block and installs it with
+`msr tpidr_el0`; dropping that write would leave the guest reading cold's block
+while libc had filled in the image's, and the two would disagree about where
+`pthread_self()` points.
+
+Because the guest reads its thread pointer from a trap, it never needs the
 register, and the entry stub deliberately leaves `TPIDR_EL0` alone. Writing it
 would hand the guest's TLS block to any host code that runs while the guest is
 stopped — and the SIGTRAP handler does run host code: `dlopen` allocates, and the
 allocator's thread-locals would come from the guest. That bug was nondeterministic
 and landed inside `_xzm_xzone_malloc_tiny`, because whether the guest's TLS block
 happened to hold a plausible pointer depended on the layout.
+
+The price is that every `mrs` is a signal-handler round trip that takes the
+runtime lock, and glibc's `pthread_self` is one instruction. So `pthread_self`,
+`getpid` and `gettid` are also offered as *native symbols* (`runtime/native.rs`):
+`relocate` prefers cold's own implementation over another image's definition, and
+the guest reaches it through a two-instruction stub that traps, so a call costs
+one trap but no syscall number. Only across images — glibc's internal calls
+compile to a bare `mrs` with no symbol and no relocation, so they still take the
+trap.
 
 **Syscalls**: guests are real Linux aarch64 code. The loader rewrites every
 `svc #0` to `brk #0x100` and installs a SIGTRAP handler; the handler reads the
@@ -161,10 +192,12 @@ to use `x16`/`x17` (musl does, for its own tail calls), which is why the syscall
 is emulated from a SIGTRAP handler rather than a register-based trampoline. The
 trap *immediate* says what the trap is, so the handler needs no table of patched
 sites: `brk #0x100` is a syscall, `brk #0x200 + i` is entry `i` of the `dlfcn`
-hook, and any other `brk` — musl's `a_crash()` is literally `brk #0` — is
-reported as a guest trap instead of being misread as a syscall. Encoding it in
-the instruction is what lets `dlopen` patch more code after the guest has
-started.
+hook, `brk #0x300 + i` is cold's own implementation `i` of a guest symbol,
+`brk #0x400` is a new thread's first instruction, `brk #0x500 + rt` and
+`brk #0x600 + rt` are the thread-pointer read and write, and any other `brk` —
+musl's `a_crash()` is literally `brk #0` — is reported as a guest trap instead of
+being misread as a syscall. Encoding it in the instruction is what lets `dlopen`
+patch more code after the guest has started.
 
 **The guest's exit**: a signal handler cannot return to the loader — returning
 resumes the interrupted instruction, which is guest code, and the guest is
@@ -220,7 +253,11 @@ keeps answering for exactly what is mapped — including across a `munmap` that
 leaves a head and a tail, and a later `mmap` that fills the hole back in. A
 file-backed mapping is mapped anonymous and filled from the descriptor, because a
 flat address space has no way to map a file; `MAP_SHARED` is therefore treated as
-`MAP_PRIVATE`, and a write to the mapping never reaches the file.
+`MAP_PRIVATE`, and a write to the mapping never reaches the file. `mprotect` is
+where the two page sizes meet: the guest's page is 4 KiB and the host's is 16 KiB,
+and Darwin refuses a range that is not a whole number of host pages, so cold
+rounds out and says so — guest pages the guest did not name take the protection
+too.
 
 **Signals**: `rt_sigaction`, `rt_sigprocmask`, `sigaltstack`, `kill` and `tgkill`
 are real. `tgkill`'s tgid is ignored — cold has one process, so the tid alone
@@ -253,10 +290,10 @@ is what a real kernel would not do, and is the price of not being able to build 
 frame from cold's own stack.
 
 The lock is *not* held across a host call that can block. `read`, `write`,
-`writev`, `openat`, `close` and a cross-thread `tgkill` return a `BlockingOp`
-from `translate` instead of performing the call, and the trap handler drops the
-guard, performs it, and commits the result. That is what lets a second guest
-thread make a syscall while the first is blocked. `tgkill` is there for a
+`writev`, `openat`, `close`, `futex` and a cross-thread `tgkill` return a
+`BlockingOp` from `translate` instead of performing the call, and the trap handler
+drops the guard, performs it, and commits the result. That is what lets a second
+guest thread make a syscall while the first is blocked. `tgkill` is there for a
 different reason: the target's `guest_signal_handler` needs the lock to build the
 frame, so signalling it while holding the lock would only park the signal until
 that thread's next trap.
@@ -282,12 +319,17 @@ silently never delivered.
 ## Guest threads
 
 A guest thread is a host thread. `clone` and `clone3` are the only way to make
-one, and only the thread case is supported: anything without `CLONE_VM` and
-`CLONE_THREAD` is a process, which would need a second address space, so it is
-`ENOSYS` rather than half-implemented. `CLONE_VFORK` is refused for the same
-reason: it means "block the parent until the child execs or exits", and a child
-that is a thread in the parent's address space can never exec, so the parent would
-block forever.
+one, and only the thread case is supported: anything without `CLONE_VM`,
+`CLONE_THREAD` and `CLONE_SIGHAND` is a process, which would need a second address
+space, so it is `ENOSYS` rather than half-implemented. Everything outside the
+flags cold implements is refused for the same reason — a guest asking for a
+namespace or a tracer must not get a thread that pretends to be one. `CLONE_VFORK`
+is refused because it means "block the parent until the child execs or exits", and
+a child that is a thread in the parent's address space can never exec, so the
+parent would block forever. `CLONE_DETACHED` is the one flag accepted and ignored:
+Linux has treated it as a no-op since 2.6.16 and musl passes it on every
+`pthread_create`, so refusing it would make musl report `EAGAIN` for a thread cold
+could have created.
 
 The rv64 interpreter has no threads at all: it has no signal handler to leave and
 no way to run two harts, so `clone` is `ENOSYS` there.
@@ -325,16 +367,18 @@ the identity syscalls otherwise follow, because `tgkill` has to be able to addre
 the number.
 
 `CLONE_CHILD_CLEARTID` and `set_tid_address` are the same mechanism: the word is
-cleared when the thread exits, which is what `pthread_join` waits on. Linux also
-futex-wakes it; cold's `futex` still answers 0 immediately, so a joiner spins
-rather than sleeping.
+cleared when the thread exits, which is what `pthread_join` waits on. The clear
+and the `FUTEX_WAKE` are one step under the runtime lock, because a joiner that
+saw the zero and then slept would never be woken.
 
-**Thread-local storage is not per-thread yet.** The guest reads its thread pointer
-from an `adrp` immediate baked in at load time, so every thread still sees the
-main thread's block, and `CLONE_SETTLS`'s argument is accepted and dropped. A
-guest that uses TLS from a second thread will corrupt it. That is the next phase;
-until then the thread tests are written against raw syscalls so they need no libc
-and therefore no TLS.
+**Thread-local storage is per thread.** `CLONE_SETTLS`'s argument becomes the
+child's thread pointer, and a bare `clone` inherits the parent's; a libc that
+installs its own with `msr tpidr_el0` is recorded rather than ignored. The guest
+reads the pointer through the `mrs` trap, so each thread sees its own block. That
+is what makes `pthread_create` work at all: glibc allocates a `struct pthread`,
+builds the child's TLS block and passes it as `CLONE_SETTLS`, while musl maps the
+stack and the TCB in one `mmap` and puts the TCB at the top. Both end at the same
+`clone`, and nothing between `pthread_create` and that syscall is shared.
 
 ## How cold calls ifunc resolvers
 
@@ -342,8 +386,8 @@ and therefore no TLS.
 called to learn the real implementation's address. `apply_irelative` does
 exactly that, in the same place ld.so does: after every other relocation (a
 resolver may read relocated data) and before the initialisers (an initialiser
-may call the resolved function). It is the first of the three places the loader
-runs guest code outside the guest's own entry path — the other two are the
+may call the resolved function). It is one of four places the loader runs guest
+code outside the guest's own entry path — the others are `__libc_early_init`, the
 initialisers and a signal handler — and it is unavoidable: an ifunc's address
 *is* the return value of a function.
 
@@ -353,6 +397,12 @@ optional CPU features", so the resolvers return their generic implementations �
 the correct answer for a loader that does no feature detection. A resolver that
 returns 0 is a bug in the guest, and cold says so rather than storing a null
 function pointer.
+
+`__libc_early_init` is the other thing ld.so calls from `_dl_start`, and cold
+calls it too (`call_libc_early_init`), for the same reason: it is the only thing
+that fills in `__default_pthread_attr`, and a shared libc has no
+`__pthread_initialize_minimal` to do it. Without it `pthread_create` computes a
+zero-sized stack and trips glibc's own `assert (size != 0)`.
 
 Resolvers only run under `--run`: `cold load` without it must not execute
 anything.
@@ -399,13 +449,14 @@ What cold does not do, and says so rather than pretending:
   have bound to, which is why real ld.so has `NODELETE` and per-object scope
   lists. cold takes the `NODELETE` answer for every library: the handle stays
   valid, the library stays mapped, and the guest sees success.
-- `dlvsym`, `dlinfo` and `dlmopen` refuse with a `dlerror` message. `dladdr`
-  returns 0, which is the honest answer for "no object contains this address".
+- `dlvsym`, `dlinfo` and `dlmopen` refuse with a `dlerror` message. `dladdr` and
+  `dladdr1` return 0, which is the honest answer for "no object contains this
+  address".
 - A `dlopen`ed library with a `PT_TLS` is refused: its block would have to be
   placed relative to a thread pointer that is already fixed, and a
   general-dynamic library reaches it through a DTV cold does not build.
-- A failed `dlopen` leaks the memory it mapped, because `Mem` has no unmap. The
-  image list is rolled back, so a later `dlopen` cannot find a half-loaded group.
+- A failed `dlopen` leaks the memory it mapped. The image list is rolled back, so
+  a later `dlopen` cannot find a half-loaded group.
 
 The rv64 interpreter has no `dlopen`: it installs no hook, so a guest's `dlopen`
 takes libc's "not supported" path.
@@ -480,10 +531,14 @@ to report `128 + signal` either way.
 make -C tests                 # builds every guest fixture into tests/build/
 cold link  --arch aarch64 -o sum.elf tests/build/sum.o tests/build/shims.o
 cold load  --arch aarch64 --run sum.elf     # prints "ok", reports exit 42
-cold link  --arch riscv64 -o sum_rv.elf examples/sum_riscv64.o
-cold load  --arch riscv64 --run sum_rv.elf  # interpreted, reports exit 42
 cold inspect sum.elf                        # headers, phdrs, sections, dynamic,
                                             # symbols, relocations
+
+# the rv64 fixture is Rust source, so it needs an object first:
+rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O \
+      examples/asm/sum_riscv64.rs -o sum_rv.o
+cold link  --arch riscv64 -o sum_rv.elf sum_rv.o
+cold load  --arch riscv64 --run sum_rv.elf  # interpreted, reports exit 42
 
 # a real musl libc hello world (static-PIE, built in an alpine container):
 cold load --arch aarch64 --run examples/hello_musl.elf
@@ -510,18 +565,22 @@ disagrees with the header is an error rather than a silent override.
 
 ```
 lib.rs        crate root (lib.rs + cli.rs, no src/)
-cli.rs        the `cold` binary + the #[test] that drives the lit suite
+cli.rs        the `cold` binary + the two #[test]s that drive the lit suite and
+              the aarch64-only build
 arch.rs       Arch trait + ArchKind (the per-arch seam)
-aarch64.rs    R_AARCH64_* relocations, svc/brk encodings, the entry and thread
-              stubs
+aarch64.rs    R_AARCH64_* relocations, svc/brk encodings, the thread-pointer
+              rewrite, the entry and thread stubs
 riscv64.rs    R_RISCV_* relocations
 elf.rs        ELF64 types, parsing (borrowing), serialization
 link.rs       the linker
 load.rs       the loader: ELF in, image mapped and relocated
 rtld.rs       glibc's internal layout: _rtld_global(_ro), link_map, slotinfo,
               dlfcn_hook — every hardcoded offset in one file
-runtime/      what runs after: dlopen, the fd table, the heap, the guest thread
-              table, the syscall table
+runtime/      what runs after: the trap handler and the two halves of the state
+              (mod.rs), the syscall table (syscall.rs), signal delivery
+              (signal.rs), clone and the thread handover (thread.rs), dlopen
+              (dlopen.rs), cold's own guest-callable symbols (native.rs), and
+              their unit tests (tests.rs)
 mem.rs        the Mem trait: the process's address space vs the interpreter's
 sys.rs        Darwin FFI: mmap/MAP_JIT/mprotect/signals/sigsetjmp/fd I/O
 tests/lit/    lit + FileCheck suite (run via `cargo test`)
@@ -529,20 +588,20 @@ tests/Makefile builds every guest fixture into tests/build/; lit reaches them
               as %fixtures/<name>.elf
 examples/guest/ freestanding C guest programs (sum, args, brk, badsys, badptr,
               bss, align, tp, threads, threads3, threadsig, tgkill, settid,
-              clonerefuse, clonenested, wx, sigfatal, main, lib, weak, weaklib,
-              libfoo, libinit, init, dtinit, initmain, dynmain, nativemain,
-              libnative, futexwait, futexeagain, futextimeout, futexjoin,
-              futexrequeue, futexbitset) plus guest.h, the syscall/constant
-              header they share
+              clonerefuse, clonenested, clonesettls, clonedetached, wx, sigfatal,
+              init, dtinit, main, lib, weak, weaklib, libfoo, initlib, initmain,
+              dynmain, nativemain, libnative, futexwait, futexeagain,
+              futextimeout, futexjoin, futexrequeue, futexbitset, syscalls) plus
+              guest.h, the syscall/constant header they share
 examples/guest/shims_aarch64.s
               the two things C cannot express: `_start` (a C prologue moves sp
               before argc/argv can be read) and `clone` (the child resumes in
               the caller's frame on a different stack)
 examples/asm/ the fixtures that must stay assembly: cloneregs (observes
               inherited registers across a svc), weakabs (a weak absolute
-              symbol), glibcstart (libc's entry shim); rv64 in .rs (sum, args,
-              bss, weak, weaklib, lib, libfoo, main, dynmain, trap, tls, errno,
-              ifunc)
+              symbol), glibcstart (libc's entry shim); rv64 in .rs (sum, bss,
+              weak, weaklib, lib, libfoo, main, dynmain, trap, tls, tlslib,
+              tlsuser, errno, ifunc, badsys)
 examples/tls.c + tlslib.c + tlsuser.c   thread-local storage, both models
 examples/tlsclobber.c + tlsspin.c       the TPIDR_EL0 rewrite, two ways
 examples/tlshidden.c + tlshiddenuser.c  a hidden __thread var (TPREL64, sym 0)
@@ -572,6 +631,8 @@ examples/dlopenrefuse.c                 every dlopen mode cold refuses
 examples/hello_musl.c + .elf  real static-PIE musl libc hello world (aarch64)
 examples/hello_glibc.c        the same through glibc's __libc_start_main
 examples/hello_musl_rv64.elf  the same source, static ET_EXEC, for the interpreter
+examples/pthreads.c           pthread_create/pthread_join through glibc
+examples/pthreads_musl.c + .elf  the same through musl, prebuilt
 examples/sysroot/             Debian aarch64 glibc sysroot (for the .so work)
 examples/sysroot-riscv64/     the rv64 musl sysroot
 riscv64-sim/                  submodule: the rv64 interpreter, embedded
@@ -591,9 +652,11 @@ end-to-end run — so a failure names the step that broke:
 | linking | `link-aarch64`, `multi-object-aarch64`, `weak-symbol`, `bss-aarch64`, `align-aarch64`, `lld-crosscheck` |
 | linking (rv64) | `link-load-rv64`, `rv64-multi-object`, `rv64-weak-symbol`, `rv64-bss`, `rv64-reloc-encoding`, `rv64-relax` |
 | loading | `load-run-aarch64`, `run-aarch64`, `run-riscv64`, `inspect-object`, `rv64-inspect-object`, `inspect-linked`, `malformed`, `negative`, `seal-overlap` |
-| syscalls | `unknown-syscall`, `bad-pointer-aarch64`, `guest-trap`, `guest-crash` (a faulting guest is reported as `128 + signal`, not a dead loader), `args-auxv-aarch64`, `big-env`, `identity` (the guest is told the host's pid and ids), `ioctl` (the forwarded requests, and `ENOTTY` for the rest), `file-io` (the fd table on real files), `guest-mmap` (`mmap`/`mprotect`/`MAP_FIXED`/`munmap`) |
+| syscalls | `unknown-syscall`, `bad-pointer-aarch64`, `guest-trap`, `guest-crash` (a faulting guest is reported as `128 + signal`, not a dead loader), `args-auxv-aarch64`, `big-env`, `identity` (the guest is told the host's pid and ids), `ioctl` (the forwarded requests, and `ENOTTY` for the rest), `file-io` (the fd table on real files), `guest-mmap` (`mmap`/`mprotect`/`MAP_FIXED`/`munmap`), `syscalls-aarch64` (`rseq` and `madvise`, the two glibc's startup path needs, and the `mprotect` widening) |
 | signals | `signal` (a handler runs and the guest carries on, twice; a second signal; `oldact`; `kill(getpid())` and a signal-0 probe; `SA_RESETHAND` and the reset it leaves behind; the action's own `sa_mask` holding a raise from inside the handler; `SA_SIGINFO`; `SIG_IGN` and `SIG_DFL`; block, unblock and `SIG_SETMASK`; the signals cold refuses, with `EINVAL`), `signal-external` (a signal from outside the process, both while the guest is running its own code and while it is blocked in a syscall), `sigaltstack`, `sigfatal` (a signal with no handler takes its default action, and the status is `128 + the Darwin number`) |
-| threads | `threads-aarch64` (`clone`, the child starts with `x0 == 0`, both threads syscall, the child's `exit` leaves the process alive, `CLONE_CHILD_CLEARTID` releases the parent's wait, `gettid` differs), `threads3-aarch64` (the same through `clone3`, whose stack argument is the base plus a size), `threadsig-aarch64` (`tgkill` reaching another thread, checked by comparing the handler's `gettid` against the tid `clone` returned), `clone-regs-aarch64` (the child inherits the parent's register file, with `x0` zeroed and `sp` replaced), `clone-nested-aarch64` (a thread cloning a thread), `clone-refuse-aarch64` (every `clone`/`clone3` shape cold refuses), `tgkill-aarch64` (`tgkill(getpid(), getpid(), sig)` reaches the main thread, `ESRCH` for an unknown tid, signal 0 as a probe, `EINVAL` past `NSIG`, `gettid == getpid`), `set-tid-aarch64` (`set_tid_address` reports the tid and *replaces* the word `CLONE_CHILD_CLEARTID` installed) |
+| threads | `threads-aarch64` (`clone`, the child starts with `x0 == 0`, both threads syscall, the child's `exit` leaves the process alive, `CLONE_CHILD_CLEARTID` releases the parent's wait, `gettid` differs), `threads3-aarch64` (the same through `clone3`, whose stack argument is the base plus a size), `threadsig-aarch64` (`tgkill` reaching another thread, checked by comparing the handler's `gettid` against the tid `clone` returned), `clone-regs-aarch64` (the child inherits the parent's register file, with `x0` zeroed and `sp` replaced), `clone-nested-aarch64` (a thread cloning a thread), `clone-refuse-aarch64` (every `clone`/`clone3` shape cold refuses), `clone-detached-aarch64` (`CLONE_DETACHED` accepted and ignored, through both `clone` and `clone3`), `tgkill-aarch64` (`tgkill(getpid(), getpid(), sig)` reaches the main thread, `ESRCH` for an unknown tid, signal 0 as a probe, `EINVAL` past `NSIG`, `gettid == getpid`), `set-tid-aarch64` (`set_tid_address` reports the tid and *replaces* the word `CLONE_CHILD_CLEARTID` installed) |
+| per-thread TLS | `clone-settls-aarch64` (`CLONE_SETTLS` gives each child its own thread pointer, through `clone` and through `clone3`, with no libc involved), `pthreads` (a real glibc `pthread_create`/`pthread_join`, with a `__thread` variable each thread must see its own copy of), `musl-pthreads-aarch64` (the same through musl, which shares no code with glibc between `pthread_create` and `clone`) |
+| futex | `futex-wait` (`FUTEX_WAIT` blocks and `FUTEX_WAKE` wakes, checked by the wake's count), `futex-eagain` (a word that is not the expected value), `futex-timeout` (a relative timeout, and a zero one), `futex-join` (`pthread_join`'s wait: the clear and the wake are one step), `futex-requeue` (`FUTEX_CMP_REQUEUE`), `futex-bitset` (`FUTEX_WAIT_BITSET`/`FUTEX_WAKE_BITSET`) |
 | native symbols | `native-symbol-aarch64` (cold's own `pthread_self`/`getpid`/`gettid` win over another image's definitions) |
 | W^X | `wx-aarch64` (a guest asking for `PROT_EXEC` is refused with `EPERM` and a warning) |
 | syscalls (rv64) | `rv64-unknown-syscall`, `rv64-guest-trap`, `rv64-errno` |
@@ -607,14 +670,15 @@ end-to-end run — so a failure names the step that broke:
 | dlopen | `dlopen` (load, `dlsym`, call, `dlerror`, `dlclose`, a missing library, a library with its own `DT_NEEDED`, and the `RTLD_LOCAL` scope), `dlopen-refuse` (every mode and entry point cold refuses, and `dladdr`'s zero) |
 
 Unit tests cover the pure functions the loader and linker depend on: relocation
-encoding per arch, the `svc` -> `brk` rewrite, the entry and thread stubs'
-instruction and literal encoding, the aarch64 TLS gap formula (checked against
-what lld emits),
-the linker's section bucketing and symbol resolution, the `struct link_map`
-offsets glibc reads, and the signal machinery — the kernel `struct sigaction`
-layout, the handler frame `deliver` builds and `sigreturn` reads back, the
-pending/blocked mask arithmetic, and the overflow guards on the values that come
-out of a file.
+encoding per arch, the `svc` -> `brk` rewrite, the `mrs`/`msr` thread-pointer
+rewrite and the `brk` immediate slices it shares with the other trap kinds, the
+entry and thread stubs' instruction and literal encoding, the aarch64 TLS gap
+formula (checked against what lld emits), the linker's section bucketing and
+symbol resolution, the `struct link_map` offsets glibc reads, the `clone` flag
+and `CLONE_SETTLS` rules, and the signal machinery — the kernel `struct
+sigaction` layout, the handler frame `deliver` builds and `sigreturn` reads back,
+the pending/blocked mask arithmetic, and the overflow guards on the values that
+come out of a file.
 
 One test is not a unit test and not a lit test: `aarch64_only_build` builds cold
 with `--no-default-features` in its own target dir and checks the result still
