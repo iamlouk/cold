@@ -12,9 +12,17 @@
 ; (an advice cold does not know, and an unaligned address) and the `ENOMEM` one:
 ; a range the guest never mapped, which is what keeps the advice away from cold's
 ; own heap.
+; `mprotect` is where the two page sizes meet. The guest's page is 4 KiB and the
+; host's is 16 KiB, and Darwin refuses a range that is not a whole number of host
+; pages, so cold rounds out. That is a real difference from Linux — guest pages
+; the guest did not name take the protection too — so it is announced rather than
+; done silently. The fixture protects one 4 KiB page that is not on a 16 KiB
+; boundary, which is the smallest range that has to be widened.
 ; RUN: mkdir -p %t.d
 ; RUN: %cold load --arch aarch64 --run %fixtures/syscalls.elf 2>&1 | %FileCheck %s
 
-; The guest writes before the loader prints its report, so this comes first.
+; The warning goes to stderr and the guest's own line to stdout, both before the
+; loader's report, so the order is fixed.
+; CHECK: warning: guest mprotect({{0x[0-9a-f]+}}, {{0x[0-9a-f]+}}) widened to the host page [{{0x[0-9a-f]+}}, {{0x[0-9a-f]+}}): guest pages in that range take this protection too
 ; CHECK: {{^}}syscalls{{$}}
 ; CHECK: guest exit code: 0

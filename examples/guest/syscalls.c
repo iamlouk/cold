@@ -87,7 +87,10 @@ int guest_main(u64 *stack) {
     // page is the smallest unit it will protect, so cold rounds the range out;
     // forwarding it unchanged is `EINVAL` from Darwin and this is the check that
     // notices. `page` itself is host-page-aligned, so `page + 4096` is the
-    // smallest misaligned-but-valid range there is.
+    // smallest misaligned-but-valid range there is. Rounding out means guest
+    // pages the guest did not name take the protection too, which is a real
+    // difference from Linux, so cold warns about it — the test asserts the
+    // warning, and this is the call that produces it.
     char *half = (char *)page + 4096;
     if (sys3(SYS_MPROTECT, half, 4096, PROT_READ) != 0) {
         fail("mprotect read\n", 9);

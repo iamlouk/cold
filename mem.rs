@@ -339,15 +339,37 @@ impl Mem for HostMem {
         // The guest's page is 4 KiB and the host's is 16 KiB, and Darwin's
         // `mprotect` refuses a range that is not a whole number of host pages
         // (`ENOMEM`) or a start that is not host-page-aligned (`EINVAL`). Round
-        // out, exactly as the loader's own seal does. The host page is the
-        // smallest unit the kernel will protect, so a guest page that shares one
-        // with a neighbour takes the neighbour's protection too — only a guest
-        // that protects a sub-host-page range in the middle of a mapping can
-        // tell, and libc only does this for guard pages at a mapping's edge.
+        // out, exactly as the loader's own seal does.
         let (start, end) = sys::seal_range(addr, len as u64);
+        // Rounding out is the only option, but it is a real difference from
+        // Linux: the host page is the smallest unit the kernel will protect, so
+        // guest pages the guest did not name take this protection too. Measured:
+        // Darwin's `mmap` is host-page-aligned, so the extra range can only be
+        // the guest's *own* mapping or a hole (and `mprotect` over a hole
+        // returns 0), never a different mapping. Say so rather than silently
+        // protecting more than was asked for.
+        if start < addr || end > addr.saturating_add(len as u64) {
+            warn_round_out(addr, len as u64, start, end);
+        }
         sys::mprotect_range(start, (end - start) as usize, host_prot(prot))
             .map_err(|e| format!("mprotect({addr:#x}, {len:#x}, {prot:#x}) failed: errno {e}"))
     }
+}
+
+/// Say that `mprotect` had to be widened past the range the guest named.
+///
+/// Async-signal-safe: this runs inside the SIGTRAP handler, so no `format!` and
+/// no allocation.
+fn warn_round_out(addr: u64, len: u64, start: u64, end: u64) {
+    sys::write_str(2, "warning: guest mprotect(");
+    sys::write_hex(2, addr);
+    sys::write_str(2, ", ");
+    sys::write_hex(2, len);
+    sys::write_str(2, ") widened to the host page [");
+    sys::write_hex(2, start);
+    sys::write_str(2, ", ");
+    sys::write_hex(2, end);
+    sys::write_str(2, "): guest pages in that range take this protection too\n");
 }
 
 // ---------------------------------------------------------------------------
