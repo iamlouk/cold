@@ -7,7 +7,7 @@
 
 #define SYS_EVENTFD2 19
 #define SYS_EPOLL_CREATE1 20
-#define SYS_SOCKET 199
+#define SYS_SOCKET 198
 #define SYS_INOTIFY_INIT1 26
 
 int guest_main(u64 *stack) {
