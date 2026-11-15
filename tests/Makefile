@@ -49,12 +49,15 @@ FREE_EXE := sum args brk badsys badptr bss align tp \
             clonerefuse clonenested clonesettls clonedetached clonesettid \
             crashthread wx sigfatal init dtinit \
             futexwait futexeagain futextimeout futexjoin futexrequeue \
-            futexbitset futexwakeop syscalls clocks nativebench
+            futexbitset futexwakeop syscalls clocks sysinfo \
+            fsops timesys poll nosys
 # Freestanding C fixtures that are only ever linked into something else, so they
 # are built as objects and the test does the linking.
 FREE_OBJ := main lib weak weaklib
 # Executables that link against one of the shared libraries below.
 LIB_EXE := nativemain dynmain initmain ifuncmain
+# Built but never run by the suite: it prints timings, which are not assertable.
+BENCH := nativebench
 # Freestanding fixtures that are still assembly.
 FREE_ASM := cloneregs weakabs
 # Freestanding shared libraries.
@@ -63,7 +66,7 @@ FREE_SO := libnative libfoo libinit libifunc
 LIBC_C := hello_glibc identity fileio guestmmap signal signal-external \
           sigaltstack ioctl crash dlopenmain dlopenlibc dlopenrefuse pthreads
 
-OBJ := $(addprefix $(BUILD)/,$(addsuffix .o,$(FREE_EXE) $(FREE_OBJ) $(LIB_EXE)))
+OBJ := $(addprefix $(BUILD)/,$(addsuffix .o,$(FREE_EXE) $(FREE_OBJ) $(LIB_EXE) $(BENCH)))
 ELF := $(addprefix $(BUILD)/,$(addsuffix .elf,$(FREE_EXE) $(FREE_ASM)))
 ELF += $(addprefix $(BUILD)/,$(addsuffix .elf,$(LIB_EXE)))
 ELF += $(addprefix $(BUILD)/,$(addsuffix .elf,$(LIBC_C)))
@@ -119,7 +122,6 @@ $(BUILD)/initmain.elf: $(BUILD)/initmain.o $(BUILD)/shims.o $(BUILD)/libinit.so
 $(BUILD)/ifuncmain.elf: $(BUILD)/ifuncmain.o $(BUILD)/shims.o $(BUILD)/libifunc.so
 	$(LINK) -nostdlib -pie -o $@ $(BUILD)/ifuncmain.o $(BUILD)/shims.o -L$(BUILD) -lifunc
 
-# Built but never run by the suite: it prints timings, which are not assertable.
 $(BUILD)/nativebench.elf: $(BUILD)/nativebench.o $(BUILD)/shims.o $(BUILD)/libnative.so
 	$(LINK) -nostdlib -pie -o $@ $(BUILD)/nativebench.o $(BUILD)/shims.o -L$(BUILD) -lnative
 

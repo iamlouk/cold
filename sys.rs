@@ -31,9 +31,52 @@ pub const O_TRUNC: i32 = 0x400;
 pub const O_EXCL: i32 = 0x800;
 pub const O_DIRECTORY: i32 = 0x100000;
 pub const O_CLOEXEC: i32 = 0x1000000;
+
+// Darwin's `fcntl` commands. They agree with Linux up to `F_SETFL` and diverge
+// from `F_GETOWN` on, so the guest's numbers are translated by name.
+pub const F_DUPFD: i32 = 0;
+pub const F_GETFD: i32 = 1;
+pub const F_SETFD: i32 = 2;
+pub const F_GETFL: i32 = 3;
+pub const F_SETFL: i32 = 4;
+pub const F_GETOWN: i32 = 5;
+pub const F_SETOWN: i32 = 6;
+pub const F_DUPFD_CLOEXEC: i32 = 67;
+pub const FD_CLOEXEC: i32 = 1;
+pub const SEEK_SET: i32 = 0;
+
+/// Darwin's `struct dirent`, as `readdir` returns it. `d_name` is a fixed 1024
+/// bytes, so the record is 1048 rather than the 19-plus-name Linux uses.
+#[repr(C)]
+pub struct DarwinDirent {
+    pub d_ino: u64,
+    pub d_seekoff: u64,
+    pub d_reclen: u16,
+    pub d_namlen: u16,
+    pub d_type: u8,
+    pub d_name: [u8; 1024],
+}
+
+/// Linux `struct linux_dirent64`'s fixed part: `d_ino`, `d_off`, `d_reclen`,
+/// `d_type`, then the name.
+pub const LINUX_DIRENT_HDR: usize = 19;
+
+/// `struct pollfd` is `{ int fd; short events; short revents; }` on both
+/// systems, and so are the `POLL*` bits, so a guest's array passes through.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DarwinPollFd {
+    pub fd: i32,
+    pub events: i16,
+    pub revents: i16,
+}
 /// Darwin's `AT_FDCWD` is -2; Linux's is -100. XNU happens to accept both, but
 /// relying on that would be relying on an accident.
 pub const AT_FDCWD: i32 = -2;
+/// Darwin's `AT_*` flags. None of them matches Linux's.
+pub const AT_SYMLINK_NOFOLLOW: i32 = 0x0020;
+pub const AT_SYMLINK_FOLLOW: i32 = 0x0040;
+pub const AT_REMOVEDIR: i32 = 0x0080;
 /// Darwin signal numbers we install handlers for.
 pub const SIGBUS: i32 = 10;
 pub const SIGSEGV: i32 = 11;
@@ -124,14 +167,65 @@ extern "C" {
     fn close(fd: i32) -> i32;
     fn lseek(fd: i32, off: i64, whence: i32) -> i64;
     fn dup(fd: i32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    // Darwin has no `getdents64`, and no `getdirentries64` on arm64 either, so a
+    // directory listing goes through `fdopendir`/`readdir`.
+    fn readlinkat(dirfd: i32, path: *const u8, buf: *mut u8, n: usize) -> isize;
+    fn getcwd(buf: *mut u8, n: usize) -> *mut u8;
+    fn getrlimit(resource: i32, rl: *mut c_void) -> i32;
+    fn getentropy(buf: *mut c_void, n: usize) -> i32;
+    fn fdopendir(fd: i32) -> *mut c_void;
+    fn readdir(dir: *mut c_void) -> *mut DarwinDirent;
+    fn closedir(dir: *mut c_void) -> i32;
     fn fstat(fd: i32, buf: *mut c_void) -> i32;
     fn fstatat(dirfd: i32, path: *const u8, buf: *mut c_void, flag: i32) -> i32;
     fn ioctl(fd: i32, request: u64, ...) -> i32;
     fn getpid() -> i32;
+    fn getppid() -> i32;
     fn getuid() -> u32;
     fn geteuid() -> u32;
     fn getgid() -> u32;
     fn getegid() -> u32;
+    fn getpgrp() -> i32;
+    fn getpgid(pid: i32) -> i32;
+    fn getsid(pid: i32) -> i32;
+    fn setsid() -> i32;
+    fn umask(mask: u16) -> u16;
+    fn chdir(path: *const u8) -> i32;
+    fn fchdir(fd: i32) -> i32;
+    fn mkdirat(dirfd: i32, path: *const u8, mode: u16) -> i32;
+    fn unlinkat(dirfd: i32, path: *const u8, flag: i32) -> i32;
+    fn renameat(fromfd: i32, from: *const u8, tofd: i32, to: *const u8) -> i32;
+    fn symlinkat(target: *const u8, dirfd: i32, path: *const u8) -> i32;
+    fn linkat(fromfd: i32, from: *const u8, tofd: i32, to: *const u8, flag: i32) -> i32;
+    fn faccessat(dirfd: i32, path: *const u8, amode: i32, flag: i32) -> i32;
+    fn fchmod(fd: i32, mode: u16) -> i32;
+    fn fchmodat(dirfd: i32, path: *const u8, mode: u16, flag: i32) -> i32;
+    fn fchown(fd: i32, uid: u32, gid: u32) -> i32;
+    fn fchownat(dirfd: i32, path: *const u8, uid: u32, gid: u32, flag: i32) -> i32;
+    fn utimensat(dirfd: i32, path: *const u8, times: *const Timespec, flag: i32) -> i32;
+    fn ftruncate(fd: i32, len: i64) -> i32;
+    fn fsync(fd: i32) -> i32;
+    fn pread(fd: i32, buf: *mut u8, n: usize, off: i64) -> isize;
+    fn pwrite(fd: i32, buf: *const u8, n: usize, off: i64) -> isize;
+    fn pipe(fds: *mut i32) -> i32;
+    fn poll(fds: *mut DarwinPollFd, n: u32, timeout_ms: i32) -> i32;
+    fn nanosleep(req: *const Timespec, rem: *mut Timespec) -> i32;
+    fn gettimeofday(tv: *mut c_void, tz: *mut c_void) -> i32;
+    fn times(buf: *mut c_void) -> i64;
+    fn getrusage(who: i32, usage: *mut c_void) -> i32;
+    fn statfs(path: *const u8, buf: *mut c_void) -> i32;
+    fn fstatfs(fd: i32, buf: *mut c_void) -> i32;
+    fn sysctl(
+        name: *mut i32,
+        namelen: u32,
+        oldp: *mut c_void,
+        oldlenp: *mut usize,
+        newp: *mut c_void,
+        newlen: usize,
+    ) -> i32;
+    fn sysconf(name: i32) -> i64;
+    fn getloadavg(avg: *mut f64, n: i32) -> i32;
 }
 
 /// The host's VM page size. On Apple Silicon this is 16 KiB, not the 4 KiB the
@@ -185,6 +279,7 @@ pub const CLOCK_MONOTONIC: i32 = 6;
 
 extern "C" {
     pub fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
+    pub fn clock_getres(clk_id: i32, tp: *mut Timespec) -> i32;
 }
 
 /// The calling thread's `errno`.
@@ -893,6 +988,98 @@ pub fn lseek_fd(fd: i32, off: i64, whence: i32) -> Result<i64, i32> {
     Ok(r)
 }
 
+/// Read a whole directory and serialise it as Linux `struct linux_dirent64`
+/// records.
+///
+/// The whole listing is read at once rather than a record at a time: `readdir`
+/// needs a live `DIR *`, and keeping one per guest descriptor would mean owning
+/// its lifetime across `close`, `dup` and a guest that never reads to the end.
+/// A directory does not change under a guest that is reading it, so a snapshot
+/// is also the more predictable answer.
+pub fn read_dir(fd: i32) -> Result<Vec<u8>, i32> {
+    // `fdopendir` takes ownership of the descriptor it is given, so it gets a
+    // copy and the guest's own offset is left alone.
+    let copy = dup_fd(fd)?;
+    let dir = unsafe { fdopendir(copy) };
+    if dir.is_null() {
+        let e = last_errno();
+        let _ = close_fd(copy);
+        return Err(e);
+    }
+    let mut out = Vec::new();
+    loop {
+        let ent = unsafe { readdir(dir) };
+        if ent.is_null() {
+            break;
+        }
+        let ent = unsafe { &*ent };
+        let namlen = ent.d_namlen as usize;
+        if namlen == 0 || namlen > 255 {
+            continue;
+        }
+        // 19 bytes of header, the name, a NUL, then padding to 8.
+        let reclen = (LINUX_DIRENT_HDR + namlen + 1 + 7) & !7;
+        let at = out.len();
+        out.resize(at + reclen, 0);
+        out[at..at + 8].copy_from_slice(&ent.d_ino.to_le_bytes());
+        // `d_off` is the offset of the *next* record, which is what Linux puts
+        // there and what `telldir` would hand back.
+        out[at + 8..at + 16].copy_from_slice(&((at + reclen) as i64).to_le_bytes());
+        out[at + 16..at + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
+        // `d_type`'s values are identical on both systems.
+        out[at + 18] = ent.d_type;
+        out[at + LINUX_DIRENT_HDR..at + LINUX_DIRENT_HDR + namlen]
+            .copy_from_slice(&ent.d_name[..namlen]);
+    }
+    // `closedir` closes the descriptor `fdopendir` took.
+    unsafe { closedir(dir) };
+    Ok(out)
+}
+
+pub fn readlink_at(dirfd: i32, path: &[u8], buf: &mut [u8]) -> Result<usize, i32> {
+    let n = unsafe { readlinkat(dirfd, path.as_ptr(), buf.as_mut_ptr(), buf.len()) };
+    if n < 0 {
+        return Err(last_errno());
+    }
+    Ok(n as usize)
+}
+
+/// The host's working directory, without the NUL.
+pub fn getcwd_host(buf: &mut [u8]) -> Result<usize, i32> {
+    if unsafe { getcwd(buf.as_mut_ptr(), buf.len()) }.is_null() {
+        return Err(last_errno());
+    }
+    Ok(buf.iter().position(|&b| b == 0).unwrap_or(buf.len()))
+}
+
+/// Darwin's `struct rlimit` is two `rlim_t`s, the same shape as Linux's.
+pub fn getrlimit_host(resource: i32) -> Result<(u64, u64), i32> {
+    let mut rl = [0u64; 2];
+    if unsafe { getrlimit(resource, rl.as_mut_ptr() as *mut c_void) } != 0 {
+        return Err(last_errno());
+    }
+    Ok((rl[0], rl[1]))
+}
+
+/// Fill `buf` from the host's entropy source. `getentropy` takes at most 256
+/// bytes per call, so a longer request is chunked.
+pub fn getentropy_buf(buf: &mut [u8]) -> Result<(), i32> {
+    for chunk in buf.chunks_mut(256) {
+        if unsafe { getentropy(chunk.as_mut_ptr() as *mut c_void, chunk.len()) } != 0 {
+            return Err(last_errno());
+        }
+    }
+    Ok(())
+}
+
+pub fn fcntl_fd(fd: i32, cmd: i32, arg: i32) -> Result<i32, i32> {
+    let r = unsafe { fcntl(fd, cmd, arg) };
+    if r < 0 {
+        return Err(last_errno());
+    }
+    Ok(r)
+}
+
 pub fn dup_fd(fd: i32) -> Result<i32, i32> {
     let r = unsafe { dup(fd) };
     if r < 0 {
@@ -915,6 +1102,339 @@ pub fn fstatat_path(dirfd: i32, path: &[u8]) -> Result<DarwinStat, i32> {
         return Err(last_errno());
     }
     Ok(st)
+}
+
+/// The path-taking calls that only need a `Result<(), i32>`. Each takes a
+/// NUL-terminated `path` (the terminator is the caller's).
+macro_rules! path_op {
+    ($name:ident, $f:ident, ($($arg:ident: $ty:ty),*)) => {
+        pub fn $name(dirfd: i32, path: &[u8], $($arg: $ty),*) -> Result<(), i32> {
+            if unsafe { $f(dirfd, path.as_ptr(), $($arg),*) } != 0 {
+                return Err(last_errno());
+            }
+            Ok(())
+        }
+    };
+}
+
+path_op!(mkdir_at, mkdirat, (mode: u16));
+path_op!(unlink_at, unlinkat, (flag: i32));
+path_op!(fchmodat_path, fchmodat, (mode: u16, flag: i32));
+path_op!(fchownat_path, fchownat, (uid: u32, gid: u32, flag: i32));
+path_op!(faccessat_path, faccessat, (amode: i32, flag: i32));
+
+pub fn rename_at(fromfd: i32, from: &[u8], tofd: i32, to: &[u8]) -> Result<(), i32> {
+    if unsafe { renameat(fromfd, from.as_ptr(), tofd, to.as_ptr()) } != 0 {
+        return Err(last_errno());
+    }
+    Ok(())
+}
+
+pub fn symlink_at(target: &[u8], dirfd: i32, path: &[u8]) -> Result<(), i32> {
+    if unsafe { symlinkat(target.as_ptr(), dirfd, path.as_ptr()) } != 0 {
+        return Err(last_errno());
+    }
+    Ok(())
+}
+
+pub fn link_at(fromfd: i32, from: &[u8], tofd: i32, to: &[u8], flag: i32) -> Result<(), i32> {
+    if unsafe { linkat(fromfd, from.as_ptr(), tofd, to.as_ptr(), flag) } != 0 {
+        return Err(last_errno());
+    }
+    Ok(())
+}
+
+pub fn utimensat_path(dirfd: i32, path: &[u8], times: &[Timespec; 2], flag: i32) -> Result<(), i32> {
+    if unsafe { utimensat(dirfd, path.as_ptr(), times.as_ptr(), flag) } != 0 {
+        return Err(last_errno());
+    }
+    Ok(())
+}
+
+/// `utimensat` with a null `times`, which means "both to now".
+pub fn utimensat_now(dirfd: i32, path: &[u8], flag: i32) -> Result<(), i32> {
+    if unsafe { utimensat(dirfd, path.as_ptr(), std::ptr::null(), flag) } != 0 {
+        return Err(last_errno());
+    }
+    Ok(())
+}
+
+pub fn chdir_path(path: &[u8]) -> Result<(), i32> {
+    if unsafe { chdir(path.as_ptr()) } != 0 {
+        return Err(last_errno());
+    }
+    Ok(())
+}
+
+pub fn fchdir_fd(fd: i32) -> Result<(), i32> {
+    if unsafe { fchdir(fd) } != 0 {
+        return Err(last_errno());
+    }
+    Ok(())
+}
+
+pub fn fchmod_fd(fd: i32, mode: u16) -> Result<(), i32> {
+    if unsafe { fchmod(fd, mode) } != 0 {
+        return Err(last_errno());
+    }
+    Ok(())
+}
+
+pub fn fchown_fd(fd: i32, uid: u32, gid: u32) -> Result<(), i32> {
+    if unsafe { fchown(fd, uid, gid) } != 0 {
+        return Err(last_errno());
+    }
+    Ok(())
+}
+
+pub fn ftruncate_fd(fd: i32, len: i64) -> Result<(), i32> {
+    if unsafe { ftruncate(fd, len) } != 0 {
+        return Err(last_errno());
+    }
+    Ok(())
+}
+
+pub fn fsync_fd(fd: i32) -> Result<(), i32> {
+    if unsafe { fsync(fd) } != 0 {
+        return Err(last_errno());
+    }
+    Ok(())
+}
+
+pub fn pread_fd(fd: i32, buf: &mut [u8], off: i64) -> Result<usize, i32> {
+    let n = unsafe { pread(fd, buf.as_mut_ptr(), buf.len(), off) };
+    if n < 0 {
+        return Err(last_errno());
+    }
+    Ok(n as usize)
+}
+
+pub fn pwrite_fd(fd: i32, buf: &[u8], off: i64) -> Result<usize, i32> {
+    let n = unsafe { pwrite(fd, buf.as_ptr(), buf.len(), off) };
+    if n < 0 {
+        return Err(last_errno());
+    }
+    Ok(n as usize)
+}
+
+/// A host pipe. Darwin has no `pipe2`, so the flags are applied afterwards.
+pub fn pipe_pair() -> Result<(i32, i32), i32> {
+    let mut fds = [0i32; 2];
+    if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(last_errno());
+    }
+    Ok((fds[0], fds[1]))
+}
+
+pub fn poll_fds(fds: &mut [DarwinPollFd], timeout_ms: i32) -> Result<usize, i32> {
+    let n = unsafe { poll(fds.as_mut_ptr(), fds.len() as u32, timeout_ms) };
+    if n < 0 {
+        return Err(last_errno());
+    }
+    Ok(n as usize)
+}
+
+/// Sleep for `req`. On `EINTR` the error carries the time left, which is what
+/// the guest's `rem` argument is for.
+pub fn nanosleep_for(req: &Timespec) -> Result<(), Timespec> {
+    let mut rem = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { nanosleep(req, &mut rem) } != 0 {
+        return Err(rem);
+    }
+    Ok(())
+}
+
+/// `struct timeval` is `{ i64 tv_sec; i32 tv_usec; i32 pad; }` on Darwin and
+/// `{ i64 tv_sec; i64 tv_usec; }` on Linux: the same 16 bytes, with the
+/// microsecond field in the low half of the second word.
+pub fn gettimeofday_host() -> Result<(i64, i64), i32> {
+    let mut tv = [0i64; 2];
+    if unsafe { gettimeofday(tv.as_mut_ptr() as *mut c_void, std::ptr::null_mut()) } != 0 {
+        return Err(last_errno());
+    }
+    Ok((tv[0], tv[1] & 0xffff_ffff))
+}
+
+/// `times` returns the tick count since boot and fills four `clock_t`s, which
+/// are 8 bytes on both systems.
+pub fn times_host() -> Result<(i64, [i64; 4]), i32> {
+    let mut tms = [0i64; 4];
+    let ticks = unsafe { times(tms.as_mut_ptr() as *mut c_void) };
+    if ticks < 0 {
+        return Err(last_errno());
+    }
+    Ok((ticks, tms))
+}
+
+/// `struct rusage` has the same 16 fields in the same order on both systems, so
+/// the guest's buffer can be filled in place — except `ru_maxrss`, which Linux
+/// reports in KiB and Darwin in bytes.
+pub fn getrusage_host(who: i32) -> Result<[i64; 18], i32> {
+    let mut ru = [0i64; 18];
+    if unsafe { getrusage(who, ru.as_mut_ptr() as *mut c_void) } != 0 {
+        return Err(last_errno());
+    }
+    Ok(ru)
+}
+
+/// Darwin's `struct statfs` is 2168 bytes and Linux's 120, with the fields in a
+/// different order, so this pulls out the handful the guest's struct has.
+pub fn statfs_path(path: &[u8]) -> Result<DarwinStatFs, i32> {
+    let mut raw = [0u8; DARWIN_STATFS_SIZE];
+    if unsafe { statfs(path.as_ptr(), raw.as_mut_ptr() as *mut c_void) } != 0 {
+        return Err(last_errno());
+    }
+    Ok(DarwinStatFs::from_raw(&raw))
+}
+
+pub fn fstatfs_fd(fd: i32) -> Result<DarwinStatFs, i32> {
+    let mut raw = [0u8; DARWIN_STATFS_SIZE];
+    if unsafe { fstatfs(fd, raw.as_mut_ptr() as *mut c_void) } != 0 {
+        return Err(last_errno());
+    }
+    Ok(DarwinStatFs::from_raw(&raw))
+}
+
+/// Darwin's `struct statfs` is 2168 bytes; only the first 72 are read here.
+pub const DARWIN_STATFS_SIZE: usize = 2168;
+
+/// The fields of Darwin's `struct statfs` that Linux's also has.
+pub struct DarwinStatFs {
+    pub bsize: u64,
+    pub blocks: u64,
+    pub bfree: u64,
+    pub bavail: u64,
+    pub files: u64,
+    pub ffree: u64,
+    pub fsid: [i32; 2],
+    pub namelen: u64,
+}
+
+impl DarwinStatFs {
+    fn from_raw(raw: &[u8; DARWIN_STATFS_SIZE]) -> Self {
+        let u32_at = |o: usize| u32::from_ne_bytes(raw[o..o + 4].try_into().unwrap());
+        let u64_at = |o: usize| u64::from_ne_bytes(raw[o..o + 8].try_into().unwrap());
+        DarwinStatFs {
+            bsize: u32_at(0) as u64,
+            blocks: u64_at(8),
+            bfree: u64_at(16),
+            bavail: u64_at(24),
+            files: u64_at(32),
+            ffree: u64_at(40),
+            fsid: [u32_at(48) as i32, u32_at(52) as i32],
+            // Darwin has no `f_namelen`; 255 is the longest name any of its
+            // filesystems allows.
+            namelen: 255,
+        }
+    }
+}
+
+/// Seconds since boot, from `sysctl KERN_BOOTTIME`.
+pub fn uptime_secs() -> Result<u64, i32> {
+    let mut name = [1i32, 21]; // CTL_KERN, KERN_BOOTTIME
+    let mut tv = [0i64; 2];
+    let mut len = std::mem::size_of::<[i64; 2]>();
+    if unsafe {
+        sysctl(
+            name.as_mut_ptr(),
+            2,
+            tv.as_mut_ptr() as *mut c_void,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return Err(last_errno());
+    }
+    let mut ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe { clock_gettime(CLOCK_REALTIME, &mut ts) };
+    Ok((ts.tv_sec - tv[0]).max(0) as u64)
+}
+
+/// Total physical memory, from `sysctl HW_MEMSIZE`.
+pub fn total_memory() -> Result<u64, i32> {
+    let mut name = [6i32, 24]; // CTL_HW, HW_MEMSIZE
+    let mut mem: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    if unsafe {
+        sysctl(
+            name.as_mut_ptr(),
+            2,
+            &mut mem as *mut u64 as *mut c_void,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return Err(last_errno());
+    }
+    Ok(mem)
+}
+
+/// The 1/5/15-minute load averages.
+pub fn load_averages() -> [u64; 3] {
+    let mut avg = [0f64; 3];
+    let n = unsafe { getloadavg(avg.as_mut_ptr(), 3) };
+    let mut out = [0u64; 3];
+    for i in 0..(n.max(0) as usize).min(3) {
+        out[i] = (avg[i] * 65536.0) as u64;
+    }
+    out
+}
+
+/// The number of online CPUs, which is what `sched_getaffinity` reports.
+pub fn online_cpus() -> u64 {
+    // `_SC_NPROCESSORS_ONLN` is 58 on Darwin.
+    let n = unsafe { sysconf(58) };
+    if n < 1 {
+        1
+    } else {
+        n as u64
+    }
+}
+
+pub fn umask_host(mask: u16) -> u16 {
+    unsafe { umask(mask) }
+}
+
+pub fn ppid() -> u64 {
+    unsafe { getppid() as u64 }
+}
+
+pub fn pgrp() -> u64 {
+    unsafe { getpgrp() as u64 }
+}
+
+pub fn pgid(pid: i32) -> Result<u64, i32> {
+    let r = unsafe { getpgid(pid) };
+    if r < 0 {
+        return Err(last_errno());
+    }
+    Ok(r as u64)
+}
+
+pub fn sid(pid: i32) -> Result<u64, i32> {
+    let r = unsafe { getsid(pid) };
+    if r < 0 {
+        return Err(last_errno());
+    }
+    Ok(r as u64)
+}
+
+pub fn setsid_host() -> Result<u64, i32> {
+    let r = unsafe { setsid() };
+    if r < 0 {
+        return Err(last_errno());
+    }
+    Ok(r as u64)
 }
 
 /// Darwin's request numbers for the `ioctl`s cold forwards.

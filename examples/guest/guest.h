@@ -25,40 +25,80 @@ typedef unsigned char u8;
 #define SYS_GETCWD 17
 #define SYS_DUP 23
 #define SYS_DUP3 24
+#define SYS_FCNTL 25
 #define SYS_IOCTL 29
 #define SYS_MKNODAT 33
+#define SYS_MKDIRAT 34
+#define SYS_UNLINKAT 35
+#define SYS_SYMLINKAT 36
+#define SYS_LINKAT 37
+#define SYS_RENAMEAT 38
+#define SYS_STATFS 43
+#define SYS_FSTATFS 44
+#define SYS_FTRUNCATE 46
+#define SYS_FACCESSAT 48
+#define SYS_CHDIR 49
+#define SYS_FCHDIR 50
+#define SYS_FCHMOD 52
+#define SYS_FCHMODAT 53
+#define SYS_FCHOWNAT 54
+#define SYS_FCHOWN 55
 #define SYS_OPENAT 56
 #define SYS_CLOSE 57
+#define SYS_PIPE2 59
 #define SYS_LSEEK 62
 #define SYS_READ 63
 #define SYS_WRITE 64
 #define SYS_WRITEV 66
+#define SYS_PREAD64 67
+#define SYS_PWRITE64 68
+#define SYS_PPOLL 73
 #define SYS_READLINKAT 78
 #define SYS_NEWFSTATAT 79
 #define SYS_FSTAT 80
+#define SYS_FSYNC 82
+#define SYS_FDATASYNC 83
+#define SYS_UTIMENSAT 88
 #define SYS_EXIT 93
 #define SYS_EXIT_GROUP 94
 #define SYS_SET_TID_ADDRESS 96
 #define SYS_FUTEX 98
+#define SYS_NANOSLEEP 101
 #define SYS_CLOCK_GETTIME 113
+#define SYS_CLOCK_GETRES 114
+#define SYS_CLOCK_NANOSLEEP 115
+#define SYS_SCHED_GETAFFINITY 123
+#define SYS_SCHED_YIELD 124
 #define SYS_KILL 129
 #define SYS_TGKILL 131
 #define SYS_SIGALTSTACK 132
 #define SYS_RT_SIGACTION 134
 #define SYS_RT_SIGPROCMASK 135
 #define SYS_RT_SIGRETURN 139
+#define SYS_TIMES 153
+#define SYS_GETPGID 155
+#define SYS_GETSID 156
+#define SYS_SETSID 157
 #define SYS_UNAME 160
+#define SYS_GETRUSAGE 165
+#define SYS_UMASK 166
+#define SYS_PRCTL 167
+#define SYS_GETTIMEOFDAY 169
 #define SYS_GETPID 172
+#define SYS_GETPPID 173
 #define SYS_GETUID 174
 #define SYS_GETEUID 175
 #define SYS_GETGID 176
 #define SYS_GETEGID 177
 #define SYS_GETTID 178
+#define SYS_SYSINFO 179
 #define SYS_BRK 214
 #define SYS_MUNMAP 215
 #define SYS_CLONE 220
 #define SYS_MMAP 222
 #define SYS_MPROTECT 226
+#define SYS_RENAMEAT2 276
+#define SYS_MEMBARRIER 283
 #define SYS_CLONE3 435
 
 // `clone` flags. The thread set is the one cold accepts.
@@ -79,6 +119,23 @@ typedef unsigned char u8;
     (CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |         \
      CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID |  \
      CLONE_CHILD_CLEARTID)
+
+// `AT_*` flags.
+#define AT_FDCWD (-100)
+#define AT_SYMLINK_NOFOLLOW 0x100
+#define AT_REMOVEDIR 0x200
+#define AT_EACCESS 0x200
+#define AT_SYMLINK_FOLLOW 0x400
+
+// `renameat2` flags.
+#define RENAME_NOREPLACE 1
+#define RENAME_EXCHANGE 2
+
+// `faccessat` mode bits.
+#define F_OK 0
+#define X_OK 1
+#define W_OK 2
+#define R_OK 4
 
 // `mmap` / `mprotect`.
 #define PROT_NONE 0

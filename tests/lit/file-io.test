@@ -7,7 +7,9 @@
 ;
 ; RUN: mkdir -p %t.d
 ; RUN: printf 'hello from a file' > %t.d/input.txt
-; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %fixtures/fileio.elf -- %t.d/input.txt | %FileCheck %s
+; RUN: mkdir -p %t.d/list/sub
+; RUN: touch %t.d/list/a %t.d/list/b
+; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %fixtures/fileio.elf -- %t.d/input.txt %t.d/list | %FileCheck %s
 
 ; `fstat` is Darwin's 144-byte `struct stat` rebuilt as Linux's 128-byte one, so
 ; the size and the file type have to survive the translation.
@@ -36,6 +38,29 @@
 ; The number `close` freed is the number the next `open` gets back, which is
 ; what makes the table a table rather than a counter.
 ; CHECK: {{^}}reused=1{{$}}
+
+; `fcntl`. Darwin's command numbers agree with Linux up to `F_SETFL` and diverge
+; from `F_GETOWN` on, so each one is translated by name; `F_GETFL` also has to
+; answer with Linux `O_*` bits, which are not Darwin's.
+; CHECK: {{^}}getfd=0{{$}}
+; CHECK: {{^}}setfd=0{{$}}
+; CHECK: {{^}}getfd after=1{{$}}
+; CHECK: {{^}}getfl=1{{$}}
+; CHECK: {{^}}setfl=0{{$}}
+; CHECK: {{^}}getfl nonblock=1{{$}}
+; `F_DUPFD` puts the copy at the lowest free number at or above its argument,
+; and the copy shares the file offset with the original.
+; CHECK: {{^}}dupfd=1{{$}}
+; CHECK: {{^}}dupfd read=1{{$}}
+; CHECK: {{^}}dupfd_cloexec=1{{$}}
+; CHECK: {{^}}unknown=1{{$}}
+
+; `getdents64`. The listing is read once and handed out a record at a time, so
+; `d_type` and the names have to survive the translation from Darwin's
+; `struct dirent`, and `rewinddir` has to rewind the cache.
+; CHECK: {{^}}listed files=2 dirs=1{{$}}
+; CHECK: {{^}}rewound=1{{$}}
+
 ; CHECK: guest exit code: 0
 
 ; A path that does not exist is ENOENT, not a crash.

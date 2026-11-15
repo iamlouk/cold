@@ -1,5 +1,5 @@
-// A syscall number cold does not implement: the guest must get -ENOSYS, not a
-// dead loader.
+// A number that is not a Linux syscall at all. Unlike a syscall Darwin has no
+// equivalent for, which answers `ENOSYS`, this is a gap in cold and aborts.
 #include "guest.h"
 
 int guest_main(u64 *stack) {

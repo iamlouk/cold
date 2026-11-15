@@ -72,45 +72,92 @@ pub(crate) use thread::*;
 
 // Linux aarch64 syscall numbers (asm-generic table, shared with riscv64).
 pub(crate) const LINUX_SYS_GETCWD: u64 = 17;
+pub(crate) const LINUX_SYS_EVENTFD2: u64 = 19;
+pub(crate) const LINUX_SYS_EPOLL_CREATE1: u64 = 20;
+pub(crate) const LINUX_SYS_EPOLL_CTL: u64 = 21;
+pub(crate) const LINUX_SYS_EPOLL_PWAIT: u64 = 22;
 pub(crate) const LINUX_SYS_DUP: u64 = 23;
 pub(crate) const LINUX_SYS_DUP3: u64 = 24;
+pub(crate) const LINUX_SYS_FCNTL: u64 = 25;
 pub(crate) const LINUX_SYS_IOCTL: u64 = 29;
+pub(crate) const LINUX_SYS_MKNODAT: u64 = 33;
+pub(crate) const LINUX_SYS_MKDIRAT: u64 = 34;
+pub(crate) const LINUX_SYS_UNLINKAT: u64 = 35;
+pub(crate) const LINUX_SYS_SYMLINKAT: u64 = 36;
+pub(crate) const LINUX_SYS_LINKAT: u64 = 37;
+pub(crate) const LINUX_SYS_RENAMEAT: u64 = 38;
+pub(crate) const LINUX_SYS_STATFS: u64 = 43;
+pub(crate) const LINUX_SYS_FSTATFS: u64 = 44;
+pub(crate) const LINUX_SYS_FTRUNCATE: u64 = 46;
+pub(crate) const LINUX_SYS_FACCESSAT: u64 = 48;
+pub(crate) const LINUX_SYS_CHDIR: u64 = 49;
+pub(crate) const LINUX_SYS_FCHDIR: u64 = 50;
+pub(crate) const LINUX_SYS_FCHMOD: u64 = 52;
+pub(crate) const LINUX_SYS_FCHMODAT: u64 = 53;
+pub(crate) const LINUX_SYS_FCHOWNAT: u64 = 54;
+pub(crate) const LINUX_SYS_FCHOWN: u64 = 55;
 pub(crate) const LINUX_SYS_OPENAT: u64 = 56;
 pub(crate) const LINUX_SYS_CLOSE: u64 = 57;
+pub(crate) const LINUX_SYS_PIPE2: u64 = 59;
+pub(crate) const LINUX_SYS_GETDENTS64: u64 = 61;
 pub(crate) const LINUX_SYS_LSEEK: u64 = 62;
 pub(crate) const LINUX_SYS_READ: u64 = 63;
 pub(crate) const LINUX_SYS_WRITE: u64 = 64;
 pub(crate) const LINUX_SYS_WRITEV: u64 = 66;
+pub(crate) const LINUX_SYS_PREAD64: u64 = 67;
+pub(crate) const LINUX_SYS_PWRITE64: u64 = 68;
+pub(crate) const LINUX_SYS_PPOLL: u64 = 73;
 pub(crate) const LINUX_SYS_READLINKAT: u64 = 78;
 pub(crate) const LINUX_SYS_NEWFSTATAT: u64 = 79;
 pub(crate) const LINUX_SYS_FSTAT: u64 = 80;
+pub(crate) const LINUX_SYS_FSYNC: u64 = 82;
+pub(crate) const LINUX_SYS_FDATASYNC: u64 = 83;
+pub(crate) const LINUX_SYS_UTIMENSAT: u64 = 88;
 pub(crate) const LINUX_SYS_EXIT: u64 = 93;
 pub(crate) const LINUX_SYS_EXIT_GROUP: u64 = 94;
 pub(crate) const LINUX_SYS_SET_TID_ADDRESS: u64 = 96;
 pub(crate) const LINUX_SYS_FUTEX: u64 = 98;
 pub(crate) const LINUX_SYS_SET_ROBUST_LIST: u64 = 99;
+pub(crate) const LINUX_SYS_NANOSLEEP: u64 = 101;
 pub(crate) const LINUX_SYS_CLOCK_GETTIME: u64 = 113;
+pub(crate) const LINUX_SYS_CLOCK_GETRES: u64 = 114;
+pub(crate) const LINUX_SYS_CLOCK_NANOSLEEP: u64 = 115;
+pub(crate) const LINUX_SYS_SCHED_GETAFFINITY: u64 = 123;
+pub(crate) const LINUX_SYS_SCHED_YIELD: u64 = 124;
 pub(crate) const LINUX_SYS_KILL: u64 = 129;
 pub(crate) const LINUX_SYS_TGKILL: u64 = 131;
 pub(crate) const LINUX_SYS_SIGALTSTACK: u64 = 132;
-pub(crate) const LINUX_SYS_RT_SIGRETURN: u64 = 139;
 pub(crate) const LINUX_SYS_RT_SIGACTION: u64 = 134;
 pub(crate) const LINUX_SYS_RT_SIGPROCMASK: u64 = 135;
+pub(crate) const LINUX_SYS_RT_SIGRETURN: u64 = 139;
+pub(crate) const LINUX_SYS_TIMES: u64 = 153;
+pub(crate) const LINUX_SYS_SETPGID: u64 = 154;
+pub(crate) const LINUX_SYS_GETPGID: u64 = 155;
+pub(crate) const LINUX_SYS_GETSID: u64 = 156;
+pub(crate) const LINUX_SYS_SETSID: u64 = 157;
 pub(crate) const LINUX_SYS_UNAME: u64 = 160;
+pub(crate) const LINUX_SYS_GETRUSAGE: u64 = 165;
+pub(crate) const LINUX_SYS_UMASK: u64 = 166;
+pub(crate) const LINUX_SYS_PRCTL: u64 = 167;
+pub(crate) const LINUX_SYS_GETTIMEOFDAY: u64 = 169;
 pub(crate) const LINUX_SYS_GETPID: u64 = 172;
+pub(crate) const LINUX_SYS_GETPPID: u64 = 173;
 pub(crate) const LINUX_SYS_GETUID: u64 = 174;
 pub(crate) const LINUX_SYS_GETEUID: u64 = 175;
 pub(crate) const LINUX_SYS_GETGID: u64 = 176;
 pub(crate) const LINUX_SYS_GETEGID: u64 = 177;
 pub(crate) const LINUX_SYS_GETTID: u64 = 178;
+pub(crate) const LINUX_SYS_SYSINFO: u64 = 179;
 pub(crate) const LINUX_SYS_BRK: u64 = 214;
 pub(crate) const LINUX_SYS_MUNMAP: u64 = 215;
-pub(crate) const LINUX_SYS_MADVISE: u64 = 233;
-pub(crate) const LINUX_SYS_MMAP: u64 = 222;
 pub(crate) const LINUX_SYS_CLONE: u64 = 220;
+pub(crate) const LINUX_SYS_MMAP: u64 = 222;
 pub(crate) const LINUX_SYS_MPROTECT: u64 = 226;
+pub(crate) const LINUX_SYS_MADVISE: u64 = 233;
 pub(crate) const LINUX_SYS_PRLIMIT64: u64 = 261;
+pub(crate) const LINUX_SYS_RENAMEAT2: u64 = 276;
 pub(crate) const LINUX_SYS_GETRANDOM: u64 = 278;
+pub(crate) const LINUX_SYS_MEMBARRIER: u64 = 283;
 /// `rseq`: register a restartable-sequences area. glibc calls it from every new
 /// thread and treats a failed registration as fatal rather than falling back, so
 /// a loader that does not implement it cannot start a thread at all.
@@ -137,7 +184,6 @@ pub(crate) const LINUX_MADV_FREE: u64 = 8;
 // every other Darwin number through unchanged, because the two systems agree on
 // it.
 pub(crate) const LINUX_EPERM: u64 = 1;
-pub(crate) const LINUX_ENOENT: u64 = 2;
 pub(crate) const LINUX_ESRCH: u64 = 3;
 pub(crate) const LINUX_EBADF: u64 = 9;
 pub(crate) const LINUX_EAGAIN: u64 = 11;
@@ -154,6 +200,8 @@ pub(crate) const LINUX_EOVERFLOW: u64 = 75;
 pub(crate) const LINUX_ESTALE: u64 = 116;
 pub(crate) const LINUX_EDQUOT: u64 = 122;
 pub(crate) const LINUX_ETIMEDOUT: u64 = 110;
+pub(crate) const LINUX_EEXIST: u64 = 17;
+pub(crate) const LINUX_EINTR: u64 = 4;
 
 // `futex` operations. The low seven bits are the command; the flags above them
 // are orthogonal, which is why `futex_cmd` masks rather than matches.
@@ -194,6 +242,17 @@ pub(crate) const LINUX_O_NONBLOCK: u64 = 0o4000;
 pub(crate) const LINUX_O_DIRECTORY: u64 = 0o40000;
 pub(crate) const LINUX_O_CLOEXEC: u64 = 0o2000000;
 
+// Linux `fcntl` commands. Darwin agrees up to `F_SETFL` and diverges from
+// `F_GETOWN` on, so every one is translated by name.
+pub(crate) const LINUX_F_DUPFD: u64 = 0;
+pub(crate) const LINUX_F_GETFD: u64 = 1;
+pub(crate) const LINUX_F_SETFD: u64 = 2;
+pub(crate) const LINUX_F_GETFL: u64 = 3;
+pub(crate) const LINUX_F_SETFL: u64 = 4;
+pub(crate) const LINUX_F_SETOWN: u64 = 8;
+pub(crate) const LINUX_F_GETOWN: u64 = 9;
+pub(crate) const LINUX_F_DUPFD_CLOEXEC: u64 = 1030;
+
 // Linux aarch64 `ioctl` requests. asm-generic spells these as literals rather
 // than `_IOC`-encoded values, so every arch that uses asm-generic — aarch64 and
 // riscv64 included — has the same numbers. They could not be measured from the
@@ -203,6 +262,68 @@ pub(crate) const LINUX_FIONREAD: u64 = 0x541B;
 pub(crate) const LINUX_FIONBIO: u64 = 0x5421;
 pub(crate) const LINUX_FIONCLEX: u64 = 0x5450;
 pub(crate) const LINUX_FIOCLEX: u64 = 0x5451;
+
+// Linux `AT_*` flags. Darwin's differ for every one cold uses, so they are
+// translated by name.
+pub(crate) const LINUX_AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+pub(crate) const LINUX_AT_REMOVEDIR: u64 = 0x200;
+pub(crate) const LINUX_AT_SYMLINK_FOLLOW: u64 = 0x400;
+
+// `renameat2` flags.
+pub(crate) const LINUX_RENAME_NOREPLACE: u64 = 1;
+pub(crate) const LINUX_RENAME_EXCHANGE: u64 = 2;
+
+/// `utimensat`'s two sentinel `tv_nsec` values.
+pub(crate) const LINUX_UTIME_NOW: i64 = 0x3fff_ffff;
+pub(crate) const LINUX_UTIME_OMIT: i64 = 0x3fff_fffe;
+
+/// `faccessat`'s mode bits, which are the same numbers on both systems. `F_OK`
+/// is zero, so it needs no constant.
+pub(crate) const LINUX_R_OK: u64 = 4;
+pub(crate) const LINUX_W_OK: u64 = 2;
+pub(crate) const LINUX_X_OK: u64 = 1;
+
+/// `clock_nanosleep`'s one flag.
+pub(crate) const LINUX_TIMER_ABSTIME: u64 = 1;
+
+/// `getrusage`'s `who` values, which are the same numbers on both systems.
+pub(crate) const LINUX_RUSAGE_SELF: u64 = 0;
+pub(crate) const LINUX_RUSAGE_CHILDREN: u64 = u64::MAX;
+pub(crate) const LINUX_RUSAGE_THREAD: u64 = 1;
+
+/// `prctl` operations cold answers. The rest are `EINVAL`, which is what Linux
+/// says for an operation it does not know.
+pub(crate) const LINUX_PR_SET_PDEATHSIG: u64 = 1;
+pub(crate) const LINUX_PR_GET_PDEATHSIG: u64 = 2;
+pub(crate) const LINUX_PR_SET_DUMPABLE: u64 = 4;
+pub(crate) const LINUX_PR_GET_DUMPABLE: u64 = 3;
+pub(crate) const LINUX_PR_SET_NAME: u64 = 15;
+pub(crate) const LINUX_PR_GET_NAME: u64 = 16;
+pub(crate) const LINUX_PR_SET_NO_NEW_PRIVS: u64 = 38;
+pub(crate) const LINUX_PR_GET_NO_NEW_PRIVS: u64 = 39;
+/// `PR_SET_VMA` and its one sub-operation, which glibc's sanitizers use to name
+/// a mapping. Nothing to name here.
+pub(crate) const LINUX_PR_SET_VMA: u64 = 0x5356_4d41;
+pub(crate) const LINUX_PR_SET_VMA_ANON_NAME: u64 = 0;
+
+/// `struct sysinfo` is 112 bytes.
+pub(crate) const SYSINFO_SIZE: usize = 112;
+
+/// Linux `struct statfs` is 120 bytes on a 64-bit arch.
+pub(crate) const STATFS_SIZE: usize = 120;
+
+/// `struct tms` is four `clock_t`s, 8 bytes each on both systems.
+pub(crate) const TMS_SIZE: usize = 32;
+
+/// `struct rusage` is two `timeval`s and fourteen `long`s, 144 bytes, and the
+/// field order is the same on both systems.
+pub(crate) const RUSAGE_SIZE: usize = 144;
+
+/// `struct pollfd` is `{ int fd; short events; short revents; }` on both
+/// systems, and so are the `POLL*` bits.
+pub(crate) const POLLFD_SIZE: usize = 8;
+/// `POLLNVAL`: the descriptor is not open. The same value on both systems.
+pub(crate) const POLLNVAL: i16 = 0x020;
 
 // Linux aarch64 signal numbers cold can deliver. The ones it cannot are
 // `SIGTRAP` (its own syscall trap), `SIGSEGV`/`SIGBUS` (its own crash handler),
@@ -286,9 +407,6 @@ pub(crate) const MAX_IOV_COUNT: u64 = 1024;
 /// `struct utsname` is six 65-byte fields.
 pub(crate) const UTSNAME_FIELD_LEN: usize = 65;
 pub(crate) const UTSNAME_FIELDS: usize = 6;
-/// Deterministic "randomness": a guest must not think it got real entropy.
-pub(crate) const GETRANDOM_HASH_MUL: u64 = 0x9e37_79b9;
-pub(crate) const GETRANDOM_HASH_SHIFT: u32 = 7;
 
 /// Guest heap for `brk()`: one lazily-mapped RW region, bumped on demand.
 pub(crate) const GUEST_HEAP_SIZE: usize = 1 << 20;
@@ -393,6 +511,21 @@ pub(crate) struct HostFd {
     /// descriptor the loader borrowed because `dup` failed: closing it would
     /// take a host descriptor the loader still needs.
     owned: bool,
+    /// A directory's listing, read once and handed out a record at a time.
+    dir: Option<DirCache>,
+}
+
+impl HostFd {
+    pub(crate) fn new(fd: i32, owned: bool) -> HostFd {
+        HostFd { fd, owned, dir: None }
+    }
+}
+
+/// A directory listing in Linux `struct linux_dirent64` form, plus how far the
+/// guest has read. See [`sys::read_dir`] for why it is a snapshot.
+pub(crate) struct DirCache {
+    stream: Vec<u8>,
+    pos: usize,
 }
 
 /// One thread asleep on a futex word.
@@ -600,6 +733,12 @@ pub(crate) struct Process {
     native_base: u64,
     /// The threads asleep on each futex word.
     futex: FutexTable,
+    /// Syscalls cold has already warned about, so a hot one does not flood
+    /// stderr. See [`Process::warn_once`].
+    warned: std::collections::HashSet<u64>,
+    /// The guest's `prctl(PR_SET_NAME)` string, 16 bytes NUL-padded. Nothing
+    /// reads it but `PR_GET_NAME`: the host thread keeps its own name.
+    comm: [u8; 16],
 }
 
 /// The half of the loader's state that belongs to one thread.
@@ -866,6 +1005,42 @@ pub(crate) enum BlockingOp {
         waiter: Arc<FutexWaiter>,
         timeout: Option<Duration>,
     },
+    /// `pread64`: like `Read`, but the offset is the caller's and the
+    /// descriptor's own position is left alone.
+    Pread {
+        host: i32,
+        buf: u64,
+        len: usize,
+        off: i64,
+    },
+    /// `pwrite64`: like `Write`, with the same offset rule.
+    Pwrite {
+        host: i32,
+        data: Vec<u8>,
+        off: i64,
+    },
+    /// `fsync`/`fdatasync`: Darwin has no separate data-only flush.
+    Fsync { host: i32 },
+    Ftruncate { host: i32, len: i64 },
+    /// `pipe2`: the flags are applied to both ends once the host pipe exists,
+    /// and `buf` is the guest's `int[2]`.
+    Pipe2 { buf: u64, flags: i32 },
+    /// `nanosleep`: a duration, already resolved from the guest's `timespec`,
+    /// and where the remainder goes if a signal interrupts the sleep.
+    Sleep { dur: Duration, rem: u64 },
+    /// `ppoll`: the guest's `pollfd` array was copied out in `translate`, and
+    /// `buf` is where the `revents` words go back.
+    ///
+    /// `guest_fds` and `host_fds` are parallel: the guest's numbers are what goes
+    /// back into its array, and the host's are what `poll` is given. A guest
+    /// number with no host descriptor behind it is `-1` here, which `poll`
+    /// ignores, and `POLLNVAL` in the answer.
+    Ppoll {
+        buf: u64,
+        guest_fds: Vec<i32>,
+        host_fds: Vec<sys::DarwinPollFd>,
+        timeout_ms: i32,
+    },
 }
 
 /// What a [`BlockingOp`] produced.
@@ -878,6 +1053,11 @@ pub(crate) enum Outcome {
     Err(u64),
     /// A host descriptor to install in the table.
     Fd(i32),
+    /// Two host descriptors for `pipe2`, and the guest's `int[2]` to write them
+    /// into.
+    Fds { buf: u64, read: i32, write: i32 },
+    /// Bytes to copy back into the guest at `buf`, with `value` as the result.
+    Copy { buf: u64, data: Vec<u8>, value: u64 },
     /// A `futex` wait that finished. `commit` takes the waiter out of the table
     /// and turns `timed_out` into the guest's return value.
     Futex {
@@ -968,8 +1148,116 @@ impl BlockingOp {
                     timed_out,
                 }
             }
+            BlockingOp::Pread {
+                host,
+                buf,
+                len,
+                off,
+            } => {
+                let mut data = vec![0u8; *len];
+                match sys::pread_fd(*host, &mut data, *off) {
+                    Ok(n) => {
+                        data.truncate(n);
+                        Outcome::Read { buf: *buf, data }
+                    }
+                    Err(e) => Outcome::Err(guest_errno(e)),
+                }
+            }
+            BlockingOp::Pwrite { host, data, off } => match sys::pwrite_fd(*host, data, *off) {
+                Ok(n) => Outcome::Value(n as u64),
+                Err(e) => Outcome::Err(guest_errno(e)),
+            },
+            BlockingOp::Fsync { host } => match sys::fsync_fd(*host) {
+                Ok(()) => Outcome::Value(0),
+                Err(e) => Outcome::Err(guest_errno(e)),
+            },
+            BlockingOp::Ftruncate { host, len } => match sys::ftruncate_fd(*host, *len) {
+                Ok(()) => Outcome::Value(0),
+                Err(e) => Outcome::Err(guest_errno(e)),
+            },
+            BlockingOp::Pipe2 { buf, flags } => match sys::pipe_pair() {
+                Ok((read, write)) => {
+                    if let Err(e) = apply_pipe_flags(read, write, *flags) {
+                        let _ = sys::close_fd(read);
+                        let _ = sys::close_fd(write);
+                        return Outcome::Err(guest_errno(e));
+                    }
+                    Outcome::Fds {
+                        buf: *buf,
+                        read,
+                        write,
+                    }
+                }
+                Err(e) => Outcome::Err(guest_errno(e)),
+            },
+            BlockingOp::Sleep { dur, rem } => {
+                let req = sys::Timespec {
+                    tv_sec: dur.as_secs() as i64,
+                    tv_nsec: dur.subsec_nanos() as i64,
+                };
+                match sys::nanosleep_for(&req) {
+                    Ok(()) => Outcome::Value(0),
+                    Err(e) if *rem != 0 => {
+                        let mut out = [0u8; 16];
+                        out[..8].copy_from_slice(&e.tv_sec.to_le_bytes());
+                        out[8..].copy_from_slice(&e.tv_nsec.to_le_bytes());
+                        Outcome::Copy {
+                            buf: *rem,
+                            data: out.to_vec(),
+                            value: errno(LINUX_EINTR),
+                        }
+                    }
+                    Err(_) => Outcome::Err(errno(LINUX_EINTR)),
+                }
+            }
+            BlockingOp::Ppoll {
+                buf,
+                guest_fds,
+                host_fds,
+                timeout_ms,
+            } => {
+                let mut host_fds = host_fds.clone();
+                match sys::poll_fds(&mut host_fds, *timeout_ms) {
+                    Ok(n) => {
+                        let mut data = Vec::with_capacity(host_fds.len() * POLLFD_SIZE);
+                        for (guest, host) in guest_fds.iter().zip(&host_fds) {
+                            // A descriptor the guest does not have is `POLLNVAL`,
+                            // which is what Linux reports and what `poll` cannot
+                            // say because it never saw the number.
+                            let revents = if host.fd < 0 {
+                                POLLNVAL
+                            } else {
+                                host.revents
+                            };
+                            data.extend_from_slice(&guest.to_ne_bytes());
+                            data.extend_from_slice(&host.events.to_ne_bytes());
+                            data.extend_from_slice(&revents.to_ne_bytes());
+                        }
+                        Outcome::Copy {
+                            buf: *buf,
+                            data,
+                            value: n as u64,
+                        }
+                    }
+                    Err(e) => Outcome::Err(guest_errno(e)),
+                }
+            }
         }
     }
+}
+
+/// Apply `pipe2`'s flags to both ends of a fresh host pipe.
+fn apply_pipe_flags(read: i32, write: i32, flags: i32) -> Result<(), i32> {
+    for fd in [read, write] {
+        if flags & sys::O_CLOEXEC != 0 {
+            sys::fcntl_fd(fd, sys::F_SETFD, sys::FD_CLOEXEC)?;
+        }
+        if flags & sys::O_NONBLOCK != 0 {
+            let cur = sys::fcntl_fd(fd, sys::F_GETFL, 0)?;
+            sys::fcntl_fd(fd, sys::F_SETFL, cur | sys::O_NONBLOCK)?;
+        }
+    }
+    Ok(())
 }
 
 /// Finish a blocking syscall: copy any bytes back into the guest, then take the
@@ -998,6 +1286,38 @@ pub(crate) fn commit(out: Outcome, mem: &mut dyn Mem) -> u64 {
                 let _ = sys::close_fd(host);
                 errno(LINUX_EMFILE)
             }
+        },
+        Outcome::Fds { buf, read, write } => {
+            let mut rt = runtime();
+            let Some(r) = rt.insert_fd(read, true) else {
+                let _ = sys::close_fd(read);
+                let _ = sys::close_fd(write);
+                return errno(LINUX_EMFILE);
+            };
+            let Some(w) = rt.insert_fd(write, true) else {
+                rt.remove_fd(r);
+                let _ = sys::close_fd(read);
+                let _ = sys::close_fd(write);
+                return errno(LINUX_EMFILE);
+            };
+            drop(rt);
+            let mut pair = [0u8; 8];
+            pair[..4].copy_from_slice(&(r as u32).to_ne_bytes());
+            pair[4..].copy_from_slice(&(w as u32).to_ne_bytes());
+            match mem.bytes_mut(buf, pair.len()) {
+                Ok(dst) => {
+                    dst.copy_from_slice(&pair);
+                    0
+                }
+                Err(_) => errno(LINUX_EFAULT),
+            }
+        }
+        Outcome::Copy { buf, data, value } => match mem.bytes_mut(buf, data.len()) {
+            Ok(dst) => {
+                dst.copy_from_slice(&data);
+                value
+            }
+            Err(_) => errno(LINUX_EFAULT),
         },
         Outcome::Futex {
             addr,
@@ -1570,6 +1890,8 @@ impl Process {
             thread_stub: 0,
             native_base: 0,
             futex: FutexTable::default(),
+            warned: std::collections::HashSet::new(),
+            comm: *b"cold\0\0\0\0\0\0\0\0\0\0\0\0",
         }
     }
 
@@ -1585,8 +1907,8 @@ impl Process {
             // A `dup` that fails leaves the guest pointing at the host's own
             // descriptor, unowned: better than a guest with no stdout.
             let entry = match sys::dup_fd(fd) {
-                Ok(copy) => HostFd { fd: copy, owned: true },
-                Err(_) => HostFd { fd, owned: false },
+                Ok(copy) => HostFd::new(copy, true),
+                Err(_) => HostFd::new(fd, false),
             };
             rt.fds.push(Some(entry));
         }

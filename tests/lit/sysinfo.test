@@ -1,0 +1,15 @@
+; The syscalls that used to be stubs. Each one now does the real thing, so the
+; guest checks a value the host produced rather than a constant cold invented:
+;
+;   getcwd      the host's working directory, not a hardcoded "/"
+;   readlinkat  a real symlink, and ENOENT for a missing one
+;   prlimit64   the host's RLIMIT_NOFILE, and EPERM when asked to change it
+;   getrandom   the host's entropy, so two calls differ
+;   uname       every field filled, with the machine matching the guest's arch
+;
+; RUN: mkdir -p %t.d
+; RUN: ln -sfn /tmp %t.d/link
+; RUN: %cold load --arch aarch64 --run %fixtures/sysinfo.elf -- %t.d/link | %FileCheck %s
+
+; CHECK: {{^}}sysinfo{{$}}
+; CHECK: guest exit code: 0

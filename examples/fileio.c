@@ -18,6 +18,22 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+// `<dirent.h>` pulls in `linux/limits.h`, which this sysroot does not ship, so
+// the interface is declared here. `struct dirent` is a stable ABI.
+typedef struct __dirstream DIR;
+struct dirent {
+    unsigned long d_ino;
+    long d_off;
+    unsigned short d_reclen;
+    unsigned char d_type;
+    char d_name[256];
+};
+extern DIR *opendir(const char *name);
+extern struct dirent *readdir(DIR *dirp);
+extern int closedir(DIR *dirp);
+extern void rewinddir(DIR *dirp);
+#define DT_DIR 4
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         printf("usage: fileio <path>\n");
@@ -85,5 +101,66 @@ int main(int argc, char **argv) {
     int reused = open(path, O_RDONLY);
     printf("reused=%d\n", reused == fd);
     close(reused);
+
+    // `fcntl`: Darwin numbers the commands differently from `F_GETOWN` on, and
+    // `F_GETFL` has to answer with Linux `O_*` bits rather than Darwin's.
+    int f = open(path, O_RDONLY);
+    printf("getfd=%d\n", fcntl(f, F_GETFD));
+    printf("setfd=%d\n", fcntl(f, F_SETFD, FD_CLOEXEC));
+    printf("getfd after=%d\n", fcntl(f, F_GETFD));
+    printf("getfl=%d\n", fcntl(f, F_GETFL) == O_RDONLY);
+    printf("setfl=%d\n", fcntl(f, F_SETFL, O_NONBLOCK));
+    printf("getfl nonblock=%d\n", fcntl(f, F_GETFL) == (O_RDONLY | O_NONBLOCK));
+
+    // `F_DUPFD` puts the copy at the lowest free number at or above its
+    // argument, and the copy shares the file offset.
+    int high = fcntl(f, F_DUPFD, 20);
+    printf("dupfd=%d\n", high >= 20);
+    char dupbuf[64];
+    ssize_t d = read(high, dupbuf, sizeof dupbuf - 1);
+    printf("dupfd read=%d\n", d == n);
+    close(high);
+
+    int cloexec = fcntl(f, F_DUPFD_CLOEXEC, 0);
+    printf("dupfd_cloexec=%d\n", cloexec >= 0 && (fcntl(cloexec, F_GETFD) & FD_CLOEXEC));
+    close(cloexec);
+
+    // A command cold does not implement is refused rather than answered wrongly.
+    printf("unknown=%d\n", fcntl(f, 9999, 0) < 0);
+    close(f);
+
+    // `getdents64` through glibc's `opendir`/`readdir`. Darwin has neither
+    // `getdents64` nor `getdirentries64` on arm64, so cold reads the whole
+    // listing with `fdopendir`/`readdir` and re-serialises it as Linux records.
+    if (argc >= 3) {
+        DIR *d = opendir(argv[2]);
+        if (!d) {
+            printf("opendir failed\n");
+            return 1;
+        }
+        int files = 0, dirs = 0;
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (e->d_name[0] == '.') {
+                continue;
+            }
+            if (e->d_type == DT_DIR) {
+                dirs++;
+            } else {
+                files++;
+            }
+        }
+        printf("listed files=%d dirs=%d\n", files, dirs);
+
+        // `rewinddir` is `lseek(fd, 0, SEEK_SET)`, which has to rewind the cached
+        // listing rather than the host's descriptor.
+        rewinddir(d);
+        int again = 0;
+        while ((e = readdir(d)) != NULL) {
+            again++;
+        }
+        printf("rewound=%d\n", again > 0);
+        closedir(d);
+    }
     return 0;
 }

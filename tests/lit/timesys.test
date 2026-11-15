@@ -1,0 +1,21 @@
+; The time and process-info syscalls, each checked against a value the host
+; produced rather than a constant cold invented:
+;
+;   clock_getres        a non-zero resolution
+;   gettimeofday        the host's wall clock, past 2020 and moving forward
+;   nanosleep           a millisecond, and clock_nanosleep the same
+;   clock_nanosleep     TIMER_ABSTIME against a deadline one millisecond out
+;   times               a positive tick count
+;   getrusage           a non-zero ru_maxrss, in KiB
+;   sched_yield         returns zero
+;   sched_getaffinity   the host's online CPUs as a bitmask
+;   sysinfo             the host's uptime and memory, mem_unit 1
+;   prctl               PR_SET_NAME round-trips through PR_GET_NAME, and an
+;                       unknown operation is EINVAL
+;   getppid/getpgid     the host's, so positive
+;   membarrier          the query answers "no command supported"
+;
+; RUN: %cold load --arch aarch64 --run %fixtures/timesys.elf | %FileCheck %s
+
+; CHECK: {{^}}timesys{{$}}
+; CHECK: guest exit code: 0

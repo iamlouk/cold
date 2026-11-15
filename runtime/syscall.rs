@@ -214,6 +214,353 @@ pub(crate) fn host_open_flags(flags: u64) -> i32 {
     out
 }
 
+/// Darwin `O_*` bits back to Linux's, which is what `F_GETFL` has to answer
+/// with. The access mode is the same three values on both, so only the flags
+/// above it need translating.
+pub(crate) fn linux_open_flags(flags: i32) -> u64 {
+    let mut out = match flags & 0o3 {
+        sys::O_WRONLY => LINUX_O_WRONLY,
+        sys::O_RDWR => LINUX_O_RDWR,
+        _ => 0,
+    };
+    for (linux, darwin) in [
+        (LINUX_O_CREAT, sys::O_CREAT),
+        (LINUX_O_EXCL, sys::O_EXCL),
+        (LINUX_O_TRUNC, sys::O_TRUNC),
+        (LINUX_O_APPEND, sys::O_APPEND),
+        (LINUX_O_NONBLOCK, sys::O_NONBLOCK),
+        (LINUX_O_DIRECTORY, sys::O_DIRECTORY),
+        (LINUX_O_CLOEXEC, sys::O_CLOEXEC),
+    ] {
+        if flags & darwin != 0 {
+            out |= linux;
+        }
+    }
+    out
+}
+
+/// Linux `RLIMIT_*` to Darwin's. The two agree up to `RLIMIT_CORE` and then
+/// reorder: Linux puts `NPROC` at 6 and `NOFILE` at 7, Darwin the other way
+/// round, and Linux's `AS` is Darwin's `RSS`.
+fn darwin_rlimit(resource: u64) -> Option<i32> {
+    Some(match resource {
+        0 => 0,  // CPU
+        1 => 1,  // FSIZE
+        2 => 2,  // DATA
+        3 => 3,  // STACK
+        4 => 4,  // CORE
+        5 => 5,  // RSS
+        6 => 7,  // NPROC
+        7 => 8,  // NOFILE
+        8 => 6,  // MEMLOCK
+        9 => 5,  // AS, which Darwin calls RSS
+        _ => return None,
+    })
+}
+
+/// Translate the one Linux `AT_*` flag a syscall takes into Darwin's.
+///
+/// One flag, named by the caller, rather than a table keyed on the value:
+/// `AT_EACCESS` and `AT_REMOVEDIR` are both `0x200` on Linux, so a table cannot
+/// tell `unlinkat`'s flag from `faccessat`'s. Any other bit is `EINVAL`, which
+/// is what Linux says.
+pub(crate) fn host_at_flag(flags: u64, linux: u64, darwin: i32) -> Result<i32, u64> {
+    if flags & !linux != 0 {
+        return Err(LINUX_EINVAL);
+    }
+    Ok(if flags & linux != 0 { darwin } else { 0 })
+}
+
+/// Read a guest `struct timespec` as a duration from now.
+pub(crate) fn guest_duration(mem: &dyn Mem, addr: u64) -> Result<Duration, u64> {
+    let Ok(sec) = mem.read_u64(addr) else {
+        return Err(LINUX_EFAULT);
+    };
+    let Ok(nsec) = mem.read_u64(addr + 8) else {
+        return Err(LINUX_EFAULT);
+    };
+    if nsec >= 1_000_000_000 {
+        return Err(LINUX_EINVAL);
+    }
+    Ok(Duration::new(sec, nsec as u32))
+}
+
+/// Read a guest `struct timespec` as a host one, for `utimensat`.
+pub(crate) fn guest_timespec(mem: &dyn Mem, addr: u64) -> Result<sys::Timespec, u64> {
+    let Ok(sec) = mem.read_u64(addr) else {
+        return Err(LINUX_EFAULT);
+    };
+    let Ok(nsec) = mem.read_u64(addr + 8) else {
+        return Err(LINUX_EFAULT);
+    };
+    Ok(sys::Timespec {
+        tv_sec: sec as i64,
+        tv_nsec: nsec as i64,
+    })
+}
+
+/// The Linux syscalls cold does not implement.
+///
+/// Two kinds are here: the ones Darwin has no equivalent for at all (`epoll`,
+/// `eventfd`, sockets, `inotify`, `io_uring`), and the ones it has an equivalent
+/// for but with a different enough signature that translating them is real work
+/// (the `xattr` family, `readv`/`preadv`).
+///
+/// They answer `ENOSYS` with a warning rather than aborting: a guest that probes
+/// for one is asking a question, and "not supported" is the answer. A number
+/// that is neither here nor implemented is a gap in cold, and aborts.
+pub(crate) const UNSUPPORTED_SYSCALLS: &[(u64, &str)] = &[
+    (0, "io_setup"),
+    (1, "io_destroy"),
+    (2, "io_submit"),
+    (3, "io_cancel"),
+    (4, "io_getevents"),
+    (5, "setxattr"),
+    (6, "lsetxattr"),
+    (7, "fsetxattr"),
+    (8, "getxattr"),
+    (9, "lgetxattr"),
+    (10, "fgetxattr"),
+    (11, "listxattr"),
+    (12, "llistxattr"),
+    (13, "flistxattr"),
+    (14, "removexattr"),
+    (15, "lremovexattr"),
+    (16, "fremovexattr"),
+    (18, "lookup_dcookie"),
+    (LINUX_SYS_EVENTFD2, "eventfd2"),
+    (LINUX_SYS_EPOLL_CREATE1, "epoll_create1"),
+    (LINUX_SYS_EPOLL_CTL, "epoll_ctl"),
+    (LINUX_SYS_EPOLL_PWAIT, "epoll_pwait"),
+    (26, "inotify_init1"),
+    (27, "inotify_add_watch"),
+    (28, "inotify_rm_watch"),
+    (30, "ioprio_set"),
+    (31, "ioprio_get"),
+    (32, "flock"),
+    (LINUX_SYS_MKNODAT, "mknodat"),
+    (39, "umount2"),
+    (40, "mount"),
+    (41, "pivot_root"),
+    (42, "nfsservctl"),
+    (45, "truncate"),
+    (47, "fallocate"),
+    (51, "chroot"),
+    (58, "vhangup"),
+    (60, "quotactl"),
+    (65, "readv"),
+    (69, "preadv"),
+    (70, "pwritev"),
+    (71, "sendfile"),
+    (72, "pselect6"),
+    (74, "signalfd4"),
+    (75, "vmsplice"),
+    (76, "splice"),
+    (77, "tee"),
+    (81, "sync"),
+    (84, "sync_file_range"),
+    (85, "timerfd_create"),
+    (86, "timerfd_settime"),
+    (87, "timerfd_gettime"),
+    (89, "acct"),
+    (90, "capget"),
+    (91, "capset"),
+    (92, "personality"),
+    (95, "waitid"),
+    (97, "unshare"),
+    (100, "get_robust_list"),
+    (102, "getitimer"),
+    (103, "setitimer"),
+    (104, "kexec_load"),
+    (105, "init_module"),
+    (106, "delete_module"),
+    (107, "timer_create"),
+    (108, "timer_gettime"),
+    (109, "timer_getoverrun"),
+    (110, "timer_settime"),
+    (111, "timer_delete"),
+    (112, "clock_settime"),
+    (116, "syslog"),
+    (117, "ptrace"),
+    (118, "sched_setparam"),
+    (119, "sched_setscheduler"),
+    (120, "sched_getscheduler"),
+    (121, "sched_getparam"),
+    (122, "sched_setaffinity"),
+    (125, "sched_get_priority_max"),
+    (126, "sched_get_priority_min"),
+    (127, "sched_rr_get_interval"),
+    (128, "restart_syscall"),
+    (130, "tkill"),
+    (133, "rt_sigsuspend"),
+    (136, "rt_sigpending"),
+    (137, "rt_sigtimedwait"),
+    (138, "rt_sigqueueinfo"),
+    (140, "setpriority"),
+    (141, "getpriority"),
+    (142, "reboot"),
+    (143, "setregid"),
+    (144, "setgid"),
+    (145, "setreuid"),
+    (146, "setuid"),
+    (147, "setresuid"),
+    (148, "getresuid"),
+    (149, "setresgid"),
+    (150, "getresgid"),
+    (151, "setfsuid"),
+    (152, "setfsgid"),
+    (158, "getgroups"),
+    (159, "setgroups"),
+    (161, "sethostname"),
+    (162, "setdomainname"),
+    (163, "getrlimit"),
+    (164, "setrlimit"),
+    (168, "getcpu"),
+    (170, "settimeofday"),
+    (171, "adjtimex"),
+    (180, "mq_open"),
+    (181, "mq_unlink"),
+    (182, "mq_timedsend"),
+    (183, "mq_timedreceive"),
+    (184, "mq_notify"),
+    (185, "mq_getsetattr"),
+    (186, "kexec_file_load"),
+    (187, "msgget"),
+    (188, "msgctl"),
+    (189, "msgrcv"),
+    (190, "msgsnd"),
+    (191, "semget"),
+    (192, "semctl"),
+    (193, "semtimedop"),
+    (194, "semop"),
+    (195, "shmget"),
+    (196, "shmctl"),
+    (197, "shmat"),
+    (198, "shmdt"),
+    (199, "socket"),
+    (200, "socketpair"),
+    (201, "bind"),
+    (202, "listen"),
+    (203, "accept"),
+    (204, "connect"),
+    (205, "getsockname"),
+    (206, "getpeername"),
+    (207, "sendto"),
+    (208, "recvfrom"),
+    (209, "setsockopt"),
+    (210, "getsockopt"),
+    (211, "shutdown"),
+    (212, "sendmsg"),
+    (213, "recvmsg"),
+    (216, "mremap"),
+    (217, "add_key"),
+    (218, "request_key"),
+    (219, "keyctl"),
+    (221, "execve"),
+    (223, "fadvise64"),
+    (224, "swapon"),
+    (225, "swapoff"),
+    (227, "msync"),
+    (228, "mlock"),
+    (229, "munlock"),
+    (230, "mlockall"),
+    (231, "munlockall"),
+    (232, "mincore"),
+    (234, "remap_file_pages"),
+    (235, "mbind"),
+    (236, "get_mempolicy"),
+    (237, "set_mempolicy"),
+    (238, "migrate_pages"),
+    (239, "move_pages"),
+    (240, "rt_tgsigqueueinfo"),
+    (241, "perf_event_open"),
+    (242, "accept4"),
+    (243, "recvmmsg"),
+    (260, "wait4"),
+    (262, "fanotify_init"),
+    (263, "fanotify_mark"),
+    (264, "name_to_handle_at"),
+    (265, "open_by_handle_at"),
+    (266, "clock_adjtime"),
+    (267, "syncfs"),
+    (268, "setns"),
+    (269, "sendmmsg"),
+    (270, "process_vm_readv"),
+    (271, "process_vm_writev"),
+    (272, "kcmp"),
+    (273, "finit_module"),
+    (274, "sched_setattr"),
+    (275, "sched_getattr"),
+    (277, "seccomp"),
+    (279, "memfd_create"),
+    (280, "bpf"),
+    (281, "execveat"),
+    (282, "userfaultfd"),
+    (284, "mlock2"),
+    (285, "copy_file_range"),
+    (286, "preadv2"),
+    (287, "pwritev2"),
+    (288, "pkey_mprotect"),
+    (289, "pkey_alloc"),
+    (290, "pkey_free"),
+    (291, "statx"),
+    (292, "io_pgetevents"),
+    (294, "kexec_file_load"),
+    (424, "pidfd_send_signal"),
+    (425, "io_uring_setup"),
+    (426, "io_uring_enter"),
+    (427, "io_uring_register"),
+    (428, "open_tree"),
+    (429, "move_mount"),
+    (430, "fsopen"),
+    (431, "fsconfig"),
+    (432, "fsmount"),
+    (433, "fspick"),
+    (434, "pidfd_open"),
+    (436, "close_range"),
+    (437, "openat2"),
+    (438, "pidfd_getfd"),
+    (439, "faccessat2"),
+    (440, "process_madvise"),
+    (441, "epoll_pwait2"),
+    (442, "mount_setattr"),
+    (443, "quotactl_fd"),
+    (444, "landlock_create_ruleset"),
+    (445, "landlock_add_rule"),
+    (446, "landlock_restrict_self"),
+    (447, "memfd_secret"),
+    (448, "process_mrelease"),
+    (449, "futex_waitv"),
+    (450, "set_mempolicy_home_node"),
+];
+
+/// Rebuild the guest's `struct statfs` from Darwin's. Linux's is 120 bytes with
+/// `f_type` first; Darwin's is 2168 with the block counts in a different order.
+///
+/// `f_type` is zero, which is what Linux reports for a filesystem it has no
+/// magic number for. `df` prints "UNKNOWN" for the type and the sizes are right.
+pub(crate) fn write_statfs(mem: &mut dyn Mem, addr: u64, st: &sys::DarwinStatFs) -> SysResult {
+    let mut out = [0u8; STATFS_SIZE];
+    for (off, v) in [
+        (8, st.bsize),
+        (16, st.blocks),
+        (24, st.bfree),
+        (32, st.bavail),
+        (40, st.files),
+        (48, st.ffree),
+        (64, st.namelen),
+        (72, st.bsize),
+    ] {
+        out[off..off + 8].copy_from_slice(&(v as i64).to_le_bytes());
+    }
+    out[56..60].copy_from_slice(&st.fsid[0].to_le_bytes());
+    out[60..64].copy_from_slice(&st.fsid[1].to_le_bytes());
+    match mem.copy_to(addr, &out) {
+        Ok(()) => SysResult::Value(0),
+        Err(_) => SysResult::Value(errno(LINUX_EFAULT)),
+    }
+}
+
 /// Linux aarch64's `struct stat`: 128 bytes, with `st_dev` and `st_ino` first.
 pub(crate) const LINUX_STAT_SIZE: usize = 128;
 
@@ -277,7 +624,7 @@ impl Process {
     /// Put `host` at the lowest free guest number, which is what `dup` does.
     /// `None` when the table is full, which the caller reports as `EMFILE`.
     pub(crate) fn insert_fd(&mut self, host: i32, owned: bool) -> Option<u64> {
-        let entry = Some(HostFd { fd: host, owned });
+        let entry = Some(HostFd::new(host, owned));
         if let Some(i) = self.fds.iter().position(|s| s.is_none()) {
             self.fds[i] = entry;
             return Some(i as u64);
@@ -287,6 +634,31 @@ impl Process {
         }
         self.fds.push(entry);
         Some((self.fds.len() - 1) as u64)
+    }
+
+    /// Put `host` at the lowest free guest number at or above `min`, which is
+    /// what `F_DUPFD` does. `None` when the table is full.
+    pub(crate) fn insert_fd_at_least(&mut self, min: u64, host: i32, owned: bool) -> Option<u64> {
+        let start = usize::try_from(min).ok()?;
+        if start >= MAX_GUEST_FDS {
+            return None;
+        }
+        while self.fds.len() <= start {
+            self.fds.push(None);
+        }
+        let slot = self.fds.iter().skip(start).position(|s| s.is_none());
+        let idx = match slot {
+            Some(off) => start + off,
+            None => {
+                if self.fds.len() >= MAX_GUEST_FDS {
+                    return None;
+                }
+                self.fds.push(None);
+                self.fds.len() - 1
+            }
+        };
+        self.fds[idx] = Some(HostFd::new(host, owned));
+        Some(idx as u64)
     }
 
     /// Put `host` at exactly `guest`, closing whatever was there. False when the
@@ -306,8 +678,37 @@ impl Process {
                 let _ = sys::close_fd(old.fd);
             }
         }
-        self.fds[idx] = Some(HostFd { fd: host, owned });
+        self.fds[idx] = Some(HostFd::new(host, owned));
         true
+    }
+
+    /// Print `msg` to stderr once per `key`, and never again.
+    ///
+    /// A syscall cold only partly implements has to say so, but a guest can call
+    /// one in a loop, so the warning is keyed and deduplicated.
+    pub(crate) fn warn_once(&mut self, key: u64, msg: &str) {
+        if !self.warned.insert(key) {
+            return;
+        }
+        sys::write_str(2, "warning: ");
+        sys::write_str(2, msg);
+        sys::write_str(2, "\n");
+    }
+
+    /// The directory listing cached for `guest`, if it has one.
+    pub(crate) fn dir_cache(&mut self, guest: u64) -> Option<&mut DirCache> {
+        let idx = usize::try_from(guest).ok()?;
+        self.fds.get_mut(idx)?.as_mut()?.dir.as_mut()
+    }
+
+    /// Cache `stream` as `guest`'s directory listing, rewound to the start.
+    pub(crate) fn set_dir_cache(&mut self, guest: u64, stream: Vec<u8>) {
+        let Ok(idx) = usize::try_from(guest) else {
+            return;
+        };
+        if let Some(entry) = self.fds.get_mut(idx).and_then(|e| e.as_mut()) {
+            entry.dir = Some(DirCache { stream, pos: 0 });
+        }
     }
 
     pub(crate) fn remove_fd(&mut self, guest: u64) -> Option<HostFd> {
@@ -705,10 +1106,62 @@ impl Process {
                 let Some(host) = self.host_fd(a[0]) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
+                // `rewinddir` is `lseek(fd, 0, SEEK_SET)`, and a cached listing
+                // is rewound by moving its cursor rather than the host's.
+                if a[2] as i32 == sys::SEEK_SET && a[1] == 0 {
+                    if let Some(d) = self.dir_cache(a[0]) {
+                        d.pos = 0;
+                        return SysResult::Value(0);
+                    }
+                }
                 match sys::lseek_fd(host, a[1] as i64, a[2] as i32) {
                     Ok(off) => SysResult::Value(off as u64),
                     Err(e) => SysResult::Value(guest_errno(e)),
                 }
+            }
+            LINUX_SYS_GETDENTS64 => {
+                let (guest, buf, count) = (a[0], a[1], a[2]);
+                let Some(host) = self.host_fd(guest) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
+                // The listing is read once, on the first call.
+                if self.dir_cache(guest).is_none() {
+                    match sys::read_dir(host) {
+                        Ok(stream) => self.set_dir_cache(guest, stream),
+                        Err(e) => return SysResult::Value(guest_errno(e)),
+                    }
+                }
+                let Some(dir) = self.dir_cache(guest) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
+                // Whole records only: a `d_reclen` that straddles the end of the
+                // buffer would be a record the guest cannot parse.
+                let mut n = 0usize;
+                while dir.pos + n < dir.stream.len() {
+                    let at = dir.pos + n;
+                    let reclen =
+                        u16::from_le_bytes([dir.stream[at + 16], dir.stream[at + 17]]) as usize;
+                    if n + reclen > count as usize {
+                        break;
+                    }
+                    n += reclen;
+                }
+                if n == 0 {
+                    // Nothing fits, and the listing is not empty: Linux says the
+                    // buffer is too small rather than returning 0, which would
+                    // read as end-of-directory.
+                    return SysResult::Value(if dir.pos < dir.stream.len() {
+                        errno(LINUX_EINVAL)
+                    } else {
+                        0
+                    });
+                }
+                let chunk = dir.stream[dir.pos..dir.pos + n].to_vec();
+                dir.pos += n;
+                if mem.copy_to(buf, &chunk).is_err() {
+                    return SysResult::Value(errno(LINUX_EFAULT));
+                }
+                SysResult::Value(n as u64)
             }
             LINUX_SYS_DUP => {
                 let Some(host) = self.host_fd(a[0]) else {
@@ -744,6 +1197,61 @@ impl Process {
                     return SysResult::Value(errno(LINUX_EBADF));
                 }
                 SysResult::Value(new)
+            }
+            LINUX_SYS_FCNTL => {
+                let (guest, cmd, arg) = (a[0], a[1], a[2]);
+                let Some(host) = self.host_fd(guest) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
+                // Every command is translated by name: Darwin's numbering agrees
+                // up to `F_SETFL` and diverges from `F_GETOWN` on.
+                let call = |cmd: i32, arg: i32| sys::fcntl_fd(host, cmd, arg);
+                match cmd {
+                    LINUX_F_DUPFD | LINUX_F_DUPFD_CLOEXEC => {
+                        let copy = match call(sys::F_DUPFD, arg as i32) {
+                            Ok(c) => c,
+                            Err(e) => return SysResult::Value(guest_errno(e)),
+                        };
+                        if cmd == LINUX_F_DUPFD_CLOEXEC {
+                            // On the copy, not on `host`: `call` closes over the
+                            // original descriptor.
+                            let _ = sys::fcntl_fd(copy, sys::F_SETFD, sys::FD_CLOEXEC);
+                        }
+                        match self.insert_fd_at_least(arg, copy, true) {
+                            Some(n) => SysResult::Value(n),
+                            None => {
+                                let _ = sys::close_fd(copy);
+                                SysResult::Value(errno(LINUX_EMFILE))
+                            }
+                        }
+                    }
+                    LINUX_F_GETFD => match call(sys::F_GETFD, 0) {
+                        Ok(v) => SysResult::Value(v as u64),
+                        Err(e) => SysResult::Value(guest_errno(e)),
+                    },
+                    LINUX_F_SETFD => match call(sys::F_SETFD, arg as i32) {
+                        Ok(_) => SysResult::Value(0),
+                        Err(e) => SysResult::Value(guest_errno(e)),
+                    },
+                    LINUX_F_GETFL => match call(sys::F_GETFL, 0) {
+                        Ok(v) => SysResult::Value(linux_open_flags(v)),
+                        Err(e) => SysResult::Value(guest_errno(e)),
+                    },
+                    LINUX_F_SETFL => match call(sys::F_SETFL, host_open_flags(arg)) {
+                        Ok(_) => SysResult::Value(0),
+                        Err(e) => SysResult::Value(guest_errno(e)),
+                    },
+                    LINUX_F_GETOWN => match call(sys::F_GETOWN, 0) {
+                        Ok(v) => SysResult::Value(v as u64),
+                        Err(e) => SysResult::Value(guest_errno(e)),
+                    },
+                    LINUX_F_SETOWN => match call(sys::F_SETOWN, arg as i32) {
+                        Ok(_) => SysResult::Value(0),
+                        Err(e) => SysResult::Value(guest_errno(e)),
+                    },
+                    // Record locks and the rest: a refusal, not a wrong answer.
+                    _ => SysResult::Value(errno(LINUX_EINVAL)),
+                }
             }
             LINUX_SYS_FSTAT => {
                 let Some(host) = self.host_fd(a[0]) else {
@@ -783,6 +1291,638 @@ impl Process {
             // `exit` ends one thread; `exit_group` ends the process. Only the
             // main thread has a frame that leads back to the report, so
             // `exit_group` from a worker has to end the process outright.
+            // ---- file metadata and mutation ----
+            LINUX_SYS_MKDIRAT => {
+                let (dirfd, path, mode) = (a[0], a[1], a[2]);
+                let Some(dir) = self.host_dirfd(dirfd) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
+                let mut buf = [0u8; GUEST_PATH_MAX];
+                let path = match guest_path(mem, path, &mut buf) {
+                    Ok(p) => p,
+                    Err(e) => return SysResult::Value(errno(e)),
+                };
+                match sys::mkdir_at(dir, path, mode as u16) {
+                    Ok(()) => SysResult::Value(0),
+                    Err(e) => SysResult::Value(guest_errno(e)),
+                }
+            }
+            LINUX_SYS_UNLINKAT => {
+                let (dirfd, path, flags) = (a[0], a[1], a[2]);
+                let Some(dir) = self.host_dirfd(dirfd) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
+                let mut buf = [0u8; GUEST_PATH_MAX];
+                let path = match guest_path(mem, path, &mut buf) {
+                    Ok(p) => p,
+                    Err(e) => return SysResult::Value(errno(e)),
+                };
+                let flags = match host_at_flag(flags, LINUX_AT_REMOVEDIR, sys::AT_REMOVEDIR) {
+                    Ok(f) => f,
+                    Err(e) => return SysResult::Value(errno(e)),
+                };
+                match sys::unlink_at(dir, path, flags) {
+                    Ok(()) => SysResult::Value(0),
+                    Err(e) => SysResult::Value(guest_errno(e)),
+                }
+            }
+            LINUX_SYS_SYMLINKAT => {
+                let (target, dirfd, path) = (a[0], a[1], a[2]);
+                let Some(dir) = self.host_dirfd(dirfd) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
+                let mut tbuf = [0u8; GUEST_PATH_MAX];
+                let target = match guest_path(mem, target, &mut tbuf) {
+                    Ok(p) => p,
+                    Err(e) => return SysResult::Value(errno(e)),
+                };
+                let mut pbuf = [0u8; GUEST_PATH_MAX];
+                let path = match guest_path(mem, path, &mut pbuf) {
+                    Ok(p) => p,
+                    Err(e) => return SysResult::Value(errno(e)),
+                };
+                match sys::symlink_at(target, dir, path) {
+                    Ok(()) => SysResult::Value(0),
+                    Err(e) => SysResult::Value(guest_errno(e)),
+                }
+            }
+            LINUX_SYS_LINKAT => {
+                let (olddirfd, oldpath, newdirfd, newpath, flags) =
+                    (a[0], a[1], a[2], a[3], a[4]);
+                let (Some(olddir), Some(newdir)) =
+                    (self.host_dirfd(olddirfd), self.host_dirfd(newdirfd))
+                else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
+                let mut obuf = [0u8; GUEST_PATH_MAX];
+                let oldpath = match guest_path(mem, oldpath, &mut obuf) {
+                    Ok(p) => p,
+                    Err(e) => return SysResult::Value(errno(e)),
+                };
+                let mut nbuf = [0u8; GUEST_PATH_MAX];
+                let newpath = match guest_path(mem, newpath, &mut nbuf) {
+                    Ok(p) => p,
+                    Err(e) => return SysResult::Value(errno(e)),
+                };
+                let flags = match host_at_flag(flags, LINUX_AT_SYMLINK_FOLLOW, sys::AT_SYMLINK_FOLLOW) {
+                    Ok(f) => f,
+                    Err(e) => return SysResult::Value(errno(e)),
+                };
+                match sys::link_at(olddir, oldpath, newdir, newpath, flags) {
+                    Ok(()) => SysResult::Value(0),
+                    Err(e) => SysResult::Value(guest_errno(e)),
+                }
+            }
+            LINUX_SYS_RENAMEAT | LINUX_SYS_RENAMEAT2 => {
+                let (olddirfd, oldpath, newdirfd, newpath) = (a[0], a[1], a[2], a[3]);
+                let flags = if nr == LINUX_SYS_RENAMEAT2 { a[4] } else { 0 };
+                if flags & !(LINUX_RENAME_NOREPLACE | LINUX_RENAME_EXCHANGE) != 0 {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                }
+                if flags & LINUX_RENAME_EXCHANGE != 0 {
+                    self.warn_once(nr, "renameat2: RENAME_EXCHANGE is not implemented");
+                    return SysResult::Value(errno(LINUX_ENOSYS));
+                }
+                let (Some(olddir), Some(newdir)) =
+                    (self.host_dirfd(olddirfd), self.host_dirfd(newdirfd))
+                else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
+                let mut obuf = [0u8; GUEST_PATH_MAX];
+                let oldpath = match guest_path(mem, oldpath, &mut obuf) {
+                    Ok(p) => p,
+                    Err(e) => return SysResult::Value(errno(e)),
+                };
+                let mut nbuf = [0u8; GUEST_PATH_MAX];
+                let newpath = match guest_path(mem, newpath, &mut nbuf) {
+                    Ok(p) => p,
+                    Err(e) => return SysResult::Value(errno(e)),
+                };
+                // `RENAME_NOREPLACE` is a check followed by a plain rename: the
+                // window between them is not atomic, but nothing else in cold is
+                // either, and the alternative is no support at all.
+                if flags & LINUX_RENAME_NOREPLACE != 0
+                    && sys::fstatat_path(newdir, newpath).is_ok()
+                {
+                    return SysResult::Value(errno(LINUX_EEXIST));
+                }
+                match sys::rename_at(olddir, oldpath, newdir, newpath) {
+                    Ok(()) => SysResult::Value(0),
+                    Err(e) => SysResult::Value(guest_errno(e)),
+                }
+            }
+            LINUX_SYS_FACCESSAT => {
+                let (dirfd, path, mode) = (a[0], a[1], a[2]);
+                let Some(dir) = self.host_dirfd(dirfd) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
+                if mode & !(LINUX_R_OK | LINUX_W_OK | LINUX_X_OK) != 0 {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                }
+                let mut buf = [0u8; GUEST_PATH_MAX];
+                let path = match guest_path(mem, path, &mut buf) {
+                    Ok(p) => p,
+                    Err(e) => return SysResult::Value(errno(e)),
+                };
+                match sys::faccessat_path(dir, path, mode as i32, 0) {
+                    Ok(()) => SysResult::Value(0),
+                    Err(e) => SysResult::Value(guest_errno(e)),
+                }
+            }
+            LINUX_SYS_CHDIR => {
+                let mut buf = [0u8; GUEST_PATH_MAX];
+                let path = match guest_path(mem, a[0], &mut buf) {
+                    Ok(p) => p,
+                    Err(e) => return SysResult::Value(errno(e)),
+                };
+                match sys::chdir_path(path) {
+                    Ok(()) => SysResult::Value(0),
+                    Err(e) => SysResult::Value(guest_errno(e)),
+                }
+            }
+            LINUX_SYS_FCHDIR => {
+                let Some(host) = self.host_fd(a[0]) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
+                match sys::fchdir_fd(host) {
+                    Ok(()) => SysResult::Value(0),
+                    Err(e) => SysResult::Value(guest_errno(e)),
+                }
+            }
+            LINUX_SYS_FCHMOD => {
+                let Some(host) = self.host_fd(a[0]) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
+                match sys::fchmod_fd(host, a[1] as u16) {
+                    Ok(()) => SysResult::Value(0),
+                    Err(e) => SysResult::Value(guest_errno(e)),
+                }
+            }
+            LINUX_SYS_FCHMODAT => {
+                let (dirfd, path, mode) = (a[0], a[1], a[2]);
+                let Some(dir) = self.host_dirfd(dirfd) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
+                let mut buf = [0u8; GUEST_PATH_MAX];
+                let path = match guest_path(mem, path, &mut buf) {
+                    Ok(p) => p,
+                    Err(e) => return SysResult::Value(errno(e)),
+                };
+                match sys::fchmodat_path(dir, path, mode as u16, 0) {
+                    Ok(()) => SysResult::Value(0),
+                    Err(e) => SysResult::Value(guest_errno(e)),
+                }
+            }
+            LINUX_SYS_FCHOWN => {
+                let Some(host) = self.host_fd(a[0]) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
+                match sys::fchown_fd(host, a[1] as u32, a[2] as u32) {
+                    Ok(()) => SysResult::Value(0),
+                    Err(e) => SysResult::Value(guest_errno(e)),
+                }
+            }
+            LINUX_SYS_FCHOWNAT => {
+                let (dirfd, path, uid, gid, flags) = (a[0], a[1], a[2], a[3], a[4]);
+                let Some(dir) = self.host_dirfd(dirfd) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
+                let mut buf = [0u8; GUEST_PATH_MAX];
+                let path = match guest_path(mem, path, &mut buf) {
+                    Ok(p) => p,
+                    Err(e) => return SysResult::Value(errno(e)),
+                };
+                let flags = match host_at_flag(flags, LINUX_AT_SYMLINK_NOFOLLOW, sys::AT_SYMLINK_NOFOLLOW) {
+                    Ok(f) => f,
+                    Err(e) => return SysResult::Value(errno(e)),
+                };
+                match sys::fchownat_path(dir, path, uid as u32, gid as u32, flags) {
+                    Ok(()) => SysResult::Value(0),
+                    Err(e) => SysResult::Value(guest_errno(e)),
+                }
+            }
+            LINUX_SYS_UTIMENSAT => {
+                let (dirfd, path, times, flags) = (a[0], a[1], a[2], a[3]);
+                let Some(dir) = self.host_dirfd(dirfd) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
+                let mut buf = [0u8; GUEST_PATH_MAX];
+                let path = match guest_path(mem, path, &mut buf) {
+                    Ok(p) => p,
+                    Err(e) => return SysResult::Value(errno(e)),
+                };
+                // A null `times` means "both to now", which Darwin spells the
+                // same way. The two sentinels do not agree: Linux uses
+                // 0x3fff_ffff/0x3fff_fffe, Darwin -1/-2.
+                let mut pair = [
+                    sys::Timespec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    },
+                    sys::Timespec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    },
+                ];
+                if times != 0 {
+                    for (i, slot) in pair.iter_mut().enumerate() {
+                        let at = times + (i as u64) * TIMESPEC_SIZE as u64;
+                        let Ok(ts) = guest_timespec(mem, at) else {
+                            return SysResult::Value(errno(LINUX_EFAULT));
+                        };
+                        *slot = match ts.tv_nsec {
+                            LINUX_UTIME_NOW => sys::Timespec {
+                                tv_sec: 0,
+                                tv_nsec: -1,
+                            },
+                            LINUX_UTIME_OMIT => sys::Timespec {
+                                tv_sec: 0,
+                                tv_nsec: -2,
+                            },
+                            _ => ts,
+                        };
+                    }
+                }
+                let flags = match host_at_flag(flags, LINUX_AT_SYMLINK_NOFOLLOW, sys::AT_SYMLINK_NOFOLLOW) {
+                    Ok(f) => f,
+                    Err(e) => return SysResult::Value(errno(e)),
+                };
+                let times = if times == 0 { None } else { Some(&pair) };
+                match times {
+                    None => match sys::utimensat_now(dir, path, flags) {
+                        Ok(()) => SysResult::Value(0),
+                        Err(e) => SysResult::Value(guest_errno(e)),
+                    },
+                    Some(t) => match sys::utimensat_path(dir, path, t, flags) {
+                        Ok(()) => SysResult::Value(0),
+                        Err(e) => SysResult::Value(guest_errno(e)),
+                    },
+                }
+            }
+            LINUX_SYS_STATFS => {
+                let (path, buf) = (a[0], a[1]);
+                let mut pbuf = [0u8; GUEST_PATH_MAX];
+                let path = match guest_path(mem, path, &mut pbuf) {
+                    Ok(p) => p,
+                    Err(e) => return SysResult::Value(errno(e)),
+                };
+                match sys::statfs_path(path) {
+                    Ok(st) => write_statfs(mem, buf, &st),
+                    Err(e) => SysResult::Value(guest_errno(e)),
+                }
+            }
+            LINUX_SYS_FSTATFS => {
+                let (fd, buf) = (a[0], a[1]);
+                let Some(host) = self.host_fd(fd) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
+                match sys::fstatfs_fd(host) {
+                    Ok(st) => write_statfs(mem, buf, &st),
+                    Err(e) => SysResult::Value(guest_errno(e)),
+                }
+            }
+            LINUX_SYS_UMASK => SysResult::Value(sys::umask_host(a[0] as u16) as u64),
+            LINUX_SYS_FTRUNCATE => {
+                let (fd, len) = (a[0], a[1]);
+                let Some(host) = self.host_fd(fd) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
+                if (len as i64) < 0 {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                }
+                SysResult::Blocking(BlockingOp::Ftruncate {
+                    host,
+                    len: len as i64,
+                })
+            }
+            LINUX_SYS_FSYNC | LINUX_SYS_FDATASYNC => {
+                let Some(host) = self.host_fd(a[0]) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
+                SysResult::Blocking(BlockingOp::Fsync { host })
+            }
+            LINUX_SYS_PREAD64 => {
+                let (fd, buf, count, off) = (a[0], a[1], a[2], a[3]);
+                let Some(host) = self.host_fd(fd) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
+                if (off as i64) < 0 {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                }
+                if mem.bytes(buf, count as usize).is_err() {
+                    return SysResult::Value(errno(LINUX_EFAULT));
+                }
+                SysResult::Blocking(BlockingOp::Pread {
+                    host,
+                    buf,
+                    len: count as usize,
+                    off: off as i64,
+                })
+            }
+            LINUX_SYS_PWRITE64 => {
+                let (fd, buf, count, off) = (a[0], a[1], a[2], a[3]);
+                let Some(host) = self.host_fd(fd) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
+                if (off as i64) < 0 {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                }
+                let data = match mem.bytes(buf, count as usize) {
+                    Ok(src) => src.to_vec(),
+                    Err(_) => return SysResult::Value(errno(LINUX_EFAULT)),
+                };
+                SysResult::Blocking(BlockingOp::Pwrite {
+                    host,
+                    data,
+                    off: off as i64,
+                })
+            }
+            LINUX_SYS_PIPE2 => {
+                let (fds, flags) = (a[0], a[1]);
+                if flags & !(LINUX_O_CLOEXEC | LINUX_O_NONBLOCK) != 0 {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                }
+                if mem.bytes(fds, 8).is_err() {
+                    return SysResult::Value(errno(LINUX_EFAULT));
+                }
+                SysResult::Blocking(BlockingOp::Pipe2 {
+                    buf: fds,
+                    flags: host_open_flags(flags),
+                })
+            }
+            LINUX_SYS_PPOLL => {
+                let (fds, nfds, timeout, sigmask) = (a[0], a[1], a[2], a[3]);
+                if nfds > MAX_IOV_COUNT {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                }
+                if sigmask != 0 {
+                    // Setting the mask atomically with the wait needs a host
+                    // primitive Darwin does not have; the wait itself is right.
+                    self.warn_once(nr, "ppoll: the signal mask argument is ignored");
+                }
+                let mut guest_fds = Vec::with_capacity(nfds as usize);
+                let mut host_fds = Vec::with_capacity(nfds as usize);
+                for i in 0..nfds {
+                    let at = fds + i * POLLFD_SIZE as u64;
+                    let Ok(raw) = mem.bytes(at, POLLFD_SIZE) else {
+                        return SysResult::Value(errno(LINUX_EFAULT));
+                    };
+                    let guest = i32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                    guest_fds.push(guest);
+                    host_fds.push(sys::DarwinPollFd {
+                        // A guest number with no host descriptor behind it stays
+                        // `-1`, which `poll` skips; `perform` turns it into
+                        // `POLLNVAL`.
+                        fd: self.host_fd(guest as u64).unwrap_or(-1),
+                        events: i16::from_ne_bytes([raw[4], raw[5]]),
+                        revents: 0,
+                    });
+                }
+                let timeout_ms = if timeout == 0 {
+                    -1
+                } else {
+                    let Ok(d) = guest_duration(mem, timeout) else {
+                        return SysResult::Value(errno(LINUX_EINVAL));
+                    };
+                    // Rounded up: a sub-millisecond timeout must not become a
+                    // poll that returns immediately.
+                    let ms = d.as_millis().max(1);
+                    ms.min(i32::MAX as u128) as i32
+                };
+                SysResult::Blocking(BlockingOp::Ppoll {
+                    buf: fds,
+                    guest_fds,
+                    host_fds,
+                    timeout_ms,
+                })
+            }
+            // ---- time ----
+            LINUX_SYS_NANOSLEEP => {
+                let (req, rem) = (a[0], a[1]);
+                let Ok(dur) = guest_duration(mem, req) else {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                };
+                SysResult::Blocking(BlockingOp::Sleep { dur, rem })
+            }
+            LINUX_SYS_CLOCK_NANOSLEEP => {
+                let (clockid, flags, req) = (a[0], a[1], a[2]);
+                let Some(clock) = darwin_clock(clockid) else {
+                    // `clock_nanosleep` returns the error number itself rather
+                    // than -1 with `errno` set.
+                    return SysResult::Value(LINUX_EINVAL);
+                };
+                let Ok(dur) = guest_duration(mem, req) else {
+                    return SysResult::Value(LINUX_EFAULT);
+                };
+                let dur = if flags & LINUX_TIMER_ABSTIME != 0 {
+                    let Ok(now) = host_clock(clock) else {
+                        return SysResult::Value(LINUX_EINVAL);
+                    };
+                    let now = Duration::new(now.tv_sec as u64, now.tv_nsec as u32);
+                    let want = Duration::new(
+                        mem.read_u64(req).unwrap_or(0),
+                        mem.read_u64(req + 8).unwrap_or(0) as u32,
+                    );
+                    want.saturating_sub(now)
+                } else {
+                    dur
+                };
+                SysResult::Blocking(BlockingOp::Sleep { dur, rem: 0 })
+            }
+            LINUX_SYS_CLOCK_GETRES => {
+                let (clockid, res) = (a[0], a[1]);
+                let Some(clock) = darwin_clock(clockid) else {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                };
+                let mut ts = sys::Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                if unsafe { sys::clock_getres(clock, &mut ts) } != 0 {
+                    return SysResult::Value(guest_errno(sys::last_errno()));
+                }
+                let mut out = [0u8; TIMESPEC_SIZE];
+                out[..8].copy_from_slice(&ts.tv_sec.to_le_bytes());
+                out[8..].copy_from_slice(&ts.tv_nsec.to_le_bytes());
+                match mem.copy_to(res, &out) {
+                    Ok(()) => SysResult::Value(0),
+                    Err(_) => SysResult::Value(errno(LINUX_EFAULT)),
+                }
+            }
+            LINUX_SYS_GETTIMEOFDAY => {
+                let (tv, tz) = (a[0], a[1]);
+                let Ok((sec, usec)) = sys::gettimeofday_host() else {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                };
+                if tv != 0 {
+                    let mut out = [0u8; 16];
+                    out[..8].copy_from_slice(&sec.to_le_bytes());
+                    out[8..].copy_from_slice(&usec.to_le_bytes());
+                    if mem.copy_to(tv, &out).is_err() {
+                        return SysResult::Value(errno(LINUX_EFAULT));
+                    }
+                }
+                // The timezone is obsolete on Linux too, and always reported as
+                // zero.
+                if tz != 0 && mem.copy_to(tz, &[0u8; 16]).is_err() {
+                    return SysResult::Value(errno(LINUX_EFAULT));
+                }
+                SysResult::Value(0)
+            }
+            LINUX_SYS_TIMES => {
+                let Ok((ticks, tms)) = sys::times_host() else {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                };
+                if a[0] != 0 {
+                    let mut out = [0u8; TMS_SIZE];
+                    for (i, v) in tms.iter().enumerate() {
+                        out[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+                    }
+                    if mem.copy_to(a[0], &out).is_err() {
+                        return SysResult::Value(errno(LINUX_EFAULT));
+                    }
+                }
+                SysResult::Value(ticks as u64)
+            }
+            LINUX_SYS_GETRUSAGE => {
+                let (who, usage) = (a[0], a[1]);
+                let host_who = match who {
+                    LINUX_RUSAGE_SELF => 0,
+                    LINUX_RUSAGE_CHILDREN => -1,
+                    LINUX_RUSAGE_THREAD => 1,
+                    _ => return SysResult::Value(errno(LINUX_EINVAL)),
+                };
+                let Ok(mut ru) = sys::getrusage_host(host_who) else {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                };
+                // `ru_maxrss` is bytes here and KiB on Linux.
+                ru[2] /= 1024;
+                let mut out = [0u8; RUSAGE_SIZE];
+                for (i, v) in ru.iter().enumerate() {
+                    out[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+                }
+                match mem.copy_to(usage, &out) {
+                    Ok(()) => SysResult::Value(0),
+                    Err(_) => SysResult::Value(errno(LINUX_EFAULT)),
+                }
+            }
+            LINUX_SYS_SCHED_YIELD => {
+                std::thread::yield_now();
+                SysResult::Value(0)
+            }
+            LINUX_SYS_SCHED_GETAFFINITY => {
+                let (pid, len, mask) = (a[0], a[1], a[2]);
+                if pid != 0 && pid != sys::pid() {
+                    return SysResult::Value(errno(LINUX_ESRCH));
+                }
+                if len < 8 {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                }
+                let len = len.min(128) as usize;
+                let mut out = vec![0u8; len];
+                for cpu in 0..sys::online_cpus().min(len as u64 * 8) {
+                    out[(cpu / 8) as usize] |= 1 << (cpu % 8);
+                }
+                match mem.copy_to(mask, &out) {
+                    Ok(()) => SysResult::Value(len as u64),
+                    Err(_) => SysResult::Value(errno(LINUX_EFAULT)),
+                }
+            }
+            LINUX_SYS_SYSINFO => {
+                let Ok(uptime) = sys::uptime_secs() else {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                };
+                let Ok(total) = sys::total_memory() else {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                };
+                // Free memory would need the mach host statistics API, which is
+                // a second FFI surface for one field.
+                self.warn_once(nr, "sysinfo: freeram, sharedram, bufferram and swap are reported as zero");
+                let mut out = [0u8; SYSINFO_SIZE];
+                out[..8].copy_from_slice(&(uptime as i64).to_le_bytes());
+                for (i, load) in sys::load_averages().iter().enumerate() {
+                    out[8 + i * 8..16 + i * 8].copy_from_slice(&load.to_le_bytes());
+                }
+                out[32..40].copy_from_slice(&total.to_le_bytes());
+                out[80..82].copy_from_slice(&1u16.to_le_bytes());
+                out[104..108].copy_from_slice(&1u32.to_le_bytes());
+                match mem.copy_to(a[0], &out) {
+                    Ok(()) => SysResult::Value(0),
+                    Err(_) => SysResult::Value(errno(LINUX_EFAULT)),
+                }
+            }
+            // ---- process identity and control ----
+            LINUX_SYS_GETPPID => SysResult::Value(sys::ppid()),
+            LINUX_SYS_GETPGID => match sys::pgid(a[0] as i32) {
+                Ok(v) => SysResult::Value(v),
+                Err(e) => SysResult::Value(guest_errno(e)),
+            },
+            LINUX_SYS_GETSID => match sys::sid(a[0] as i32) {
+                Ok(v) => SysResult::Value(v),
+                Err(e) => SysResult::Value(guest_errno(e)),
+            },
+            LINUX_SYS_SETSID => match sys::setsid_host() {
+                Ok(v) => SysResult::Value(v),
+                Err(e) => SysResult::Value(guest_errno(e)),
+            },
+            LINUX_SYS_SETPGID => {
+                // The guest shares the host's process group, so moving it would
+                // move cold's own.
+                self.warn_once(nr, "setpgid: the guest shares the host's process group");
+                SysResult::Value(0)
+            }
+            LINUX_SYS_MEMBARRIER => {
+                // Every guest thread is a host thread in one address space, so
+                // the host's own memory model already provides the ordering.
+                // Answering zero to the query says "no command is supported",
+                // which is a valid answer and stops glibc asking for the rest.
+                let _ = a[0];
+                SysResult::Value(0)
+            }
+            LINUX_SYS_PRCTL => {
+                let (op, a2, a3, a4, a5) = (a[0], a[1], a[2], a[3], a[4]);
+                match op {
+                    LINUX_PR_SET_NAME => {
+                        let Ok(name) = mem.bytes(a2, 16) else {
+                            return SysResult::Value(errno(LINUX_EFAULT));
+                        };
+                        self.comm.copy_from_slice(name);
+                        SysResult::Value(0)
+                    }
+                    LINUX_PR_GET_NAME => match mem.copy_to(a2, &self.comm) {
+                        Ok(()) => SysResult::Value(0),
+                        Err(_) => SysResult::Value(errno(LINUX_EFAULT)),
+                    },
+                    LINUX_PR_GET_DUMPABLE => SysResult::Value(1),
+                    LINUX_PR_GET_NO_NEW_PRIVS => SysResult::Value(0),
+                    LINUX_PR_GET_PDEATHSIG => {
+                        if a2 != 0 && mem.copy_to(a2, &[0u8; 4]).is_err() {
+                            return SysResult::Value(errno(LINUX_EFAULT));
+                        }
+                        SysResult::Value(0)
+                    }
+                    // Nothing to set: the guest has no privileges to drop, no
+                    // parent to outlive, and no mapping names to record.
+                    LINUX_PR_SET_DUMPABLE
+                    | LINUX_PR_SET_NO_NEW_PRIVS
+                    | LINUX_PR_SET_PDEATHSIG => SysResult::Value(0),
+                    LINUX_PR_SET_VMA => {
+                        if a2 == LINUX_PR_SET_VMA_ANON_NAME {
+                            SysResult::Value(0)
+                        } else {
+                            SysResult::Value(errno(LINUX_EINVAL))
+                        }
+                    }
+                    _ => {
+                        let _ = (a3, a4, a5);
+                        self.warn_once(
+                            nr | (op << 32),
+                            "prctl: this operation is not implemented",
+                        );
+                        SysResult::Value(errno(LINUX_EINVAL))
+                    }
+                }
+            }
             LINUX_SYS_EXIT => SysResult::Exit(a[0] as i32),
             LINUX_SYS_EXIT_GROUP => {
                 self.exit_group = true;
@@ -800,7 +1940,13 @@ impl Process {
                 thread.clear_tid = a[0];
                 SysResult::Value(thread.tid())
             }
-            LINUX_SYS_SET_ROBUST_LIST => SysResult::Value(0),
+            LINUX_SYS_SET_ROBUST_LIST => {
+                self.warn_once(
+                    LINUX_SYS_SET_ROBUST_LIST,
+                    "set_robust_list: accepted but not honoured; a thread that dies holding a robust mutex will not wake its waiters",
+                );
+                SysResult::Value(0)
+            }
             // Restartable sequences. The kernel's half of this is writing
             // `cpu_id` on every context switch, which cold cannot do, so the
             // area stays as glibc initialised it: `cpu_id` is -1, which is what
@@ -839,6 +1985,10 @@ impl Process {
                 if !mem.contains(area, RSEQ_SIZE) {
                     return SysResult::Value(errno(LINUX_EFAULT));
                 }
+                self.warn_once(
+                    LINUX_SYS_RSEQ,
+                    "rseq: registration accepted but cpu_id is never written; the guest takes its non-rseq paths",
+                );
                 SysResult::Value(0)
             }
             LINUX_SYS_GETPID => SysResult::Value(sys::pid()),
@@ -1095,13 +2245,12 @@ impl Process {
                 if !mem.contains(buf, len) {
                     return SysResult::Value(errno(LINUX_EFAULT));
                 }
-                // Deterministic on purpose: a guest must not think it got
-                // entropy.
-                for i in 0..len {
-                    let b = ((i.wrapping_mul(GETRANDOM_HASH_MUL)) >> GETRANDOM_HASH_SHIFT) as u8;
-                    if mem.copy_to(buf + i, &[b]).is_err() {
-                        return SysResult::Value(errno(LINUX_EFAULT));
-                    }
+                let mut out = vec![0u8; len as usize];
+                if let Err(e) = sys::getentropy_buf(&mut out) {
+                    return SysResult::Value(guest_errno(e));
+                }
+                if mem.copy_to(buf, &out).is_err() {
+                    return SysResult::Value(errno(LINUX_EFAULT));
                 }
                 SysResult::Value(len)
             }
@@ -1109,17 +2258,47 @@ impl Process {
                 let (fd, request, arg) = (a[0], a[1], a[2]);
                 self.ioctl(fd, request, arg, mem)
             }
-            // No filesystem: report "not found" for path lookups.
-            LINUX_SYS_READLINKAT => SysResult::Value(errno(LINUX_ENOENT)),
-            LINUX_SYS_GETCWD => {
-                let (buf, len) = (a[0], a[1]);
-                if len < 2 {
+            LINUX_SYS_READLINKAT => {
+                let (dirfd, path, buf, len) = (a[0], a[1], a[2], a[3]);
+                let Some(host_dir) = self.host_dirfd(dirfd) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
+                let mut pbuf = [0u8; GUEST_PATH_MAX];
+                let path = match guest_path(mem, path, &mut pbuf) {
+                    Ok(p) => p.to_vec(),
+                    Err(e) => return SysResult::Value(errno(e)),
+                };
+                if len == 0 {
                     return SysResult::Value(errno(LINUX_EINVAL));
                 }
-                if mem.copy_to(buf, b"/\0").is_err() {
-                    return SysResult::Value(errno(LINUX_EFAULT));
+                let mut out = vec![0u8; len as usize];
+                match sys::readlink_at(host_dir, &path, &mut out) {
+                    Ok(n) => {
+                        if mem.copy_to(buf, &out[..n]).is_err() {
+                            return SysResult::Value(errno(LINUX_EFAULT));
+                        }
+                        SysResult::Value(n as u64)
+                    }
+                    Err(e) => SysResult::Value(guest_errno(e)),
                 }
-                SysResult::Value(2) // Linux returns the length including the NUL
+            }
+            LINUX_SYS_GETCWD => {
+                let (buf, len) = (a[0], a[1]);
+                if len == 0 {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                }
+                let mut out = vec![0u8; len as usize];
+                match sys::getcwd_host(&mut out) {
+                    Ok(n) => {
+                        // Linux returns the length including the NUL.
+                        let n = n + 1;
+                        if mem.copy_to(buf, &out[..n]).is_err() {
+                            return SysResult::Value(errno(LINUX_EFAULT));
+                        }
+                        SysResult::Value(n as u64)
+                    }
+                    Err(e) => SysResult::Value(guest_errno(e)),
+                }
             }
             LINUX_SYS_UNAME => {
                 let buf = a[0];
@@ -1132,26 +2311,68 @@ impl Process {
                         return SysResult::Value(errno(LINUX_EFAULT));
                     }
                 }
-                let fields = [(0, "Linux"), (UTSNAME_FIELD_LEN as u64, "cold")];
-                for (off, s) in fields {
+                let machine = match self.images.first().map(|i| i.ehdr.machine) {
+                    Some(crate::elf::EM_RISCV) => "riscv64",
+                    _ => "aarch64",
+                };
+                let fields = [
+                    "Linux",
+                    "cold",
+                    "6.0.0-cold",
+                    "#1 cold",
+                    machine,
+                    "",
+                ];
+                for (i, s) in fields.iter().enumerate() {
+                    let off = i as u64 * UTSNAME_FIELD_LEN as u64;
                     if mem.copy_to(buf + off, s.as_bytes()).is_err() {
                         return SysResult::Value(errno(LINUX_EFAULT));
                     }
                 }
                 SysResult::Value(0)
             }
-            // No resource limits here, so report "unlimited" rather than leaving
-            // the guest's `struct rlimit` untouched: glibc's `getrlimit` is
-            // `prlimit64(0, resource, NULL, rlim)`, and a guest that sizes a
-            // buffer from `rlim_cur` would read uninitialised stack.
             LINUX_SYS_PRLIMIT64 => {
-                let unlimited = [u64::MAX.to_le_bytes(), u64::MAX.to_le_bytes()].concat();
-                if a[3] != 0 && mem.copy_to(a[3], &unlimited).is_err() {
-                    return SysResult::Value(errno(LINUX_EFAULT));
+                let (pid, resource, new, old) = (a[0], a[1], a[2], a[3]);
+                if pid != 0 && pid != sys::pid() {
+                    return SysResult::Value(errno(LINUX_ESRCH));
                 }
-                SysResult::Value(0)
+                if new != 0 {
+                    // Changing a limit would change the host's, and cold shares
+                    // the host process with the guest.
+                    self.warn_once(
+                        LINUX_SYS_PRLIMIT64,
+                        "prlimit64: setting a limit is not implemented; the host's limits are unchanged",
+                    );
+                    return SysResult::Value(errno(LINUX_EPERM));
+                }
+                let Some(darwin) = darwin_rlimit(resource) else {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                };
+                match sys::getrlimit_host(darwin) {
+                    Ok((cur, max)) => {
+                        if old != 0 {
+                            let mut out = [0u8; 16];
+                            out[..8].copy_from_slice(&cur.to_le_bytes());
+                            out[8..].copy_from_slice(&max.to_le_bytes());
+                            if mem.copy_to(old, &out).is_err() {
+                                return SysResult::Value(errno(LINUX_EFAULT));
+                            }
+                        }
+                        SysResult::Value(0)
+                    }
+                    Err(e) => SysResult::Value(guest_errno(e)),
+                }
             }
             _ => {
+                // A syscall Linux has and Darwin does not is a question with a
+                // defined answer. A number that is neither is a gap in cold.
+                if let Some((_, name)) = UNSUPPORTED_SYSCALLS.iter().find(|(n, _)| *n == nr) {
+                    self.warn_once(
+                        nr,
+                        &format!("{name}: no Darwin equivalent, returning ENOSYS"),
+                    );
+                    return SysResult::Value(errno(LINUX_ENOSYS));
+                }
                 sys::write_str(2, "error: unsupported linux syscall ");
                 sys::write_dec(2, nr);
                 sys::write_str(2, "\n");

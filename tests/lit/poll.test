@@ -1,0 +1,13 @@
+; `pipe2` and `ppoll`:
+;
+;   pipe2   both ends exist, O_CLOEXEC lands on both, O_NONBLOCK makes a read
+;           on an empty pipe EAGAIN, and an unknown flag is EINVAL
+;   ppoll   an empty pipe with a zero timeout returns 0, a byte in it reports
+;           POLLIN, the write end always reports POLLOUT, a timeout with nothing
+;           ready returns 0, and a null timeout still returns at once when the
+;           descriptor is ready
+;
+; RUN: %cold load --arch aarch64 --run %fixtures/poll.elf | %FileCheck %s
+
+; CHECK: {{^}}poll{{$}}
+; CHECK: guest exit code: 0

@@ -49,7 +49,7 @@ fn the_runtime_is_seeded_when_it_is_built() {
 fn starting_the_runtime_keeps_the_state_the_guest_already_had() {
     let mut live = Process::seeded();
     // A descriptor the guest opened, past the standard three.
-    live.fds.push(Some(HostFd { fd: 7, owned: false }));
+    live.fds.push(Some(HostFd::new(7, false)));
     live.heap_base = 0x1000;
     live.heap_brk = 0x2000;
 
@@ -625,4 +625,117 @@ fn a_fault_while_holding_the_lock_is_not_reportable() {
     assert_eq!(sys::crash_exit(), sys::CrashExit::LockHeld);
     drop(rt);
     assert_eq!(sys::crash_exit(), sys::CrashExit::Report);
+}
+
+/// `AT_EACCESS` and `AT_REMOVEDIR` are both `0x200` on Linux, so the translation
+/// has to be told which flag the syscall takes. A table keyed on the value would
+/// hand `unlinkat` Darwin's `AT_EACCESS` as well, and `unlinkat` answers that
+/// with `EINVAL`.
+#[test]
+fn the_at_flag_translation_is_per_syscall() {
+    assert_eq!(
+        host_at_flag(LINUX_AT_REMOVEDIR, LINUX_AT_REMOVEDIR, sys::AT_REMOVEDIR),
+        Ok(sys::AT_REMOVEDIR)
+    );
+    assert_eq!(
+        host_at_flag(LINUX_AT_SYMLINK_NOFOLLOW, LINUX_AT_SYMLINK_NOFOLLOW, sys::AT_SYMLINK_NOFOLLOW),
+        Ok(sys::AT_SYMLINK_NOFOLLOW)
+    );
+    // No flag at all is zero, not an error.
+    assert_eq!(
+        host_at_flag(0, LINUX_AT_REMOVEDIR, sys::AT_REMOVEDIR),
+        Ok(0)
+    );
+    // A bit the syscall does not take is `EINVAL`.
+    assert_eq!(
+        host_at_flag(LINUX_AT_SYMLINK_NOFOLLOW, LINUX_AT_REMOVEDIR, sys::AT_REMOVEDIR),
+        Err(LINUX_EINVAL)
+    );
+    // The two Linux constants really do collide, which is why the caller names
+    // the one its syscall takes.
+    assert_eq!(0x200, LINUX_AT_REMOVEDIR);
+}
+
+/// `guest_duration` rejects a `tv_nsec` past a second rather than building a
+/// `Duration` that silently carries into the seconds field.
+#[test]
+fn a_nanosecond_field_past_a_second_is_refused() {
+    let mut mem = HostMem;
+    let page = mem.alloc(16).expect("alloc");
+    let mut ts = [0u8; 16];
+    ts[8..].copy_from_slice(&1_000_000_000u64.to_le_bytes());
+    mem.copy_to(page, &ts).expect("write");
+    assert_eq!(guest_duration(&mem, page), Err(LINUX_EINVAL));
+
+    ts[8..].copy_from_slice(&999_999_999u64.to_le_bytes());
+    mem.copy_to(page, &ts).expect("write");
+    assert_eq!(guest_duration(&mem, page), Ok(Duration::from_nanos(999_999_999)));
+}
+
+/// Linux's `struct statfs` is 120 bytes with `f_type` first; Darwin's is 2168
+/// with the block counts in a different order. A field written at the wrong
+/// offset is a wrong answer, not a crash, so pin the ones that matter.
+#[test]
+fn the_statfs_layout_is_linuxs() {
+    let mut mem = HostMem;
+    let page = mem.alloc(STATFS_SIZE).expect("alloc");
+    let st = sys::DarwinStatFs {
+        bsize: 4096,
+        blocks: 100,
+        bfree: 40,
+        bavail: 30,
+        files: 200,
+        ffree: 150,
+        fsid: [7, 8],
+        namelen: 255,
+    };
+    assert!(matches!(write_statfs(&mut mem, page, &st), SysResult::Value(0)));
+    let out = mem.bytes(page, STATFS_SIZE).expect("read");
+    let at = |o: usize| i64::from_le_bytes(out[o..o + 8].try_into().unwrap());
+    assert_eq!(at(0), 0, "f_type is unknown");
+    assert_eq!(at(8), 4096, "f_bsize");
+    assert_eq!(at(16), 100, "f_blocks");
+    assert_eq!(at(24), 40, "f_bfree");
+    assert_eq!(at(32), 30, "f_bavail");
+    assert_eq!(at(40), 200, "f_files");
+    assert_eq!(at(48), 150, "f_ffree");
+    assert_eq!(at(64), 255, "f_namelen");
+    assert_eq!(at(72), 4096, "f_frsize");
+    assert_eq!(i32::from_le_bytes(out[56..60].try_into().unwrap()), 7);
+    assert_eq!(i32::from_le_bytes(out[60..64].try_into().unwrap()), 8);
+}
+
+/// Every number in the unsupported table has to be a real Linux syscall
+/// number, and none of them may also be implemented: a duplicate would make the
+/// arm unreachable and the table a lie.
+#[test]
+fn the_unsupported_table_is_disjoint_from_the_implemented_ones() {
+    let mut seen = std::collections::HashSet::new();
+    let mut last = None;
+    for (nr, name) in UNSUPPORTED_SYSCALLS {
+        assert!(seen.insert(*nr), "{name} ({nr}) is listed twice");
+        assert!(!name.is_empty(), "{nr} has no name");
+        // Ascending, so a number typed wrong is visible in the diff.
+        assert!(
+            last.is_none_or(|l| l < *nr),
+            "{name} ({nr}) is out of order"
+        );
+        last = Some(*nr);
+    }
+    // The ones cold does implement must not be in it.
+    for nr in [
+        LINUX_SYS_READ,
+        LINUX_SYS_WRITE,
+        LINUX_SYS_OPENAT,
+        LINUX_SYS_PPOLL,
+        LINUX_SYS_PIPE2,
+        LINUX_SYS_PRCTL,
+        LINUX_SYS_STATFS,
+        LINUX_SYS_UTIMENSAT,
+    ] {
+        assert!(
+            !seen.contains(&nr),
+            "syscall {nr} is implemented and also listed as having no equivalent"
+        );
+    }
 }
