@@ -1,0 +1,19 @@
+; `dlopen` of a library that is already loaded.
+;
+; libc is in the namespace from the start, so this is `dlopen`'s idempotent
+; path: `find_image` matches the name against the images the guest started
+; with, and the handle is the `struct link_map` cold built for that image at
+; startup. Every image needs one, not just the main one — a zero map is how
+; `dlopen` reports "a previous load of this library failed", so a libc with no
+; map turns a library that is plainly there into an error.
+;
+; The symbol is `atoi`: it is in libc, it is not a macro, it is a plain `FUNC`
+; rather than an `IFUNC`, and its result is printable.
+; RUN: %cold load --arch aarch64 --sysroot %examples/sysroot --run %fixtures/dlopenlibc.elf | %FileCheck %s
+
+; The handle is non-NULL, so the image had a map to hand back.
+; CHECK: {{^}}dlopen(libc.so.6) ok{{$}}
+; And the handle is a usable scope: the symbol resolved to libc's code and the
+; call worked.
+; CHECK: {{^}}atoi("42") = 42{{$}}
+; CHECK: {{^}}guest exit code: 0{{$}}

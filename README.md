@@ -604,7 +604,7 @@ end-to-end run — so a failure names the step that broke:
 | combined | `tls-ifunc` (TLS in a library, an ifunc in the executable, and a resolver that reads the TLS variable) |
 | ifunc | `ifunc` (refused on the flat path, with an explanation; called natively; a resolver returning 0 is refused), `rv64-ifunc`, `glibc-ifunc` |
 | libc | `musl-hello-aarch64`, `glibc-hello`, `musl-hello-rv64`, `glibc-hello-riscv64` |
-| dlopen | `dlopen` (load, `dlsym`, call, `dlerror`, `dlclose`, a missing library, a library with its own `DT_NEEDED`, and the `RTLD_LOCAL` scope), `dlopen-refuse` (every mode and entry point cold refuses, and `dladdr`'s zero) |
+| dlopen | `dlopen` (load, `dlsym`, call, `dlerror`, `dlclose`, a missing library, a library with its own `DT_NEEDED`, and the `RTLD_LOCAL` scope), `dlopen-loaded` (a library that was already loaded, so the handle is the map cold built at startup), `dlopen-refuse` (every mode and entry point cold refuses, and `dladdr`'s zero) |
 
 Unit tests cover the pure functions the loader and linker depend on: relocation
 encoding per arch, the `svc` -> `brk` rewrite, the entry and thread stubs'
