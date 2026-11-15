@@ -717,17 +717,9 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     };
     // Whoever runs the initialisers also relocates: a static PIE's own `__dls2`
     // applies its `DT_RELR`/`DT_RELA`, so doing it here too adds the bias twice.
+    let ctx = RelocCtx { images: &images, scope: &scope, a: &*a, native_base, tp };
     let (mut relocs_applied, pending_ifunc) = if loader_runs_initialisers(&images[0])? {
-        relocate(
-            &images,
-            all.clone(),
-            &scope,
-            &*a,
-            mem,
-            native_base,
-            tp,
-            &mut relocs_skipped,
-        )?
+        relocate(&ctx, all.clone(), mem, &mut relocs_skipped)?
     } else {
         (0, Vec::new())
     };
@@ -1069,6 +1061,18 @@ pub(crate) struct PendingIfunc {
     pub(crate) name: &'static str,
 }
 
+/// What every relocation in one pass shares: the images, the scope they resolve in,
+/// the arch's classification, and the two addresses a symbol's value is relative to.
+pub(crate) struct RelocCtx<'a> {
+    pub(crate) images: &'a [Image],
+    pub(crate) scope: &'a Scope,
+    pub(crate) a: &'a dyn Arch,
+    /// cold's own stub page, or 0. See [`runtime::native_stub_addr`].
+    pub(crate) native_base: u64,
+    /// The shared TLS region's base, or 0. See [`reloc_target`].
+    pub(crate) tp: u64,
+}
+
 /// Apply RELA + JMPREL for the images in `group`, returning the count and the
 /// IRELATIVE (ifunc) relocations that still need a resolver call.
 ///
@@ -1077,19 +1081,14 @@ pub(crate) struct PendingIfunc {
 /// relocated data) and until the `svc` rewrite is in place (a resolver may
 /// syscall). `apply_ifuncs` does it afterwards.
 ///
-/// `group` is a range because `dlopen` relocates only what it just loaded; `tp`
-/// is the shared TLS region's base, see [`reloc_target`].
-#[allow(clippy::too_many_arguments)] // one call site per engine, and every argument is distinct
+/// `group` is a range because `dlopen` relocates only what it just loaded.
 pub(crate) fn relocate(
-    images: &[Image],
+    ctx: &RelocCtx,
     group: Range<usize>,
-    scope: &Scope,
-    a: &dyn Arch,
     mem: &mut dyn Mem,
-    native_base: u64,
-    tp: u64,
     skipped: &mut Vec<u32>,
 ) -> Result<(usize, Vec<PendingIfunc>), String> {
+    let images = ctx.images;
     let mut ifuncs = Vec::new();
     let mut applied = 0;
     // Libraries first, then main: both see the full scope.
@@ -1098,13 +1097,11 @@ pub(crate) fn relocate(
         let Some(d) = &img.dyninfo else { continue };
         for (off, size) in [(d.rela, d.relasz), (d.jmprel, d.pltrelsz)] {
             if off != 0 && size != 0 {
-                applied += apply_rela_table(
-                    images, idx, off, size, scope, a, mem, native_base, tp, &mut ifuncs, skipped,
-                )?;
+                applied += apply_rela_table(ctx, idx, off, size, mem, &mut ifuncs, skipped)?;
             }
         }
         if d.relr != 0 && d.relrsz != 0 {
-            applied += apply_relr_table(images, idx, d.relr, d.relrsz, tp, mem)?;
+            applied += apply_relr_table(images, idx, d.relr, d.relrsz, ctx.tp, mem)?;
         }
     }
     // A `PT_TLS` relocation was applied to the live TLS block, not to the image's
@@ -1117,7 +1114,7 @@ pub(crate) fn relocate(
         if t.filesz == 0 {
             continue;
         }
-        let bytes = mem.bytes(tp + t.tp_offset, t.filesz as usize)?.to_vec();
+        let bytes = mem.bytes(ctx.tp + t.tp_offset, t.filesz as usize)?.to_vec();
         mem.copy_to(img.bias + t.vaddr, &bytes)?;
     }
     Ok((applied, ifuncs))
@@ -1148,20 +1145,16 @@ pub(crate) fn apply_ifuncs(pending: &[PendingIfunc], mem: &mut dyn Mem) -> Resul
     Ok(pending.len())
 }
 
-#[allow(clippy::too_many_arguments)] // one call site, and every argument is distinct
 fn apply_rela_table(
-    images: &[Image],
+    ctx: &RelocCtx,
     img_idx: usize,
     rela_off: u64,
     rela_sz: u64,
-    scope: &Scope,
-    a: &dyn Arch,
     mem: &mut dyn Mem,
-    native_base: u64,
-    tp: u64,
     ifunc_out: &mut Vec<PendingIfunc>,
     skipped: &mut Vec<u32>,
 ) -> Result<usize, String> {
+    let RelocCtx { images, scope, a, native_base, tp } = *ctx;
     let img = &images[img_idx];
     let mut n = 0;
     let mut r = Reader::at(img.file, rela_off as usize);
@@ -1267,7 +1260,7 @@ fn apply_rela_table(
                 } else {
                     images[r.owner].bias + r.value
                 };
-                let bytes = mem.bytes_mut(src, r.size as usize)?.to_vec();
+                let bytes = mem.bytes(src, r.size as usize)?.to_vec();
                 mem.copy_to(target, &bytes)?;
             }
             // TP-relative: where the owner's block sits, plus the symbol's offset.
@@ -1289,7 +1282,7 @@ fn apply_rela_table(
             DynKind::TlsDtpmod => mem.write_u64(target, 1)?,
             DynKind::Irelative => ifunc_out.push(PendingIfunc {
                 target,
-                resolver: img.bias + addend as u64,
+                resolver: img.bias.wrapping_add(addend as u64),
                 addend: 0,
                 name: img.ifunc_at(addend as u64).unwrap_or_default(),
             }),
@@ -1586,11 +1579,12 @@ pub(crate) fn build_initial_stack(
     mem: &mut dyn Mem,
 ) -> Result<u64, String> {
     let env_strs: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    // argc, argv, NULL, envp, NULL, the auxv pairs, AT_NULL, and one spare word.
+    let ptrs_len = (1 + guest_args.len() + 1 + env_strs.len() + 1 + AUXV_LEN * 2 + 2) * 8;
     let strings_len = guest_args.iter().map(|s| s.len() + 1).sum::<usize>()
         + env_strs.iter().map(|s| s.len() + 1).sum::<usize>()
-        + AT_RANDOM_LEN;
-    // argc, argv, NULL, envp, NULL, auxv pairs, AT_NULL, and one spare word.
-    let ptrs_len = (1 + guest_args.len() + 1 + env_strs.len() + 1 + AUXV_LEN * 2 + 2) * 8;
+        + AT_RANDOM_LEN
+        + 1;
     let need = strings_len + ptrs_len + STACK_ALIGN;
     if need > STACK_SIZE {
         return Err(format!(
@@ -1632,8 +1626,7 @@ pub(crate) fn build_initial_stack(
     ];
 
     let mut sp = str_area & !(STACK_ALIGN as u64 - 1);
-    // argc, argv, NULL, envp, NULL, the auxv pairs, then the AT_NULL pair.
-    sp -= (1 + argv.len() + 1 + envp.len() + 1 + auxv.len() * 2 + 2) as u64 * 8;
+    sp -= ptrs_len as u64;
     sp &= !(STACK_ALIGN as u64 - 1);
     let mut w = sp;
     let mut put = |v: u64, mem: &mut dyn Mem| -> Result<(), String> {
@@ -1758,6 +1751,20 @@ fn parse_dynamic(file: &'static [u8], phdrs: &[Phdr]) -> Result<Option<DynInfo>,
             info.needed.push(str_at(strtab, off)?);
         }
     }
+    // The relocation loops compare a cursor against `off + size`, so a table that runs
+    // past the file has to be refused here rather than wrap there.
+    for (off, size) in [
+        (info.rela, info.relasz),
+        (info.jmprel, info.pltrelsz),
+        (info.relr, info.relrsz),
+    ] {
+        if off != 0 && size != 0 && off.checked_add(size).is_none_or(|end| end > file.len() as u64) {
+            return Err(format!(
+                "DT table {off:#x}+{size:#x} is past the end of the file ({:#x})",
+                file.len()
+            ));
+        }
+    }
     Ok(Some(info))
 }
 
@@ -1782,7 +1789,201 @@ impl std::fmt::Display for LoadReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rtld::{dtv_slotinfo, global, linkmap, rtld_hooks, tls_glibc};
+    use crate::rtld::{dtv_slotinfo, global, linkmap, rtld_hooks};
+    #[cfg(feature = "rv64")]
+    use crate::rtld::build_link_map;
+
+    /// A synthetic image: one `PT_LOAD` over `file` and no dynamic section. Enough for
+    /// the relocation and scope code, which reads only `file`, `bias` and the phdrs.
+    fn image(name: &'static str, file: Vec<u8>, bias: u64, vaddr: u64, memsz: u64) -> Image {
+        Image {
+            name,
+            file: Box::leak(file.into_boxed_slice()),
+            ehdr: Ehdr {
+                e_type: ET_DYN,
+                machine: EM_AARCH64,
+                entry: 0,
+                phoff: 0,
+                shoff: 0,
+                phnum: 1,
+                shnum: 0,
+                shstrndx: 0,
+            },
+            phdrs: vec![Phdr {
+                p_type: PT_LOAD,
+                flags: PF_R | PF_W,
+                offset: 0,
+                vaddr,
+                filesz: memsz,
+                memsz,
+                align: PAGE_SIZE,
+            }],
+            bias,
+            dyninfo: None,
+            dynsyms: Vec::new(),
+            versions: Versions::default(),
+            tls: None,
+            map: 0,
+        }
+    }
+
+    /// One defined global symbol, for the scope tests.
+    fn global_sym(name: &'static str, value: u64) -> DynSym {
+        DynSym { name, value, size: 0, stype: 0, bind: STB_GLOBAL, defined: true }
+    }
+
+    /// `DT_RELR` packs `R_*_RELATIVE` into a bitmap: an even word is an address, an odd
+    /// one names the 63 words after the previous address. Getting the bit-to-word
+    /// mapping or the 63-word stride wrong relocates the wrong words, silently.
+    #[cfg(feature = "rv64")]
+    #[test]
+    fn a_relr_bitmap_relocates_exactly_the_words_it_names() {
+        const VADDR: u64 = 0x1000;
+        const MEMSZ: u64 = 0x1000;
+        // The table sits past the image's own bytes; only the targets are bounded.
+        const TABLE: u64 = 0x2000;
+        let entries: [u64; 4] = [
+            VADDR,             // plain: relocate 0x1000, next = 0x1008
+            VADDR + 8,         // plain: relocate 0x1008, next = 0x1010
+            (0b101 << 1) | 1,  // bits 0 and 2: 0x1010 and 0x1020
+            (0b1 << 1) | 1,    // bit 0 of the next run: 0x1010 + 63*8 = 0x1208
+        ];
+        let mut file = vec![0u8; TABLE as usize + entries.len() * 8];
+        for (i, e) in entries.iter().enumerate() {
+            let at = TABLE as usize + i * 8;
+            file[at..at + 8].copy_from_slice(&e.to_le_bytes());
+        }
+        let mut mem = simrv64i::Memory::with_size(1 << 18);
+        let base = Mem::alloc(&mut mem, MEMSZ as usize).unwrap();
+        let bias = base - VADDR;
+        // Every word holds its own offset as the addend, so a misplaced write shows up.
+        let named = [0u64, 8, 0x10, 0x20, 0x208];
+        for off in named.iter().chain(&[0x18]) {
+            mem.write_u64(base + off, 0x100 + off).unwrap();
+        }
+        let img = image("<relr>", file, bias, VADDR, MEMSZ);
+        let n = apply_relr_table(&[img], 0, TABLE, entries.len() as u64 * 8, 0, &mut mem).unwrap();
+        assert_eq!(n, 5, "two plain entries and three bitmap bits");
+        for off in named {
+            assert_eq!(
+                mem.read_u64(base + off).unwrap(),
+                bias + 0x100 + off,
+                "the word at {off:#x} was not relocated"
+            );
+        }
+        // 0x18 sits between two named words, so the bitmap must not have reached it.
+        assert_eq!(mem.read_u64(base + 0x18).unwrap(), 0x118, "an unnamed word was relocated");
+    }
+
+    /// The four rules `Scope::lookup` documents, which are ld.so's: a versioned
+    /// reference takes the definition naming that version or an unversioned one, an
+    /// unversioned reference skips a non-default version, and an image may always
+    /// reach its own hidden definition.
+    #[test]
+    fn a_versioned_reference_picks_the_definition_that_names_it() {
+        let mut old = image("libold.so", Vec::new(), 0x1000, 0x1000, 0x100);
+        old.dynsyms = vec![global_sym("foo", 0x10)];
+        // `foo@V1`, a non-default version: reachable by name, not by a plain reference.
+        old.versions = Versions { sym: vec![2 | VERSYM_HIDDEN], ..Default::default() };
+        old.versions.def.insert(2, "V1");
+        let mut new = image("libnew.so", Vec::new(), 0x2000, 0x1000, 0x100);
+        new.dynsyms = vec![global_sym("foo", 0x20)];
+
+        let images = vec![old, new];
+        let scope = Scope::build(&images);
+        assert_eq!(scope.lookup(&images, None, "foo", Some("V1")), Some((0, 0)));
+        // A version nothing defines falls back to the unversioned definition.
+        assert_eq!(scope.lookup(&images, None, "foo", Some("V2")), Some((1, 0)));
+        // An unversioned reference skips the non-default version.
+        assert_eq!(scope.lookup(&images, None, "foo", None), Some((1, 0)));
+        // Except from inside the image that defines it.
+        assert_eq!(scope.lookup(&images, Some(0), "foo", None), Some((0, 0)));
+    }
+
+    /// `find_image` matches a basename, not a suffix: `dlopen("plug.so")` must not
+    /// find `libdlopenplug.so`, or the guest gets a handle to the wrong library.
+    #[test]
+    fn find_image_matches_a_basename_not_a_suffix() {
+        let images = vec![
+            image("<main>", Vec::new(), 0, 0x1000, 0x100),
+            image("/lib/libdlopenplug.so", Vec::new(), 0, 0x1000, 0x100),
+        ];
+        assert_eq!(find_image(&images, "libdlopenplug.so"), Some(1));
+        assert_eq!(find_image(&images, "/other/dir/libdlopenplug.so"), Some(1));
+        assert_eq!(find_image(&images, "plug.so"), None);
+        assert_eq!(find_image(&images, "dlopenplug.so"), None);
+        assert_eq!(find_image(&images, "<main>"), Some(0));
+    }
+
+    /// The name field is `linkmap::NAME_MAX` bytes and a `dlopen` name is a guest
+    /// string, so one that does not fit has to be refused rather than written past
+    /// the map.
+    #[cfg(feature = "rv64")]
+    #[test]
+    fn a_link_map_name_that_does_not_fit_is_refused() {
+        let mut mem = simrv64i::Memory::with_size(1 << 18);
+        let mut img = image("<long>", vec![0u8; 0x100], 0, 0x1000, 0x100);
+        img.phdrs.push(Phdr {
+            p_type: PT_DYNAMIC,
+            flags: PF_R,
+            offset: 0,
+            vaddr: 0x1000,
+            filesz: 0,
+            memsz: 0,
+            align: 8,
+        });
+        img.name = Box::leak("x".repeat(linkmap::NAME_MAX).into_boxed_str());
+        assert!(build_link_map(&img, &mut mem).is_err(), "a name of NAME_MAX bytes does not fit");
+        // One byte shorter leaves room for the NUL.
+        img.name = Box::leak("x".repeat(linkmap::NAME_MAX - 1).into_boxed_str());
+        assert!(build_link_map(&img, &mut mem).is_ok());
+    }
+
+    /// `_rtld_global_ro`'s offsets are glibc 2.36's, so an image with room for the hook
+    /// tables before it and the TLS fields inside it but *not* for `_dlfcn_hook` after
+    /// it has to be refused: writing the hook would land past the image.
+    #[test]
+    fn an_rtld_global_ro_without_room_for_the_dlfcn_hook_is_refused() {
+        // `_rtld_global_ro` at 0x1068 in an image ending at 0x1268: the TLS fields at
+        // +0x1d8 fit, the `dlfcn` hook at +0x288 does not.
+        let mut img = image("ld.so", Vec::new(), 0x1000, 0, 0x268);
+        img.dynsyms = vec![global_sym("_rtld_global_ro", 0x68)];
+        let images = vec![img];
+        let scope = Scope::build(&images);
+        assert!(crate::rtld::rtld_global_ro(&images, &scope).is_err());
+        // A page more and every field cold writes is inside the image.
+        let mut img = image("ld.so", Vec::new(), 0x1000, 0, 0x300);
+        img.dynsyms = vec![global_sym("_rtld_global_ro", 0x68)];
+        let images = vec![img];
+        let scope = Scope::build(&images);
+        assert_eq!(crate::rtld::rtld_global_ro(&images, &scope), Ok(Some(0x1068)));
+    }
+
+    /// Every table offset in `PT_DYNAMIC` is a file offset, and the relocation loops
+    /// compare a cursor against `off + size`: a size that overflows has to be refused at
+    /// parse time, not panic in the loop.
+    #[test]
+    fn a_dynamic_table_that_runs_past_the_file_is_refused() {
+        const DYN_AT: usize = 0x40;
+        let mut file = vec![0u8; 0x100];
+        let entries: [(i64, u64); 3] = [(DT_RELA, 0x80), (DT_RELASZ, u64::MAX), (DT_NULL, 0)];
+        for (i, (tag, val)) in entries.iter().enumerate() {
+            let at = DYN_AT + i * DYN_SIZE;
+            file[at..at + 8].copy_from_slice(&tag.to_le_bytes());
+            file[at + 8..at + 16].copy_from_slice(&val.to_le_bytes());
+        }
+        let phdrs = [Phdr {
+            p_type: PT_DYNAMIC,
+            flags: PF_R,
+            offset: DYN_AT as u64,
+            vaddr: 0,
+            filesz: (entries.len() * DYN_SIZE) as u64,
+            memsz: (entries.len() * DYN_SIZE) as u64,
+            align: 8,
+        }];
+        let file: &'static [u8] = Box::leak(file.into_boxed_slice());
+        assert!(parse_dynamic(file, &phdrs).is_err(), "a DT_RELASZ of u64::MAX wraps");
+    }
 
     /// A `PT_TLS` segment is mapped twice and only the copy in the TLS region is
     /// live, so a `.tdata` relocation goes at `tp + tp_offset + (offset - vaddr)`,
@@ -1882,8 +2083,6 @@ mod tests {
             malloc >= rtld_hooks::REALLOC + 8,
             "the malloc table runs into _rtld_global_ro"
         );
-        // `_rtld_global_ro` is 0x2a0 bytes; the last field cold writes is at 0x1d8.
-        const { assert!(tls_glibc::RTLD_GLOBAL_RO_TLS_STATIC_ALIGN + 8 <= 0x2a0) };
     }
 
     /// The offsets in `linkmap` are glibc 2.36 aarch64. This pins the fact the
