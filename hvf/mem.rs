@@ -1,0 +1,414 @@
+//! The guest address space under HVF: host pages published at guest IPAs.
+//!
+//! `host == ipa` is not available (XNU refuses `mmap(MAP_FIXED)` at the addresses cold
+//! wants), so every access translates through the region table. The host pages are
+//! allocated once and only *published* to the VM, which is what lets a `fork` rebuild the
+//! VM from the inherited pages without copying them.
+
+use super::api::*;
+use crate::mem::{
+    Mem, MemAccess, MemMap, MAP_FIXED, MAP_NORESERVE, MAP_PRIVATE, MAP_SHARED, PROT_EXEC,
+    PROT_READ, PROT_WRITE,
+};
+use crate::runtime::LINUX_ENOMEM;
+use crate::sys;
+
+/// Where the first `alloc` lands. Above the loader's own mappings and well inside the
+/// 48-bit guest physical range.
+pub const IPA_BASE: u64 = 0x1_0000_0000;
+/// How much of the guest address space the stage-1 identity map covers.
+pub const IDENTITY_WINDOW: u64 = 16 << 30;
+
+/// One published range: guest IPAs `ipa..ipa+len` are the host bytes at `host`.
+struct Region {
+    ipa: u64,
+    host: *mut u8,
+    len: u64,
+    prot: u64,
+}
+
+/// Guest memory backed by `hv_vm_allocate` pages, published at guest IPAs.
+pub struct HvfMem {
+    regions: Vec<Region>,
+    next_ipa: u64,
+    /// Whether a VM exists, so a new region has to be mapped as it is created.
+    live: bool,
+}
+
+impl HvfMem {
+    pub fn new() -> Self {
+        Self {
+            regions: Vec::new(),
+            next_ipa: IPA_BASE,
+            live: false,
+        }
+    }
+
+    /// The host page size, which is also the granularity `hv_vm_map` accepts.
+    fn page(&self) -> u64 {
+        sys::host_page_size() as u64
+    }
+
+    /// Allocate `len` host pages and record them at `ipa`. Does not publish.
+    fn carve(&mut self, ipa: u64, len: u64, prot: u64) -> Result<(), String> {
+        assert!(len % self.page() == 0, "a region must be whole host pages");
+        assert!(
+            !self.regions.iter().any(|r| r.ipa < ipa + len && r.ipa + r.len > ipa),
+            "region {ipa:#x}..{:#x} overlaps an existing one",
+            ipa + len
+        );
+        let host = vm_allocate(len as usize)
+            .map_err(|e| format!("hv_vm_allocate({len:#x}) failed: {e}"))?;
+        self.regions.push(Region { ipa, host, len, prot });
+        self.regions.sort_unstable_by_key(|r| r.ipa);
+        // A fixed-address carve (brk heap, loaded image) must not be handed out again
+        // by the next anonymous `map_guest`.
+        if ipa + len > self.next_ipa {
+            self.next_ipa = ipa + len;
+        }
+        if self.live {
+            self.publish(ipa, len, prot)?;
+        }
+        Ok(())
+    }
+
+    /// Map one range into the VM.
+    fn publish(&self, ipa: u64, len: u64, prot: u64) -> Result<(), String> {
+        let region = self
+            .regions
+            .iter()
+            .find(|r| r.ipa == ipa)
+            .expect("publishing a region that was never carved");
+        vm_map(region.host, ipa, len as usize, memory_flags(prot))
+            .map_err(|e| format!("hv_vm_map({ipa:#x}, {len:#x}) failed: {e}"))
+    }
+
+    /// Publish every region. Called after `hv_vm_create`, including after a `fork` rebuild.
+    pub fn publish_all(&mut self) -> Result<(), String> {
+        self.live = true;
+        for r in &self.regions {
+            vm_map(r.host, r.ipa, r.len as usize, memory_flags(r.prot))
+                .map_err(|e| format!("hv_vm_map({:#x}, {:#x}) failed: {e}", r.ipa, r.len))?;
+        }
+        Ok(())
+    }
+
+    /// The VM is gone; the host pages are still ours.
+    pub fn unpublish(&mut self) {
+        self.live = false;
+    }
+
+    /// The region holding `addr..addr+len`, and the host offset into it.
+    fn locate(&self, addr: u64, len: u64) -> Option<(*mut u8, u64)> {
+        let end = addr.checked_add(len)?;
+        self.regions
+            .iter()
+            .find(|r| addr >= r.ipa && end <= r.ipa + r.len)
+            .map(|r| (r.host, addr - r.ipa))
+    }
+
+    /// Drop `start..end` from the table, keeping the parts of any region that stick out.
+    fn punch(&mut self, start: u64, end: u64) {
+        let mut kept = Vec::with_capacity(self.regions.len() + 2);
+        for r in std::mem::take(&mut self.regions) {
+            if r.ipa + r.len <= start || r.ipa >= end {
+                kept.push(r);
+                continue;
+            }
+            if r.ipa < start {
+                kept.push(Region {
+                    ipa: r.ipa,
+                    host: r.host,
+                    len: start - r.ipa,
+                    prot: r.prot,
+                });
+            }
+            if r.ipa + r.len > end {
+                kept.push(Region {
+                    ipa: end,
+                    // SAFETY: the tail starts inside the allocation this region owns.
+                    host: unsafe { r.host.add((end - r.ipa) as usize) },
+                    len: r.ipa + r.len - end,
+                    prot: r.prot,
+                });
+            }
+        }
+        kept.sort_unstable_by_key(|r| r.ipa);
+        self.regions = kept;
+    }
+}
+
+/// The guest's `PROT_*` bits as stage-2 permissions.
+fn memory_flags(prot: u64) -> hv_memory_flags_t {
+    let mut out: hv_memory_flags_t = 0;
+    if prot & PROT_READ != 0 {
+        out |= HV_MEMORY_READ as hv_memory_flags_t;
+    }
+    if prot & PROT_WRITE != 0 {
+        out |= HV_MEMORY_WRITE as hv_memory_flags_t;
+    }
+    if prot & PROT_EXEC != 0 {
+        out |= HV_MEMORY_EXEC as hv_memory_flags_t;
+    }
+    out
+}
+
+impl MemAccess for HvfMem {
+    fn read_u32(&self, addr: u64) -> Result<u32, String> {
+        self.bytes(addr, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    fn read_u64(&self, addr: u64) -> Result<u64, String> {
+        self.bytes(addr, 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    fn write_u64(&mut self, addr: u64, v: u64) -> Result<(), String> {
+        self.bytes_mut(addr, 8)?.copy_from_slice(&v.to_le_bytes());
+        Ok(())
+    }
+
+    fn write_u32(&mut self, addr: u64, v: u32) -> Result<(), String> {
+        self.bytes_mut(addr, 4)?.copy_from_slice(&v.to_le_bytes());
+        Ok(())
+    }
+
+    fn write_u16(&mut self, addr: u64, v: u16) -> Result<(), String> {
+        self.bytes_mut(addr, 2)?.copy_from_slice(&v.to_le_bytes());
+        Ok(())
+    }
+
+    fn write_u8(&mut self, addr: u64, v: u8) -> Result<(), String> {
+        self.bytes_mut(addr, 1)?.copy_from_slice(&[v]);
+        Ok(())
+    }
+
+    fn copy_to(&mut self, addr: u64, src: &[u8]) -> Result<(), String> {
+        self.bytes_mut(addr, src.len())?.copy_from_slice(src);
+        Ok(())
+    }
+
+    fn bytes(&self, addr: u64, len: usize) -> Result<&[u8], String> {
+        if len == 0 {
+            return Ok(&[]);
+        }
+        let (host, off) = self
+            .locate(addr, len as u64)
+            .ok_or_else(|| format!("{addr:#x}..+{len:#x} is not guest memory"))?;
+        // SAFETY: `locate` proved the range is inside a region we allocated.
+        Ok(unsafe { std::slice::from_raw_parts(host.add(off as usize), len) })
+    }
+
+    fn bytes_mut(&mut self, addr: u64, len: usize) -> Result<&mut [u8], String> {
+        if len == 0 {
+            return Ok(&mut []);
+        }
+        let (host, off) = self
+            .locate(addr, len as u64)
+            .ok_or_else(|| format!("{addr:#x}..+{len:#x} is not guest memory"))?;
+        // SAFETY: as `bytes`, plus the loader is the only writer.
+        Ok(unsafe { std::slice::from_raw_parts_mut(host.add(off as usize), len) })
+    }
+
+    fn contains(&self, addr: u64, len: u64) -> bool {
+        len == 0 || self.locate(addr, len).is_some()
+    }
+}
+
+impl MemMap for HvfMem {
+    fn page_size(&self) -> u64 {
+        self.page()
+    }
+
+    fn alloc(&mut self, len: usize) -> Result<u64, String> {
+        let len = round_up(len as u64, self.page());
+        let ipa = self.next_ipa;
+        assert!(
+            ipa + len <= IPA_BASE + IDENTITY_WINDOW,
+            "guest memory at {ipa:#x} is past the stage-1 identity map"
+        );
+        self.next_ipa += len;
+        self.carve(ipa, len, PROT_READ | PROT_WRITE)?;
+        Ok(ipa)
+    }
+
+    fn alloc_code(&mut self, len: usize) -> Result<u64, String> {
+        // No W^X dance: stage-2 permissions are cold's to set, so code is just memory.
+        self.alloc(len)
+    }
+
+    fn reserve(&mut self, addr: u64, len: usize) -> Result<u64, String> {
+        let len = round_up(len as u64, self.page());
+        assert!(addr % self.page() == 0, "reserve({addr:#x}) is not page-aligned");
+        self.carve(addr, len, PROT_READ | PROT_WRITE)?;
+        Ok(addr)
+    }
+
+    fn seal_exec(&mut self, addr: u64, len: u64) -> Result<(), String> {
+        self.protect_guest(addr, len as usize, PROT_READ | PROT_EXEC)
+    }
+
+    fn map_guest(&mut self, addr: u64, len: usize, prot: u64, flags: u64) -> Result<u64, String> {
+        // The request end before rounding: a MAP_FIXED request that covers only part of a
+        // host page must leave that page alone, like the native `map_fixed` does.
+        let req_end = addr + len as u64;
+        let len = round_up(len as u64, self.page());
+        let ipa = if flags & MAP_FIXED != 0 {
+            assert!(addr % self.page() == 0, "MAP_FIXED at {addr:#x} is not page-aligned");
+            let (first, last) = self.page_range(addr, len as u64);
+            let page = self.page();
+            let mut p = first;
+            while p < last {
+                if p >= addr && p + page <= req_end {
+                    if self.live {
+                        vm_unmap(p, page as usize)
+                            .map_err(|e| format!("hv_vm_unmap({p:#x}, {page:#x}) failed: {e}"))?;
+                    }
+                    self.punch(p, p + page);
+                    self.carve(p, page, prot)?;
+                }
+                p += page;
+            }
+            return Ok(addr);
+        } else {
+            let ipa = self.next_ipa;
+            self.next_ipa += len;
+            ipa
+        };
+        // `MAP_SHARED` and `MAP_PRIVATE` differ only for file-backed mappings, and cold
+        // fills those in itself, so both are anonymous here.
+        let _ = (MAP_SHARED, MAP_PRIVATE, MAP_NORESERVE);
+        self.carve(ipa, len, prot)?;
+        Ok(ipa)
+    }
+
+    fn unmap_guest(&mut self, addr: u64, len: usize) -> Result<(), String> {
+        let len = round_up(len as u64, self.page());
+        if self.live {
+            vm_unmap(addr, len as usize)
+                .map_err(|e| format!("hv_vm_unmap({addr:#x}, {len:#x}) failed: {e}"))?;
+        }
+        self.punch(addr, addr + len);
+        Ok(())
+    }
+
+    fn protect_guest(&mut self, addr: u64, len: usize, prot: u64) -> Result<(), String> {
+        let (start, end) = self.page_range(addr, len as u64);
+        if self.live {
+            vm_protect(start, (end - start) as usize, memory_flags(prot))
+                .map_err(|e| format!("hv_vm_protect({start:#x}, {:#x}) failed: {e}", end - start))?;
+        }
+        // Split every overlapped region so only the covered pages change prot: an image is
+        // one region spanning all its segments, and sealing the text segment must not make
+        // the data segment read-only at stage 2.
+        let mut kept = Vec::with_capacity(self.regions.len() + 2);
+        for r in std::mem::take(&mut self.regions) {
+            if r.ipa + r.len <= start || r.ipa >= end {
+                kept.push(r);
+                continue;
+            }
+            let mid_start = r.ipa.max(start);
+            let mid_end = (r.ipa + r.len).min(end);
+            if r.ipa < mid_start {
+                kept.push(Region {
+                    ipa: r.ipa,
+                    host: r.host,
+                    len: mid_start - r.ipa,
+                    prot: r.prot,
+                });
+            }
+            kept.push(Region {
+                ipa: mid_start,
+                // SAFETY: `mid_start` is inside the allocation this region owns.
+                host: unsafe { r.host.add((mid_start - r.ipa) as usize) },
+                len: mid_end - mid_start,
+                prot,
+            });
+            if r.ipa + r.len > mid_end {
+                kept.push(Region {
+                    ipa: mid_end,
+                    // SAFETY: as above.
+                    host: unsafe { r.host.add((mid_end - r.ipa) as usize) },
+                    len: r.ipa + r.len - mid_end,
+                    prot: r.prot,
+                });
+            }
+        }
+        kept.sort_unstable_by_key(|r| r.ipa);
+        self.regions = kept;
+        Ok(())
+    }
+}
+
+/// The host page pointers are owned allocations; sharing the table across the guest's
+/// host threads is safe because every access goes through the global `HVF_MEM` mutex.
+unsafe impl Send for HvfMem {}
+
+/// A locked borrow of the global guest memory, so the `Engine::mem` seam (which returns
+/// `&mut dyn Mem`) can hand out guest memory while it lives behind a mutex.
+pub struct HvfMemGuard<'a>(pub std::sync::MutexGuard<'a, Option<HvfMem>>);
+
+impl std::ops::Deref for HvfMemGuard<'_> {
+    type Target = HvfMem;
+    fn deref(&self) -> &HvfMem {
+        self.0.as_ref().expect("HVF_MEM is installed while the backend runs")
+    }
+}
+
+impl std::ops::DerefMut for HvfMemGuard<'_> {
+    fn deref_mut(&mut self) -> &mut HvfMem {
+        self.0.as_mut().expect("HVF_MEM is installed while the backend runs")
+    }
+}
+
+impl MemAccess for HvfMemGuard<'_> {
+    fn read_u32(&self, addr: u64) -> Result<u32, String> { (**self).read_u32(addr) }
+    fn read_u64(&self, addr: u64) -> Result<u64, String> { (**self).read_u64(addr) }
+    fn write_u64(&mut self, addr: u64, v: u64) -> Result<(), String> { (**self).write_u64(addr, v) }
+    fn write_u32(&mut self, addr: u64, v: u32) -> Result<(), String> { (**self).write_u32(addr, v) }
+    fn write_u16(&mut self, addr: u64, v: u16) -> Result<(), String> { (**self).write_u16(addr, v) }
+    fn write_u8(&mut self, addr: u64, v: u8) -> Result<(), String> { (**self).write_u8(addr, v) }
+    fn copy_to(&mut self, addr: u64, src: &[u8]) -> Result<(), String> { (**self).copy_to(addr, src) }
+    fn bytes(&self, addr: u64, len: usize) -> Result<&[u8], String> { (**self).bytes(addr, len) }
+    fn bytes_mut(&mut self, addr: u64, len: usize) -> Result<&mut [u8], String> {
+        (**self).bytes_mut(addr, len)
+    }
+    fn contains(&self, addr: u64, len: u64) -> bool { (**self).contains(addr, len) }
+}
+
+impl MemMap for HvfMemGuard<'_> {
+    fn page_size(&self) -> u64 { (**self).page_size() }
+    fn alloc(&mut self, len: usize) -> Result<u64, String> { (**self).alloc(len) }
+    fn alloc_code(&mut self, len: usize) -> Result<u64, String> { (**self).alloc_code(len) }
+    fn reserve(&mut self, addr: u64, len: usize) -> Result<u64, String> { (**self).reserve(addr, len) }
+    fn seal_exec(&mut self, addr: u64, len: u64) -> Result<(), String> { (**self).seal_exec(addr, len) }
+    fn map_guest(&mut self, addr: u64, len: usize, prot: u64, flags: u64) -> Result<u64, String> {
+        (**self).map_guest(addr, len, prot, flags)
+    }
+    fn unmap_guest(&mut self, addr: u64, len: usize) -> Result<(), String> {
+        (**self).unmap_guest(addr, len)
+    }
+    fn protect_guest(&mut self, addr: u64, len: usize, prot: u64) -> Result<(), String> {
+        (**self).protect_guest(addr, len, prot)
+    }
+}
+
+impl Mem for HvfMemGuard<'_> {
+    fn madvise(&self, addr: u64, len: usize, advice: i32) -> Result<(), i32> {
+        (**self).madvise(addr, len, advice)
+    }
+}
+
+impl Mem for HvfMem {
+    fn madvise(&self, addr: u64, len: usize, advice: i32) -> Result<(), i32> {
+        // The IPA is not a host address: translate through the region table and advise
+        // the host pages the guest mapping is made of.
+        let (host, off) = self
+            .locate(addr, len as u64)
+            .ok_or(LINUX_ENOMEM as i32)?;
+        sys::madvise_range(host as u64 + off, len, advice)
+    }
+}
+
+fn round_up(v: u64, page: u64) -> u64 {
+    v.saturating_add(page - 1) & !(page - 1)
+}

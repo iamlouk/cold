@@ -18,6 +18,10 @@ default = ["rv64"]
 # just cannot run them, and the `riscv64-sim` submodule is not needed.
 rv64 = ["dep:simrv64i"]
 
+[build-dependencies]
+# Generates the Hypervisor.framework bindings. Needs libclang at build time.
+bindgen = "0.71"
+
 [dependencies]
 clap = { version = "4.6.7", features = ["derive"] }
 # The rv64 interpreter. `default-features = false` is the std-only library: no

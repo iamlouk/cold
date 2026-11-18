@@ -80,6 +80,13 @@ pub trait Mem: MemAccess + MemMap {
         let end = addr.saturating_add(len).saturating_add(page - 1) & !(page - 1);
         (addr & !(page - 1), end)
     }
+
+    /// The guest's `madvise`: act on `addr..addr+len` in *this* address space. The default
+    /// passes the address to the host, which is right when the guest's pages are the host's;
+    /// backends with their own address space translate first.
+    fn madvise(&self, addr: u64, len: usize, advice: i32) -> Result<(), i32> {
+        sys::madvise_range(addr, len, advice)
+    }
 }
 
 // ---------------------------------------------------------------------------

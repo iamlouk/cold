@@ -613,6 +613,15 @@ pub struct ExecSpec {
     pub flags: Vec<String>,
 }
 
+/// Which engine runs the guest. `Native` is the in-process SIGTRAP path; `Hvf` runs the
+/// guest at EL0 inside a cold-managed VM, which needs no `svc` patching and no x18 workaround.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Backend {
+    #[default]
+    Native,
+    Hvf,
+}
+
 /// Everything about a load that is not the image or the guest's command line.
 #[derive(Clone, Copy)]
 pub struct LoadConfig<'a> {
@@ -629,11 +638,13 @@ pub struct LoadConfig<'a> {
     pub inherit_fds: &'a [(u64, i32)],
     /// How much cold says about itself; see [`sys::verbose`].
     pub verbose: u8,
+    /// Which engine runs the guest.
+    pub backend: Backend,
 }
 
 /// Load `path`, and with `run` execute it.
 pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<LoadReport, String> {
-    let LoadConfig { arch, run, search, env, fs, exec, inherit_fds, verbose } = *cfg;
+    let LoadConfig { arch, run, search, env, fs, exec, inherit_fds, verbose, backend } = *cfg;
     sys::set_verbose(verbose);
     let file = read_leaked(path)?;
     let ehdr = parse_ehdr(file)?;
@@ -658,7 +669,7 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     let fs = fs.resolve(&root);
     // A natively executed guest must be position-independent: XNU rejects
     // MAP_JIT|MAP_FIXED, so the kernel has to choose the base address.
-    if ehdr.e_type != ET_DYN && arch == ArchKind::AArch64 {
+    if ehdr.e_type != ET_DYN && arch == ArchKind::AArch64 && backend == Backend::Native {
         return Err(format!(
             "e_type {}: only ET_DYN (position-independent) guests can run natively — \
              XNU rejects MAP_JIT|MAP_FIXED, so the kernel must choose the base address",
@@ -669,10 +680,20 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     // aarch64 runs natively, so the guest's memory is the process's; rv64 has no
     // execution engine here, so it is the interpreter's flat array.
     let mut host = HostMem;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let mut hvf_mem = (backend == Backend::Hvf).then(crate::hvf::HvfMem::new);
     #[cfg(feature = "rv64")]
     let mut flat = (arch == ArchKind::Riscv64).then(|| Memory::with_size(MEMORY_SIZE));
     let mem: &mut dyn Mem = match arch {
-        ArchKind::AArch64 => &mut host,
+        ArchKind::AArch64 => match backend {
+            Backend::Native => &mut host,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Backend::Hvf => hvf_mem.as_mut().expect("hvf memory for the hvf backend"),
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            Backend::Hvf => {
+                return Err("the hvf backend needs macOS on aarch64".into())
+            }
+        },
         #[cfg(feature = "rv64")]
         ArchKind::Riscv64 => flat.as_mut().expect("flat memory for rv64"),
         #[cfg(not(feature = "rv64"))]
@@ -698,8 +719,9 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     let mut relocs_skipped = Vec::new();
     let all = 0..images.len();
     // cold's own implementations of guest symbols. Only the native engine can call
-    // them, so the interpreter gets no stubs.
-    let native_base = if run && arch == ArchKind::AArch64 {
+    // them (the stubs are host code), so the interpreter and the HVF backend get none:
+    // under HVF the guest's own libc answers those symbols via real syscalls.
+    let native_base = if run && arch == ArchKind::AArch64 && backend == Backend::Native {
         runtime::install_native_stubs(mem)?
     } else {
         0
@@ -712,7 +734,8 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     } else {
         (0, Vec::new())
     };
-    let (svc_patched, tp_patched) = patch_and_seal(&images, all.clone(), arch, mem)?;
+    let (svc_patched, tp_patched) =
+        patch_and_seal(&images, all.clone(), arch, mem, backend == Backend::Native)?;
     // ld.so's own data: filled in after relocation so a RELATIVE relocation cannot
     // overwrite it, and before any guest code, which may allocate or lock.
     install_tls_geometry(&images, &scope, &*a, mem)?;
@@ -722,11 +745,16 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     // resolver is reported rather than taking the loader down silently.
     let ifuncs = if !run {
         0
-    } else if arch == ArchKind::AArch64 {
+    } else if arch == ArchKind::AArch64 && backend == Backend::Native {
         sys::install_crash_handlers()?;
         let n = apply_ifuncs(&pending_ifunc, mem)?;
         relocs_applied += n;
         n
+    } else if backend == Backend::Hvf {
+        // cold cannot run guest code on the host, so the GOT slot keeps the
+        // resolver's own address and the VM executes the resolver on every call
+        // through it — slower, but semantically the same.
+        0
     } else if pending_ifunc.is_empty() {
         0
     } else {
@@ -739,11 +767,12 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
         ));
     };
     // ld.so calls this from `_dl_start`, before any initialiser; it is guest code.
-    let early_init = if run && arch == ArchKind::AArch64 {
-        call_libc_early_init(&images, &scope)?
-    } else {
-        false
-    };
+    let early_init =
+        if run && arch == ArchKind::AArch64 && backend == Backend::Native {
+            call_libc_early_init(&images, &scope)?
+        } else {
+            false
+        };
     let entry = images[0].entry();
     let inits = init_functions(&images, all, mem)?;
 
@@ -822,7 +851,22 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
                 if !inherit_fds.is_empty() {
                     rt.set_inherit_fds(inherit_fds.to_vec());
                 }
-                runtime::run_guest(rt, entry, &inits.run, guest_args, env, mem)?
+                match backend {
+                    Backend::Native => {
+                        runtime::run_guest(rt, entry, &inits.run, guest_args, env, mem)?
+                    }
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    Backend::Hvf => runtime::run_guest_hvf(
+                        rt,
+                        entry,
+                        &inits.run,
+                        guest_args,
+                        env,
+                        hvf_mem.as_mut().expect("hvf memory for the hvf backend"),
+                    )?,
+                    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                    Backend::Hvf => unreachable!("rejected above"),
+                }
             }
             #[cfg(feature = "rv64")]
             ArchKind::Riscv64 => runtime::run_guest_interp(
@@ -1479,11 +1523,16 @@ fn loader_runs_initialisers(img: &Image) -> Result<bool, String> {
 }
 
 /// Rewrite every `svc #0` to `brk #BRK_SYSCALL` in exec segments, then seal them RX.
+///
+/// The patching is the in-process engine's trap mechanism; the HVF backend gets its
+/// syscalls from the EL1 vector instead and runs `tpidr_el0` natively, so for it only
+/// the seal runs.
 pub(crate) fn patch_and_seal(
     images: &[Image],
     group: Range<usize>,
     arch: ArchKind,
     mem: &mut dyn Mem,
+    patch: bool,
 ) -> Result<(usize, usize), String> {
     if arch != ArchKind::AArch64 {
         return Ok((0, 0));
@@ -1491,13 +1540,15 @@ pub(crate) fn patch_and_seal(
     check_seal_ranges(&images[group.clone()], mem)?;
     let mut patched = 0;
     let mut tp_patched = 0;
-    for img in &images[group.clone()] {
-        for p in img.exec_loads() {
-            let seg = img.addr(p.vaddr);
-            // Still writable here: the seal below happens after the patch.
-            let code = mem.bytes_mut(seg, p.filesz as usize)?;
-            patched += aarch64::patch_syscalls(code);
-            tp_patched += aarch64::patch_thread_pointer(code);
+    if patch {
+        for img in &images[group.clone()] {
+            for p in img.exec_loads() {
+                let seg = img.addr(p.vaddr);
+                // Still writable here: the seal below happens after the patch.
+                let code = mem.bytes_mut(seg, p.filesz as usize)?;
+                patched += aarch64::patch_syscalls(code);
+                tp_patched += aarch64::patch_thread_pointer(code);
+            }
         }
     }
     for img in &images[group] {

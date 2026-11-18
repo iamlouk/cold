@@ -343,7 +343,8 @@ impl Process {
         if !skipped.is_empty() {
             return Err(format!("{name}: unsupported relocation type(s) {skipped:?}"));
         }
-        patch_and_seal(&self.images, group.clone(), arch, mem)?;
+        // The dlopen hook is the in-process engine's, so its images get the trap patches.
+        patch_and_seal(&self.images, group.clone(), arch, mem, true)?;
         let inits = init_functions(&self.images, group.clone(), mem)?.run;
         // Every image in the group gets its map, not just the one the guest named: a map left at 0
         // makes a later `dlopen` report a previous load failure.

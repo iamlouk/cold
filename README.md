@@ -590,6 +590,15 @@ executes `MAP_JIT` memory in a signed process (the lit driver signs it itself):
 codesign -s - -f target/debug/cold
 ```
 
+`--backend hvf` additionally needs the `com.apple.security.hypervisor`
+entitlement or `hv_vm_create` returns `HV_DENIED`. build.rs embeds it as the
+`__TEXT,__entitlements` section and writes the plist to `OUT_DIR`, but the
+ad-hoc signature must still name it once per build (the lit driver does):
+
+```sh
+codesign -s - -f --entitlements "$(find target/debug/build -name hv.entitlements -print -quit)" target/debug/cold
+```
+
 `--verbose N` says how much cold reports: 0 nothing, 1 the load report, 2 a line
 per syscall naming it and saying whether it was trapped or answered by one of
 cold's own symbols. Running a guest is silent by default and exits with the

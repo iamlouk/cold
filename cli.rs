@@ -14,7 +14,7 @@ use clap::{Parser, Subcommand};
 use cold::arch::ArchKind;
 use cold::elf::*;
 use cold::link::Input;
-use cold::load::{EnvSpec, ExecSpec, FsSpec, LoadConfig, SearchPath};
+use cold::load::{Backend, EnvSpec, ExecSpec, FsSpec, LoadConfig, SearchPath};
 use cold::runtime::FsMode;
 
 /// `--fs-mode`, as clap sees it.
@@ -58,6 +58,35 @@ struct Cli {
     cmd: Cmd,
 }
 
+/// `--backend`, as clap sees it.
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
+enum BackendArg {
+    /// run the guest in this process, trapping `svc` with SIGTRAP
+    #[default]
+    Native,
+    /// run the guest at EL0 inside a cold-managed VM (macOS aarch64 only)
+    Hvf,
+}
+
+impl From<BackendArg> for Backend {
+    fn from(b: BackendArg) -> Backend {
+        match b {
+            BackendArg::Native => Backend::Native,
+            BackendArg::Hvf => Backend::Hvf,
+        }
+    }
+}
+
+impl BackendArg {
+    /// The `--backend` spelling, for re-execing cold.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Hvf => "hvf",
+        }
+    }
+}
+
 /// Everything about a guest except its ISA: the flags `load` and `run` share.
 #[derive(clap::Args)]
 struct GuestArgs {
@@ -91,6 +120,9 @@ struct GuestArgs {
     /// how much to say: 0 nothing, 1 the load report, 2 a line per syscall
     #[arg(long, value_name = "N")]
     verbose: Option<u8>,
+    /// which engine runs the guest
+    #[arg(long, value_enum, default_value = "native")]
+    backend: BackendArg,
     /// ELF file (also becomes the guest's argv[0])
     file: PathBuf,
     /// extra guest command-line arguments
@@ -195,6 +227,7 @@ struct LoadOpts<'a> {
     guest: &'a GuestArgs,
     search: SearchPath,
     fs: FsSpec,
+    backend: Backend,
 }
 
 impl<'a> LoadOpts<'a> {
@@ -205,7 +238,7 @@ impl<'a> LoadOpts<'a> {
             root: guest.fs_root.clone(),
             guest_cwd: guest.guest_cwd.clone(),
         };
-        Self { arch, run, guest, search, fs }
+        Self { arch, run, guest, search, fs, backend: guest.backend.into() }
     }
 }
 
@@ -236,6 +269,7 @@ fn cmd_load(opts: &LoadOpts<'_>) -> Result<u8, String> {
         exec: exec.as_ref(),
         inherit_fds: &inherit,
         verbose,
+        backend: opts.backend,
     };
     let report = cold::load::load(&g.file, &guest_args, &cfg)?;
     if verbose >= 1 {
@@ -283,6 +317,8 @@ fn exec_spec(opts: &LoadOpts<'_>) -> Option<ExecSpec> {
     }
     flags.push("--fs-mode".to_string());
     flags.push(g.fs_mode.name().to_string());
+    flags.push("--backend".to_string());
+    flags.push(g.backend.name().to_string());
     if let Some(root) = &opts.fs.root {
         flags.push("--fs-root".to_string());
         flags.push(root.display().to_string());
@@ -571,8 +607,14 @@ mod tests {
             path.push("cold");
             path.to_string_lossy().into_owned()
         });
-        // arm64 macOS only executes MAP_JIT memory in signed processes.
-        let _ = Command::new("codesign").args(["-s", "-", &cold]).status();
+        // arm64 macOS only executes MAP_JIT memory in signed processes. The
+        // `com.apple.security.hypervisor` entitlement (written to OUT_DIR by build.rs
+        // and embedded as the __entitlements section at link time) is passed here too,
+        // because a plain ad-hoc signature would drop it and `--backend hvf` needs it.
+        let ent = concat!(env!("OUT_DIR"), "/hv.entitlements");
+        let _ = Command::new("codesign")
+            .args(["-s", "-", "-f", "--entitlements", ent, &cold])
+            .status();
         // The guest fixtures: `tests/Makefile` builds them into `tests/build/` for lit.
         let make = Command::new("make")
             .args(["-s", "-C", "tests"])

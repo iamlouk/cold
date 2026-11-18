@@ -20,7 +20,9 @@ pub(crate) enum Resume {
 
 /// The engine-specific half of a syscall.
 pub(crate) trait Engine {
-    fn mem(&mut self) -> &mut dyn Mem;
+    /// Run `f` with the guest's address space. The borrow must not outlive the call:
+    /// a blocking syscall must never hold it, or no other guest thread can touch memory.
+    fn with_mem<R>(&mut self, f: impl FnOnce(&mut dyn Mem) -> R) -> R;
     /// `rt_sigreturn`. `false` when no handler is running.
     fn sigreturn(&mut self) -> bool;
     /// `clone`: the value for a0.
@@ -32,14 +34,19 @@ pub(crate) trait Engine {
 }
 
 /// Translate one syscall and do whatever it needs. No lock is held across a blocking host call.
-pub(crate) fn drive(engine: &mut dyn Engine, nr: u64, a: [u64; 6]) -> Resume {
+pub(crate) fn drive<E: Engine>(engine: &mut E, nr: u64, a: [u64; 6]) -> Resume {
     // Bound first: a temporary in a `match` scrutinee lives for the whole match, which would hold
     // the lock across the `Sigreturn` arm.
-    let result = with_thread(|thread| runtime().translate(thread, nr, a, engine.mem()));
+    let result =
+        with_thread(|thread| engine.with_mem(|mem| runtime().translate(thread, nr, a, mem)));
     match result {
         SysResult::Value(v) => Resume::Continue(v),
-        // The guard from `translate` is gone: `op` owns copies of everything it needs.
-        SysResult::Blocking(op) => Resume::Continue(commit(op.perform(), engine.mem())),
+        // The borrow from `translate` is gone and `perform` runs without it: a blocking
+        // op must not hold guest memory, or no other guest thread can make progress.
+        SysResult::Blocking(op) => {
+            let out = op.perform();
+            Resume::Continue(engine.with_mem(|mem| commit(out, mem)))
+        }
         SysResult::Exec(op) => Resume::Continue(engine.exec(op)),
         SysResult::Exit(code) => Resume::Exit(code),
         SysResult::ExitProcess(code) => Resume::ExitProcess(code),
@@ -75,8 +82,8 @@ impl NativeEngine {
 }
 
 impl Engine for NativeEngine {
-    fn mem(&mut self) -> &mut dyn Mem {
-        &mut self.mem
+    fn with_mem<R>(&mut self, f: impl FnOnce(&mut dyn Mem) -> R) -> R {
+        f(&mut self.mem)
     }
 
     fn sigreturn(&mut self) -> bool {
@@ -135,8 +142,8 @@ impl<'a> InterpEngine<'a> {
 
 #[cfg(feature = "rv64")]
 impl Engine for InterpEngine<'_> {
-    fn mem(&mut self) -> &mut dyn Mem {
-        self.mem
+    fn with_mem<R>(&mut self, f: impl FnOnce(&mut dyn Mem) -> R) -> R {
+        f(self.mem)
     }
 
     // The interpreter never installs a host handler, so nothing can be delivered.

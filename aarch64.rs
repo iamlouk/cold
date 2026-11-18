@@ -73,6 +73,7 @@ const fn br_x(rn: u32) -> u32 {
 
 const AARCH64_MOV_SP_X17: u32 = mov_sp_x(17);
 const AARCH64_MOV_X0_ZERO: u32 = movz_x(0, 0); // movz x0, #0
+const AARCH64_MOV_X0_ONE: u32 = movz_x(0, 1); // movz x0, #1
 const AARCH64_BLR_X9: u32 = 0xD63F_0120; // blr x9
 const AARCH64_BR_X9: u32 = br_x(9);
 pub const INSN_SIZE: usize = 4;
@@ -104,19 +105,21 @@ pub const THREAD_STUB_WORDS: [u32; 2] = [brk(BRK_THREAD_START), brk(0)];
 /// `TPIDR_EL0` is left alone: the guest reads its thread pointer from the `adrp`
 /// that `patch_thread_pointer` substituted for `mrs`, and writing it would hand
 /// the guest's TLS block to the SIGTRAP handler's allocator.
-pub fn entry_stub(entry: u64, sp: u64, inits: &[u64]) -> Vec<u8> {
+pub fn entry_stub(entry: u64, sp: u64, inits: &[u64], early_init: Option<u64>) -> Vec<u8> {
     /// `ldr` + `mov` for sp, `ldr` + `blr` per initialiser, `mov x0, 0` and
-    /// `ldr` + `br` for the entry.
+    /// `ldr` + `br` for the entry. An `early_init` call adds `mov x0, #1`, `ldr`, `blr`.
     const FIXED_WORDS: usize = 5;
     const WORDS_PER_INIT: usize = 2;
+    const EARLY_WORDS: usize = 3;
     /// `ldr x0, [sp]`, `add x1, sp, #8`, `add x2, x1, x0, lsl #3`,
     /// `add x2, x2, #8`: the `(argc, argv, envp)` an initialiser takes.
     const ARGV_WORDS: usize = 4;
     let argv_words = if inits.is_empty() { 0 } else { ARGV_WORDS };
-    let code_words = FIXED_WORDS + argv_words + WORDS_PER_INIT * inits.len();
+    let early_words = if early_init.is_some() { EARLY_WORDS } else { 0 };
+    let code_words = FIXED_WORDS + early_words + argv_words + WORDS_PER_INIT * inits.len();
     let lit_base = code_words * INSN_SIZE;
     let mut code = Vec::with_capacity(code_words);
-    let mut lits = Vec::with_capacity(inits.len() + 2);
+    let mut lits = Vec::with_capacity(inits.len() + 2 + usize::from(early_init.is_some()));
     let ldr = |code: &mut Vec<u32>, rt: u32, lit_index: usize| {
         let off = (lit_base + lit_index * LITERAL_SIZE) as i64 - (code.len() * INSN_SIZE) as i64;
         code.push(ldr_literal(rt, off));
@@ -125,6 +128,17 @@ pub fn entry_stub(entry: u64, sp: u64, inits: &[u64]) -> Vec<u8> {
     ldr(&mut code, 17, 0);
     code.push(AARCH64_MOV_SP_X17);
     lits.push(sp);
+    let early_lit = if let Some(f) = early_init {
+        // `__libc_early_init(1)`: the native engine calls it on the host, but under
+        // HVF cold cannot run guest code there, so the stub calls it in the VM first.
+        code.push(AARCH64_MOV_X0_ONE);
+        ldr(&mut code, 9, 1);
+        code.push(AARCH64_BLR_X9);
+        lits.push(f);
+        1
+    } else {
+        0
+    };
     if !inits.is_empty() {
         // The ABI calls `DT_INIT`/`DT_INIT_ARRAY` functions as
         // `(argc, argv, envp)`, exactly as `_dl_init` does.
@@ -134,7 +148,7 @@ pub fn entry_stub(entry: u64, sp: u64, inits: &[u64]) -> Vec<u8> {
         code.push(AARCH64_ADD_X2_X2_8);
     }
     for (i, init) in inits.iter().enumerate() {
-        ldr(&mut code, 9, 1 + i);
+        ldr(&mut code, 9, 1 + early_lit + i);
         code.push(AARCH64_BLR_X9);
         lits.push(*init);
     }
@@ -142,7 +156,7 @@ pub fn entry_stub(entry: u64, sp: u64, inits: &[u64]) -> Vec<u8> {
     // `__cxa_atexit`, so it must not be garbage. After the initialisers, which
     // clobber x0 like any other caller-saved register.
     code.push(AARCH64_MOV_X0_ZERO);
-    ldr(&mut code, 9, 1 + inits.len());
+    ldr(&mut code, 9, 1 + early_lit + inits.len());
     code.push(AARCH64_BR_X9);
     lits.push(entry);
 
@@ -406,7 +420,7 @@ mod tests {
     fn entry_stub_installs_sp_and_runs_inits_in_order() {
         let (entry, sp) = (0x1_0000, 0x2_0000);
         let inits = [0x4_0000u64, 0x5_0000];
-        let stub = entry_stub(entry, sp, &inits);
+        let stub = entry_stub(entry, sp, &inits, None);
 
         // 5 setup words + 4 for (argc, argv, envp) + 2 per init, then 2 + n quads.
         assert_eq!(stub.len(), (9 + 2 * inits.len()) * 4 + (2 + inits.len()) * 8);
@@ -432,7 +446,7 @@ mod tests {
 
     #[test]
     fn entry_stub_without_inits_still_branches_to_entry() {
-        let stub = entry_stub(0x1_0000, 0x2_0000, &[]);
+        let stub = entry_stub(0x1_0000, 0x2_0000, &[], None);
         assert_eq!(stub.len(), 5 * 4 + 2 * 8);
         assert_eq!(word(&stub, 2), AARCH64_MOV_X0_ZERO);
         assert_eq!(word(&stub, 4), AARCH64_BR_X9);
@@ -556,7 +570,7 @@ mod tests {
     /// and the SIGTRAP handler allocates.
     #[test]
     fn entry_stub_leaves_the_thread_pointer_alone() {
-        let stub = entry_stub(0x1_0000, 0x2_0000, &[0x3_0000]);
+        let stub = entry_stub(0x1_0000, 0x2_0000, &[0x3_0000], None);
         for i in 0..stub.len() / 4 {
             assert_ne!(
                 word(&stub, i) & 0xffff_ffe0,

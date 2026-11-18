@@ -1,0 +1,15 @@
+; The Hypervisor.framework backend: the loaded ELF runs at guest EL0 inside a
+; cold-managed VM and its `svc` reaches cold as an HVC64 exit through an EL1
+; vector page. `hv_vm_create` needs the `com.apple.security.hypervisor`
+; entitlement, which an unsigned `cargo test` binary does not have, so the
+; test signs its own copy of cold.
+;
+; RUN: mkdir -p %t.d
+; RUN: cp %cold %t.d/cold-hvf
+; RUN: codesign -s - -f --entitlements %S/../hv.entitlements %t.d/cold-hvf
+; RUN: %t.d/cold-hvf run --backend hvf %examples/hello_musl.elf | %FileCheck %s --check-prefix=HVF
+
+; A static musl guest runs to completion under the VM and its write(2)
+; reached the host through the syscall path.
+; HVF: {{^}}hello from musl printf, argc=1{{$}}
+; HVF: argv{{.*}}hello_musl.elf

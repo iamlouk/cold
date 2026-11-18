@@ -75,7 +75,12 @@ pub(crate) fn create_thread(mut start: Box<ChildStart>) -> u64 {
 pub(crate) fn clear_tid_on_exit() {
     let addr = with_thread(|t| t.clear_tid);
     if addr != 0 {
-        let _ = HostMem.write_u32(addr, 0);
+        // Under HVF the word is a guest address, so it goes through the guest memory.
+        if crate::hvf::active() {
+            let _ = crate::hvf::lock_mem().write_u32(addr, 0);
+        } else {
+            let _ = HostMem.write_u32(addr, 0);
+        }
         runtime().futex.wake(addr, 1, FUTEX_BITSET_MATCH_ANY);
     }
 }

@@ -2214,7 +2214,7 @@ impl Process {
                 }
                 // The host's answer is the guest's: swallowing it would make the advice number
                 // untestable. Every errno `madvise` returns means the same on both.
-                match sys::madvise_range(addr, len as usize, host) {
+                match mem.madvise(addr, len as usize, host) {
                     Ok(()) => SysResult::Value(0),
                     Err(e) => SysResult::Value(guest_errno(e)),
                 }

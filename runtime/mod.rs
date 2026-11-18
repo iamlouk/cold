@@ -613,9 +613,9 @@ pub(crate) struct Process {
     ///
     /// TODO(threads): join on the guest's `pthread_join`, so a loop creating threads does not
     /// grow this map without bound.
-    threads: HashMap<u64, HostThread>,
+    pub(crate) threads: HashMap<u64, HostThread>,
     /// The main thread's host handle, so `tgkill` can address it.
-    main_handle: HostThread,
+    pub(crate) main_handle: HostThread,
     /// Set by `exit_group`, which ends the process rather than one thread.
     exit_group: bool,
     /// Set by `exit_group` so every other thread ends at its next trap.
@@ -625,7 +625,7 @@ pub(crate) struct Process {
     /// The page holding cold's own implementations of guest symbols, or 0. See [`NATIVE_SYMBOLS`].
     native_base: u64,
     /// The threads asleep on each futex word.
-    futex: FutexTable,
+    pub(crate) futex: FutexTable,
     /// Syscalls cold has already warned about, so a hot one does not flood stderr.
     warned: std::collections::HashSet<u64>,
     /// The guest's `prctl(PR_SET_NAME)` string, 16 bytes NUL-padded. Only `PR_GET_NAME` reads it.
@@ -637,33 +637,33 @@ pub(crate) struct Process {
     /// The descriptor table an exec'd image inherits, as guest fd -> host fd. `None` for a fresh load.
     inherit_fds: Option<Vec<(u64, i32)>>,
     /// Set in a process this one forked: it loaded nothing, so it prints no report.
-    forked: bool,
+    pub(crate) forked: bool,
 }
 
 /// The half of the loader's state that belongs to one thread. One per host thread, in a
 /// thread-local, so a guest thread's `rt_sigprocmask` cannot change another's.
 pub(crate) struct Thread {
     /// This thread's guest tid, or [`MAIN_TID`] for the main thread. Read it through [`Thread::tid`].
-    tid: u64,
+    pub(crate) tid: u64,
     /// Where to clear this thread's tid when it exits. `pthread_join` waits on this word.
-    clear_tid: u64,
+    pub(crate) clear_tid: u64,
     /// The guest's blocked mask, one bit per Linux signal number. A blocked signal is held in `sig_pending`.
-    sig_blocked: u64,
+    pub(crate) sig_blocked: u64,
     /// Signals that arrived while blocked, waiting for `rt_sigprocmask`.
-    sig_pending: u64,
+    pub(crate) sig_pending: u64,
     /// The guest's alternate stack, if it set one.
-    sig_altstack: Option<GuestAltStack>,
+    pub(crate) sig_altstack: Option<GuestAltStack>,
     /// The frame a running guest handler will `rt_sigreturn` from, or 0. Frames chain through
     /// [`SIGFRAME_PREV`], so a handler interrupted by another signal returns to the right one.
-    sig_frame: u64,
+    pub(crate) sig_frame: u64,
     /// This thread's thread pointer, or `None` for the main thread, whose pointer lives
     /// in [`Process::tp`]. `None` rather than 0, because `clone(CLONE_SETTLS, …, tls = 0)`
     /// gives a child a pointer of literally zero.
-    tp: Option<u64>,
+    pub(crate) tp: Option<u64>,
     /// The register file this thread starts with, or 0 once it has started. Linux gives a `clone`
     /// child the parent's registers, and glibc's wrapper passes the start routine and its argument
     /// in x0/x1 across the `svc`.
-    start_regs: u64,
+    pub(crate) start_regs: u64,
 }
 
 impl Thread {
@@ -693,6 +693,24 @@ impl Thread {
     /// Whether this is the thread that started the guest.
     fn is_main(&self) -> bool {
         self.tid == MAIN_TID
+    }
+
+    /// A `clone` child's starting state, handed over through `ChildStart`.
+    pub(crate) fn for_child(
+        tid: u64,
+        clear_tid: u64,
+        sig_blocked: u64,
+        tp: Option<u64>,
+        start_regs: u64,
+    ) -> Thread {
+        Thread {
+            tid,
+            clear_tid,
+            sig_blocked,
+            tp,
+            start_regs,
+            ..Thread::new()
+        }
     }
 }
 
@@ -747,40 +765,40 @@ pub(crate) enum SysResult {
 /// *itself*, so the new argv, environment and descriptors travel as command-line arguments.
 pub(crate) struct ExecOp {
     /// cold's own binary.
-    exe: PathBuf,
+    pub(crate) exe: PathBuf,
     /// The new cold's argument vector, `argv[0]` included.
-    argv: Vec<String>,
+    pub(crate) argv: Vec<String>,
     /// The guest's environment, which becomes the new cold's own.
-    envp: Vec<String>,
+    pub(crate) envp: Vec<String>,
 }
 
 /// A `clone` that needs a host thread. Everything is copied out of the guest in `translate`, so it
 /// needs no lock and no guest memory.
 pub(crate) struct CloneOp {
     /// The child's stack pointer.
-    sp: u64,
+    pub(crate) sp: u64,
     /// Where the parent writes the child's tid (`CLONE_PARENT_SETTID`), or 0.
-    parent_tid: u64,
+    pub(crate) parent_tid: u64,
     /// Where the child's own tid is written (`CLONE_CHILD_SETTID`), or 0. The *parent*
     /// writes it, before the thread starts.
-    child_tid: u64,
+    pub(crate) child_tid: u64,
     /// Where the child clears its tid on exit (`CLONE_CHILD_CLEARTID`), or 0.
-    clear_tid: u64,
+    pub(crate) clear_tid: u64,
     /// The signal mask the child inherits, which is the parent's.
-    sig_blocked: u64,
+    pub(crate) sig_blocked: u64,
     /// The child's thread pointer (`CLONE_SETTLS`), or `None` to inherit. `Some(0)` is a real request for zero.
-    tls: Option<u64>,
+    pub(crate) tls: Option<u64>,
 }
 
 /// What a new guest thread needs to start, handed to it through `pthread_create`'s argument.
 pub(crate) struct ChildStart {
     /// Everything the guest asked for, copied out of the trap.
-    op: CloneOp,
-    tid: u64,
+    pub(crate) op: CloneOp,
+    pub(crate) tid: u64,
     /// The shared entry stub, filled in by `create_thread`.
-    stub: u64,
+    pub(crate) stub: u64,
     /// The parent's register file, leaked for the child. See [`THREAD_REGS`].
-    regs: u64,
+    pub(crate) regs: u64,
 }
 
 /// How many `u64`s a thread's starting register file holds: x0..x30, then sp, then pc. Linux copies
@@ -1366,7 +1384,7 @@ pub(crate) fn run_guest(
     let hook = install_dlfcn_hook(&rt.images, &rt.global, mem)?;
 
     // The stub gets its own JIT page: XNU allows only one non-contiguous RX seal per JIT mapping.
-    let stub_addr = emit_code(mem, &aarch64::entry_stub(entry, stack_top, inits))?;
+    let stub_addr = emit_code(mem, &aarch64::entry_stub(entry, stack_top, inits, None))?;
 
     if sys::debug_enabled() {
         eprintln!(
@@ -1392,33 +1410,117 @@ pub(crate) fn run_guest(
     Ok((code, rtld.slots))
 }
 
+/// Run a loaded guest under HVF. This mirrors [`run_guest`] minus the trap machinery: the
+/// entry stub is guest code the vCPU starts at, not a host function, and there is no SIGTRAP
+/// handler to install.
+///
+/// The `dlfcn` hook is trap-based, so it is not installed: a guest that reaches `dlopen`
+/// through libc's `_rtld_global_ro` will not get cold's implementation yet.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn run_guest_hvf(
+    mut rt: Process,
+    entry: u64,
+    inits: &[u64],
+    guest_args: &[String],
+    env: &EnvSpec,
+    mem: &mut crate::hvf::HvfMem,
+) -> Result<(i32, usize), String> {
+    let stack_base = crate::mem::MemMap::alloc(mem, STACK_SIZE)?;
+    let stack_top = build_initial_stack(
+        stack_base,
+        guest_args,
+        &env.resolve(),
+        rt.images[0].bias + rt.images[0].ehdr.phoff,
+        rt.images[0].ehdr.phnum as u64,
+        entry,
+        mem,
+    )?;
+    let rtld = setup_rtld_global(&rt.images, &rt.global, stack_top, mem)?;
+    for (img, &map) in rt.images.iter_mut().zip(&rtld.maps) {
+        img.map = map;
+    }
+    rt.rtld_global = rtld.addr;
+    rt.stack_top = stack_top;
+    let tp = rt.tp;
+
+    // The stub sets SP, runs the initialisers and branches to the entry, so the vCPU can
+    // start at it directly.
+    // Under HVF cold cannot call `__libc_early_init` on the host (it is guest
+    // code), so the entry stub calls it in the VM instead.
+    let early_init = crate::rtld::sym_addr(&rt.images, &rt.global, "__libc_early_init");
+    let stub = emit_code(mem, &aarch64::entry_stub(entry, stack_top, inits, early_init))?;
+    let vectors = crate::hvf::install_vector_page(mem)?;
+    // The vector page and the SP_EL1 scratch are EL1-only pages: HVF faults EL1
+    // instruction fetches from EL0-writable (AP=0b01) pages, so they map AP=0b00.
+    let ttbr0 = crate::hvf::install_identity_map(mem, &[vectors.vbar, vectors.scratch])?;
+    let start = crate::hvf::HvfStart {
+        entry: stub,
+        sp: stack_top,
+        tp,
+        vbar: vectors.vbar,
+        trampoline: vectors.trampoline,
+        scratch_top: vectors.scratch_top,
+        ttbr0,
+    };
+    // Publish the guest memory into the process-global VM, then hand the memory itself to
+    // the global slot every guest thread's host thread reads it through.
+    crate::hvf::vm_create()?;
+    mem.publish_all()?;
+    *crate::hvf::HVF_MEM.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(std::mem::replace(mem, crate::hvf::HvfMem::new()));
+    crate::hvf::HVF_START.set(start.clone()).ok();
+    crate::hvf::HVF_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
+    runtime().start(rt);
+    let mut vcpu = crate::hvf::Vcpu::create()?;
+    crate::hvf::register_vcpu_pub(vcpu.id());
+    let start = crate::hvf::HVF_START.get().expect("just installed");
+    crate::hvf::setup_vcpu(&mut vcpu, start, stack_top, tp, stub);
+    let code = crate::hvf::run_vcpu(&mut vcpu, start)?;
+    crate::hvf::unregister_vcpu_pub(vcpu.id());
+    vcpu.destroy()?;
+    crate::hvf::vm_destroy()?;
+    crate::hvf::lock_mem().unpublish();
+    Ok((code, rtld.slots))
+}
+
 /// A new guest thread's first frame. It runs on the host thread `pthread_create` made, so it is
 /// ordinary context. Its own `run_guest_body` is what `_exit` jumps back to, which keeps one
 /// thread's exit from taking the process down; a crash here must not jump.
-extern "C" fn child_entry(arg: *mut c_void) -> *mut c_void {
+pub(crate) extern "C" fn child_entry(arg: *mut c_void) -> *mut c_void {
     // SAFETY: `create_thread` leaked this box for exactly this thread.
     let start = unsafe { Box::from_raw(arg as *mut ChildStart) };
     THREAD.with(|t| {
-        *t.borrow_mut() = Thread {
-            tid: start.tid,
-            clear_tid: start.op.clear_tid,
-            sig_blocked: start.op.sig_blocked,
-            tp: start.op.tls,
-            start_regs: start.regs,
-            ..Thread::new()
+        *t.borrow_mut() = Thread::for_child(
+            start.tid,
+            start.op.clear_tid,
+            start.op.sig_blocked,
+            start.op.tls,
+            start.regs,
+        )
+    });
+    let code = if crate::hvf::active() {
+        // The HVF backend: the child runs on its own vCPU in the shared VM, not on a
+        // host trap handler.
+        match crate::hvf::run_child(start.regs, start.op.tls) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("error: guest thread {}: {e}", start.tid);
+                1
+            }
         }
-    });
-    CHILD_ENTRY.with(|c| {
-        c.set(ChildEntry {
-            stub: start.stub,
-            regs: start.regs,
-        })
-    });
-    let code = match sys::run_guest_body(enter_child, sys::JumpTarget::Thread) {
-        Ok(code) => code,
-        Err(e) => {
-            eprintln!("error: guest thread {}: {e}", start.tid);
-            1
+    } else {
+        CHILD_ENTRY.with(|c| {
+            c.set(ChildEntry {
+                stub: start.stub,
+                regs: start.regs,
+            })
+        });
+        match sys::run_guest_body(enter_child, sys::JumpTarget::Thread) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("error: guest thread {}: {e}", start.tid);
+                1
+            }
         }
     };
     clear_tid_on_exit();
