@@ -70,3 +70,15 @@
 
 ; EXEC_FAIL_AARCH64: {{^}}execfail{{$}}
 ; EXEC_FAIL_AARCH64: guest exit code: 0
+
+; ---- exec-fail-wrong-arch.test ----
+; An ELF for a *different* arch is still ENOEXEC, not a re-exec into cold: cold only
+; injects itself as the wrapper when the execed image is a Linux ELF of the guest's own
+; arch. The fixture is a valid ELF header naming EM_RISCV (0xf3), exec'd from an aarch64
+; guest.
+; RUN: %python -c "import sys; sys.stdout.buffer.write(bytes([0x7f])+b'ELF'+bytes([2,1,1,0])+bytes(9)+bytes([0xf3,0x00])+bytes(2))" > %t.d/riscv.elf
+; RUN: chmod +x %t.d/riscv.elf
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/execfail.elf -- %t.d/missing %t.d/noexec %t.d/riscv.elf | %FileCheck %s --check-prefix=EXEC_FAIL_ARCH
+
+; EXEC_FAIL_ARCH: {{^}}execfail{{$}}
+; EXEC_FAIL_ARCH: guest exit code: 0

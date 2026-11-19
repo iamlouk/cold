@@ -716,9 +716,18 @@ impl Process {
         if st.st_mode & 0o111 == 0 {
             return Err(LINUX_EACCES);
         }
-        // The new cold would refuse a non-ELF with a loader error the guest cannot recover from.
-        let mut magic = [0u8; 4];
-        if sys::read_at_path(host, &mut magic).is_err() || magic != *b"\x7fELF" {
+        // The new cold would refuse a non-ELF — or an ELF for another arch — with a loader
+        // error the guest cannot recover from. Linux answers ENOEXEC for both, and only a
+        // Linux ELF of the guest's own arch may go through cold's re-exec wrapper at all.
+        let mut hdr = [0u8; 20];
+        if sys::read_at_path(host, &mut hdr).is_err() || &hdr[..4] != b"\x7fELF" {
+            return Err(LINUX_ENOEXEC);
+        }
+        let machine = u16::from_le_bytes([hdr[18], hdr[19]]);
+        let Some(arch) = self.arch() else {
+            return Err(LINUX_ENOEXEC);
+        };
+        if machine != arch.machine() {
             return Err(LINUX_ENOEXEC);
         }
         // Drop the terminator: the new cold takes a path, not a C string.
