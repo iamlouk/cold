@@ -50,6 +50,19 @@ fn main() {
         .expect("cannot write the Hypervisor bindings");
     println!("cargo:rustc-link-lib=framework=Hypervisor");
 
+    // Keep the `os_log` interposition (sys.rs) from dead-stripping: the linker would
+    // otherwise remove the unreferenced `#[no_mangle]` symbols and Hypervisor.framework's
+    // calls would bind to the real libsystem_trace ones.
+    for sym in [
+        "_os_log_create",
+        "_os_log_release",
+        "_os_log_with_type",
+        "_os_log",
+        "_os_log_enabled",
+    ] {
+        println!("cargo:rustc-link-arg=-Wl,-u,{sym}");
+    }
+
     // Embed the hypervisor entitlement at link time as the `__TEXT,__entitlements`
     // section AND write it to OUT_DIR: a plain ad-hoc `codesign -s -` drops the embedded
     // section (measured: HV_DENIED despite it), so signing must still pass

@@ -219,6 +219,35 @@ impl Engine for HvfEngine<'_> {
         if trace() {
             eprintln!("[hvf] fork_host -> {pid}");
         }
+        // TEMP DEBUG: in the child, probe the REAL os_log_create via dlsym before any
+        // HVF call: if this crashes, the os_log registry is corrupt at fork time.
+        if pid == 0 && std::env::var_os("COLD_HVF_CHILDLOG").is_some() {
+            extern "C" { fn dlsym(handle: *mut std::ffi::c_void, symbol: *const i8) -> *mut std::ffi::c_void; }
+            type OsLogCreate = unsafe extern "C" fn(*const i8, *const i8) -> *mut std::ffi::c_void;
+            let real = unsafe { dlsym(-1isize as *mut std::ffi::c_void, b"os_log_create\0".as_ptr() as *const i8) };
+            sys::write_str(2, &format!("[child] real os_log_create = {real:p}\n"));
+            if !real.is_null() {
+                let log = unsafe { real(b"cold.probe\0".as_ptr() as *const i8, b"probe\0".as_ptr() as *const i8) };
+                sys::write_str(2, &format!("[child] probe os_log_create -> {log:p}\n"));
+            }
+        }
+        // TEMP DEBUG: in the child, log the first fatal signal with the fault address
+        // and the guest regions, to see whether the bad pointer is a guest IPA.
+        if pid == 0 && std::env::var_os("COLD_HVF_CHILDLOG").is_some() {
+            extern "C" fn dbg_sig(sig: i32, info: *mut std::ffi::c_void, uc: *mut std::ffi::c_void) {
+                let pc = sys::uc_get(uc, sys::UC_PC);
+                let si_addr = unsafe { std::ptr::read_unaligned((info as *const u8).add(24) as *const u64) };
+                sys::write_str(2, &format!("[child] sig {sig} pc={pc:#x} si_addr={si_addr:#x}\n"));
+                let mem = lock_mem();
+                for (s, e) in mem.guest_maps() {
+                    sys::write_str(2, &format!("[child]   guest map {s:#x}..{e:#x}\n"));
+                }
+                sys::write_str(2, &format!("[child]   regions={:?}\n", mem.region_list()));
+                sys::exit_now(128 + sig);
+            }
+            let _ = sys::install_guest_signal(11, dbg_sig);
+            let _ = sys::install_guest_signal(7, dbg_sig);
+        }
         // Both sides rebuild their own VM from the inherited COW pages: re-map the
         // existing host pages, do not allocate new ones.
         if trace() { eprintln!("[hvf] fork: vm_create pid={pid}"); }

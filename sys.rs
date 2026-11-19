@@ -809,6 +809,38 @@ pub fn mmap_rw(len: usize) -> Result<usize, String> {
 }
 
 // ---------------------------------------------------------------------------
+// `os_log` interposition: a Hypervisor.framework + `fork` workaround.
+//
+// `hv_vcpu_create` calls `os_log_create`, and in a process forked after os_log was used,
+// the registry walk inside it (`_os_log_find`) segfaults in the child — intermittently,
+// killing the forked guest with SIGSEGV. The main executable's symbols interpose for every
+// dylib, so these definitions make `os_log` a no-op process-wide: cold does not consume
+// HVF's logs, and logging is best-effort, so dropping it is safe. (Variadic `os_log_*`
+// entry points cannot be defined in stable Rust; a fixed-signature no-op is ABI-compatible
+// here because the extra variadic arguments are simply not read.)
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+extern "C" fn os_log_create(_subsystem: *const i8, _category: *const i8) -> *mut c_void {
+    static DUMMY: [u8; 64] = [0; 64];
+    DUMMY.as_ptr() as *mut c_void
+}
+
+#[no_mangle]
+extern "C" fn os_log_release(_log: *mut c_void) {}
+
+#[no_mangle]
+extern "C" fn os_log_with_type(_log: *mut c_void, _type: u8, _format: *const i8) {}
+
+#[no_mangle]
+extern "C" fn os_log(_log: *mut c_void, _format: *const i8) {}
+
+#[no_mangle]
+extern "C" fn os_log_enabled(_log: *mut c_void) -> u8 {
+    0
+}
+
+// ---------------------------------------------------------------------------
 // The guest's view of the host: memory mappings and file descriptors.
 //
 // Every one of these returns the host's `errno`; `runtime.rs` turns Darwin's into Linux's.
