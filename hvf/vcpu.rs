@@ -279,6 +279,10 @@ impl HvfRegs {
         self.set_sys(HV_SYS_REG_CPACR_EL1, v);
     }
 
+    pub fn cpacr(&self) -> u64 {
+        self.get_sys(HV_SYS_REG_CPACR_EL1)
+    }
+
     pub fn esr(&self) -> u64 {
         self.get_sys(HV_SYS_REG_ESR_EL1)
     }

@@ -31,6 +31,10 @@ struct Region {
 pub struct HvfMem {
     regions: Vec<Region>,
     next_ipa: u64,
+    /// Guest-granular (4 KiB, unrounded) record of what the guest has mapped, like the native
+    /// backend's mapping registry. A MAP_FIXED request over a partially covered host page must
+    /// consult this, not the host-page regions: a hole inside a host page counts as unmapped.
+    maps: Vec<(u64, u64)>,
     /// Whether a VM exists, so a new region has to be mapped as it is created.
     live: bool,
 }
@@ -40,8 +44,45 @@ impl HvfMem {
         Self {
             regions: Vec::new(),
             next_ipa: IPA_BASE,
+            maps: Vec::new(),
             live: false,
         }
+    }
+
+    /// Record a guest-granular mapped range, merging neighbours.
+    fn register_guest_range(&mut self, start: u64, end: u64) {
+        self.unregister_guest_range(start, end);
+        self.maps.push((start, end));
+        self.maps.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(self.maps.len());
+        for &(s, e) in &self.maps {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        self.maps = merged;
+    }
+
+    /// Remove a guest-granular range from the record.
+    fn unregister_guest_range(&mut self, start: u64, end: u64) {
+        let mut kept = Vec::with_capacity(self.maps.len() + 2);
+        for &(s, e) in &self.maps {
+            if e <= start || s >= end {
+                kept.push((s, e));
+                continue;
+            }
+            if s < start {
+                kept.push((s, start));
+            }
+            if e > end {
+                kept.push((end, e));
+            }
+        }
+        self.maps = kept;
     }
 
     /// The host page size, which is also the granularity `hv_vm_map` accepts.
@@ -57,6 +98,9 @@ impl HvfMem {
             "region {ipa:#x}..{:#x} overlaps an existing one",
             ipa + len
         );
+        if std::env::var_os("COLD_HVF_MAPDBG").is_some() {
+            eprintln!("mapdbg carve {ipa:#x} len={len:#x} prot={prot:#x} live={}", self.live);
+        }
         let host = vm_allocate(len as usize)
             .map_err(|e| format!("hv_vm_allocate({len:#x}) failed: {e}"))?;
         self.regions.push(Region { ipa, host, len, prot });
@@ -70,6 +114,33 @@ impl HvfMem {
             self.publish(ipa, len, prot)?;
         }
         Ok(())
+    }
+
+    /// The guest-granular mapping record (debug dumps).
+    pub fn guest_maps(&self) -> &[(u64, u64)] {
+        &self.maps
+    }
+
+    /// The host-page regions (debug dumps).
+    pub fn region_list(&self) -> Vec<String> {
+        self.regions
+            .iter()
+            .map(|r| format!("{:#x}..{:#x} prot={:#x}", r.ipa, r.ipa + r.len, r.prot))
+            .collect()
+    }
+
+    /// Whether a VM exists (debug dumps).
+    pub fn is_live(&self) -> bool {
+        self.live
+    }
+
+    /// Whether the guest's mapping record covers any of `start..end`. An empty range is
+    /// never covered, even at a point inside a larger recorded mapping.
+    fn any_mapped(&self, start: u64, end: u64) -> bool {
+        if start >= end {
+            return false;
+        }
+        self.maps.iter().any(|&(s, e)| s < end && e > start)
     }
 
     /// Map one range into the VM.
@@ -220,6 +291,7 @@ impl MemMap for HvfMem {
     }
 
     fn alloc(&mut self, len: usize) -> Result<u64, String> {
+        self.register_guest_range(self.next_ipa, self.next_ipa + len as u64);
         let len = round_up(len as u64, self.page());
         let ipa = self.next_ipa;
         assert!(
@@ -237,6 +309,7 @@ impl MemMap for HvfMem {
     }
 
     fn reserve(&mut self, addr: u64, len: usize) -> Result<u64, String> {
+        self.register_guest_range(addr, addr + len as u64);
         let len = round_up(len as u64, self.page());
         assert!(addr % self.page() == 0, "reserve({addr:#x}) is not page-aligned");
         self.carve(addr, len, PROT_READ | PROT_WRITE)?;
@@ -251,6 +324,7 @@ impl MemMap for HvfMem {
         // The request end before rounding: a MAP_FIXED request that covers only part of a
         // host page must leave that page alone, like the native `map_fixed` does.
         let req_end = addr + len as u64;
+        let raw_len = len as u64;
         let len = round_up(len as u64, self.page());
         let ipa = if flags & MAP_FIXED != 0 {
             assert!(addr % self.page() == 0, "MAP_FIXED at {addr:#x} is not page-aligned");
@@ -258,13 +332,29 @@ impl MemMap for HvfMem {
             let page = self.page();
             let mut p = first;
             while p < last {
-                if p >= addr && p + page <= req_end {
-                    if self.live {
-                        vm_unmap(p, page as usize)
-                            .map_err(|e| format!("hv_vm_unmap({p:#x}, {page:#x}) failed: {e}"))?;
+                let covered_end = (p + page).min(req_end);
+                if covered_end > p.max(addr) {
+                    // Like the native `map_fixed`: remapping a partially covered host page
+                    // would take away the parts the request does not name, so skip it only
+                    // when those parts belong to an existing mapping.
+                    let whole = p >= addr && p + page <= req_end;
+                    let shared = !whole
+                        && (self.any_mapped(p, p.max(addr)) || self.any_mapped(covered_end, p + page));
+                    if std::env::var_os("COLD_HVF_MAPDBG").is_some() {
+                        eprintln!(
+                            "mapdbg fixed p={p:#x} page={page:#x} req=[{addr:#x},{req_end:#x}) whole={whole} shared={shared} maps={:?}",
+                            self.maps.iter().map(|&(s, e)| (format!("{s:#x}"), format!("{e:#x}"))).collect::<Vec<_>>()
+                        );
                     }
-                    self.punch(p, p + page);
-                    self.carve(p, page, prot)?;
+                    if !shared {
+                        if self.live {
+                            vm_unmap(p, page as usize)
+                                .map_err(|e| format!("hv_vm_unmap({p:#x}, {page:#x}) failed: {e}"))?;
+                        }
+                        self.punch(p, p + page);
+                        self.carve(p, page, prot)?;
+                        self.register_guest_range(p.max(addr), covered_end);
+                    }
                 }
                 p += page;
             }
@@ -277,11 +367,16 @@ impl MemMap for HvfMem {
         // `MAP_SHARED` and `MAP_PRIVATE` differ only for file-backed mappings, and cold
         // fills those in itself, so both are anonymous here.
         let _ = (MAP_SHARED, MAP_PRIVATE, MAP_NORESERVE);
+        if std::env::var_os("COLD_HVF_MAPDBG").is_some() {
+            eprintln!("mapdbg anon -> {ipa:#x} len={raw_len:#x} prot={prot:#x}");
+        }
+        self.register_guest_range(ipa, ipa + raw_len);
         self.carve(ipa, len, prot)?;
         Ok(ipa)
     }
 
     fn unmap_guest(&mut self, addr: u64, len: usize) -> Result<(), String> {
+        self.unregister_guest_range(addr, addr + len as u64);
         let len = round_up(len as u64, self.page());
         if self.live {
             vm_unmap(addr, len as usize)

@@ -154,7 +154,9 @@ impl Engine for HvfEngine<'_> {
             sysregs[6] = 0; // tpidr_el0 is read below
             sysregs[7] = r.mair();
             sysregs[8] = r.tcr();
-            sysregs[9] = 0;
+            // A fresh vCPU resets CPACR_EL1 (FPEN=0b00), which traps every guest SIMD
+            // instruction with EC=0x07 — the fork child spun there after the rebuild.
+            sysregs[9] = r.cpacr();
         }
         {
             let r = self.vcpu.regs();
@@ -218,6 +220,7 @@ impl Engine for HvfEngine<'_> {
             r.set_tpidr(sysregs[6]);
             r.set_mair(sysregs[7]);
             r.set_tcr(sysregs[8]);
+            r.set_cpacr(sysregs[9]);
         }
         *self.vcpu = vcpu;
         if std::env::var_os("COLD_HVF_TRACE").is_some() {
@@ -247,6 +250,9 @@ impl Engine for HvfEngine<'_> {
         unregister_vcpu(old_id);
         let _ = vm_destroy();
         lock_mem().unpublish();
+        if std::env::var_os("COLD_HVF_TRACE").is_some() {
+            eprintln!("[hvf] execv {:?} envp_len={}", op.argv, op.envp.len());
+        }
         guest_errno(sys::execv(&op.exe, &op.argv, &op.envp))
     }
 }
@@ -480,6 +486,10 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart) -> Result<i32, String> {
                             "[hvf] abort pc={:#x} far={fault:#x} synd={syndrome:#x} ttbr0={ttbr0:#x} l1e={l1e:#x} l2e={l2e:#x} l3e={l3e:#x}",
                             regs.pc()
                         );
+                        for (s, e) in mem.guest_maps() {
+                            eprintln!("[hvf]   map {s:#x}..{e:#x}");
+                        }
+                        eprintln!("[hvf]   pid={} live={} regions={:?}", std::process::id(), mem.is_live(), mem.region_list());
                     }
                     return Ok(128 + LINUX_SIGSEGV as i32);
                 }
