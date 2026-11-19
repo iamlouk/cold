@@ -1,0 +1,9 @@
+; busybox ash reports a missing command cleanly ("not found", exit 127) in host-following
+; fs mode, and a host-native executable exec'd by the guest runs directly on the host.
+; REQUIRES: busybox
+;
+; RUN: %coldok run %examples/busybox sh -c 'nosuchappletxyz' 2>&1 | %FileCheck %s --check-prefix=MISSING
+; RUN: %coldok run %examples/busybox sh -c 'echo piped | /bin/cat' 2>&1 | %FileCheck %s --check-prefix=HOSTEXEC
+
+; MISSING: not found
+; HOSTEXEC: {{^}}piped{{$}}

@@ -275,8 +275,8 @@ impl Engine for HvfEngine<'_> {
         unregister_vcpu(old_id);
         let _ = vm_destroy();
         lock_mem().unpublish();
-        if trace() {
-            eprintln!("[hvf] execv {:?} envp_len={}", op.argv, op.envp.len());
+        if let Some(host) = &op.host_image {
+            return crate::runtime::engine::exec_host_image(host, &op);
         }
         guest_errno(sys::execv(&op.exe, &op.argv, &op.envp))
     }

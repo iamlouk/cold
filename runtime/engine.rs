@@ -122,9 +122,24 @@ impl Engine for NativeEngine {
     }
 
     fn exec(&mut self, op: ExecOp) -> u64 {
+        if let Some(host) = &op.host_image {
+            return exec_host_image(host, &op);
+        }
         // Only reached on failure: `execv` replaces the image on success.
         guest_errno(sys::execv(&op.exe, &op.argv, &op.envp))
     }
+}
+
+/// A host-native image: place the guest's descriptors at the guest's numbers, then exec it
+/// directly — no cold wrapper, the host program sees the host filesystem. Only reached on
+/// failure: `execv` replaces the image on success.
+pub(crate) fn exec_host_image(host: &str, op: &ExecOp) -> u64 {
+    for &(guest, host_fd) in &op.fds {
+        if let Ok(g) = i32::try_from(guest) {
+            let _ = sys::dup2_fd(host_fd, g);
+        }
+    }
+    guest_errno(sys::execv(std::path::Path::new(host), &op.argv, &op.envp))
 }
 
 /// The rv64 interpreter: no signal frame and no host threads, so the hard arms are refused.

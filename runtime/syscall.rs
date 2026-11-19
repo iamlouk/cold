@@ -654,6 +654,44 @@ pub(crate) fn write_stat(mem: &mut dyn Mem, addr: u64, st: &sys::DarwinStat) -> 
     }
 }
 
+/// What an exec target is, from its first bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImageKind {
+    /// A Linux ELF for the guest's arch: cold re-execs itself as the wrapper.
+    LinuxElf,
+    /// A host-native executable (Mach-O): exec it directly on the host.
+    HostNative,
+    /// Anything else: ENOEXEC, like Linux.
+    NotExecutable,
+}
+
+/// Classify `path` by its magic bytes. `arch` is the guest's arch; `None` before load.
+fn classify_image(path: &str, arch: Option<crate::arch::ArchKind>) -> ImageKind {
+    let mut hdr = [0u8; 20];
+    if sys::read_at_path(path.as_ref(), &mut hdr).is_err() {
+        return ImageKind::NotExecutable;
+    }
+    if &hdr[..4] == b"\x7fELF" {
+        let machine = u16::from_le_bytes([hdr[18], hdr[19]]);
+        return match arch {
+            Some(a) if a.machine() == machine => ImageKind::LinuxElf,
+            _ => ImageKind::NotExecutable,
+        };
+    }
+    // Mach-O: 32/64-bit magic, either byte order, plus the fat-binary magic.
+    const MACHO: [&[u8]; 4] = [
+        &[0xce, 0xfa, 0xed, 0xfe],
+        &[0xcf, 0xfa, 0xed, 0xfe],
+        &[0xfe, 0xed, 0xfa, 0xce],
+        &[0xfe, 0xed, 0xfa, 0xcf],
+    ];
+    if MACHO.iter().any(|m| &hdr[..4] == *m) || &hdr[..4] == &[0xca, 0xfe, 0xba, 0xbe] {
+        return ImageKind::HostNative;
+    }
+    ImageKind::NotExecutable
+}
+
+
 impl Process {
     /// `execve`: re-exec cold with the guest's new image. Everything the host call needs is copied
     /// out here, under the lock, so `execv` runs with nothing held.
@@ -681,8 +719,29 @@ impl Process {
             Ok(v) => v,
             Err(e) => return SysResult::Value(errno(e)),
         };
+        let fds = self.exec_fds();
         // The guest's argv[0] is its own; the image path is only the fallback.
         let argv0 = guest_argv.first().cloned().unwrap_or_else(|| image.clone());
+        // What kind of image is this? Only a Linux ELF of the guest's own arch goes through
+        // cold's re-exec wrapper; a host-native executable is exec'd directly; anything else
+        // is ENOEXEC, like Linux.
+        let host_image = match classify_image(&image, self.arch()) {
+            ImageKind::LinuxElf => None,
+            ImageKind::HostNative => Some(image.clone()),
+            ImageKind::NotExecutable => return SysResult::Value(errno(LINUX_ENOEXEC)),
+        };
+        if host_image.is_some() {
+            // The host program inherits the guest's descriptors at the guest's numbers.
+            let mut argv = vec![argv0];
+            argv.extend(guest_argv.into_iter().skip(1));
+            return SysResult::Exec(ExecOp {
+                exe: spec.exe,
+                argv,
+                envp,
+                fds,
+                host_image,
+            });
+        }
         let mut cold_argv = vec![spec.exe.display().to_string(), "load".to_string()];
         cold_argv.extend(spec.flags.iter().cloned());
         cold_argv.push("--run".to_string());
@@ -690,7 +749,7 @@ impl Process {
         cold_argv.push(argv0);
         // The descriptor table travels as guest=host pairs. `O_CLOEXEC` needs no bookkeeping: cold
         // already set `FD_CLOEXEC`, so `execv` closes it.
-        for (guest, host) in self.exec_fds() {
+        for (guest, host) in &fds {
             cold_argv.push("--inherit-fd".to_string());
             cold_argv.push(format!("{guest}={host}"));
         }
@@ -702,7 +761,7 @@ impl Process {
         }
         cold_argv.push(image);
         cold_argv.extend(guest_argv.into_iter().skip(1));
-        SysResult::Exec(ExecOp { exe: spec.exe, argv: cold_argv, envp })
+        SysResult::Exec(ExecOp { exe: spec.exe, argv: cold_argv, envp, fds, host_image })
     }
 
     /// The host path `path` names, if `execve` could run it, or the errno Linux would give.
@@ -716,21 +775,7 @@ impl Process {
         if st.st_mode & 0o111 == 0 {
             return Err(LINUX_EACCES);
         }
-        // The new cold would refuse a non-ELF — or an ELF for another arch — with a loader
-        // error the guest cannot recover from. Linux answers ENOEXEC for both, and only a
-        // Linux ELF of the guest's own arch may go through cold's re-exec wrapper at all.
-        let mut hdr = [0u8; 20];
-        if sys::read_at_path(host, &mut hdr).is_err() || &hdr[..4] != b"\x7fELF" {
-            return Err(LINUX_ENOEXEC);
-        }
-        let machine = u16::from_le_bytes([hdr[18], hdr[19]]);
-        let Some(arch) = self.arch() else {
-            return Err(LINUX_ENOEXEC);
-        };
-        if machine != arch.machine() {
-            return Err(LINUX_ENOEXEC);
-        }
-        // Drop the terminator: the new cold takes a path, not a C string.
+        // Drop the terminator: the caller takes a path, not a C string.
         Ok(host[..host.len() - 1].to_vec())
     }
 

@@ -39,7 +39,7 @@ use simrv64i::Memory;
 
 // Split by what owns the state. These reach back through `super::*`.
 mod dlopen;
-mod engine;
+pub(crate) mod engine;
 mod fs;
 mod native;
 mod regs;
@@ -761,15 +761,21 @@ pub(crate) enum SysResult {
     Exec(ExecOp),
 }
 
-/// An `execve`, with everything the host call needs copied out of the guest. cold re-execs
-/// *itself*, so the new argv, environment and descriptors travel as command-line arguments.
+/// An `execve`, with everything the host call needs copied out of the guest. For a Linux ELF
+/// of the guest's arch, cold re-execs *itself*, so the new argv, environment and descriptors
+/// travel as command-line arguments. For a host-native image, `host_image` is set and the
+/// process execs it directly, with the descriptors placed at the guest's numbers.
 pub(crate) struct ExecOp {
     /// cold's own binary.
     pub(crate) exe: PathBuf,
-    /// The new cold's argument vector, `argv[0]` included.
+    /// The new program's argument vector, `argv[0]` included.
     pub(crate) argv: Vec<String>,
-    /// The guest's environment, which becomes the new cold's own.
+    /// The guest's environment, which becomes the new program's own.
     pub(crate) envp: Vec<String>,
+    /// Guest=host descriptor pairs, for a host-native exec.
+    pub(crate) fds: Vec<(u64, i32)>,
+    /// Set when the image is a host-native executable: exec it directly, no cold wrapper.
+    pub(crate) host_image: Option<String>,
 }
 
 /// A `clone` that needs a host thread. Everything is copied out of the guest in `translate`, so it

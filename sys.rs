@@ -173,6 +173,7 @@ extern "C" {
     fn close(fd: i32) -> i32;
     fn lseek(fd: i32, off: i64, whence: i32) -> i64;
     fn dup(fd: i32) -> i32;
+    fn dup2(oldfd: i32, newfd: i32) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     // Darwin has no `getdents64`, so a directory listing goes through `fdopendir`/`readdir`.
     fn readlinkat(dirfd: i32, path: *const u8, buf: *mut u8, n: usize) -> isize;
@@ -1003,6 +1004,14 @@ pub fn dup_fd(fd: i32) -> Result<i32, i32> {
         return Err(last_errno());
     }
     Ok(r)
+}
+
+/// `dup2(old, new)`: place `old` at host descriptor `new`, for a host-native exec.
+pub fn dup2_fd(old: i32, new: i32) -> Result<(), i32> {
+    if unsafe { dup2(old, new) } < 0 {
+        return Err(last_errno());
+    }
+    Ok(())
 }
 
 pub fn fstat_fd(fd: i32) -> Result<DarwinStat, i32> {
