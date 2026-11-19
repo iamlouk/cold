@@ -23,6 +23,10 @@ cold = os.environ.get("COLD_BIN", os.path.join(repo, "target", "debug", "cold"))
 # Real-world guests are too big to commit, so they live in ~/dev/sysroots and
 # `examples/` holds a symlink to each. A test that needs one says
 # `REQUIRES: <name>` and is skipped when the symlink does not resolve.
+import platform
+if platform.system() == "Darwin" and platform.machine() == "arm64":
+    config.available_features.add("macos-aarch64")
+
 for feature in ("busybox", "sysroot-alpine"):
     if os.path.exists(os.path.join(repo, "examples", feature)):
         config.available_features.add(feature)

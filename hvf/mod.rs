@@ -65,6 +65,77 @@ struct HvfEngine<'a> {
     pc: u64,
 }
 
+/// `COLD_HVF_TRACE=1`: one line per vCPU exit. Debug scaffolding, not for commit.
+fn trace() -> bool {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("COLD_HVF_TRACE").is_some())
+}
+
+
+/// A full register-file snapshot: x0..x30, sp, pc.
+fn snapshot_regs(r: &HvfRegs, sp: u64, pc: u64) -> [u64; THREAD_REGS] {
+    let mut saved = [0u64; THREAD_REGS];
+    for i in 0..NREGS {
+        saved[i] = r.get(i);
+    }
+    saved[THREAD_REGS_SP] = sp;
+    saved[THREAD_REGS_PC] = pc;
+    saved
+}
+
+/// Restore a [`snapshot_regs`] file into `r`.
+fn restore_regs(r: &mut HvfRegs, saved: &[u64; THREAD_REGS]) {
+    for (i, &v) in saved.iter().enumerate().take(NREGS) {
+        r.set(i, v);
+    }
+    r.set_sp(saved[THREAD_REGS_SP]);
+    r.set_pc(saved[THREAD_REGS_PC]);
+}
+
+/// The system registers a rebuilt vCPU must get back: a fresh vCPU resets these, and
+/// CPACR_EL1's reset (FPEN=0b00) traps every guest SIMD instruction with EC=0x07.
+#[derive(Clone, Copy)]
+struct SavedSysregs {
+    sp_el1: u64,
+    elr: u64,
+    spsr: u64,
+    vbar: u64,
+    ttbr0: u64,
+    sctlr: u64,
+    tpidr: u64,
+    mair: u64,
+    tcr: u64,
+    cpacr: u64,
+}
+
+fn snapshot_sysregs(r: &HvfRegs) -> SavedSysregs {
+    SavedSysregs {
+        sp_el1: r.sp_el1(),
+        elr: r.elr(),
+        spsr: r.spsr(),
+        vbar: r.vbar(),
+        ttbr0: r.ttbr0(),
+        sctlr: r.sctlr(),
+        tpidr: r.tpidr(),
+        mair: r.mair(),
+        tcr: r.tcr(),
+        cpacr: r.cpacr(),
+    }
+}
+
+fn restore_sysregs(r: &mut HvfRegs, s: &SavedSysregs) {
+    r.set_sp_el1(s.sp_el1);
+    r.set_elr(s.elr);
+    r.set_spsr(s.spsr);
+    r.set_vbar(s.vbar);
+    r.set_ttbr0(s.ttbr0);
+    r.set_sctlr(s.sctlr);
+    r.set_tpidr(s.tpidr);
+    r.set_mair(s.mair);
+    r.set_tcr(s.tcr);
+    r.set_cpacr(s.cpacr);
+}
+
 impl Engine for HvfEngine<'_> {
     /// Lock the global guest memory per call: the borrow must not outlive it, because a
     /// blocking syscall (futex wait, read) must never hold it across the block.
@@ -86,15 +157,7 @@ impl Engine for HvfEngine<'_> {
     fn clone_thread(&mut self, op: CloneOp) -> u64 {
         // The child's register file is the parent's: Linux copies it, and glibc's wrapper
         // relies on x0/x1 arriving across the `svc`.
-        let mut regs = [0u64; THREAD_REGS];
-        {
-            let r = self.vcpu.regs();
-            for i in 0..NREGS {
-                regs[i] = r.get(i);
-            }
-        }
-        regs[THREAD_REGS_SP] = op.sp;
-        regs[THREAD_REGS_PC] = self.pc;
+        let mut regs = snapshot_regs(&self.vcpu.regs(), op.sp, self.pc);
         regs[0] = 0; // what `clone` returns in the child
         let regs = Box::into_raw(Box::new(regs)) as u64;
         let tid = runtime().take_tid();
@@ -136,32 +199,8 @@ impl Engine for HvfEngine<'_> {
     /// `fork_guest` refuses a multithreaded guest.
     fn fork(&mut self) -> u64 {
         // Capture the full vCPU state before the teardown.
-        let mut saved = [0u64; THREAD_REGS];
-        let mut sysregs = [0u64; 10];
-        {
-            let r = self.vcpu.regs();
-            for i in 0..NREGS {
-                saved[i] = r.get(i);
-            }
-            saved[THREAD_REGS_SP] = r.sp();
-            saved[THREAD_REGS_PC] = self.pc;
-            sysregs[0] = r.sp_el1();
-            sysregs[1] = r.elr();
-            sysregs[2] = r.spsr();
-            sysregs[3] = r.vbar();
-            sysregs[4] = r.ttbr0();
-            sysregs[5] = r.sctlr();
-            sysregs[6] = 0; // tpidr_el0 is read below
-            sysregs[7] = r.mair();
-            sysregs[8] = r.tcr();
-            // A fresh vCPU resets CPACR_EL1 (FPEN=0b00), which traps every guest SIMD
-            // instruction with EC=0x07 — the fork child spun there after the rebuild.
-            sysregs[9] = r.cpacr();
-        }
-        {
-            let r = self.vcpu.regs();
-            sysregs[6] = r.tpidr();
-        }
+        let saved = snapshot_regs(&self.vcpu.regs(), self.vcpu.regs().sp(), self.pc);
+        let sysregs = snapshot_sysregs(&self.vcpu.regs());
         // Destroy this thread's vCPU, then the VM: `hv_vm_destroy` is HV_BUSY while any
         // vCPU exists. After this, `fork` works on both sides (measured).
         let old = std::mem::replace(self.vcpu, Vcpu::none());
@@ -177,23 +216,22 @@ impl Engine for HvfEngine<'_> {
         }
         lock_mem().unpublish();
         let pid = sys::fork_host();
-        if std::env::var_os("COLD_HVF_TRACE").is_some() {
+        if trace() {
             eprintln!("[hvf] fork_host -> {pid}");
         }
         // Both sides rebuild their own VM from the inherited COW pages: re-map the
         // existing host pages, do not allocate new ones.
-        let trace = std::env::var_os("COLD_HVF_TRACE").is_some();
-        if trace { eprintln!("[hvf] fork: vm_create pid={pid}"); }
+        if trace() { eprintln!("[hvf] fork: vm_create pid={pid}"); }
         if let Err(e) = vm_create() {
             eprintln!("error: hvf fork: vm create: {e}");
             std::process::exit(1);
         }
-        if trace { eprintln!("[hvf] fork: publish_all pid={pid}"); }
+        if trace() { eprintln!("[hvf] fork: publish_all pid={pid}"); }
         if let Err(e) = lock_mem().publish_all() {
             eprintln!("error: hvf fork: republish: {e}");
             std::process::exit(1);
         }
-        if trace { eprintln!("[hvf] fork: vcpu_create pid={pid}"); }
+        if trace() { eprintln!("[hvf] fork: vcpu_create pid={pid}"); }
         let mut vcpu = match Vcpu::create() {
             Ok(v) => v,
             Err(e) => {
@@ -201,29 +239,16 @@ impl Engine for HvfEngine<'_> {
                 std::process::exit(1);
             }
         };
-        if trace { eprintln!("[hvf] fork: vcpu created pid={pid}"); }
+        if trace() { eprintln!("[hvf] fork: vcpu created pid={pid}"); }
         register_vcpu(vcpu.id());
-        if trace { eprintln!("[hvf] fork: vcpu registered pid={pid}"); }
+        if trace() { eprintln!("[hvf] fork: vcpu registered pid={pid}"); }
         {
             let mut r = vcpu.regs();
-            for (i, &v) in saved.iter().enumerate().take(NREGS) {
-                r.set(i, v);
-            }
-            r.set_sp(saved[THREAD_REGS_SP]);
-            r.set_pc(saved[THREAD_REGS_PC]);
-            r.set_sp_el1(sysregs[0]);
-            r.set_elr(sysregs[1]);
-            r.set_spsr(sysregs[2]);
-            r.set_vbar(sysregs[3]);
-            r.set_ttbr0(sysregs[4]);
-            r.set_sctlr(sysregs[5]);
-            r.set_tpidr(sysregs[6]);
-            r.set_mair(sysregs[7]);
-            r.set_tcr(sysregs[8]);
-            r.set_cpacr(sysregs[9]);
+            restore_regs(&mut r, &saved);
+            restore_sysregs(&mut r, &sysregs);
         }
         *self.vcpu = vcpu;
-        if std::env::var_os("COLD_HVF_TRACE").is_some() {
+        if trace() {
             eprintln!("[hvf] fork rebuilt vcpu, pid={pid}");
         }
         if pid == 0 {
@@ -250,7 +275,7 @@ impl Engine for HvfEngine<'_> {
         unregister_vcpu(old_id);
         let _ = vm_destroy();
         lock_mem().unpublish();
-        if std::env::var_os("COLD_HVF_TRACE").is_some() {
+        if trace() {
             eprintln!("[hvf] execv {:?} envp_len={}", op.argv, op.envp.len());
         }
         guest_errno(sys::execv(&op.exe, &op.argv, &op.envp))
@@ -311,7 +336,7 @@ pub fn setup_vcpu(vcpu: &mut Vcpu, start: &HvfStart, sp: u64, tp: u64, pc: u64) 
     let mut regs = vcpu.regs();
     regs.set_sp(sp);
     regs.set_tpidr(tp);
-    if std::env::var_os("COLD_HVF_TRACE").is_some() {
+    if trace() {
         eprintln!("[hvf] setup tpidr set={tp:#x} readback={:#x}", regs.tpidr());
     }
     regs.set_vbar(start.vbar);
@@ -323,7 +348,7 @@ pub fn setup_vcpu(vcpu: &mut Vcpu, start: &HvfStart, sp: u64, tp: u64, pc: u64) 
 
 /// Run one vCPU's guest until it exits, and return the exit code.
 pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart) -> Result<i32, String> {
-    if std::env::var_os("COLD_HVF_TRACE").is_some() {
+    if trace() {
         let id = vcpu.id();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(2));
@@ -340,7 +365,7 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart) -> Result<i32, String> {
                 exit.exception.virtual_address,
             )
         };
-        if std::env::var_os("COLD_HVF_TRACE").is_some() {
+        if trace() {
             let r = vcpu.regs();
             eprintln!(
                 "[hvf] exit reason={reason} synd={syndrome:#x} pc={:#x} cpsr={:#x} sp_el1={:#x} \
@@ -351,26 +376,9 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart) -> Result<i32, String> {
         match reason {
             HV_EXIT_CANCELED => {
                 let r = vcpu.regs();
-                let ttbr0 = r.ttbr0();
-                let tables = if let Ok(mem) = Ok::<_, String>(lock_mem()) {
-                    let l2 = mem.read_u64(ttbr0 + 0x1000 + 32).unwrap_or(0) & !0xfff;
-                    let l2_0 = mem.read_u64(l2).unwrap_or(0);
-                    let l3 = l2_0 & !0xfff;
-                    let vidx = (0x10005c200u64 >> 12) & 0x1ff;
-                    format!(
-                        " l0[0]={:#x} l1[4]={:#x} l2[0]={:#x} l3[{vidx}]={:#x}",
-                        mem.read_u64(ttbr0).unwrap_or(0),
-                        mem.read_u64(ttbr0 + 0x1000 + 32).unwrap_or(0),
-                        l2_0,
-                        mem.read_u64(l3 + vidx * 8).unwrap_or(0),
-                    )
-                } else {
-                    String::new()
-                };
                 return Err(format!(
-                    "watchdog: pc={:#x} cpsr={:#x} sp0={:#x} sp1={:#x} lr={:#x} x8={} esr={:#x} far={:#x} elr={:#x} spsr={:#x} ttbr0={ttbr0:#x} sctlr={:#x}{tables}",
-                    r.pc(), r.pstate(), r.sp(), r.sp_el1(), r.x(30), r.nr(),
-                    r.esr(), r.far(), r.elr(), r.spsr(), r.sctlr()
+                    "watchdog: pc={:#x} cpsr={:#x} sp0={:#x} sp1={:#x} lr={:#x} x8={} esr={:#x} far={:#x}",
+                    r.pc(), r.pstate(), r.sp(), r.sp_el1(), r.x(30), r.nr(), r.esr(), r.far()
                 ));
             }
             HV_EXIT_VTIMER => {
@@ -393,7 +401,7 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart) -> Result<i32, String> {
                             regs.args(),
                         )
                     };
-                    if std::env::var_os("COLD_HVF_TRACE").is_some() {
+                    if trace() {
                         let r = vcpu.regs();
                         let insn = lock_mem().read_u32(pc.wrapping_sub(4)).unwrap_or(0);
                         eprintln!(
@@ -412,7 +420,7 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart) -> Result<i32, String> {
                         let mut engine = HvfEngine { vcpu: &mut *vcpu, pc };
                         drive(&mut engine, nr, a)
                     };
-                    if std::env::var_os("COLD_HVF_TRACE").is_some() {
+                    if trace() {
                         let desc = match &resume {
                             Resume::Continue(v) => format!("continue({v:#x})"),
                             Resume::Resumed => "resumed".to_string(),
@@ -472,7 +480,7 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart) -> Result<i32, String> {
                         resume_guest(&mut regs, start.trampoline, rpc, rspsr);
                         continue;
                     }
-                    if std::env::var_os("COLD_HVF_TRACE").is_some() {
+                    if trace() {
                         let regs = vcpu.regs();
                         let ttbr0 = regs.ttbr0();
                         let mem = lock_mem();
@@ -525,13 +533,11 @@ pub(crate) fn run_child(start_regs: u64, tls: Option<u64>) -> Result<i32, String
     {
         // SAFETY: `clone_thread` leaked this block for exactly this thread.
         let regs = unsafe { Box::from_raw(start_regs as *mut [u64; THREAD_REGS]) };
-        let mut r = vcpu.regs();
-        for (i, &v) in regs.iter().enumerate().take(NREGS) {
-            r.set(i, v);
-        }
         let sp = regs[THREAD_REGS_SP];
         let pc = regs[THREAD_REGS_PC];
         let tp = tls.or_else(|| with_thread(|t| t.tp)).unwrap_or(start.tp);
+        let mut r = vcpu.regs();
+        restore_regs(&mut r, &regs);
         drop(regs);
         setup_vcpu(&mut vcpu, start, sp, tp, pc);
     }

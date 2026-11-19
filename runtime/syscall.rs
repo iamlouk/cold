@@ -702,9 +702,6 @@ impl Process {
         }
         cold_argv.push(image);
         cold_argv.extend(guest_argv.into_iter().skip(1));
-        if std::env::var_os("COLD_EXECDBG").is_some() {
-            eprintln!("[execdbg] argv={cold_argv:?} envp_len={}", envp.len());
-        }
         SysResult::Exec(ExecOp { exe: spec.exe, argv: cold_argv, envp })
     }
 

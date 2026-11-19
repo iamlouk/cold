@@ -1,0 +1,15 @@
+; KNOWN GAP (XFAIL): cross-thread signal delivery under the Hypervisor.framework
+; backend. `tgkill` aimed at another guest thread is not routed to that thread's
+; vCPU, so `threadsig` prints "missed" instead of "signalled". Expected to XPASS
+; once cross-vCPU signal delivery lands.
+;
+; XFAIL: *
+;
+; REQUIRES: macos-aarch64
+
+; RUN: mkdir -p %t.d
+; RUN: cp %cold %t.d/cold-hvf
+; RUN: codesign -s - -f --entitlements %S/../hv.entitlements %t.d/cold-hvf
+; RUN: %t.d/cold-hvf run --backend hvf %fixtures/threadsig.elf 2>/dev/null | %FileCheck %s --check-prefix=GAP
+
+; GAP: {{^}}signalled{{$}}

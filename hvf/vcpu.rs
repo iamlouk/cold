@@ -106,7 +106,7 @@ pub fn install_identity_map(mem: &mut HvfMem, el1_pages: &[u64]) -> Result<u64, 
     mem.write_u64(l0, l1 | 0b11)?;
     let gibs = IDENTITY_WINDOW >> 30;
     for i in 0..gibs {
-        let gib = 4 + i; // L1 index of IPA_BASE + i GiB
+        let gib = (IPA_BASE >> 30) + i; // L1 index of IPA_BASE + i GiB
         let gib_base = IPA_BASE + (i << 30);
         let in_gib = |p: u64| (p >> 30) == gib as u64 && p >= IPA_BASE;
         if !el1_pages.iter().any(|&p| in_gib(p)) {

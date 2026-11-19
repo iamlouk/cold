@@ -1,0 +1,17 @@
+; KNOWN GAP (XFAIL): `dlopen` under the Hypervisor.framework backend. cold's
+; dlfcn hook is installed only on the native path, so a guest `dlopen` under
+; `--backend hvf` gets ENOSYS and the fixture prints nothing. Expected to XPASS
+; once the dlfcn hook is wired into the HVF load path.
+;
+; XFAIL: *
+;
+; REQUIRES: macos-aarch64
+
+; RUN: mkdir -p %t.d
+; RUN: cp %cold %t.d/cold-hvf
+; RUN: codesign -s - -f --entitlements %S/../hv.entitlements %t.d/cold-hvf
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o %t.d/libdlopenplug.so %examples/dlopenplug.c
+; RUN: %t.d/cold-hvf run --backend hvf --sysroot %examples/sysroot -L %t.d %fixtures/dlopenmain.elf 2>/dev/null | %FileCheck %s --check-prefix=GAP
+
+; GAP: plug init
+; GAP: dlopen ok

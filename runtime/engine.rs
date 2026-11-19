@@ -67,7 +67,7 @@ pub(crate) struct NativeEngine {
     uc: *mut c_void,
     /// The trapping instruction's address, so a `clone` child resumes after it.
     pc: u64,
-    /// `HostMem` is stateless, but `mem()` has to hand out a reference to something.
+    /// `HostMem` is stateless, but `with_mem` has to hand out a reference to something.
     mem: HostMem,
 }
 

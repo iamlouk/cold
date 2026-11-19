@@ -92,14 +92,11 @@ impl HvfMem {
 
     /// Allocate `len` host pages and record them at `ipa`. Does not publish.
     fn carve(&mut self, ipa: u64, len: u64, prot: u64) -> Result<(), String> {
-        assert!(len % self.page() == 0, "a region must be whole host pages");
-        assert!(
-            !self.regions.iter().any(|r| r.ipa < ipa + len && r.ipa + r.len > ipa),
-            "region {ipa:#x}..{:#x} overlaps an existing one",
-            ipa + len
-        );
-        if std::env::var_os("COLD_HVF_MAPDBG").is_some() {
-            eprintln!("mapdbg carve {ipa:#x} len={len:#x} prot={prot:#x} live={}", self.live);
+        if len % self.page() != 0 {
+            return Err(format!("a region must be whole host pages ({len:#x})"));
+        }
+        if let Some(r) = self.regions.iter().find(|r| r.ipa < ipa + len && r.ipa + r.len > ipa) {
+            return Err(format!("region {ipa:#x}..{:#x} overlaps {:#x}..{:#x}", ipa + len, r.ipa, r.ipa + r.len));
         }
         let host = vm_allocate(len as usize)
             .map_err(|e| format!("hv_vm_allocate({len:#x}) failed: {e}"))?;
@@ -150,7 +147,9 @@ impl HvfMem {
             .iter()
             .find(|r| r.ipa == ipa)
             .expect("publishing a region that was never carved");
-        vm_map(region.host, ipa, len as usize, memory_flags(prot))
+        // SAFETY: `region.host` is the `hv_vm_allocate` allocation this region owns, and
+        // the IPA was unmapped before the carve (or the VM was just created).
+        unsafe { vm_map(region.host, ipa, len as usize, memory_flags(prot)) }
             .map_err(|e| format!("hv_vm_map({ipa:#x}, {len:#x}) failed: {e}"))
     }
 
@@ -158,7 +157,9 @@ impl HvfMem {
     pub fn publish_all(&mut self) -> Result<(), String> {
         self.live = true;
         for r in &self.regions {
-            vm_map(r.host, r.ipa, r.len as usize, memory_flags(r.prot))
+            // SAFETY: each region owns its allocation; the VM was just created, so no
+            // IPA is mapped yet.
+            unsafe { vm_map(r.host, r.ipa, r.len as usize, memory_flags(r.prot)) }
                 .map_err(|e| format!("hv_vm_map({:#x}, {:#x}) failed: {e}", r.ipa, r.len))?;
         }
         Ok(())
@@ -185,6 +186,14 @@ impl HvfMem {
             if r.ipa + r.len <= start || r.ipa >= end {
                 kept.push(r);
                 continue;
+            }
+            let drop_start = r.ipa.max(start);
+            let drop_end = (r.ipa + r.len).min(end);
+            if drop_start < drop_end {
+                // SAFETY: the dropped span is inside this region's `hv_vm_allocate`
+                // allocation and host-page-aligned, so it can be freed on its own.
+                let host = unsafe { r.host.add((drop_start - r.ipa) as usize) };
+                let _ = vm_deallocate(host, (drop_end - drop_start) as usize);
             }
             if r.ipa < start {
                 kept.push(Region {
@@ -294,11 +303,15 @@ impl MemMap for HvfMem {
         self.register_guest_range(self.next_ipa, self.next_ipa + len as u64);
         let len = round_up(len as u64, self.page());
         let ipa = self.next_ipa;
-        assert!(
-            ipa + len <= IPA_BASE + IDENTITY_WINDOW,
-            "guest memory at {ipa:#x} is past the stage-1 identity map"
-        );
-        self.next_ipa += len;
+        let Some(end) = ipa.checked_add(len) else {
+            return Err(format!("guest memory at {ipa:#x} wraps"));
+        };
+        if end > IPA_BASE + IDENTITY_WINDOW {
+            return Err(format!(
+                "guest memory at {ipa:#x}..{end:#x} is past the stage-1 identity map"
+            ));
+        }
+        self.next_ipa = end;
         self.carve(ipa, len, PROT_READ | PROT_WRITE)?;
         Ok(ipa)
     }
@@ -309,9 +322,14 @@ impl MemMap for HvfMem {
     }
 
     fn reserve(&mut self, addr: u64, len: usize) -> Result<u64, String> {
-        self.register_guest_range(addr, addr + len as u64);
+        let Some(end) = addr.checked_add(len as u64) else {
+            return Err(format!("reserve({addr:#x}, {len:#x}) wraps"));
+        };
+        self.register_guest_range(addr, end);
         let len = round_up(len as u64, self.page());
-        assert!(addr % self.page() == 0, "reserve({addr:#x}) is not page-aligned");
+        if addr % self.page() != 0 {
+            return Err(format!("reserve({addr:#x}) is not page-aligned"));
+        }
         self.carve(addr, len, PROT_READ | PROT_WRITE)?;
         Ok(addr)
     }
@@ -323,11 +341,16 @@ impl MemMap for HvfMem {
     fn map_guest(&mut self, addr: u64, len: usize, prot: u64, flags: u64) -> Result<u64, String> {
         // The request end before rounding: a MAP_FIXED request that covers only part of a
         // host page must leave that page alone, like the native `map_fixed` does.
-        let req_end = addr + len as u64;
+        // Checked: both come from the guest, and a wrap must be an error, not a panic.
+        let Some(req_end) = addr.checked_add(len as u64) else {
+            return Err(format!("mmap({addr:#x}, {len:#x}) wraps"));
+        };
         let raw_len = len as u64;
         let len = round_up(len as u64, self.page());
         let ipa = if flags & MAP_FIXED != 0 {
-            assert!(addr % self.page() == 0, "MAP_FIXED at {addr:#x} is not page-aligned");
+            if addr % self.page() != 0 {
+                return Err(format!("MAP_FIXED at {addr:#x} is not page-aligned"));
+            }
             let (first, last) = self.page_range(addr, len as u64);
             let page = self.page();
             let mut p = first;
@@ -340,12 +363,6 @@ impl MemMap for HvfMem {
                     let whole = p >= addr && p + page <= req_end;
                     let shared = !whole
                         && (self.any_mapped(p, p.max(addr)) || self.any_mapped(covered_end, p + page));
-                    if std::env::var_os("COLD_HVF_MAPDBG").is_some() {
-                        eprintln!(
-                            "mapdbg fixed p={p:#x} page={page:#x} req=[{addr:#x},{req_end:#x}) whole={whole} shared={shared} maps={:?}",
-                            self.maps.iter().map(|&(s, e)| (format!("{s:#x}"), format!("{e:#x}"))).collect::<Vec<_>>()
-                        );
-                    }
                     if !shared {
                         if self.live {
                             vm_unmap(p, page as usize)
@@ -367,20 +384,21 @@ impl MemMap for HvfMem {
         // `MAP_SHARED` and `MAP_PRIVATE` differ only for file-backed mappings, and cold
         // fills those in itself, so both are anonymous here.
         let _ = (MAP_SHARED, MAP_PRIVATE, MAP_NORESERVE);
-        if std::env::var_os("COLD_HVF_MAPDBG").is_some() {
-            eprintln!("mapdbg anon -> {ipa:#x} len={raw_len:#x} prot={prot:#x}");
-        }
         self.register_guest_range(ipa, ipa + raw_len);
         self.carve(ipa, len, prot)?;
         Ok(ipa)
     }
 
     fn unmap_guest(&mut self, addr: u64, len: usize) -> Result<(), String> {
-        self.unregister_guest_range(addr, addr + len as u64);
+        let Some(end) = addr.checked_add(len as u64) else {
+            return Err(format!("munmap({addr:#x}, {len:#x}) wraps"));
+        };
+        self.unregister_guest_range(addr, end);
         let len = round_up(len as u64, self.page());
         if self.live {
-            vm_unmap(addr, len as usize)
-                .map_err(|e| format!("hv_vm_unmap({addr:#x}, {len:#x}) failed: {e}"))?;
+            // Like the native `munmap` of a hole: not an error, so the host failure is
+            // ignored; the registry and the region table are updated either way.
+            let _ = vm_unmap(addr, len as usize);
         }
         self.punch(addr, addr + len);
         Ok(())
@@ -506,4 +524,41 @@ impl Mem for HvfMem {
 
 fn round_up(v: u64, page: u64) -> u64 {
     v.saturating_add(page - 1) & !(page - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guest_range_record_merges_and_splits() {
+        let mut m = HvfMem::new();
+        m.register_guest_range(0x1000, 0x2000);
+        m.register_guest_range(0x2000, 0x3000);
+        m.register_guest_range(0x5000, 0x6000);
+        assert_eq!(m.maps, vec![(0x1000, 0x3000), (0x5000, 0x6000)]);
+        m.unregister_guest_range(0x1800, 0x5800);
+        assert_eq!(m.maps, vec![(0x1000, 0x1800), (0x5800, 0x6000)]);
+    }
+
+    #[test]
+    fn any_mapped_treats_an_empty_range_as_unmapped() {
+        let mut m = HvfMem::new();
+        m.register_guest_range(0x1000, 0x5000);
+        // A point strictly inside a recorded mapping must not count for an empty range:
+        // the MAP_FIXED partial-page check relies on this.
+        assert!(!m.any_mapped(0x2000, 0x2000));
+        assert!(m.any_mapped(0x2000, 0x3000));
+        assert!(m.any_mapped(0x4000, 0x6000));
+        assert!(!m.any_mapped(0x5000, 0x6000));
+    }
+
+    #[test]
+    fn round_up_saturates() {
+        assert_eq!(round_up(0, 0x4000), 0);
+        assert_eq!(round_up(1, 0x4000), 0x4000);
+        assert_eq!(round_up(0x4000, 0x4000), 0x4000);
+        // Saturating: no panic, and the result stays page-aligned.
+        assert_eq!(round_up(u64::MAX - 1, 0x4000) % 0x4000, 0);
+    }
 }

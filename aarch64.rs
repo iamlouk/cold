@@ -454,6 +454,32 @@ mod tests {
         assert_eq!(quad(&stub, ldr_target(&stub, 3)), 0x1_0000);
     }
 
+    /// The HVF path passes `early_init = Some(__libc_early_init)`: the stub must call it
+    /// with x0=1 before the initialisers, and every literal (sp, early, inits, entry) must
+    /// stay reachable — the `1 + early_lit + i` indexing is exactly what breaks otherwise.
+    #[test]
+    fn entry_stub_calls_early_init_with_one_before_inits() {
+        let (entry, sp, early) = (0x1_0000, 0x2_0000, 0x3_0000);
+        let inits = [0x4_0000u64];
+        let stub = entry_stub(entry, sp, &inits, Some(early));
+
+        // 5 fixed + 3 early + 4 argv + 2 per init words, then 3 + n quads.
+        assert_eq!(stub.len(), (12 + 2 * inits.len()) * 4 + (3 + inits.len()) * 8);
+
+        assert_eq!(word(&stub, 2), AARCH64_MOV_X0_ONE);
+        assert_eq!(word(&stub, 4), AARCH64_BLR_X9);
+        // The early-init call comes before the (argc, argv, envp) setup and the inits.
+        assert_eq!(word(&stub, 5), AARCH64_LDR_X0_SP);
+        assert_eq!(word(&stub, 10), AARCH64_BLR_X9);
+        assert_eq!(word(&stub, 11), AARCH64_MOV_X0_ZERO);
+        assert_eq!(word(&stub, 13), AARCH64_BR_X9);
+
+        assert_eq!(quad(&stub, ldr_target(&stub, 0)), sp);
+        assert_eq!(quad(&stub, ldr_target(&stub, 3)), early);
+        assert_eq!(quad(&stub, ldr_target(&stub, 9)), inits[0]);
+        assert_eq!(quad(&stub, ldr_target(&stub, 12)), entry);
+    }
+
     /// `page_delta` subtracts two page numbers as `i64`; a top-bit-set value must
     /// give `None`, not panic.
     #[test]

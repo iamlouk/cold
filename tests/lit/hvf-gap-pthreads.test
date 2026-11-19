@@ -1,0 +1,15 @@
+; KNOWN GAP (XFAIL): under the Hypervisor.framework backend `pthread_self` does
+; not round-trip through `tpidr_el0` the way the native path arranges, so the
+; fixtures print `self_ok=0`. Cosmetic today; expected to XPASS when the TLS/tid
+; plumbing matches native.
+;
+; XFAIL: *
+;
+; REQUIRES: macos-aarch64
+
+; RUN: mkdir -p %t.d
+; RUN: cp %cold %t.d/cold-hvf
+; RUN: codesign -s - -f --entitlements %S/../hv.entitlements %t.d/cold-hvf
+; RUN: %t.d/cold-hvf run --backend hvf %fixtures/pthreads.elf 2>/dev/null | %FileCheck %s --check-prefix=GAP
+
+; GAP: self_ok=1

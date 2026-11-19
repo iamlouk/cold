@@ -50,26 +50,19 @@ fn main() {
         .expect("cannot write the Hypervisor bindings");
     println!("cargo:rustc-link-lib=framework=Hypervisor");
 
-    // Embed the hypervisor entitlement in the binary at link time, as the
-    // `__TEXT,__entitlements` section, so the plain ad-hoc `codesign -s -` the test
-    // driver already runs is enough — no separate `--entitlements` pass. `hv_vm_create`
-    // returns HV_DENIED without it.
+    // Embed the hypervisor entitlement at link time as the `__TEXT,__entitlements`
+    // section AND write it to OUT_DIR: a plain ad-hoc `codesign -s -` drops the embedded
+    // section (measured: HV_DENIED despite it), so signing must still pass
+    // `--entitlements $OUT_DIR/hv.entitlements` once per build.
     let ent = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR")).join("hv.entitlements");
     std::fs::write(&ent, ENTITLEMENTS).expect("cannot write hv.entitlements");
     println!("cargo:rustc-link-arg=-Wl,-sectcreate,__TEXT,__entitlements,{}", ent.display());
 }
 
 /// `com.apple.security.hypervisor`, accepted under ad-hoc signing (unlike the
-/// `com.apple.private.*` ones).
-const ENTITLEMENTS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>com.apple.security.hypervisor</key>
-    <true/>
-</dict>
-</plist>
-"#;
+/// `com.apple.private.*` ones). Single source of truth: `tests/lit/hvf.test` signs with
+/// the same file.
+const ENTITLEMENTS: &str = include_str!("tests/hv.entitlements");
 
 /// The macOS SDK, from `SDKROOT` if set, else from `xcrun`.
 fn sdk_path() -> PathBuf {

@@ -679,6 +679,9 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
 
     // aarch64 runs natively, so the guest's memory is the process's; rv64 has no
     // execution engine here, so it is the interpreter's flat array.
+    if backend == Backend::Hvf && arch != ArchKind::AArch64 {
+        return Err("the hvf backend runs aarch64 guests only".into());
+    }
     let mut host = HostMem;
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let mut hvf_mem = (backend == Backend::Hvf).then(crate::hvf::HvfMem::new);
@@ -750,7 +753,7 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
         let n = apply_ifuncs(&pending_ifunc, mem)?;
         relocs_applied += n;
         n
-    } else if backend == Backend::Hvf {
+    } else if arch == ArchKind::AArch64 && backend == Backend::Hvf {
         // cold cannot run guest code on the host, so the GOT slot keeps the
         // resolver's own address and the VM executes the resolver on every call
         // through it — slower, but semantically the same.

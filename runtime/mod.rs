@@ -1468,19 +1468,27 @@ pub(crate) fn run_guest_hvf(
     mem.publish_all()?;
     *crate::hvf::HVF_MEM.lock().unwrap_or_else(|e| e.into_inner()) =
         Some(std::mem::replace(mem, crate::hvf::HvfMem::new()));
-    crate::hvf::HVF_START.set(start.clone()).ok();
+    if crate::hvf::HVF_START.set(start.clone()).is_err() {
+        return Err("HVF_START already set: two HVF runs in one process".into());
+    }
     crate::hvf::HVF_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
     runtime().start(rt);
-    let mut vcpu = crate::hvf::Vcpu::create()?;
-    crate::hvf::register_vcpu_pub(vcpu.id());
-    let start = crate::hvf::HVF_START.get().expect("just installed");
-    crate::hvf::setup_vcpu(&mut vcpu, start, stack_top, tp, stub);
-    let code = crate::hvf::run_vcpu(&mut vcpu, start)?;
-    crate::hvf::unregister_vcpu_pub(vcpu.id());
-    vcpu.destroy()?;
+    // Tear the VM down on the error paths too: a `?` below must not leave HVF_ACTIVE set
+    // with a dead VM, or a still-running guest thread's next lock_mem() panics.
+    let code = (|| -> Result<i32, String> {
+        let mut vcpu = crate::hvf::Vcpu::create()?;
+        crate::hvf::register_vcpu_pub(vcpu.id());
+        let start = crate::hvf::HVF_START.get().expect("just installed");
+        crate::hvf::setup_vcpu(&mut vcpu, start, stack_top, tp, stub);
+        let code = crate::hvf::run_vcpu(&mut vcpu, start)?;
+        crate::hvf::unregister_vcpu_pub(vcpu.id());
+        vcpu.destroy()?;
+        Ok(code)
+    })();
     crate::hvf::vm_destroy()?;
     crate::hvf::lock_mem().unpublish();
-    Ok((code, rtld.slots))
+    crate::hvf::HVF_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+    Ok((code?, rtld.slots))
 }
 
 /// A new guest thread's first frame. It runs on the host thread `pthread_create` made, so it is

@@ -4,6 +4,8 @@
 ; entitlement, which an unsigned `cargo test` binary does not have, so the
 ; test signs its own copy of cold.
 ;
+; REQUIRES: macos-aarch64
+
 ; RUN: mkdir -p %t.d
 ; RUN: cp %cold %t.d/cold-hvf
 ; RUN: codesign -s - -f --entitlements %S/../hv.entitlements %t.d/cold-hvf

@@ -130,12 +130,22 @@ pub fn vm_allocate(len: usize) -> HvResult<*mut u8> {
     Ok(p as *mut u8)
 }
 
-pub fn vm_map(host: *mut u8, ipa: u64, len: usize, flags: hv_memory_flags_t) -> HvResult {
+/// Map `len` host pages at `ipa` into the VM.
+///
+/// # Safety
+/// `host` must point to `len` bytes from [`vm_allocate`] (or a page-aligned sub-range of
+/// one) that is not already mapped into any VM at `ipa`.
+pub unsafe fn vm_map(host: *mut u8, ipa: u64, len: usize, flags: hv_memory_flags_t) -> HvResult {
     unsafe { check(hv_vm_map(host as *mut std::ffi::c_void, ipa, len, flags)) }
 }
 
 pub fn vm_unmap(ipa: u64, len: usize) -> HvResult {
     unsafe { check(hv_vm_unmap(ipa, len)) }
+}
+
+/// Free pages from [`vm_allocate`]. `addr`/`len` must be host-page-aligned.
+pub fn vm_deallocate(host: *mut u8, len: usize) -> HvResult {
+    unsafe { check(hv_vm_deallocate(host as *mut std::ffi::c_void, len)) }
 }
 
 pub fn vm_protect(ipa: u64, len: usize, flags: hv_memory_flags_t) -> HvResult {
