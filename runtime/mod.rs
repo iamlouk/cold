@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::aarch64;
@@ -1291,8 +1291,7 @@ pub(crate) fn lock_held() -> bool {
 }
 
 /// The runtime lock, with the depth counter above attached to its lifetime. A newtype so the counter
-/// cannot drift: the only ways to get one are [`runtime`] and [`try_runtime`], and the only way to
-/// lose it is `Drop`.
+/// cannot drift: the only way to get one is [`runtime`], and the only way to lose it is `Drop`.
 pub(crate) struct RuntimeGuard(MutexGuard<'static, Process>);
 
 impl std::ops::Deref for RuntimeGuard {
@@ -1321,20 +1320,6 @@ impl Drop for RuntimeGuard {
 /// before `run_guest` builds the runtime, and it reads TLS.
 pub(crate) fn set_tp(tp: u64) {
     runtime().tp = tp;
-}
-
-/// [`runtime`], but without waiting. `None` means cold is inside a trap.
-pub(crate) fn try_runtime() -> Option<RuntimeGuard> {
-    let guard = match RUNTIME
-        .get_or_init(|| Mutex::new(Process::seeded()))
-        .try_lock()
-    {
-        Ok(guard) => guard,
-        Err(TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(TryLockError::WouldBlock) => return None,
-    };
-    LOCK_DEPTH.with(|d| d.set(d.get() + 1));
-    Some(RuntimeGuard(guard))
 }
 
 thread_local! {

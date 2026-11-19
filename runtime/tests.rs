@@ -385,7 +385,7 @@ fn a_blocking_syscall_hands_back_an_op_instead_of_performing_it() {
     assert!(host >= 0, "the op names a host descriptor");
     // Nothing was read, and the lock is free. Both follow from `translate`
     // having returned rather than performed.
-    assert!(try_runtime().is_some(), "the runtime lock is still held");
+    assert!(!lock_held(), "the runtime lock is still held");
 }
 
 /// The restorer stub with no handler running is a guest bug, and the caller

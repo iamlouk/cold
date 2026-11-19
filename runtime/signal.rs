@@ -71,33 +71,19 @@ pub(crate) fn deliver_or_die(uc: *mut c_void) {
     }
 }
 
-/// The host handler for a signal the guest asked to catch. It does not call the guest's handler: it
-/// rewrites the interrupted context so the guest resumes *at* its handler, which keeps it on the
-/// guest's own stack as ordinary guest code. Only signals from outside reach here; one the guest
-/// sends itself goes through `tgkill`, which `trap_handler` delivers directly.
-extern "C" fn guest_signal_handler(sig: i32, _info: *mut c_void, uc: *mut c_void) {
-    let Some(linux) = sys::darwin_to_linux_signal(sig) else {
-        return;
-    };
-    // Guest code is in the mapping registry; cold's own text is not. A context that is not the
-    // guest's means cold is mid-trap, with no stack to build on.
-    let guest_code = HostMem.read_u32(sys::uc_get(uc, sys::UC_PC)).is_ok();
-    if let Some(mut rt) = try_runtime().filter(|_| guest_code) {
-        match try_with_thread(|thread| {
-            rt.deliver(thread, linux, &mut UcontextRegs::new(uc), &mut HostMem)
-        }) {
-            Some(true) => return,
-            Some(false) => {
-                // Nothing to run: leave the way a crash does. The guard is dropped first, or the
-                // jump would leave the lock held.
-                drop(rt);
-                sys::jump_out(sys::SIGNAL_BASE + sig);
-            }
-            // The thread state is borrowed, so cold is mid-trap: park it for `deliver_pending`.
-            None => {}
-        }
+/// The host handler for a signal the guest asked to catch. It does not call the guest's handler:
+/// it parks the signal, and the next trap folds it in via `deliver_or_die`. Only signals from
+/// outside reach here; one the guest sends itself goes through `tgkill`, which `trap_handler`
+/// delivers directly.
+///
+/// Parking is not just an optimization: the handler can interrupt cold while it holds the
+/// mapping registry's `RwLock` (mid-`mmap`) or the runtime `Mutex` (mid-trap), and any lock or
+/// `HostMem` access from here would recursively take an `os_unfair_lock`, which libplatform
+/// punishes with an abort that surfaces as SIGKILL.
+extern "C" fn guest_signal_handler(sig: i32, _info: *mut c_void, _uc: *mut c_void) {
+    if let Some(linux) = sys::darwin_to_linux_signal(sig) {
+        hold_signal(linux);
     }
-    hold_signal(linux);
 }
 
 /// The host handler for a guest `SIG_IGN`: the signal is discarded.

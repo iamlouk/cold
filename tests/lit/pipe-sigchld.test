@@ -1,0 +1,12 @@
+; Regression: `fork` plus a pipe used to kill cold itself with SIGKILL in ~1/3
+; of runs, on the native backend. SIGCHLD arrived while the parent held the
+; mapping registry's `RwLock` (mid-`mmap`), and the host signal handler's
+; `HostMem` access recursively took that `os_unfair_lock`, which libplatform
+; punishes with an abort that surfaces as SIGKILL. The handler now only parks
+; the signal, so these pipelines must always exit 0 and print their output.
+;
+; RUN: %cold run --backend native %examples/busybox sh -c 'echo a | /bin/cat' 2>/dev/null | %FileCheck %s --check-prefix=HOST_PIPE
+; RUN: %cold run --backend native %examples/busybox sh -c 'echo a | while read x; do echo got$x; done' 2>/dev/null | %FileCheck %s --check-prefix=BUILTIN_PIPE
+
+; HOST_PIPE: {{^}}a{{$}}
+; BUILTIN_PIPE: {{^}}gota{{$}}
