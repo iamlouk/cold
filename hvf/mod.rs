@@ -219,34 +219,16 @@ impl Engine for HvfEngine<'_> {
         if trace() {
             eprintln!("[hvf] fork_host -> {pid}");
         }
-        // TEMP DEBUG: in the child, probe the REAL os_log_create via dlsym before any
-        // HVF call: if this crashes, the os_log registry is corrupt at fork time.
-        if pid == 0 && std::env::var_os("COLD_HVF_CHILDLOG").is_some() {
-            extern "C" { fn dlsym(handle: *mut std::ffi::c_void, symbol: *const i8) -> *mut std::ffi::c_void; }
-            type OsLogCreate = unsafe extern "C" fn(*const i8, *const i8) -> *mut std::ffi::c_void;
-            let real = unsafe { dlsym(-1isize as *mut std::ffi::c_void, b"os_log_create\0".as_ptr() as *const i8) };
-            sys::write_str(2, &format!("[child] real os_log_create = {real:p}\n"));
-            if !real.is_null() {
-                let log = unsafe { real(b"cold.probe\0".as_ptr() as *const i8, b"probe\0".as_ptr() as *const i8) };
-                sys::write_str(2, &format!("[child] probe os_log_create -> {log:p}\n"));
-            }
-        }
-        // TEMP DEBUG: in the child, log the first fatal signal with the fault address
-        // and the guest regions, to see whether the bad pointer is a guest IPA.
-        if pid == 0 && std::env::var_os("COLD_HVF_CHILDLOG").is_some() {
-            extern "C" fn dbg_sig(sig: i32, info: *mut std::ffi::c_void, uc: *mut std::ffi::c_void) {
-                let pc = sys::uc_get(uc, sys::UC_PC);
-                let si_addr = unsafe { std::ptr::read_unaligned((info as *const u8).add(24) as *const u64) };
-                sys::write_str(2, &format!("[child] sig {sig} pc={pc:#x} si_addr={si_addr:#x}\n"));
-                let mem = lock_mem();
-                for (s, e) in mem.guest_maps() {
-                    sys::write_str(2, &format!("[child]   guest map {s:#x}..{e:#x}\n"));
-                }
-                sys::write_str(2, &format!("[child]   regions={:?}\n", mem.region_list()));
-                sys::exit_now(128 + sig);
-            }
-            let _ = sys::install_guest_signal(11, dbg_sig);
-            let _ = sys::install_guest_signal(7, dbg_sig);
+        if pid == 0 {
+            // A forked child inherits libsystem_trace's os_log registry with a dangling
+            // node (the parent's HVF os_log_create registered com.apple.HypervisorCore;
+            // a later free unmapped the node's string page — verified: the fault page is
+            // a hole in the address space, and even the parent's own os_log_release on
+            // that key crashes). The child's first hv_vcpu_create -> os_log_create ->
+            // _os_log_find then segfaults at _os_log_find+0x40 reading the node's string.
+            // Skip just that node: advance the walk (x20 = [x20+0x10]) and resume at the
+            // loop head, so the lookup misses and os_log_create inserts a fresh node.
+            let _ = sys::install_guest_signal(11, os_log_skip_dangling_node);
         }
         // Both sides rebuild their own VM from the inherited COW pages: re-map the
         // existing host pages, do not allocate new ones.
@@ -574,4 +556,101 @@ pub(crate) fn run_child(start_regs: u64, tls: Option<u64>) -> Result<i32, String
     unregister_vcpu(vcpu.id());
     let _ = vcpu.destroy();
     code
+}
+
+// ---------------------------------------------------------------------------
+// Post-fork os_log repair.
+//
+// Hypervisor.framework's hv_vcpu_create calls os_log_create("com.apple.HypervisorCore",
+// "Emulator"), and libsystem_trace caches that in a 64-bucket hash table. In a process
+// forked after HVF used os_log, a bucket can hold a node whose string page was freed and
+// unmapped in the parent (verified: the faulting page is a hole in the child's VM map,
+// and even the parent's own os_log_release on that key segfaults). The child's first
+// hv_vcpu_create then dies in _os_log_find+0x40 reading that string.
+//
+// The handler below skips exactly that node: at the fault, x20 is the node, so advancing
+// the walk (x20 = [x20+0x10]) and resuming at the loop head turns the lookup into a
+// miss and os_log_create inserts a fresh node. The rest of the registry is untouched.
+// ---------------------------------------------------------------------------
+
+/// The `_os_log_find` prologue through its `adrp`/`add` pair, unique in libsystem_trace.
+const OS_LOG_FIND_PATTERN: [u8; 0x34] = [
+    0x7f, 0x23, 0x03, 0xd5, 0xf4, 0x4f, 0xbe, 0xa9, 0xfd, 0x7b, 0x01, 0xa9, 0xfd, 0x43, 0x00, 0x91,
+    0xf3, 0x03, 0x00, 0xaa, 0x08, 0x08, 0x40, 0x39, 0x09, 0x0c, 0x40, 0x39, 0x00, 0x10, 0x00, 0x91,
+    0x21, 0x01, 0x08, 0x8b, 0x5a, 0x87, 0xae, 0x94, 0x08, 0x14, 0x40, 0x92, 0x29, 0x1d, 0x34, 0xb0,
+    0x29, 0x61, 0x15, 0x91,
+];
+
+/// Offset of the faulting `ldrh` from the start of `_os_log_find`, and of the loop head
+/// / not-found exit, from the disassembly of this build.
+const OS_LOG_FIND_FAULT: u64 = 0x40;
+const OS_LOG_FIND_LOOP: u64 = 0x3c;
+const OS_LOG_FIND_MISS: u64 = 0x70;
+
+/// Locate `_os_log_find` in libsystem_trace by scanning for its prologue. Cached; 0 = not
+/// found, in which case the handler stays out of the way.
+fn os_log_find_addr() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CACHED: AtomicU64 = AtomicU64::new(0);
+    let cached = CACHED.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    #[repr(C)]
+    struct DlInfo {
+        dli_fname: *const i8,
+        dli_fbase: *mut std::ffi::c_void,
+        dli_sname: *const i8,
+        dli_saddr: *mut std::ffi::c_void,
+    }
+    extern "C" {
+        fn dlsym(handle: *mut std::ffi::c_void, symbol: *const i8) -> *mut std::ffi::c_void;
+        fn dladdr(addr: *const std::ffi::c_void, info: *mut DlInfo) -> i32;
+    }
+    // RTLD_NEXT from the main executable skips cold's own interposed os_log_create.
+    let real = unsafe { dlsym(-1isize as *mut std::ffi::c_void, b"os_log_create\0".as_ptr() as *const i8) };
+    if real.is_null() {
+        return 0;
+    }
+    let mut di = DlInfo { dli_fname: std::ptr::null(), dli_fbase: std::ptr::null_mut(), dli_sname: std::ptr::null(), dli_saddr: std::ptr::null_mut() };
+    unsafe { dladdr(real, &mut di) };
+    let base = di.dli_fbase as u64;
+    if base == 0 {
+        return 0;
+    }
+    // The dyld shared cache is one contiguous mapping, so scanning forward from the image
+    // base is safe; the pattern is unique.
+    let found = unsafe {
+        let mut off = 0u64;
+        let mut hit = 0u64;
+        while off < 64 * 1024 * 1024 {
+            let p = (base + off) as *const u8;
+            if std::slice::from_raw_parts(p, OS_LOG_FIND_PATTERN.len()) == OS_LOG_FIND_PATTERN {
+                hit = base + off;
+                break;
+            }
+            off += 4;
+        }
+        hit
+    };
+    CACHED.store(found, Ordering::Relaxed);
+    found
+}
+
+/// Child-side SIGSEGV handler installed right after `fork`: if the fault is the known
+/// dangling-node read in `_os_log_find`, skip the node and resume the walk. Anything else
+/// is fatal as usual.
+extern "C" fn os_log_skip_dangling_node(sig: i32, _info: *mut std::ffi::c_void, uc: *mut std::ffi::c_void) {
+    let pc = sys::uc_get(uc, sys::UC_PC);
+    let func = os_log_find_addr();
+    if func != 0 && pc == func + OS_LOG_FIND_FAULT {
+        let node = sys::uc_get(uc, sys::UC_X0 + 8 * 20);
+        // The node itself is mapped; only its string pointer dangles.
+        let next = unsafe { std::ptr::read_unaligned((node + 0x10) as *const u64) };
+        sys::uc_set(uc, sys::UC_X0 + 8 * 20, next);
+        let resume = if next == 0 { func + OS_LOG_FIND_MISS } else { func + OS_LOG_FIND_LOOP };
+        sys::uc_set(uc, sys::UC_PC, resume);
+        return;
+    }
+    sys::exit_now(128 + sig);
 }

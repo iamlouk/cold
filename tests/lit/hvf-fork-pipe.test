@@ -1,0 +1,17 @@
+; Regression: under the Hypervisor.framework backend, a guest `fork` used to kill the
+; forked child with SIGSEGV in ~25% of runs (hv_vcpu_create -> os_log_create ->
+; _os_log_find walked a registry node whose string page was unmapped in the parent
+; after fork). The child now skips that dangling node, so pipelines must always exit 0.
+;
+; REQUIRES: macos-aarch64
+; REQUIRES: busybox
+;
+; RUN: mkdir -p %t.d
+; RUN: cp %cold %t.d/cold-hvf
+; RUN: codesign -s - -f --entitlements %S/../hv.entitlements %t.d/cold-hvf
+; RUN: %t.d/cold-hvf run --backend hvf %examples/busybox sh -c 'echo a | /bin/cat' 2>/dev/null | %FileCheck %s --check-prefix=PIPE
+; RUN: %t.d/cold-hvf run --backend hvf %examples/busybox sh -c '(echo sub); echo done' 2>/dev/null | %FileCheck %s --check-prefix=SUB
+
+; PIPE: {{^}}a{{$}}
+; SUB: sub
+; SUB: done
