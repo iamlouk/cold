@@ -221,13 +221,8 @@ impl Engine for HvfEngine<'_> {
         }
         if pid == 0 {
             // A forked child inherits libsystem_trace's os_log registry with a dangling
-            // node (the parent's HVF os_log_create registered com.apple.HypervisorCore;
-            // a later free unmapped the node's string page — verified: the fault page is
-            // a hole in the address space, and even the parent's own os_log_release on
-            // that key crashes). The child's first hv_vcpu_create -> os_log_create ->
-            // _os_log_find then segfaults at _os_log_find+0x40 reading the node's string.
-            // Skip just that node: advance the walk (x20 = [x20+0x10]) and resume at the
-            // loop head, so the lookup misses and os_log_create inserts a fresh node.
+            // node (see the post-fork os_log repair note at the bottom of this file).
+            cache_os_log_image_base();
             let _ = sys::install_guest_signal(11, os_log_skip_dangling_node);
         }
         // Both sides rebuild their own VM from the inherited COW pages: re-map the
@@ -562,40 +557,33 @@ pub(crate) fn run_child(start_regs: u64, tls: Option<u64>) -> Result<i32, String
 // Post-fork os_log repair.
 //
 // Hypervisor.framework's hv_vcpu_create calls os_log_create("com.apple.HypervisorCore",
-// "Emulator"), and libsystem_trace caches that in a 64-bucket hash table. In a process
-// forked after HVF used os_log, a bucket can hold a node whose string page was freed and
-// unmapped in the parent (verified: the faulting page is a hole in the child's VM map,
-// and even the parent's own os_log_release on that key segfaults). The child's first
-// hv_vcpu_create then dies in _os_log_find+0x40 reading that string.
+// "Emulator"), and libsystem_trace caches that in a hash table. In a process forked
+// after HVF used os_log, a bucket can hold a node whose key string page was freed and
+// unmapped in the parent already at fork time (verified with vm_region_64: the faulting
+// page is a hole; even the parent's own os_log_release on that key segfaults, so the
+// registry cannot be cleaned up before fork). The child's first hv_vcpu_create then dies
+// in _os_log_find reading that key.
 //
-// The handler below skips exactly that node: at the fault, x20 is the node, so advancing
-// the walk (x20 = [x20+0x10]) and resuming at the loop head turns the lookup into a
-// miss and os_log_create inserts a fresh node. The rest of the registry is untouched.
+// The handler below skips exactly that node: at the fault x20 holds the node, so the
+// walk is advanced (x20 = [x20+0x10]) and execution resumes at the loop head. Recognition
+// is deliberately cheap and conservative: the faulting instruction must be exactly
+// `ldrh w9, [x8, #2]` (`0x79400509`) inside libsystem_trace (image base cached once at
+// install time — no pattern scanning, no hardcoded function offsets; the resume targets
+// are pc-relative). If Apple's codegen changes the instruction, the handler simply does
+// not fire and the child dies as it did before — never worse than the status quo.
 // ---------------------------------------------------------------------------
 
-/// The `_os_log_find` prologue through its `adrp`/`add` pair, unique in libsystem_trace.
-const OS_LOG_FIND_PATTERN: [u8; 0x34] = [
-    0x7f, 0x23, 0x03, 0xd5, 0xf4, 0x4f, 0xbe, 0xa9, 0xfd, 0x7b, 0x01, 0xa9, 0xfd, 0x43, 0x00, 0x91,
-    0xf3, 0x03, 0x00, 0xaa, 0x08, 0x08, 0x40, 0x39, 0x09, 0x0c, 0x40, 0x39, 0x00, 0x10, 0x00, 0x91,
-    0x21, 0x01, 0x08, 0x8b, 0x5a, 0x87, 0xae, 0x94, 0x08, 0x14, 0x40, 0x92, 0x29, 0x1d, 0x34, 0xb0,
-    0x29, 0x61, 0x15, 0x91,
-];
+/// `ldrh w9, [x8, #2]` — the one instruction that faults on the dangling key.
+const LDRH_W9_X8_2: u32 = 0x7940_0509;
 
-/// Offset of the faulting `ldrh` from the start of `_os_log_find`, and of the loop head
-/// / not-found exit, from the disassembly of this build.
-const OS_LOG_FIND_FAULT: u64 = 0x40;
-const OS_LOG_FIND_LOOP: u64 = 0x3c;
-const OS_LOG_FIND_MISS: u64 = 0x70;
+/// libsystem_trace's image base in this process, cached when the child handler is
+/// installed. 0 = unknown, handler stays out of the way.
+static OS_LOG_IMAGE_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Locate `_os_log_find` in libsystem_trace by scanning for its prologue. Cached; 0 = not
-/// found, in which case the handler stays out of the way.
-fn os_log_find_addr() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static CACHED: AtomicU64 = AtomicU64::new(0);
-    let cached = CACHED.load(Ordering::Relaxed);
-    if cached != 0 {
-        return cached;
-    }
+/// Cache libsystem_trace's base via the real `os_log_create` (RTLD_NEXT skips any
+/// main-executable symbol of the same name). Ordinary context only.
+fn cache_os_log_image_base() {
+    use std::sync::atomic::Ordering;
     #[repr(C)]
     struct DlInfo {
         dli_fname: *const i8,
@@ -607,48 +595,36 @@ fn os_log_find_addr() -> u64 {
         fn dlsym(handle: *mut std::ffi::c_void, symbol: *const i8) -> *mut std::ffi::c_void;
         fn dladdr(addr: *const std::ffi::c_void, info: *mut DlInfo) -> i32;
     }
-    // RTLD_NEXT from the main executable skips cold's own interposed os_log_create.
     let real = unsafe { dlsym(-1isize as *mut std::ffi::c_void, b"os_log_create\0".as_ptr() as *const i8) };
     if real.is_null() {
-        return 0;
+        return;
     }
     let mut di = DlInfo { dli_fname: std::ptr::null(), dli_fbase: std::ptr::null_mut(), dli_sname: std::ptr::null(), dli_saddr: std::ptr::null_mut() };
     unsafe { dladdr(real, &mut di) };
-    let base = di.dli_fbase as u64;
-    if base == 0 {
-        return 0;
-    }
-    // The dyld shared cache is one contiguous mapping, so scanning forward from the image
-    // base is safe; the pattern is unique.
-    let found = unsafe {
-        let mut off = 0u64;
-        let mut hit = 0u64;
-        while off < 64 * 1024 * 1024 {
-            let p = (base + off) as *const u8;
-            if std::slice::from_raw_parts(p, OS_LOG_FIND_PATTERN.len()) == OS_LOG_FIND_PATTERN {
-                hit = base + off;
-                break;
-            }
-            off += 4;
-        }
-        hit
-    };
-    CACHED.store(found, Ordering::Relaxed);
-    found
+    OS_LOG_IMAGE_BASE.store(di.dli_fbase as u64, Ordering::Relaxed);
 }
 
 /// Child-side SIGSEGV handler installed right after `fork`: if the fault is the known
-/// dangling-node read in `_os_log_find`, skip the node and resume the walk. Anything else
-/// is fatal as usual.
+/// dangling-key read in libsystem_trace's `_os_log_find`, skip the node — advance the
+/// walk (x20 = [x20+0x10]) and resume at the loop head (pc-4), or at the not-found exit
+/// (pc+0x30) when the node was the last. The lookup then misses and os_log_create inserts
+/// a fresh node. Anything else is fatal as usual.
 extern "C" fn os_log_skip_dangling_node(sig: i32, _info: *mut std::ffi::c_void, uc: *mut std::ffi::c_void) {
+    use std::sync::atomic::Ordering;
     let pc = sys::uc_get(uc, sys::UC_PC);
-    let func = os_log_find_addr();
-    if func != 0 && pc == func + OS_LOG_FIND_FAULT {
+    let base = OS_LOG_IMAGE_BASE.load(Ordering::Relaxed);
+    // The image is small; anything within 4 MiB of its base counts as "inside it".
+    let in_trace = base != 0 && pc.wrapping_sub(base) < 0x40_0000;
+    let insn = unsafe { std::ptr::read_unaligned(pc as *const u32) };
+    if in_trace && insn == LDRH_W9_X8_2 {
+        // x20 holds the registry node. The node itself is mapped; only its key pointer
+        // (+0x18) dangles. Walk offsets are pc-relative: loop head = pc-4, miss exit =
+        // pc+0x30 (from _os_log_find's disassembly: fault at +0x40, loop at +0x3c,
+        // not-found at +0x70).
         let node = sys::uc_get(uc, sys::UC_X0 + 8 * 20);
-        // The node itself is mapped; only its string pointer dangles.
         let next = unsafe { std::ptr::read_unaligned((node + 0x10) as *const u64) };
         sys::uc_set(uc, sys::UC_X0 + 8 * 20, next);
-        let resume = if next == 0 { func + OS_LOG_FIND_MISS } else { func + OS_LOG_FIND_LOOP };
+        let resume = if next == 0 { pc + 0x30 } else { pc - 4 };
         sys::uc_set(uc, sys::UC_PC, resume);
         return;
     }
