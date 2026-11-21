@@ -648,9 +648,10 @@ pub(crate) struct Thread {
     /// Where to clear this thread's tid when it exits. `pthread_join` waits on this word.
     pub(crate) clear_tid: u64,
     /// The guest's blocked mask, one bit per Linux signal number. A blocked signal is held in `sig_pending`.
-    pub(crate) sig_blocked: u64,
+    /// `u128` so Linux's signal 64 (`1 << 64`) has a bit; the guest-facing mask is still 8 bytes.
+    pub(crate) sig_blocked: u128,
     /// Signals that arrived while blocked, waiting for `rt_sigprocmask`.
-    pub(crate) sig_pending: u64,
+    pub(crate) sig_pending: u128,
     /// The guest's alternate stack, if it set one.
     pub(crate) sig_altstack: Option<GuestAltStack>,
     /// The frame a running guest handler will `rt_sigreturn` from, or 0. Frames chain through
@@ -699,7 +700,7 @@ impl Thread {
     pub(crate) fn for_child(
         tid: u64,
         clear_tid: u64,
-        sig_blocked: u64,
+        sig_blocked: u128,
         tp: Option<u64>,
         start_regs: u64,
     ) -> Thread {
@@ -791,7 +792,7 @@ pub(crate) struct CloneOp {
     /// Where the child clears its tid on exit (`CLONE_CHILD_CLEARTID`), or 0.
     pub(crate) clear_tid: u64,
     /// The signal mask the child inherits, which is the parent's.
-    pub(crate) sig_blocked: u64,
+    pub(crate) sig_blocked: u128,
     /// The child's thread pointer (`CLONE_SETTLS`), or `None` to inherit. `Some(0)` is a real request for zero.
     pub(crate) tls: Option<u64>,
 }

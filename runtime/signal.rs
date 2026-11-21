@@ -28,17 +28,17 @@ thread_local! {
     /// `guest_signal_handler` cannot wait for the runtime lock, and cannot build a frame from a
     /// context that describes cold's own code, so it parks here. Per thread: a process-wide word
     /// would hand it to whichever thread next trapped.
-    pub(crate) static HELD_SIGNALS: Cell<u64> = const { Cell::new(0) };
+    pub(crate) static HELD_SIGNALS: Cell<u128> = const { Cell::new(0) };
 }
 
 /// Take everything parked for this thread, leaving it empty.
-pub(crate) fn take_held_signals() -> u64 {
+pub(crate) fn take_held_signals() -> u128 {
     HELD_SIGNALS.with(|h| h.replace(0))
 }
 
 /// Park `sig` for this thread until its trap finishes.
 pub(crate) fn hold_signal(sig: u64) {
-    HELD_SIGNALS.with(|h| h.set(h.get() | (1 << sig)));
+    HELD_SIGNALS.with(|h| h.set(h.get() | (1u128 << sig)));
 }
 
 /// Enter the guest's handler for the first signal that is waiting. A signal that arrives
@@ -182,7 +182,11 @@ impl Process {
         if !matches!(how, LINUX_SIG_BLOCK | LINUX_SIG_UNBLOCK | LINUX_SIG_SETMASK) {
             return SysResult::Value(errno(LINUX_EINVAL));
         }
-        if oldset != 0 && mem.copy_to(oldset, &thread.sig_blocked.to_le_bytes()).is_err() {
+        if oldset != 0
+            && mem
+                .copy_to(oldset, &(thread.sig_blocked as u64).to_le_bytes())
+                .is_err()
+        {
             return SysResult::Value(errno(LINUX_EFAULT));
         }
         if set == 0 {
@@ -191,7 +195,7 @@ impl Process {
         let Ok(bytes) = mem.bytes(set, 8) else {
             return SysResult::Value(errno(LINUX_EFAULT));
         };
-        let mask = u64::from_le_bytes(bytes.try_into().unwrap());
+        let mask = u128::from(u64::from_le_bytes(bytes.try_into().unwrap()));
         thread.sig_blocked = if how == LINUX_SIG_BLOCK {
             thread.sig_blocked | mask
         } else if how == LINUX_SIG_UNBLOCK {
@@ -199,7 +203,7 @@ impl Process {
         } else {
             mask
         };
-        thread.sig_blocked &= !(1 << LINUX_SIGTRAP);
+        thread.sig_blocked &= !(1u128 << LINUX_SIGTRAP);
         // Whatever the new mask unblocked stays pending: the engine delivers it after this trap.
         SysResult::Value(0)
     }
@@ -277,7 +281,7 @@ impl Process {
             return None;
         }
         let sig = ready.trailing_zeros() as u64;
-        thread.sig_pending &= !(1 << sig);
+        thread.sig_pending &= !(1u128 << sig);
         Some(sig)
     }
 
@@ -297,8 +301,8 @@ impl Process {
     ) -> bool {
         // Checked here rather than at each caller: a blocked signal is held for `rt_sigprocmask` to
         // hand back, whether it came from outside or `tgkill`.
-        if thread.sig_blocked & (1 << sig) != 0 {
-            thread.sig_pending |= 1 << sig;
+        if thread.sig_blocked & (1u128 << sig) != 0 {
+            thread.sig_pending |= 1u128 << sig;
             return true;
         }
         let Some(action) = self.sigactions.get(sig as usize).copied().flatten() else {
@@ -327,7 +331,7 @@ impl Process {
             .and_then(|()| mem.write_u64(frame + SIGFRAME_SP, sp))
             .and_then(|()| mem.write_u64(frame + SIGFRAME_PC, regs.pc()))
             .and_then(|()| mem.write_u64(frame + SIGFRAME_PSTATE, regs.pstate()))
-            .and_then(|()| mem.write_u64(frame + SIGFRAME_MASK, thread.sig_blocked))
+            .and_then(|()| mem.write_u64(frame + SIGFRAME_MASK, thread.sig_blocked as u64))
             .and_then(|()| mem.write_u64(frame + SIGFRAME_PREV, thread.sig_frame));
         if written.is_err() {
             return false;
@@ -344,10 +348,10 @@ impl Process {
         regs.set(30, self.sig_restorer);
         // Linux blocks the signal for the handler unless SA_NODEFER, plus the action's mask.
         if action.flags & LINUX_SA_NODEFER == 0 {
-            thread.sig_blocked |= 1 << sig;
+            thread.sig_blocked |= 1u128 << sig;
         }
-        thread.sig_blocked |= action.mask;
-        thread.sig_blocked &= !(1 << LINUX_SIGTRAP);
+        thread.sig_blocked |= u128::from(action.mask);
+        thread.sig_blocked &= !(1u128 << LINUX_SIGTRAP);
         if action.flags & LINUX_SA_RESETHAND != 0 {
             self.sigactions[sig as usize] = None;
             // The host handler has to go with it, or the next one has no action to run.
@@ -392,7 +396,7 @@ impl Process {
         regs.set_sp(sp);
         regs.set_pc(pc);
         regs.set_pstate(pstate);
-        thread.sig_blocked = mask;
+        thread.sig_blocked = u128::from(mask);
         thread.sig_frame = prev;
         true
     }

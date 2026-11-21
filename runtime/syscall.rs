@@ -622,8 +622,8 @@ fn timespec_bytes(ts: &sys::Timespec) -> [u8; TIMESPEC_SIZE] {
     out
 }
 
-/// The first signal number `sig_pending` has no bit for: the mask holds 1..=63.
-pub(crate) const PENDING_SIG_MAX: u64 = 64;
+/// The first signal number `sig_pending` has no bit for. `u128` holds 1..=127, so Linux's 64 fits.
+pub(crate) const PENDING_SIG_MAX: u64 = 128;
 
 /// Rebuild the guest's `struct stat` from Darwin's. The two disagree on the order of every field
 /// and on the width of half of them, so this is a field-by-field copy.
@@ -2344,15 +2344,13 @@ impl Process {
                     }
                     return SysResult::Value(0);
                 }
-                // TODO: `sig_pending` has one bit per signal number, so Linux's last signal (64)
-                // has no bit and cannot be delivered. Refuse it rather than shift by 64, which
-                // panics in debug and aliases onto signal 0 in release.
+                // `sig_pending` is a u128, so Linux's last signal (64) has a bit.
                 if sig >= PENDING_SIG_MAX {
                     return SysResult::Value(errno(LINUX_EINVAL));
                 }
                 // Held rather than delivered here: entering a handler means rewriting the
                 // interrupted context, and only the engine has it.
-                thread.sig_pending |= 1 << sig;
+                thread.sig_pending |= 1u128 << sig;
                 SysResult::Value(0)
             }
             LINUX_SYS_CLOCK_GETTIME => {
