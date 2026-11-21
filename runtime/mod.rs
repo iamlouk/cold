@@ -1318,9 +1318,19 @@ impl Drop for RuntimeGuard {
 }
 
 /// Set the process's thread pointer before any guest code runs. The loader calls `__libc_early_init`
-/// before `run_guest` builds the runtime, and it reads TLS.
+/// before `run_guest` builds the runtime, and it reads TLS. The value is mirrored into the main
+/// thread's thread-local slot too, so a rewritten `mrs tpidr_el0` trap reads it without taking
+/// the runtime lock (see [`current_tp`]).
 pub(crate) fn set_tp(tp: u64) {
     runtime().tp = tp;
+    with_thread(|thread| thread.tp = Some(tp));
+}
+
+/// The calling thread's thread pointer, from the thread-local alone: [`set_tp`] mirrors the
+/// process pointer into the main thread's slot and every `clone` child gets its own, so the
+/// hot `mrs tpidr_el0` trap never needs the runtime lock. 0 only before the guest starts.
+pub(crate) fn current_tp() -> u64 {
+    with_thread(|thread| thread.tp.unwrap_or(0))
 }
 
 thread_local! {
@@ -1661,8 +1671,9 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
         regs.set_ret(ret);
         regs.set_pc(pc + 4);
     } else if let Some(rt) = imm.and_then(tpidr_reg) {
-        // A rewritten `mrs x<rt>, tpidr_el0`. The pointer is per-thread, so the trap names the destination.
-        let tp = with_thread(|thread| thread_tp(&runtime(), thread));
+        // A rewritten `mrs x<rt>, tpidr_el0`. The pointer is per-thread, so the trap names the
+        // destination; it comes from the thread-local, not the runtime lock (see `current_tp`).
+        let tp = current_tp();
         let mut regs = UcontextRegs::new(uc);
         regs.set(rt as usize, tp);
         regs.set_pc(pc + 4);

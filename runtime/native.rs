@@ -56,9 +56,8 @@ const _: () = assert!(aarch64::BRK_TPIDR_SET as u32 + 31 <= u16::MAX as u32);
 const _: () = assert!(aarch64::BRK_TPIDR_SET as u32 + 31 < RSEQ_SIG_BRK_IMM as u32);
 
 /// This thread's thread pointer. The main thread stores `None`, meaning "the process's": its
-/// `Thread` cannot read the runtime.
-///
-/// TODO(perf): takes the runtime lock on every rewritten `mrs tpidr_el0`.
+/// `Thread` cannot read the runtime. The hot `mrs tpidr_el0` trap uses [`current_tp`] instead,
+/// which reads the mirrored slot without the lock.
 pub(crate) fn thread_tp(rt: &Process, thread: &Thread) -> u64 {
     thread.tp.unwrap_or(rt.tp)
 }

@@ -211,7 +211,7 @@ fn page_delta(pc: u64, target: u64) -> Option<i64> {
 /// its thread pointer. The pointer is per thread, so the trap carries the register
 /// in its immediate instead. `rt == 31` is `xzr`, so both forms become a `nop`.
 ///
-/// TODO: every `mrs` is now a signal-handler round trip that takes the runtime lock.
+/// The trap reads the thread-local slot (see `runtime::current_tp`), not the runtime lock.
 pub fn patch_thread_pointer(code: &mut [u8]) -> usize {
     let mut patched = 0;
     let mut off = 0usize;
