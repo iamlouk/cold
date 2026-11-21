@@ -617,9 +617,9 @@ pub(crate) struct Process {
     ///
     /// TODO(threads): join on the guest's `pthread_join`, so a loop creating threads does not
     /// grow this map without bound.
-    pub(crate) threads: HashMap<u64, HostThread>,
+    threads: HashMap<u64, HostThread>,
     /// The main thread's host handle, so `tgkill` can address it.
-    pub(crate) main_handle: HostThread,
+    main_handle: HostThread,
     /// Set by `exit_group`, which ends the process rather than one thread.
     exit_group: bool,
     /// Set by `exit_group` so every other thread ends at its next trap.
@@ -629,7 +629,7 @@ pub(crate) struct Process {
     /// The page holding cold's own implementations of guest symbols, or 0. See [`NATIVE_SYMBOLS`].
     native_base: u64,
     /// The threads asleep on each futex word.
-    pub(crate) futex: FutexTable,
+    futex: FutexTable,
     /// Syscalls cold has already warned about, so a hot one does not flood stderr.
     warned: std::collections::HashSet<u64>,
     /// The guest's `prctl(PR_SET_NAME)` string, 16 bytes NUL-padded. Only `PR_GET_NAME` reads it.
@@ -641,34 +641,53 @@ pub(crate) struct Process {
     /// The descriptor table an exec'd image inherits, as guest fd -> host fd. `None` for a fresh load.
     inherit_fds: Option<Vec<(u64, i32)>>,
     /// Set in a process this one forked: it loaded nothing, so it prints no report.
-    pub(crate) forked: bool,
+    forked: bool,
+}
+
+impl Process {
+    /// Record a live guest thread's host handle, keyed by its guest tid.
+    pub(crate) fn register_thread(&mut self, tid: u64, handle: HostThread) {
+        self.threads.insert(tid, handle);
+    }
+
+    /// Set the main thread's host handle, so `tgkill` can address it.
+    pub(crate) fn set_main_handle(&mut self, handle: HostThread) {
+        self.main_handle = handle;
+    }
+
+    /// Mark this process as a fork child: it loaded nothing, so it prints no report.
+    pub(crate) fn mark_forked(&mut self) {
+        self.forked = true;
+    }
 }
 
 /// The half of the loader's state that belongs to one thread. One per host thread, in a
-/// thread-local, so a guest thread's `rt_sigprocmask` cannot change another's.
+/// thread-local, so a guest thread's `rt_sigprocmask` cannot change another's. Fields are
+/// private to `runtime/` (its submodules can still reach them); other modules go through
+/// the accessors.
 pub(crate) struct Thread {
     /// This thread's guest tid, or [`MAIN_TID`] for the main thread. Read it through [`Thread::tid`].
-    pub(crate) tid: u64,
+    tid: u64,
     /// Where to clear this thread's tid when it exits. `pthread_join` waits on this word.
-    pub(crate) clear_tid: u64,
+    clear_tid: u64,
     /// The guest's blocked mask, one bit per Linux signal number. A blocked signal is held in `sig_pending`.
     /// `u128` so Linux's signal 64 (`1 << 64`) has a bit; the guest-facing mask is still 8 bytes.
-    pub(crate) sig_blocked: u128,
+    sig_blocked: u128,
     /// Signals that arrived while blocked, waiting for `rt_sigprocmask`.
-    pub(crate) sig_pending: u128,
+    sig_pending: u128,
     /// The guest's alternate stack, if it set one.
-    pub(crate) sig_altstack: Option<GuestAltStack>,
+    sig_altstack: Option<GuestAltStack>,
     /// The frame a running guest handler will `rt_sigreturn` from, or 0. Frames chain through
     /// [`SIGFRAME_PREV`], so a handler interrupted by another signal returns to the right one.
-    pub(crate) sig_frame: u64,
+    sig_frame: u64,
     /// This thread's thread pointer, or `None` for the main thread, whose pointer lives
     /// in [`Process::tp`]. `None` rather than 0, because `clone(CLONE_SETTLS, …, tls = 0)`
     /// gives a child a pointer of literally zero.
-    pub(crate) tp: Option<u64>,
+    tp: Option<u64>,
     /// The register file this thread starts with, or 0 once it has started. Linux gives a `clone`
     /// child the parent's registers, and glibc's wrapper passes the start routine and its argument
     /// in x0/x1 across the `svc`.
-    pub(crate) start_regs: u64,
+    start_regs: u64,
 }
 
 impl Thread {
@@ -687,7 +706,7 @@ impl Thread {
     }
 
     /// This thread's guest tid. The main thread's is the process id, which a `const fn` cannot call.
-    fn tid(&self) -> u64 {
+    pub(crate) fn tid(&self) -> u64 {
         if self.tid == MAIN_TID {
             sys::pid()
         } else {
@@ -696,8 +715,38 @@ impl Thread {
     }
 
     /// Whether this is the thread that started the guest.
-    fn is_main(&self) -> bool {
+    pub(crate) fn is_main(&self) -> bool {
         self.tid == MAIN_TID
+    }
+
+    /// This thread's thread pointer, or `None` before the guest set one.
+    pub(crate) fn tp(&self) -> Option<u64> {
+        self.tp
+    }
+
+    /// Record this thread's thread pointer.
+    pub(crate) fn set_tp(&mut self, tp: Option<u64>) {
+        self.tp = tp;
+    }
+
+    /// The word to clear when this thread exits, or 0.
+    pub(crate) fn clear_tid(&self) -> u64 {
+        self.clear_tid
+    }
+
+    /// Set the word to clear when this thread exits (`set_tid_address`).
+    pub(crate) fn set_clear_tid(&mut self, addr: u64) {
+        self.clear_tid = addr;
+    }
+
+    /// Merge parked host signals into this thread's pending set.
+    pub(crate) fn add_pending(&mut self, word: u128) {
+        self.sig_pending |= word;
+    }
+
+    /// Take the register file a `clone` child starts with, leaving 0.
+    pub(crate) fn take_start_regs(&mut self) -> u64 {
+        std::mem::take(&mut self.start_regs)
     }
 
     /// A `clone` child's starting state, handed over through `ChildStart`.
@@ -836,11 +885,10 @@ pub(crate) fn snapshot_regs(uc: *mut c_void, sp: u64, pc: u64) -> [u64; THREAD_R
 /// traps instead of branching: restoring 31 registers needs a scratch register, and every register
 /// is one the guest owns.
 pub(crate) fn install_start_regs(thread: &mut Thread, uc: *mut c_void) {
-    let block = thread.start_regs;
+    let block = thread.take_start_regs();
     if block == 0 {
         return;
     }
-    thread.start_regs = 0;
     // SAFETY: `block` is the `[u64; THREAD_REGS]` `clone` leaked for this thread, and
     // this is the only reader — the field is cleared above. Taking the box back frees it.
     let regs = unsafe { Box::from_raw(block as *mut [u64; THREAD_REGS]) };
@@ -1327,14 +1375,14 @@ impl Drop for RuntimeGuard {
 /// the runtime lock (see [`current_tp`]).
 pub(crate) fn set_tp(tp: u64) {
     runtime().tp = tp;
-    with_thread(|thread| thread.tp = Some(tp));
+    with_thread(|thread| thread.set_tp(Some(tp)));
 }
 
 /// The calling thread's thread pointer, from the thread-local alone: [`set_tp`] mirrors the
 /// process pointer into the main thread's slot and every `clone` child gets its own, so the
 /// hot `mrs tpidr_el0` trap never needs the runtime lock. 0 only before the guest starts.
 pub(crate) fn current_tp() -> u64 {
-    with_thread(|thread| thread.tp.unwrap_or(0))
+    with_thread(|thread| thread.tp().unwrap_or(0))
 }
 
 thread_local! {

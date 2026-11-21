@@ -7,7 +7,7 @@ use super::*;
 /// Record a thread pointer the guest installed itself, through a rewritten `msr tpidr_el0`. It goes
 /// in the thread's own slot, not [`Process::tp`].
 pub(crate) fn set_thread_tp(tp: u64) {
-    with_thread(|thread| thread.tp = Some(tp));
+    with_thread(|thread| thread.set_tp(Some(tp)));
 }
 
 /// Write the child's tid into the two words `clone` names, child first, and undo the ones it
@@ -79,7 +79,7 @@ pub(crate) fn create_thread(mut start: Box<ChildStart>) -> u64 {
 /// Clear this thread's `clear_child_tid` word and wake whoever is waiting on it, which is what
 /// `pthread_join` does. The write precedes the wake, so a joiner cannot sleep on a zeroed word.
 pub(crate) fn clear_tid_on_exit() {
-    let addr = with_thread(|t| t.clear_tid);
+    let addr = with_thread(|t| t.clear_tid());
     if addr != 0 {
         // Under HVF the word is a guest address, so it goes through the guest memory.
         if crate::hvf::active() {

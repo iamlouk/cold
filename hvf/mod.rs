@@ -174,7 +174,7 @@ impl Engine for HvfEngine<'_> {
         // SAFETY: the box is leaked for the child, which takes ownership in `child_entry`.
         match unsafe { sys::spawn_host_thread(crate::runtime::child_entry, arg as *mut c_void) } {
             Ok(handle) => {
-                runtime().threads.insert(tid, handle);
+                runtime().register_thread(tid, handle);
                 tid
             }
             Err(e) => {
@@ -252,10 +252,10 @@ impl Engine for HvfEngine<'_> {
         if pid == 0 {
             // The child's main thread is this one, with no joiner on its clear_tid word.
             let mut rt = runtime();
-            rt.main_handle = sys::current_host_thread();
-            rt.forked = true;
+            rt.set_main_handle(sys::current_host_thread());
+            rt.mark_forked();
             drop(rt);
-            with_thread(|thread| thread.clear_tid = 0);
+            with_thread(|thread| thread.set_clear_tid(0));
             0
         } else if pid < 0 {
             guest_errno(sys::last_errno())
@@ -455,7 +455,7 @@ fn handle_syscall_exit(vcpu: &mut Vcpu, start: &HvfStart) -> Result<Option<i32>,
                         // signal parked in HELD_SIGNALS (cross-thread tgkill).
                         let delivered = with_thread(|thread| {
                             let mut rt = runtime();
-                            thread.sig_pending |= crate::runtime::take_held_signals();
+                            thread.add_pending(crate::runtime::take_held_signals());
                             match rt.take_pending(thread) {
                                 Some(sig) => {
                                     rt.deliver(thread, sig, &mut regs, &mut *lock_mem())
@@ -516,7 +516,7 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
                     let held = crate::runtime::take_held_signals();
                     if held != 0 {
                         with_thread(|thread| {
-                            thread.sig_pending |= held;
+                            thread.add_pending(held);
                         });
                         continue;
                     }
@@ -739,7 +739,7 @@ pub(crate) fn run_child(start_regs: u64, tls: Option<u64>) -> Result<i32, String
         let regs = unsafe { Box::from_raw(start_regs as *mut [u64; THREAD_REGS]) };
         let sp = regs[THREAD_REGS_SP];
         let pc = regs[THREAD_REGS_PC];
-        let tp = tls.or_else(|| with_thread(|t| t.tp)).unwrap_or(start.tp);
+        let tp = tls.or_else(|| with_thread(|t| t.tp())).unwrap_or(start.tp);
         let mut r = vcpu.regs();
         restore_regs(&mut r, &regs);
         drop(regs);

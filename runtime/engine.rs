@@ -109,10 +109,10 @@ impl Engine for NativeEngine {
             // The child's main thread is this one, and it has no joiner waiting on a
             // `clear_child_tid` word.
             let mut rt = runtime();
-            rt.main_handle = sys::current_host_thread();
-            rt.forked = true;
+            rt.set_main_handle(sys::current_host_thread());
+            rt.mark_forked();
             drop(rt);
-            with_thread(|thread| thread.clear_tid = 0);
+            with_thread(|thread| thread.set_clear_tid(0));
         }
         if pid < 0 {
             guest_errno(sys::last_errno())

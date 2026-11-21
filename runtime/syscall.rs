@@ -2086,7 +2086,7 @@ impl Process {
             // The word is cleared when this thread exits, which is what `pthread_join` waits on.
             // `clone`'s `CLONE_CHILD_CLEARTID` is the same mechanism.
             LINUX_SYS_SET_TID_ADDRESS => {
-                thread.clear_tid = a[0];
+                thread.set_clear_tid(a[0]);
                 SysResult::Value(thread.tid())
             }
             LINUX_SYS_SET_ROBUST_LIST => {
