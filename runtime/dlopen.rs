@@ -395,6 +395,10 @@ impl Process {
             // The memory stays mapped — `Mem` has no unmap — but a half-loaded group must not stay
             // in the list, or a later `dlopen` finds them.
             self.images.truncate(mark);
+        } else {
+            // The image list grew, so cached `dlsym` scopes (handle and RTLD_NEXT ranges) are stale.
+            self.handle_scopes.clear();
+            self.next_scopes.clear();
         }
         loaded
     }
@@ -515,10 +519,10 @@ impl Process {
     /// The address `name` resolves to, as seen through `handle`, and its symbol type: an
     /// `STT_GNU_IFUNC` answer is the resolver, which the caller must call.
     ///
-    /// TODO(perf): the two non-`RTLD_DEFAULT` arms rebuild a `Scope` from every dynsym of
-    /// every image in it, which is ~3700 hash inserts per `dlsym` against glibc. Cache one
-    /// per handle, invalidated by `dlopen`.
-    pub(crate) fn sym(&self, handle: u64, name: &str, caller: u64) -> Result<(u64, u8), String> {
+    /// The two non-`RTLD_DEFAULT` arms would rebuild a `Scope` from every dynsym of every
+    /// image in it (~3700 hash inserts per `dlsym` against glibc), so each is cached —
+    /// per handle, per `RTLD_NEXT` caller — and the caches are cleared by `dlopen`.
+    pub(crate) fn sym(&mut self, handle: u64, name: &str, caller: u64) -> Result<(u64, u8), String> {
         let found = match handle {
             RTLD_DEFAULT => self.global.lookup(&self.images, None, name, None),
             RTLD_NEXT => {
@@ -526,12 +530,19 @@ impl Process {
                     format!("dlsym(RTLD_NEXT, {name}): the caller {caller:#x} is in no image")
                 })?;
                 // Everything loaded after the caller, in load order.
-                let scope = Scope::build_over(&self.images, from + 1..self.images.len());
-                scope.lookup(&self.images, None, name, None)
+                if !self.next_scopes.contains_key(&from) {
+                    let scope = Scope::build_over(&self.images, from + 1..self.images.len());
+                    self.next_scopes.insert(from, scope);
+                }
+                self.next_scopes[&from].lookup(&self.images, None, name, None)
             }
             _ => {
                 let idx = self.image_of_handle(handle)?;
-                self.group_scope(idx).lookup(&self.images, None, name, None)
+                if !self.handle_scopes.contains_key(&handle) {
+                    let scope = self.group_scope(idx);
+                    self.handle_scopes.insert(handle, scope);
+                }
+                self.handle_scopes[&handle].lookup(&self.images, None, name, None)
             }
         };
         found

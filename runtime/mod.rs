@@ -578,6 +578,10 @@ pub(crate) struct Process {
     images: Vec<Image>,
     /// The global scope: the images the guest started with. `RTLD_LOCAL` means `dlopen` never adds to it.
     global: Scope,
+    /// Cached `dlsym` scopes for `dlopen` handles, and `RTLD_NEXT` scopes keyed by the caller's
+    /// image index. Cleared by every successful `open`: the image list grows, so the ranges change.
+    handle_scopes: HashMap<u64, Scope>,
+    next_scopes: HashMap<usize, Scope>,
     /// How many images the guest started with; the rest were `dlopen`ed.
     global_len: usize,
     dirs: Vec<PathBuf>,
@@ -1766,6 +1770,8 @@ impl Process {
         Process {
             images: Vec::new(),
             global: Scope::default(),
+            handle_scopes: HashMap::new(),
+            next_scopes: HashMap::new(),
             global_len: 0,
             dirs: Vec::new(),
             root: PathBuf::new(),
