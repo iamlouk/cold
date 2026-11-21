@@ -133,6 +133,111 @@ pub(crate) fn dispatch(call: DlCall, args: &[u64; 6], mem: &mut dyn Mem) -> u64 
     }
 }
 
+// ---------------------------------------------------------------------------
+// The HVF backend. The `dlfcn` hook still traps on a `brk`, but its guest code
+// cannot run on the host, so `dlopen` hands the vCPU the deferred resolvers and
+// initialisers to run before the trapping `brk` resumes.
+// ---------------------------------------------------------------------------
+
+/// One piece of guest code a hook call deferred under HVF.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PendingStep {
+    /// Store the resolver's x0 (+ `addend`) into `target`, a GOT slot.
+    Resolve { target: u64, resolver: u64, addend: i64 },
+    /// The resolver's x0 is the `dlsym` result, not a stored address.
+    Sym { resolver: u64 },
+    /// An initialiser, called with `(argc, argv, envp)`.
+    Init { addr: u64, argc: i32, argv: u64, envp: u64 },
+}
+
+/// Like [`dispatch`], but for the HVF backend. `dlopen` and an ifunc `dlsym` return
+/// their pending steps for the vCPU instead of running them on the host. Returns the
+/// value for the guest's x0 (a placeholder for an ifunc `dlsym`, whose resolver result
+/// the vCPU writes into the saved frame) and the steps in order.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn dispatch_hvf(
+    call: DlCall,
+    args: &[u64; 6],
+    mem: &mut dyn Mem,
+) -> (u64, Vec<PendingStep>) {
+    match call {
+        DlCall::Open => dl_open_hvf(args[0], args[1] as i32, mem),
+        DlCall::Sym => dl_sym_hvf(args[0], args[1], args[2], mem),
+        other => (dispatch(other, args, mem), Vec::new()),
+    }
+}
+
+/// `dlopen` under HVF: load host-side, defer the guest code to the vCPU.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn dl_open_hvf(file: u64, mode: i32, mem: &mut dyn Mem) -> (u64, Vec<PendingStep>) {
+    if file == 0 {
+        let handle = runtime().images.first().map_or(0, |i| i.map);
+        return match handle {
+            0 => (fail("dlopen(NULL): no guest is running".into(), 0), Vec::new()),
+            handle => (handle, Vec::new()),
+        };
+    }
+    let name = match guest_str(mem, file) {
+        Ok(n) => n,
+        Err(e) => return (fail(e, 0), Vec::new()),
+    };
+    // Its own statement, for the same reason as in `dl_open`: the lock is released
+    // before anything guest-shaped runs.
+    let loaded = runtime().open(&name, mode, mem);
+    let opened = match loaded {
+        Ok(v) => v,
+        Err(e) => return (fail(e, 0), Vec::new()),
+    };
+    let mut steps = Vec::new();
+    for p in &opened.pending.ifuncs {
+        steps.push(PendingStep::Resolve {
+            target: p.target,
+            resolver: p.resolver,
+            addend: p.addend,
+        });
+    }
+    if !opened.pending.inits.is_empty() {
+        let stack_top = runtime().stack_top;
+        match initial_stack_args(stack_top, mem) {
+            Ok((argc, argv, envp)) => {
+                for f in &opened.pending.inits {
+                    steps.push(PendingStep::Init {
+                        addr: *f,
+                        argc,
+                        argv: argv as u64,
+                        envp: envp as u64,
+                    });
+                }
+            }
+            Err(e) => {
+                runtime().abandon(opened.group);
+                return (fail(e, 0), Vec::new());
+            }
+        }
+    }
+    (opened.handle, steps)
+}
+
+/// `dlsym` under HVF: an ifunc's resolver is guest code, so defer it and take the
+/// result as the return value.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn dl_sym_hvf(handle: u64, name: u64, caller: u64, mem: &mut dyn Mem) -> (u64, Vec<PendingStep>) {
+    let name = match guest_str(mem, name) {
+        Ok(n) => n,
+        Err(e) => return (fail(e, 0), Vec::new()),
+    };
+    let found = runtime().sym(handle, &name, caller);
+    let (addr, stype) = match found {
+        Ok(v) => v,
+        Err(e) => return (fail(e, 0), Vec::new()),
+    };
+    if stype != STT_GNU_IFUNC {
+        return (addr, Vec::new());
+    }
+    (0, vec![PendingStep::Sym { resolver: addr }])
+}
+
 /// `dlopen(file, mode, caller)`: load `file` and return its handle.
 pub(crate) fn dl_open(file: u64, mode: i32, mem: &mut dyn Mem) -> u64 {
     // `dlopen(NULL, ...)` names no library: it asks for a handle on everything loaded.
@@ -344,7 +449,13 @@ impl Process {
             return Err(format!("{name}: unsupported relocation type(s) {skipped:?}"));
         }
         // The dlopen hook is the in-process engine's, so its images get the trap patches.
-        patch_and_seal(&self.images, group.clone(), arch, mem, true)?;
+        // Under HVF there is no host trap handler: the vCPU takes `svc` and `mrs
+        // tpidr_el0` natively, so the images keep their original instructions.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let patch = !crate::hvf::active();
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let patch = true;
+        patch_and_seal(&self.images, group.clone(), arch, mem, patch)?;
         let inits = init_functions(&self.images, group.clone(), mem)?.run;
         // Every image in the group gets its map, not just the one the guest named: a map left at 0
         // makes a later `dlopen` report a previous load failure.

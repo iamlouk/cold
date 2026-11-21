@@ -91,8 +91,15 @@ pub fn exception_class(syndrome: u64) -> u64 {
     syndrome >> 26
 }
 
-/// `EC` for an `hvc` executed at AArch64: how a guest `svc` reaches cold.
+/// `EC` for an `svc` executed at AArch64 from EL0: the guest's syscall. The EL1 vector
+/// entry turns every EL0 exception into an `hvc` exit, so the exit record's syndrome is
+/// always `EC_HVC64`; the real class stays in `ESR_EL1` and cold reads it from there.
+pub const EC_SVC64: u64 = 0x15;
+/// `EC` for an `hvc` executed at AArch64: how every guest exception reaches cold.
 pub const EC_HVC64: u64 = 0x16;
+/// `EC` for a `brk` executed at AArch64 from EL0: the loader's call stubs (`dlfcn` hook,
+/// a patched `svc`). The immediate is in the low 16 bits of the syndrome.
+pub const EC_BRK_LOWER: u64 = 0x3c;
 /// `EC` for a data abort taken from a lower exception level: a guest page fault.
 pub const EC_DATA_ABORT_LOWER: u64 = 0x24;
 /// `EC` for a data abort from the same exception level.

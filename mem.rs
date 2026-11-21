@@ -621,7 +621,7 @@ mod tests {
         // A zero-length range still names the page it starts in.
         assert_eq!(host.page_range(page, 0), (page, page));
         // A range that runs off the end saturates on the last page instead of wrapping to zero.
-        let last = u64::MAX & !(page - 1);
+        let last = !(page - 1);
         assert_eq!(host.page_range(u64::MAX - 1, 8), (last, last));
     }
 

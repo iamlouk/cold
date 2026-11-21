@@ -1412,8 +1412,9 @@ pub(crate) fn run_guest(
 /// entry stub is guest code the vCPU starts at, not a host function, and there is no SIGTRAP
 /// handler to install.
 ///
-/// The `dlfcn` hook is trap-based, so it is not installed: a guest that reaches `dlopen`
-/// through libc's `_rtld_global_ro` will not get cold's implementation yet.
+/// The `dlfcn` hook is installed like the native path's, but its `brk` stubs arrive as
+/// EC_BRK_LOWER exits the vCPU loop dispatches, and the guest code they defer runs on
+/// the vCPU rather than on the host.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn run_guest_hvf(
     mut rt: Process,
@@ -1440,6 +1441,10 @@ pub(crate) fn run_guest_hvf(
     rt.rtld_global = rtld.addr;
     rt.stack_top = stack_top;
     let tp = rt.tp;
+    // libc's `dlopen` and friends call through `_rtld_global_ro`. The hook's stubs are
+    // `brk`s, which the vCPU loop dispatches as EC_BRK_LOWER exits; the deferred guest
+    // code (resolvers, initialisers) runs on the vCPU before the `brk` resumes.
+    let _hook = install_dlfcn_hook(&rt.images, &rt.global, mem)?;
 
     // The stub sets SP, runs the initialisers and branches to the entry, so the vCPU can
     // start at it directly.

@@ -1,0 +1,21 @@
+; `dlopen` under the Hypervisor.framework backend. The dlfcn hook is installed in
+; the HVF load path too: libc's `dlopen` calls through `_rtld_global_ro._dlfcn_hook`
+; into cold's stubs, whose `brk`s arrive as EC_BRK_LOWER exits, and the vCPU loop
+; dispatches them. The library's initialiser is guest code, so it runs on the vCPU
+; (via the done-stub) before the trapping `brk` resumes — which is what prints
+; "plug init" here.
+;
+; REQUIRES: macos-aarch64
+
+; RUN: mkdir -p %t.d
+; RUN: cp %cold %t.d/cold-hvf
+; RUN: codesign -s - -f --entitlements %S/../hv.entitlements %t.d/cold-hvf
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -o %t.d/libdlopenplug.so %examples/dlopenplug.c
+; The guest exits 3 once its later `dlopen("libdlopenchain.so")` fails (that library
+; is not built here), so the signed binary runs under the same `|| true` swallow
+; `%coldok` uses for `%cold` — only FileCheck's status counts.
+; RUN: sh -c '"$@" || true' -- %t.d/cold-hvf run --backend hvf --sysroot %examples/sysroot -L %t.d %fixtures/dlopenmain.elf 2>/dev/null | %FileCheck %s
+
+; The initialiser ran during `dlopen`, and the call succeeded.
+; CHECK: plug init
+; CHECK: dlopen ok
