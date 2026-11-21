@@ -164,17 +164,10 @@ impl Engine for HvfEngine<'_> {
         let tid = runtime().take_tid();
         // Both tid words are written before the thread exists, as Linux does. They are
         // guest addresses, so they go through the guest memory, not HostMem.
-        let words = [op.child_tid, op.parent_tid];
-        for (i, &addr) in words.iter().enumerate() {
-            if addr != 0 && lock_mem().write_u32(addr, tid as u32).is_err() {
-                for &a in &words[..i] {
-                    if a != 0 {
-                        let _ = lock_mem().write_u32(a, 0);
-                    }
-                }
-                drop(unsafe { Box::from_raw(regs as *mut [u64; THREAD_REGS]) });
-                return errno(LINUX_EFAULT);
-            }
+        let (child_tid, parent_tid) = (op.child_tid, op.parent_tid);
+        if !crate::runtime::write_tid_words(child_tid, parent_tid, tid, &mut lock_mem()) {
+            drop(unsafe { Box::from_raw(regs as *mut [u64; THREAD_REGS]) });
+            return errno(LINUX_EFAULT);
         }
         let start = Box::new(ChildStart { op, tid, stub: 0, regs });
         let arg = Box::into_raw(start);
@@ -187,9 +180,7 @@ impl Engine for HvfEngine<'_> {
             Err(e) => {
                 drop(unsafe { Box::from_raw(arg) });
                 drop(unsafe { Box::from_raw(regs as *mut [u64; THREAD_REGS]) });
-                for &a in words.iter().filter(|&&a| a != 0) {
-                    let _ = lock_mem().write_u32(a, 0);
-                }
+                crate::runtime::clear_tid_words(&[child_tid, parent_tid], &mut lock_mem());
                 guest_errno(e)
             }
         }

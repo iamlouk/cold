@@ -12,12 +12,18 @@ pub(crate) fn set_thread_tp(tp: u64) {
 
 /// Write the child's tid into the two words `clone` names, child first, and undo the ones it
 /// managed to write if either fails. The order is the kernel's: a bad child pointer is `EFAULT`
-/// with the parent's word untouched.
-fn write_tid_words(child_tid: u64, parent_tid: u64, tid: u64) -> bool {
+/// with the parent's word untouched. Generic over the memory: the HVF engine's clone path
+/// writes guest addresses through the VM's memory, not `HostMem`.
+pub(crate) fn write_tid_words(
+    child_tid: u64,
+    parent_tid: u64,
+    tid: u64,
+    mem: &mut dyn Mem,
+) -> bool {
     let words = [child_tid, parent_tid];
     for (i, addr) in words.iter().enumerate() {
-        if *addr != 0 && HostMem.write_u32(*addr, tid as u32).is_err() {
-            clear_tid_words(&words[..i]);
+        if *addr != 0 && mem.write_u32(*addr, tid as u32).is_err() {
+            clear_tid_words(&words[..i], mem);
             return false;
         }
     }
@@ -25,9 +31,9 @@ fn write_tid_words(child_tid: u64, parent_tid: u64, tid: u64) -> bool {
 }
 
 /// Undo [`write_tid_words`]: a failed `clone` must not name a thread that never ran.
-fn clear_tid_words(words: &[u64]) {
+pub(crate) fn clear_tid_words(words: &[u64], mem: &mut dyn Mem) {
     for addr in words.iter().filter(|addr| **addr != 0) {
-        let _ = HostMem.write_u32(*addr, 0);
+        let _ = mem.write_u32(*addr, 0);
     }
 }
 
@@ -49,7 +55,7 @@ pub(crate) fn create_thread(mut start: Box<ChildStart>) -> u64 {
     // Both tid words are written here, in the parent, before the thread exists: Linux writes them
     // before `clone` returns. Linux ignores a failed `put_user` on the parent's word; cold reports
     // `EFAULT` for either.
-    if !write_tid_words(child_tid, parent_tid, tid) {
+    if !write_tid_words(child_tid, parent_tid, tid, &mut HostMem) {
         drop(unsafe { Box::from_raw(regs as *mut [u64; THREAD_REGS]) });
         return errno(LINUX_EFAULT);
     }
@@ -64,7 +70,7 @@ pub(crate) fn create_thread(mut start: Box<ChildStart>) -> u64 {
             // The box never reached the child, so reclaim it and undo the tids.
             drop(unsafe { Box::from_raw(arg) });
             drop(unsafe { Box::from_raw(regs as *mut [u64; THREAD_REGS]) });
-            clear_tid_words(&[child_tid, parent_tid]);
+            clear_tid_words(&[child_tid, parent_tid], &mut HostMem);
             guest_errno(e)
         }
     }
