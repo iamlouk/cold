@@ -22,7 +22,7 @@ use crate::load::{
     RelocCtx, Scope, STACK_SIZE,
 };
 use crate::rtld::{build_link_map, global, linkmap, setup_rtld_global};
-use crate::mem::{HostMem, Mem, MemAccess, MAP_ANONYMOUS, PROT_EXEC, PROT_WRITE};
+use crate::mem::{HostMem, Mem, MemAccess, MAP_ANONYMOUS, MAP_SHARED, PROT_EXEC, PROT_WRITE};
 #[cfg(feature = "rv64")]
 use crate::mem::MemMap;
 use crate::sys;

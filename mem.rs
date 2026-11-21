@@ -65,6 +65,20 @@ pub trait MemMap {
     /// The guest's `mmap`: map `len` bytes at `addr` (0 for "anywhere"). Always anonymous — a
     /// file-backed mapping is filled in by the caller.
     fn map_guest(&mut self, addr: u64, len: usize, prot: u64, flags: u64) -> Result<u64, String>;
+    /// The guest's file-backed `mmap` with `MAP_SHARED`: map `len` bytes of host fd `fd` at
+    /// offset `off` so writes reach the file. The default refuses; the caller falls back to
+    /// the anonymous copy-in path.
+    fn map_guest_shared_file(
+        &mut self,
+        _addr: u64,
+        _len: usize,
+        _prot: u64,
+        _flags: u64,
+        _fd: i32,
+        _off: u64,
+    ) -> Result<u64, String> {
+        Err("file-backed MAP_SHARED not supported by this backend".to_string())
+    }
     /// The guest's `munmap`. Unmapping a range that was never mapped is not an error, as on Linux.
     fn unmap_guest(&mut self, addr: u64, len: usize) -> Result<(), String>;
     /// The guest's `mprotect`.
@@ -289,6 +303,31 @@ impl MemMap for HostMem {
         }
         let base = sys::mmap_at(addr, len, host_prot(prot), host_flags).map_err(|e| {
             format!("mmap({addr:#x}, {len:#x}, prot {prot:#x}, flags {flags:#x}) failed: errno {e}")
+        })?;
+        register_mapping(base, len as u64)?;
+        Ok(base)
+    }
+
+    fn map_guest_shared_file(
+        &mut self,
+        addr: u64,
+        len: usize,
+        prot: u64,
+        flags: u64,
+        fd: i32,
+        off: u64,
+    ) -> Result<u64, String> {
+        let mut host_flags = sys::MAP_SHARED;
+        if flags & MAP_NORESERVE != 0 {
+            host_flags |= sys::MAP_NORESERVE;
+        }
+        if flags & MAP_FIXED != 0 || addr != 0 {
+            host_flags |= sys::MAP_FIXED;
+        }
+        let base = sys::mmap_file_at(addr, len, host_prot(prot), host_flags, fd, off).map_err(|e| {
+            format!(
+                "file mmap({addr:#x}, {len:#x}, fd {fd}, off {off:#x}) failed: errno {e}"
+            )
         })?;
         register_mapping(base, len as u64)?;
         Ok(base)

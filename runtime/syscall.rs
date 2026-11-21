@@ -2198,13 +2198,22 @@ impl Process {
                     return SysResult::Value(refuse_exec("mmap"));
                 }
                 let len = len as usize;
-                // A file-backed mapping is mapped anonymous and then filled: a flat address space
-                // has no way to map a file. Filling it means reading into it, so it has to be
-                // writable while that happens even when the guest asked for `PROT_READ`.
-                //
-                // HACK: `MAP_SHARED` is treated as `MAP_PRIVATE`. The guest reads the file's
-                // contents, but a write to the mapping never reaches the file.
                 let file_backed = flags & MAP_ANONYMOUS == 0 && fd as i64 >= 0;
+                // A file-backed MAP_SHARED mapping is a real host mmap of the file, so writes
+                // reach it. MAP_PRIVATE (and backends without file mmap) use the anonymous
+                // copy-in path: map anonymous, read the file in, then set the real protection.
+                // Filling means reading into the mapping, so it has to be writable while that
+                // happens even when the guest asked for `PROT_READ`.
+                if file_backed && flags & MAP_SHARED != 0 {
+                    if let Some(host_fd) = self.host_fd(fd) {
+                        match mem.map_guest_shared_file(addr, len, prot, flags, host_fd, off) {
+                            Ok(base) => return SysResult::Value(base),
+                            Err(_) => {
+                                // Fall through to the copy-in path.
+                            }
+                        }
+                    }
+                }
                 let map_prot = if file_backed { prot | PROT_WRITE } else { prot };
                 let base = match mem.map_guest(addr, len, map_prot, flags) {
                     Ok(b) => b,

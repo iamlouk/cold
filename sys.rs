@@ -823,6 +823,15 @@ pub fn mmap_at(addr: u64, len: usize, prot: i32, flags: i32) -> Result<u64, i32>
     Ok(p as u64)
 }
 
+/// `mmap` of file `fd` at offset `off` — a real file-backed mapping, so `MAP_SHARED` writes reach the file.
+pub fn mmap_file_at(addr: u64, len: usize, prot: i32, flags: i32, fd: i32, off: u64) -> Result<u64, i32> {
+    let p = unsafe { mmap(addr as *mut c_void, len, prot, flags, fd, off as i64) };
+    if p == MAP_FAILED {
+        return Err(last_errno());
+    }
+    Ok(p as u64)
+}
+
 pub fn munmap_range(addr: u64, len: usize) -> Result<(), i32> {
     if unsafe { munmap(addr as *mut c_void, len) } != 0 {
         return Err(last_errno());
