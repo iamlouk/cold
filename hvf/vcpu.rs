@@ -24,18 +24,70 @@ const VECTOR_ENTRY: [u32; 12] = [
     INSN_HVC_0,  // hvc #0
 ];
 
-/// Where the vector page, its `eret` trampoline and its `SP_EL1` scratch stack live.
+/// Where the vector page and its `eret` trampoline live.
 pub struct Vectors {
     pub vbar: u64,
     /// A lone `eret`: HVF always starts a vCPU at EL1, so the guest is entered through it.
     pub trampoline: u64,
-    /// The `SP_EL1` scratch page's base: an EL1-only page in the identity map.
-    pub scratch: u64,
-    /// The initial `SP_EL1`, which the host resets before every run.
-    pub scratch_top: u64,
 }
 
-/// Install the EL1 vector page and the `SP_EL1` stack its entry pushes onto. Every vector
+/// Allocate one vCPU's `SP_EL1` scratch page (its base). One page per vCPU, never shared: two
+/// vCPUs taking exceptions concurrently would clobber each other's stashed ELR/SPSR on a shared
+/// stack, and the host would resume the wrong pc with the wrong registers.
+pub fn alloc_scratch_page(mem: &mut HvfMem) -> Result<u64, String> {
+    let page = mem.page_size();
+    mem.alloc(page as usize)
+}
+
+/// Mark one host page EL1-only (`AP=0b00`) in the stage-1 map rooted at `ttbr0`: every 4 KiB
+/// granule the host page covers, descending block levels (allocating tables) as needed. The
+/// vector page and every vCPU's `SP_EL1` scratch need it — HVF faults EL1 data accesses to
+/// EL0-writable (`AP=0b01`) pages, measured, not just instruction fetches. Child vCPUs allocate
+/// their scratch after the map is built, so this runs at runtime under the guest-memory lock.
+pub fn mark_page_el1(mem: &mut HvfMem, ttbr0: u64, addr: u64) -> Result<(), String> {
+    let page = mem.page_size();
+    let base = addr & !(page - 1);
+    for off in (0..page).step_by(4096) {
+        mark_4k_el1(mem, ttbr0, base + off)?;
+    }
+    Ok(())
+}
+
+/// Mark a single 4 KiB page EL1-only in the stage-1 map rooted at `ttbr0`.
+fn mark_4k_el1(mem: &mut HvfMem, ttbr0: u64, addr: u64) -> Result<(), String> {
+    let page = mem.page_size();
+    let page_base = addr & !0xfff;
+    let mut table = ttbr0;
+    let mut shift = 39u64;
+    loop {
+        let idx = ((addr >> shift) & 0x1ff) as usize;
+        let entry_addr = table + idx as u64 * 8;
+        let entry = mem.read_u64(entry_addr)?;
+        if shift == 12 {
+            mem.write_u64(entry_addr, page_base | EL1_PAGE_ATTRS)?;
+            return Ok(());
+        }
+        if entry & 0b11 == 0b11 {
+            table = entry & !0xfff;
+            shift -= 9;
+            continue;
+        }
+        // A block descriptor: replace it with a fresh table of next-level blocks (or 4 KiB
+        // pages at level 3), preserving the block's base.
+        let block_base = addr & !((1u64 << shift) - 1);
+        let new_table = mem.alloc(page as usize)?;
+        for k in 0..512u64 {
+            let child_base = block_base + (k << (shift - 9));
+            let attrs = if shift - 9 == 12 { PAGE_ATTRS } else { BLOCK_ATTRS };
+            mem.write_u64(new_table + k * 8, child_base | attrs)?;
+        }
+        mem.write_u64(entry_addr, new_table | 0b11)?;
+        table = new_table;
+        shift -= 9;
+    }
+}
+
+/// Install the EL1 vector page. Every vector
 /// slot is `hvc #0`, so any guest exception reaches cold as an `HVC64` exit; `HCR_EL2` is not
 /// writable, so routing `svc` straight to EL2 is not an option.
 pub fn install_vector_page(mem: &mut HvfMem) -> Result<Vectors, String> {
@@ -61,13 +113,7 @@ pub fn install_vector_page(mem: &mut HvfMem) -> Result<Vectors, String> {
     mem.copy_to(at, &insns)?;
     mem.protect_guest(at, page as usize, PROT_READ | PROT_EXEC)?;
 
-    let scratch = mem.alloc(page as usize)?;
-    Ok(Vectors {
-        vbar: at,
-        trampoline,
-        scratch,
-        scratch_top: scratch + page,
-    })
+    Ok(Vectors { vbar: at, trampoline })
 }
 
 /// `MAIR_EL1` attribute 0: Normal, Inner/Outer Write-Back, read/write allocate.
@@ -81,7 +127,7 @@ pub const PSTATE_EL1H: u64 = 0x3c5;
 /// A stage-1 block descriptor: valid, AF, RW at EL0 and EL1, attribute 0.
 const BLOCK_ATTRS: u64 = (1 << 10) | (0b01 << 6) | 0b01;
 /// 4 KiB page descriptors (bits[1:0]=0b11) at level 3: `AP=0b01` for guest memory, but
-/// `AP=0b00` (RW at EL1, no EL0) for the EL1 vector page and its `SP_EL1` scratch —
+/// `AP=0b00` (RW at EL1, no EL0) for the EL1 vector page —
 /// Apple HVF faults EL1 instruction fetches from `AP=0b01` (EL0-writable) pages,
 /// measured; see the project memory.
 const PAGE_ATTRS: u64 = (1 << 10) | (0b01 << 6) | 0b11;
@@ -92,10 +138,9 @@ const EL1_PAGE_ATTRS: u64 = (1 << 10) | 0b11;
 /// With the MMU off the architecture treats every access as Device-nGnRnE, which faults on
 /// unaligned loads — and real guests do unaligned loads. Linux runs with Normal memory, so
 /// the guest needs a stage-1 map. It is a flat identity map: 1 GiB blocks with `AP=0b01`
-/// for guest memory, except that the 2 MiB regions holding `el1_pages` (the vector page
-/// and the `SP_EL1` scratch) descend to 4 KiB pages with `AP=0b00`, because HVF will not
-/// fetch EL1 code from an EL0-writable page. Stage 2 is where cold enforces the real
-/// permissions.
+/// for guest memory, except that the 2 MiB regions holding `el1_pages` (the vector page)
+/// descend to 4 KiB pages with `AP=0b00`, because HVF will not fetch EL1 code from an
+/// EL0-writable page. Stage 2 is where cold enforces the real permissions.
 pub fn install_identity_map(mem: &mut HvfMem, el1_pages: &[u64]) -> Result<u64, String> {
     let page = mem.page_size();
     assert!(page >= 4096, "a host page must hold a 4 KiB table");

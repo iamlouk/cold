@@ -15,14 +15,15 @@ mod vcpu;
 
 pub use mem::{HvfMem, HvfMemGuard};
 pub use vcpu::{
-    enable_mmu, install_identity_map, install_vector_page, HvfRegs, Vcpu, PSTATE_EL1H,
+    alloc_scratch_page, enable_mmu, install_identity_map, install_vector_page, mark_page_el1,
+    HvfRegs, Vcpu, PSTATE_EL1H,
 };
 
 use api::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use crate::mem::{Mem, MemAccess};
+use crate::mem::{Mem, MemAccess, MemMap};
 use crate::runtime::{
     drive, errno, guest_errno, runtime, with_thread, ChildStart, CloneOp, Engine, ExecOp,
     RegFile, Resume, NREGS, THREAD_REGS, THREAD_REGS_PC, THREAD_REGS_SP, LINUX_SIGSEGV,
@@ -307,8 +308,6 @@ pub struct HvfStart {
     pub vbar: u64,
     /// The `eret` the guest is entered and resumed through.
     pub trampoline: u64,
-    /// The initial `SP_EL1`, reset before every run.
-    pub scratch_top: u64,
     /// The stage-1 identity map's root.
     pub ttbr0: u64,
 }
@@ -337,8 +336,10 @@ fn unregister_vcpu(id: hv_vcpu_t) {
 }
 
 /// Point a fresh vCPU at the entry stub and arm the MMU/vector state. The first entry
-/// starts at EL0t directly: HVF honours `HV_REG_CPSR = 0`.
-pub fn setup_vcpu(vcpu: &mut Vcpu, start: &HvfStart, sp: u64, tp: u64, pc: u64) {
+/// starts at EL0t directly: HVF honours `HV_REG_CPSR = 0`. `scratch_top` is this vCPU's
+/// own `SP_EL1` stack: the vector entry's frame lives there, so sharing it between vCPUs
+/// would corrupt concurrent exceptions.
+pub fn setup_vcpu(vcpu: &mut Vcpu, start: &HvfStart, sp: u64, tp: u64, pc: u64, scratch_top: u64) {
     let mut regs = vcpu.regs();
     regs.set_sp(sp);
     regs.set_tpidr(tp);
@@ -346,7 +347,7 @@ pub fn setup_vcpu(vcpu: &mut Vcpu, start: &HvfStart, sp: u64, tp: u64, pc: u64) 
         eprintln!("[hvf] setup tpidr set={tp:#x} readback={:#x}", regs.tpidr());
     }
     regs.set_vbar(start.vbar);
-    regs.set_sp_el1(start.scratch_top);
+    regs.set_sp_el1(scratch_top);
     enable_mmu(&mut regs, start.ttbr0);
     regs.set_pc(pc);
     regs.set_pstate(0);
@@ -489,8 +490,10 @@ fn handle_syscall_exit(vcpu: &mut Vcpu, start: &HvfStart) -> Result<Option<i32>,
     Ok(None)
 }
 
-/// Run one vCPU's guest until it exits, and return the exit code.
-pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart) -> Result<i32, String> {
+/// Run one vCPU's guest until it exits, and return the exit code. `scratch_top` is this
+/// vCPU's own `SP_EL1` stack, reset before every run: the vector entry pushes its frame
+/// there, so it must never be shared with another vCPU.
+pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i32, String> {
     if trace() {
         let id = vcpu.id();
         std::thread::spawn(move || {
@@ -511,7 +514,7 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart) -> Result<i32, String> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let mut done_stub = 0u64;
     loop {
-        vcpu.regs().set_sp_el1(start.scratch_top);
+        vcpu.regs().set_sp_el1(scratch_top);
         let (reason, syndrome, fault) = {
             // A host signal (pthread_kill from another guest thread's tgkill) interrupts
             // hv_vcpu_run. The handler parked the signal in HELD_SIGNALS; if any arrived,
@@ -730,6 +733,16 @@ pub(crate) fn run_child(start_regs: u64, tls: Option<u64>) -> Result<i32, String
     let start = HVF_START.get().expect("HVF_START installed by run_guest_hvf");
     let mut vcpu = Vcpu::create()?;
     register_vcpu(vcpu.id());
+    // This vCPU's own SP_EL1 scratch: the vector entry pushes its frame there, so it must
+    // not be the main vCPU's (or any other's) — concurrent exceptions would clobber it.
+    // The page is mapped EL1-only on allocation, like the vector page.
+    let scratch_top = {
+        let mut mem = lock_mem();
+        let page = mem.page_size();
+        let scratch = alloc_scratch_page(&mut mem)?;
+        mark_page_el1(&mut mem, start.ttbr0, scratch)?;
+        scratch + page
+    };
     {
         // SAFETY: `clone_thread` leaked this block for exactly this thread.
         let regs = unsafe { Box::from_raw(start_regs as *mut [u64; THREAD_REGS]) };
@@ -739,9 +752,9 @@ pub(crate) fn run_child(start_regs: u64, tls: Option<u64>) -> Result<i32, String
         let mut r = vcpu.regs();
         restore_regs(&mut r, &regs);
         drop(regs);
-        setup_vcpu(&mut vcpu, start, sp, tp, pc);
+        setup_vcpu(&mut vcpu, start, sp, tp, pc, scratch_top);
     }
-    let code = run_vcpu(&mut vcpu, start);
+    let code = run_vcpu(&mut vcpu, start, scratch_top);
     unregister_vcpu(vcpu.id());
     let _ = vcpu.destroy();
     code

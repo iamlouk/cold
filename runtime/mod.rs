@@ -21,10 +21,10 @@ use crate::load::{
     load_needed, patch_and_seal, read_leaked, relocate, EnvSpec, ExecSpec, Image, PendingIfunc,
     RelocCtx, Scope, STACK_SIZE,
 };
-use crate::rtld::{build_link_map, global, linkmap, setup_rtld_global};
-use crate::mem::{HostMem, Mem, MemAccess, MAP_ANONYMOUS, MAP_SHARED, PROT_EXEC, PROT_WRITE};
-#[cfg(feature = "rv64")]
-use crate::mem::MemMap;
+use crate::rtld::{build_link_map, global, linkmap, setup_rtld_global, RtldGlobal};
+use crate::mem::{
+    HostMem, Mem, MemAccess, MemMap, MAP_ANONYMOUS, MAP_SHARED, PROT_EXEC, PROT_WRITE,
+};
 use crate::sys;
 use crate::sys::HostThread;
 
@@ -1357,15 +1357,16 @@ pub(crate) struct ChildEntry {
 // Getting the guest started.
 // ---------------------------------------------------------------------------
 
-/// Build the guest stack, install the entry stub, publish the runtime `dlopen` needs, and run the guest.
-pub(crate) fn run_guest(
-    mut rt: Process,
+/// The prologue both run paths share: the initial stack, `_rtld_global` with every image's
+/// link map (the handle `dlopen` returns), and the two pointers the runtime publishes.
+/// Returns the stack top and the rtld state (its `slots` is the reported TLS slot count).
+fn prepare_guest(
+    rt: &mut Process,
     entry: u64,
-    inits: &[u64],
     guest_args: &[String],
     env: &EnvSpec,
     mem: &mut dyn Mem,
-) -> Result<(i32, usize), String> {
+) -> Result<(u64, RtldGlobal), String> {
     let stack_base = mem.alloc(STACK_SIZE)?;
     let stack_top = build_initial_stack(
         stack_base,
@@ -1376,7 +1377,6 @@ pub(crate) fn run_guest(
         entry,
         mem,
     )?;
-
     // glibc's startup reads the main image's link map out of ld.so's `_rtld_global`.
     let rtld = setup_rtld_global(&rt.images, &rt.global, stack_top, mem)?;
     // Every image's map, not just the main one: `dlopen` hands a map back as the handle,
@@ -1386,6 +1386,19 @@ pub(crate) fn run_guest(
     }
     rt.rtld_global = rtld.addr;
     rt.stack_top = stack_top;
+    Ok((stack_top, rtld))
+}
+
+/// Build the guest stack, install the entry stub, publish the runtime `dlopen` needs, and run the guest.
+pub(crate) fn run_guest(
+    mut rt: Process,
+    entry: u64,
+    inits: &[u64],
+    guest_args: &[String],
+    env: &EnvSpec,
+    mem: &mut dyn Mem,
+) -> Result<(i32, usize), String> {
+    let (stack_top, rtld) = prepare_guest(&mut rt, entry, guest_args, env, mem)?;
     // libc's `dlopen` and friends call through `_rtld_global_ro`.
     let hook = install_dlfcn_hook(&rt.images, &rt.global, mem)?;
 
@@ -1438,22 +1451,7 @@ pub(crate) fn run_guest_hvf(
     env: &EnvSpec,
     mem: &mut crate::hvf::HvfMem,
 ) -> Result<(i32, usize), String> {
-    let stack_base = crate::mem::MemMap::alloc(mem, STACK_SIZE)?;
-    let stack_top = build_initial_stack(
-        stack_base,
-        guest_args,
-        &env.resolve(),
-        rt.images[0].bias + rt.images[0].ehdr.phoff,
-        rt.images[0].ehdr.phnum as u64,
-        entry,
-        mem,
-    )?;
-    let rtld = setup_rtld_global(&rt.images, &rt.global, stack_top, mem)?;
-    for (img, &map) in rt.images.iter_mut().zip(&rtld.maps) {
-        img.map = map;
-    }
-    rt.rtld_global = rtld.addr;
-    rt.stack_top = stack_top;
+    let (stack_top, rtld) = prepare_guest(&mut rt, entry, guest_args, env, mem)?;
     let tp = rt.tp;
     // libc's `dlopen` and friends call through `_rtld_global_ro`. The hook's stubs are
     // `brk`s, which the vCPU loop dispatches as EC_BRK_LOWER exits; the deferred guest
@@ -1467,16 +1465,20 @@ pub(crate) fn run_guest_hvf(
     let early_init = crate::rtld::sym_addr(&rt.images, &rt.global, "__libc_early_init");
     let stub = emit_code(mem, &aarch64::entry_stub(entry, stack_top, inits, early_init))?;
     let vectors = crate::hvf::install_vector_page(mem)?;
-    // The vector page and the SP_EL1 scratch are EL1-only pages: HVF faults EL1
-    // instruction fetches from EL0-writable (AP=0b01) pages, so they map AP=0b00.
-    let ttbr0 = crate::hvf::install_identity_map(mem, &[vectors.vbar, vectors.scratch])?;
+    // Only the vector page is EL1-only at map-build time; each vCPU's SP_EL1 scratch page is
+    // marked EL1-only separately (children allocate theirs later, at clone time). HVF faults
+    // EL1 accesses from EL0-writable (AP=0b01) pages. Scratch pages are per-vCPU — sharing one
+    // would let concurrent exceptions clobber each other's frames.
+    let ttbr0 = crate::hvf::install_identity_map(mem, &[vectors.vbar])?;
+    let scratch = crate::hvf::alloc_scratch_page(mem)?;
+    crate::hvf::mark_page_el1(mem, ttbr0, scratch)?;
+    let scratch_top = scratch + mem.page_size();
     let start = crate::hvf::HvfStart {
         entry: stub,
         sp: stack_top,
         tp,
         vbar: vectors.vbar,
         trampoline: vectors.trampoline,
-        scratch_top: vectors.scratch_top,
         ttbr0,
     };
     // Publish the guest memory into the process-global VM, then hand the memory itself to
@@ -1495,12 +1497,16 @@ pub(crate) fn run_guest_hvf(
         let mut vcpu = crate::hvf::Vcpu::create()?;
         crate::hvf::register_vcpu_pub(vcpu.id());
         let start = crate::hvf::HVF_START.get().expect("just installed");
-        crate::hvf::setup_vcpu(&mut vcpu, start, stack_top, tp, stub);
-        let code = crate::hvf::run_vcpu(&mut vcpu, start)?;
+        crate::hvf::setup_vcpu(&mut vcpu, start, stack_top, tp, stub, scratch_top);
+        let code = crate::hvf::run_vcpu(&mut vcpu, start, scratch_top)?;
         crate::hvf::unregister_vcpu_pub(vcpu.id());
         vcpu.destroy()?;
         Ok(code)
     })();
+    // Wait for every guest thread's vCPU to be destroyed before the VM: `hv_vm_destroy`
+    // fails with HV_BUSY while any vCPU exists, and `exit_group` only flags the others to
+    // die at their next trap.
+    join_guest_threads();
     crate::hvf::vm_destroy()?;
     crate::hvf::lock_mem().unpublish();
     crate::hvf::HVF_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
