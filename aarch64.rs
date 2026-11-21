@@ -298,6 +298,31 @@ pub fn patch_syscalls(code: &mut [u8]) -> usize {
     patched
 }
 
+/// Neutralize glibc's `pthread_self` under backends where cold cannot intercept it
+/// (HVF): glibc's aarch64 `pthread_self` is `mrs x0, tpidr_el0; sub x0, x0, #0x740;
+/// ret` — it returns `struct pthread` (TP - 0x740), not TP. On native cold intercepts
+/// the symbol and returns TP; under HVF the guest runs unmodified, so the `sub` is
+/// patched to `nop` and `pthread_self()` returns TP, matching `mrs tpidr_el0`.
+///
+/// `code` is the function's own bytes (a few instructions). Returns how many sites
+/// were patched (0 or 1).
+pub fn patch_pthread_self(code: &mut [u8]) -> usize {
+    let mut patched = 0;
+    let mut off = 0usize;
+    while off + 2 * INSN_SIZE <= code.len() {
+        let w0 = u32::from_le_bytes(code[off..off + INSN_SIZE].try_into().unwrap());
+        let w1 = u32::from_le_bytes(code[off + INSN_SIZE..off + 2 * INSN_SIZE].try_into().unwrap());
+        // `mrs x0, tpidr_el0` followed by `sub x0, x0, #imm` (any imm): the sub is
+        // the struct-pthread offset and must go.
+        if w0 == AARCH64_MRS_TPIDR_EL0 && w1 & 0xFFE0_0000 == 0xD100_0000 {
+            code[off + INSN_SIZE..off + 2 * INSN_SIZE].copy_from_slice(&AARCH64_NOP.to_le_bytes());
+            patched += 1;
+        }
+        off += INSN_SIZE;
+    }
+    patched
+}
+
 pub(crate) struct AArch64;
 
 impl Arch for AArch64 {

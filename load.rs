@@ -739,6 +739,20 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     };
     let (svc_patched, tp_patched) =
         patch_and_seal(&images, all.clone(), arch, mem, backend == Backend::Native)?;
+    // Under HVF cold cannot intercept `pthread_self`, and glibc's returns
+    // `TP - 0x740` (struct pthread), not TP. Patch the `sub` to `nop` so it
+    // returns TP, matching `mrs tpidr_el0`.
+    let self_patched = if arch == ArchKind::AArch64 && backend == Backend::Hvf {
+        match crate::rtld::sym_addr(&images, &scope, "pthread_self") {
+            Some(addr) => mem
+                .bytes_mut(addr, 16)
+                .map(aarch64::patch_pthread_self)
+                .unwrap_or(0),
+            None => 0,
+        }
+    } else {
+        0
+    };
     // ld.so's own data: filled in after relocation so a RELATIVE relocation cannot
     // overwrite it, and before any guest code, which may allocate or lock.
     install_tls_geometry(&images, &scope, &*a, mem)?;
@@ -782,7 +796,7 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     let mut verify = Vec::new();
     if images.len() > 1 {
         verify.push(format!(
-            "dynamic: {} image(s), {relocs_applied} relocs, {svc_patched} svc patched",
+            "dynamic: {} image(s), {relocs_applied} relocs, {svc_patched} svc patched, {self_patched} pthread_self patched",
             images.len()
         ));
         for img in &images {
