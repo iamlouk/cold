@@ -1377,11 +1377,10 @@ fn setup_tls_region(images: &mut [Image], a: &dyn Arch, mem: &mut dyn Mem) -> Re
     // `{ dtv, private }`: `TP[0]` is the dynamic thread vector and `TP[8]` is
     // `private`, not the self-pointer the name suggests.
     //
-    // TODO: `TP[0] = TP` is not a dtv. `_dl_allocate_tls_init` (ld.so+0xfcd0)
-    // reads the vector's length word from `TP[-16]`, sees 0, and allocates a real
-    // one over the top, which is why a second thread works. Nothing does that for
-    // the main thread, so a general-dynamic access from it indexes this bogus
-    // vector. Building a real dtv here is the fix; no guest has needed one.
+    // `TP[0] = TP` is a placeholder, not a real dtv. `run_guest` calls ld.so's
+    // `_dl_allocate_tls(tp)` after `setup_rtld_global`, which overwrites `TP[0]`
+    // with a real dtv — this write only covers the window before that call, where
+    // nothing reads `TP[0]` as a dtv (all TLS access is local-exec, rewritten to traps).
     if a.tls_tcb_size() > 0 {
         mem.write_u64(base, base)?;
         mem.write_u64(base + 8, 0)?;

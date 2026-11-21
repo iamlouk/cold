@@ -1387,6 +1387,12 @@ pub(crate) fn run_guest(
         );
     }
     sys::install_trap_handler(trap_handler)?;
+    // Build a real dtv at TP[0] via ld.so's `_dl_allocate_tls`, replacing cold's
+    // placeholder `TP[0] = TP`. Needs the slotinfo table from `setup_rtld_global`
+    // and the rtld hooks from the loader. Guest code, so the trap handler is live.
+    if rt.tp != 0 {
+        let _ = crate::rtld::call_dl_allocate_tls(&rt.images, &rt.global, rt.tp);
+    }
     runtime().start(rt);
     let f: extern "C" fn() = unsafe { std::mem::transmute(stub_addr as usize) };
     let code = sys::run_guest_body(f, sys::JumpTarget::Report)?;

@@ -250,6 +250,20 @@ pub(crate) fn call_libc_early_init(images: &[Image], scope: &Scope) -> Result<bo
     Ok(true)
 }
 
+/// Call ld.so's `_dl_allocate_tls(tp)` for the main thread. It runs `allocate_dtv` +
+/// `_dl_allocate_tls_init`, which builds a real dtv at `TP[0]` — cold's own `TP[0] = TP`
+/// is a self-pointer, not a dtv, and a general-dynamic TLS access from the main thread
+/// would index it and fault. Needs the slotinfo table and rtld hooks, so it runs after
+/// `setup_rtld_global` and `install_rtld_hooks`. Guest code: native engine only.
+pub(crate) fn call_dl_allocate_tls(images: &[Image], scope: &Scope, tp: u64) -> Result<bool, String> {
+    let Some(f) = sym_addr(images, scope, "_dl_allocate_tls") else {
+        return Ok(false);
+    };
+    let alloc: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(f as usize) };
+    alloc(tp);
+    Ok(true)
+}
+
 /// A symbol's runtime address, if the scope defines it.
 pub(crate) fn sym_addr(images: &[Image], scope: &Scope, name: &str) -> Option<u64> {
     scope
