@@ -24,8 +24,9 @@
 ; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/pthreads_musl.elf 2>&1 | %FileCheck %s --check-prefix=MUSL_SYSROOT_PTHREADS
 
 ; MUSL_SYSROOT_PTHREADS: main tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=1
-; MUSL_SYSROOT_PTHREADS: pthread_create rc=0
-; MUSL_SYSROOT_PTHREADS: worker 7 tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=700
+; Worker can print before main's pthread_create line flushes; DAG accepts either order.
+; MUSL_SYSROOT_PTHREADS-DAG: pthread_create rc=0
+; MUSL_SYSROOT_PTHREADS-DAG: worker 7 tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=700
 ; MUSL_SYSROOT_PTHREADS: pthread_join rc=0 ret=70
 ; MUSL_SYSROOT_PTHREADS: main tls after=1
 ; MUSL_SYSROOT_PTHREADS: guest exit code: 0

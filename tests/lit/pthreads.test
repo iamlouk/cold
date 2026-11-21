@@ -20,8 +20,9 @@
 ; call and answers with its own thread pointer, so a wrong stub shows up here
 ; rather than as a silently different address.
 ; PTHREADS: main tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=1 self_ok=1
-; PTHREADS: pthread_create rc=0
-; PTHREADS: worker 7 tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=700 self_ok=1
+; The worker can print before main's pthread_create line flushes; DAG accepts either order.
+; PTHREADS-DAG: pthread_create rc=0
+; PTHREADS-DAG: worker 7 tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=700 self_ok=1
 ; PTHREADS: pthread_join rc=0 ret=70
 ; PTHREADS: main tls after=1
 
@@ -54,12 +55,13 @@
 ; RUN: %coldok load --arch aarch64 --run --verbose 1 %examples/pthreads_musl.elf 2>&1 | %FileCheck %s --check-prefix=MUSL_PTHREADS_AARCH64
 
 ; MUSL_PTHREADS_AARCH64: main tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=1
-; MUSL_PTHREADS_AARCH64: pthread_create rc=0
-; MUSL_PTHREADS_AARCH64: worker 7 tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=700
+; Workers can print before main's pthread_create line flushes; DAG accepts either order.
+; MUSL_PTHREADS_AARCH64-DAG: pthread_create rc=0
+; MUSL_PTHREADS_AARCH64-DAG: worker 7 tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=700
 ; MUSL_PTHREADS_AARCH64: pthread_join rc=0 ret=70
 ; MUSL_PTHREADS_AARCH64: main tls after=1
-; MUSL_PTHREADS_AARCH64: pthread_create rc=0
-; MUSL_PTHREADS_AARCH64: worker 9 tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=900
+; MUSL_PTHREADS_AARCH64-DAG: pthread_create rc=0
+; MUSL_PTHREADS_AARCH64-DAG: worker 9 tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=900
 ; MUSL_PTHREADS_AARCH64: pthread_join rc=0 ret=90
 ; MUSL_PTHREADS_AARCH64: main tls final=1
 ; MUSL_PTHREADS_AARCH64: guest exit code: 0

@@ -44,8 +44,14 @@ int guest_main(u64 *stack) {
         fail("read failed\n", 6);
     }
     sys1(SYS_CLOSE, fds[0]);
-    puts_raw("parent read: ");
-    write_fd(1, buf, (u64)n);
+    // One write, not two: the test merges cold's verbose stderr into stdout, and a
+    // second write lets that output land between the prefix and the payload.
+    char line[80];
+    const char prefix[] = "parent read: ";
+    u64 plen = sizeof(prefix) - 1;
+    for (u64 i = 0; i < plen; i++) line[i] = prefix[i];
+    for (i64 i = 0; i < n; i++) line[plen + i] = buf[i];
+    write_fd(1, line, plen + (u64)n);
 
     int status = 0;
     if (sys_wait4(pid, &status, 0, 0) != pid) {
