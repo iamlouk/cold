@@ -611,12 +611,10 @@ pub(crate) struct Process {
     /// The next guest tid to hand out; [`Process::take_tid`] skips the pid.
     next_tid: u64,
     /// Live guest threads: guest tid -> host thread. The main thread is not here — it is
-    /// [`Process::main_handle`] — because `join_guest_threads` drains this map. A finished thread
-    /// stays until the main thread joins it, since dropping the entry early would leak the host
-    /// thread.
-    ///
-    /// TODO(threads): join on the guest's `pthread_join`, so a loop creating threads does not
-    /// grow this map without bound.
+    /// [`Process::main_handle`]. Host threads are detached, so an entry lives exactly as long
+    /// as the thread: `reap_thread` removes it when the thread exits, which is what keeps a
+    /// loop of `pthread_create`/`pthread_join` from growing this map (and leaking host
+    /// threads) until process exit.
     threads: HashMap<u64, HostThread>,
     /// The main thread's host handle, so `tgkill` can address it.
     main_handle: HostThread,
@@ -1478,7 +1476,7 @@ pub(crate) fn run_guest(
     clear_tid_on_exit();
     // The main thread is done. Without `exit_group` the process lives until the last thread exits.
     if !runtime().exit_group {
-        join_guest_threads();
+        wait_guest_threads();
     }
     Ok((code, rtld.slots))
 }
@@ -1554,7 +1552,7 @@ pub(crate) fn run_guest_hvf(
     // Wait for every guest thread's vCPU to be destroyed before the VM: `hv_vm_destroy`
     // fails with HV_BUSY while any vCPU exists, and `exit_group` only flags the others to
     // die at their next trap.
-    join_guest_threads();
+    wait_guest_threads();
     crate::hvf::vm_destroy()?;
     crate::hvf::lock_mem().unpublish();
     crate::hvf::HVF_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1602,6 +1600,7 @@ pub(crate) extern "C" fn child_entry(arg: *mut c_void) -> *mut c_void {
         }
     };
     clear_tid_on_exit();
+    reap_thread(start.tid);
     code as *mut c_void
 }
 

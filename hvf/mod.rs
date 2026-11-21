@@ -171,6 +171,9 @@ impl Engine for HvfEngine<'_> {
         }
         let start = Box::new(ChildStart { op, tid, stub: 0, regs });
         let arg = Box::into_raw(start);
+        // Counted before the spawn: the child may exit and reap itself before this parent
+        // runs again, and the count must never go negative.
+        crate::runtime::thread_starting();
         // SAFETY: the box is leaked for the child, which takes ownership in `child_entry`.
         match unsafe { sys::spawn_host_thread(crate::runtime::child_entry, arg as *mut c_void) } {
             Ok(handle) => {
@@ -181,6 +184,7 @@ impl Engine for HvfEngine<'_> {
                 drop(unsafe { Box::from_raw(arg) });
                 drop(unsafe { Box::from_raw(regs as *mut [u64; THREAD_REGS]) });
                 crate::runtime::clear_tid_words(&[child_tid, parent_tid], &mut lock_mem());
+                crate::runtime::thread_exited();
                 guest_errno(e)
             }
         }

@@ -161,7 +161,7 @@ extern "C" {
         start: extern "C" fn(*mut c_void) -> *mut c_void,
         arg: *mut c_void,
     ) -> i32;
-    fn pthread_join(thread: *mut c_void, ret: *mut *mut c_void) -> i32;
+    fn pthread_detach(thread: *mut c_void) -> i32;
     fn pthread_kill(thread: *mut c_void, sig: i32) -> i32;
     fn pthread_self() -> *mut c_void;
     // The guest's file descriptors are host descriptors. `openat` rather than `open`: aarch64 Linux
@@ -1487,15 +1487,19 @@ pub unsafe fn spawn_host_thread(
     let mut handle: *mut c_void = std::ptr::null_mut();
     let rc = unsafe { pthread_create(&mut handle, std::ptr::null(), start, arg) };
     if rc == 0 {
-        Ok(HostThread(handle as usize))
+        let handle = HostThread(handle as usize);
+        detach_host_thread(handle);
+        Ok(handle)
     } else {
         Err(rc)
     }
 }
 
-/// Wait for a host thread to finish. `pthread_join` returns an errno rather than setting `errno`.
-pub fn join_host_thread(handle: HostThread) {
-    unsafe { pthread_join(handle.0 as *mut c_void, std::ptr::null_mut()) };
+/// Detach a host thread so the host reclaims it when it exits. Guest threads are joined
+/// through the guest's `clear_child_tid` word + futex, and cold reaps its bookkeeping when
+/// the thread exits, so no one ever `pthread_join`s the handle.
+pub fn detach_host_thread(handle: HostThread) {
+    unsafe { pthread_detach(handle.0 as *mut c_void) };
 }
 
 /// Send `sig` to a host thread, which is how `tgkill` reaches a guest thread other than the caller.

@@ -60,19 +60,57 @@ pub(crate) fn create_thread(mut start: Box<ChildStart>) -> u64 {
         return errno(LINUX_EFAULT);
     }
     let arg = Box::into_raw(start);
+    // Counted before the spawn: the child may exit and reap itself before this parent runs
+    // again, and the count must never go negative.
+    thread_starting();
     // SAFETY: the box is leaked for the child, which takes ownership in `child_entry`.
     match unsafe { sys::spawn_host_thread(child_entry, arg as *mut c_void) } {
         Ok(handle) => {
-            runtime().threads.insert(tid, handle);
+            runtime().register_thread(tid, handle);
             tid
         }
         Err(e) => {
-            // The box never reached the child, so reclaim it and undo the tids.
+            // The box never reached the child, so reclaim it, undo the tids, and un-count.
             drop(unsafe { Box::from_raw(arg) });
             drop(unsafe { Box::from_raw(regs as *mut [u64; THREAD_REGS]) });
             clear_tid_words(&[child_tid, parent_tid], &mut HostMem);
+            thread_exited();
             guest_errno(e)
         }
+    }
+}
+
+/// Live guest threads, process-global rather than inside [`Process`] because the main thread
+/// waits on it *without* holding the runtime lock — a child's exit takes that lock to reap
+/// itself, so waiting under it would deadlock. Host threads are detached, so this count is
+/// the only join bookkeeping: `wait_guest_threads` is the process-end "last thread exits" wait.
+static LIVE_THREADS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// Count a thread being created. Called before the host thread exists, so a child that exits
+/// immediately still balances.
+pub(crate) fn thread_starting() {
+    let (lock, _) = &LIVE_THREADS;
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+}
+
+/// Count a thread gone: reap its `threads` entry if it was registered, and wake the main
+/// thread if this was the last one.
+pub(crate) fn thread_exited() {
+    let (lock, cv) = &LIVE_THREADS;
+    let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *n -= 1;
+    if *n == 0 {
+        cv.notify_all();
+    }
+}
+
+/// Wait until every guest thread has exited: the main thread is done, and without
+/// `exit_group` the process lives until the last thread exits.
+pub(crate) fn wait_guest_threads() {
+    let (lock, cv) = &LIVE_THREADS;
+    let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while *n != 0 {
+        n = cv.wait(n).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -91,20 +129,13 @@ pub(crate) fn clear_tid_on_exit() {
     }
 }
 
-/// Wait for every guest thread the main thread left behind: a guest whose main thread calls `exit`
-/// rather than `exit_group` runs until its last thread exits.
-pub(crate) fn join_guest_threads() {
-    loop {
-        let next = {
-            let mut rt = runtime();
-            let tid = rt.threads.keys().next().copied();
-            tid.map(|tid| rt.threads.remove(&tid).expect("tid from the same map"))
-        };
-        let Some(handle) = next else {
-            return;
-        };
-        sys::join_host_thread(handle);
-    }
+/// Reap a finished guest thread: its host thread is detached, so the only bookkeeping is the
+/// `threads` map entry (which `tgkill` reads) and the live count (which [`wait_guest_threads`]
+/// waits on). Called from `child_entry` when the thread exits, and from `create_thread` when
+/// the spawn itself failed.
+pub(crate) fn reap_thread(tid: u64) {
+    runtime().threads.remove(&tid);
+    thread_exited();
 }
 
 /// The child's thread pointer: `CLONE_SETTLS`'s argument, or `None` to inherit the parent's.
