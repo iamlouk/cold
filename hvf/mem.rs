@@ -39,6 +39,12 @@ pub struct HvfMem {
     live: bool,
 }
 
+impl Default for HvfMem {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HvfMem {
     pub fn new() -> Self {
         Self {
@@ -92,7 +98,7 @@ impl HvfMem {
 
     /// Allocate `len` host pages and record them at `ipa`. Does not publish.
     fn carve(&mut self, ipa: u64, len: u64, prot: u64) -> Result<(), String> {
-        if len % self.page() != 0 {
+        if !len.is_multiple_of(self.page()) {
             return Err(format!("a region must be whole host pages ({len:#x})"));
         }
         if let Some(r) = self.regions.iter().find(|r| r.ipa < ipa + len && r.ipa + r.len > ipa) {
@@ -327,7 +333,7 @@ impl MemMap for HvfMem {
         };
         self.register_guest_range(addr, end);
         let len = round_up(len as u64, self.page());
-        if addr % self.page() != 0 {
+        if !addr.is_multiple_of(self.page()) {
             return Err(format!("reserve({addr:#x}) is not page-aligned"));
         }
         self.carve(addr, len, PROT_READ | PROT_WRITE)?;
@@ -348,10 +354,10 @@ impl MemMap for HvfMem {
         let raw_len = len as u64;
         let len = round_up(len as u64, self.page());
         let ipa = if flags & MAP_FIXED != 0 {
-            if addr % self.page() != 0 {
+            if !addr.is_multiple_of(self.page()) {
                 return Err(format!("MAP_FIXED at {addr:#x} is not page-aligned"));
             }
-            let (first, last) = self.page_range(addr, len as u64);
+            let (first, last) = self.page_range(addr, len);
             let page = self.page();
             let mut p = first;
             while p < last {

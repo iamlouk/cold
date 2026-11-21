@@ -685,7 +685,7 @@ fn classify_image(path: &str, arch: Option<crate::arch::ArchKind>) -> ImageKind 
         &[0xfe, 0xed, 0xfa, 0xce],
         &[0xfe, 0xed, 0xfa, 0xcf],
     ];
-    if MACHO.iter().any(|m| &hdr[..4] == *m) || &hdr[..4] == &[0xca, 0xfe, 0xba, 0xbe] {
+    if MACHO.iter().any(|m| hdr[..4] == **m) || hdr[..4] == [0xca, 0xfe, 0xba, 0xbe] {
         return ImageKind::HostNative;
     }
     ImageKind::NotExecutable

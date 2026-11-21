@@ -75,8 +75,8 @@ fn trace() -> bool {
 /// A full register-file snapshot: x0..x30, sp, pc.
 fn snapshot_regs(r: &HvfRegs, sp: u64, pc: u64) -> [u64; THREAD_REGS] {
     let mut saved = [0u64; THREAD_REGS];
-    for i in 0..NREGS {
-        saved[i] = r.get(i);
+    for (i, slot) in saved.iter_mut().enumerate().take(NREGS) {
+        *slot = r.get(i);
     }
     saved[THREAD_REGS_SP] = sp;
     saved[THREAD_REGS_PC] = pc;
@@ -595,7 +595,7 @@ fn cache_os_log_image_base() {
         fn dlsym(handle: *mut std::ffi::c_void, symbol: *const i8) -> *mut std::ffi::c_void;
         fn dladdr(addr: *const std::ffi::c_void, info: *mut DlInfo) -> i32;
     }
-    let real = unsafe { dlsym(-1isize as *mut std::ffi::c_void, b"os_log_create\0".as_ptr() as *const i8) };
+    let real = unsafe { dlsym(-1isize as *mut std::ffi::c_void, c"os_log_create".as_ptr()) };
     if real.is_null() {
         return;
     }

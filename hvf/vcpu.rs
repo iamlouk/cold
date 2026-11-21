@@ -41,8 +41,7 @@ pub struct Vectors {
 pub fn install_vector_page(mem: &mut HvfMem) -> Result<Vectors, String> {
     let page = mem.page_size();
     let at = mem.alloc_code(page as usize)?;
-    let mut insns: Vec<u8> = std::iter::repeat(0u32.to_le_bytes())
-        .take(page as usize / 4)
+    let mut insns: Vec<u8> = std::iter::repeat_n(0u32.to_le_bytes(), page as usize / 4)
         .flatten()
         .collect();
     // A guest `svc` from EL0 enters at 0x400 (lower EL, AArch64, synchronous); 0x200 is the
@@ -86,7 +85,7 @@ const BLOCK_ATTRS: u64 = (1 << 10) | (0b01 << 6) | 0b01;
 /// Apple HVF faults EL1 instruction fetches from `AP=0b01` (EL0-writable) pages,
 /// measured; see the project memory.
 const PAGE_ATTRS: u64 = (1 << 10) | (0b01 << 6) | 0b11;
-const EL1_PAGE_ATTRS: u64 = (1 << 10) | (0b00 << 6) | 0b11;
+const EL1_PAGE_ATTRS: u64 = (1 << 10) | 0b11;
 
 /// Identity-map the guest's address space at stage 1 and return the `TTBR0_EL1` root.
 ///
@@ -108,14 +107,14 @@ pub fn install_identity_map(mem: &mut HvfMem, el1_pages: &[u64]) -> Result<u64, 
     for i in 0..gibs {
         let gib = (IPA_BASE >> 30) + i; // L1 index of IPA_BASE + i GiB
         let gib_base = IPA_BASE + (i << 30);
-        let in_gib = |p: u64| (p >> 30) == gib as u64 && p >= IPA_BASE;
+        let in_gib = |p: u64| (p >> 30) == gib && p >= IPA_BASE;
         if !el1_pages.iter().any(|&p| in_gib(p)) {
             mem.write_u64(l1 + gib * 8, gib_base | BLOCK_ATTRS)?;
             continue;
         }
         // This GiB holds an EL1-only page: descend to 2 MiB blocks.
         let l2 = mem.alloc(page as usize)?;
-        mem.write_u64(l1 + gib * 8, (l2 + 0) | 0b11)?;
+        mem.write_u64(l1 + gib * 8, l2 | 0b11)?;
         for j in 0..512u64 {
             let mib_base = gib_base + (j << 21);
             let in_mib = |p: u64| (p >> 21) == ((gib_base >> 21) + j) && p >= gib_base;

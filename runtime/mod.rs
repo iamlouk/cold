@@ -1458,8 +1458,7 @@ pub(crate) fn run_guest_hvf(
     // the global slot every guest thread's host thread reads it through.
     crate::hvf::vm_create()?;
     mem.publish_all()?;
-    *crate::hvf::HVF_MEM.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some(std::mem::replace(mem, crate::hvf::HvfMem::new()));
+    *crate::hvf::HVF_MEM.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::mem::take(mem));
     if crate::hvf::HVF_START.set(start.clone()).is_err() {
         return Err("HVF_START already set: two HVF runs in one process".into());
     }
