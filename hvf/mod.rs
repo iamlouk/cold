@@ -364,7 +364,21 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart) -> Result<i32, String> {
     loop {
         vcpu.regs().set_sp_el1(start.scratch_top);
         let (reason, syndrome, fault) = {
-            let exit = vcpu.run()?;
+            // A host signal (pthread_kill from another guest thread's tgkill) interrupts
+            // hv_vcpu_run with EINTR. The handler parked the signal in HELD_SIGNALS;
+            // merge it into sig_pending and re-enter the vCPU.
+            let exit = match vcpu.run() {
+                Ok(e) => e,
+                Err(e) => {
+                    with_thread(|thread| {
+                        thread.sig_pending |= crate::runtime::take_held_signals();
+                    });
+                    if e.contains("EINTR") || e.contains("Interrupted") {
+                        continue;
+                    }
+                    return Err(e);
+                }
+            };
             (
                 exit.reason,
                 exit.exception.syndrome,
@@ -447,9 +461,11 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart) -> Result<i32, String> {
                             regs.set_pc(pc);
                             regs.set_pstate(spsr);
                             // A pending signal preempts the return, as the native trap
-                            // handler delivers before resuming.
+                            // handler delivers before resuming. Fold in anything a host
+                            // signal parked in HELD_SIGNALS (cross-thread tgkill).
                             let delivered = with_thread(|thread| {
                                 let mut rt = runtime();
+                                thread.sig_pending |= crate::runtime::take_held_signals();
                                 match rt.take_pending(thread) {
                                     Some(sig) => {
                                         rt.deliver(thread, sig, &mut regs, &mut *lock_mem())
