@@ -437,21 +437,25 @@ fn apply_relocations(
                     .is_none_or(|sym| is_absolute(sym));
                 resolved.push((place, r.rtype, s, r.addend, absolute));
             }
+            // Index by (place, rtype) once: scanning `resolved` per low half made a
+            // section with many pairs quadratic. First entry wins, as the scan did.
+            let mut by_place: HashMap<(u64, u32), usize> = HashMap::new();
+            for (i, r) in resolved.iter().enumerate() {
+                by_place.entry((r.0, r.1)).or_insert(i);
+            }
             for &(place, rtype, s, addend, absolute) in &resolved {
                 let paired = match a.paired_high(rtype) {
                     Some(high) => {
                         // The low half's symbol value is the address of the high half's
                         // instruction, not of the target.
-                        // TODO: this scan makes a section with many pairs quadratic;
-                        // an index by place would make it linear.
-                        let hi = resolved
-                            .iter()
-                            .find(|(p, t, _, _, _)| *p == s && *t == high)
+                        let hi = by_place
+                            .get(&(s, high))
                             .ok_or_else(|| {
                                 format!(
                                     "no {high} relocation at {s:#x} to pair with the low half at {place:#x}"
                                 )
                             })?;
+                        let hi = &resolved[*hi];
                         Some(hi.2.wrapping_add(hi.3 as u64) as i64 - hi.0 as i64)
                     }
                     None => None,

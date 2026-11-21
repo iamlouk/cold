@@ -124,8 +124,8 @@ struct Mapping {
 /// and never nested inside another lock. `RwLock` because every guest memory access reads it and
 /// only `mmap`/`munmap` write it.
 ///
-/// TODO: both the lookup and the insert are linear in the number of mappings, so a guest that
-/// maps thousands of ranges pays for it on every syscall. An interval tree would fix both.
+/// Kept sorted by start and disjoint (see [`replace_range`]), so lookups binary-search it:
+/// the number of mappings only costs the insert, not every syscall.
 static MAPPINGS: RwLock<Vec<Mapping>> = RwLock::new(Vec::new());
 
 /// The registry for reading, recovering from a poisoned lock: aborting inside a signal handler is
@@ -178,9 +178,14 @@ fn register_mapping(start: u64, len: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether any part of `start..end` is in the registry.
+/// Whether any part of `start..end` is in the registry. Sorted and disjoint, so the first
+/// entry that can overlap is the first with `end > start`.
 fn any_mapped(start: u64, end: u64) -> bool {
-    mappings().iter().any(|m| m.start < end && m.end > start)
+    let maps = mappings();
+    // Entries before the first with `end > start` all end at or before `start`, so only
+    // that one can overlap `start..end`.
+    maps.get(maps.partition_point(|m| m.end <= start))
+        .is_some_and(|m| m.start < end)
 }
 
 /// `MAP_FIXED` at the guest's 4 KiB page size, on a host whose page is 16 KiB.
@@ -230,9 +235,12 @@ fn mapped_range_ok(addr: u64, len: u64) -> bool {
         return false;
     };
     // A run of adjacent entries covers the range too: unmapping the middle of a mapping leaves a
-    // head and a tail, and a later `mmap` can fill the hole.
+    // head and a tail, and a later `mmap` can fill the hole. The list is sorted and disjoint, so
+    // the run starts at the first entry with `end > addr`, not at the head of the list.
+    let maps = mappings();
+    let start_at = maps.partition_point(|m| m.end <= addr);
     let mut covered = addr;
-    for m in mappings().iter().filter(|m| m.end > addr) {
+    for m in &maps[start_at..] {
         if m.start > covered {
             return false;
         }
