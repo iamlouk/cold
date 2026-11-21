@@ -365,15 +365,16 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart) -> Result<i32, String> {
         vcpu.regs().set_sp_el1(start.scratch_top);
         let (reason, syndrome, fault) = {
             // A host signal (pthread_kill from another guest thread's tgkill) interrupts
-            // hv_vcpu_run with EINTR. The handler parked the signal in HELD_SIGNALS;
-            // merge it into sig_pending and re-enter the vCPU.
+            // hv_vcpu_run. The handler parked the signal in HELD_SIGNALS; if any arrived,
+            // merge into sig_pending and re-enter the vCPU. Only a signal-free error is fatal.
             let exit = match vcpu.run() {
                 Ok(e) => e,
                 Err(e) => {
-                    with_thread(|thread| {
-                        thread.sig_pending |= crate::runtime::take_held_signals();
-                    });
-                    if e.contains("EINTR") || e.contains("Interrupted") {
+                    let held = crate::runtime::take_held_signals();
+                    if held != 0 {
+                        with_thread(|thread| {
+                            thread.sig_pending |= held;
+                        });
                         continue;
                     }
                     return Err(e);
