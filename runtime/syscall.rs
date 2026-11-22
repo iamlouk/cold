@@ -691,6 +691,49 @@ fn classify_image(path: &str, arch: Option<crate::arch::ArchKind>) -> ImageKind 
     ImageKind::NotExecutable
 }
 
+/// Copy whole `linux_dirent64` records from `guest`'s cached listing into `buf`, advancing the
+/// cursor, and return what the guest sees in a0. Shared by `translate`'s getdents64 (cache already
+/// present) and `commit` after a `ReadDir` filled it.
+pub(crate) fn dir_records_out(
+    rt: &mut Process,
+    guest: u64,
+    mem: &mut dyn Mem,
+    buf: u64,
+    count: u64,
+) -> u64 {
+    let Some(dir) = rt.dir_cache(guest) else {
+        return errno(LINUX_EBADF);
+    };
+    // Whole records only: a `d_reclen` straddling the end would be unparseable.
+    let mut n = 0usize;
+    while dir.pos + n < dir.stream.len() {
+        let at = dir.pos + n;
+        // `read_dir` writes whole records, so a header always fits.
+        debug_assert!(at + sys::LINUX_DIRENT_HDR <= dir.stream.len());
+        let reclen = u16::from_le_bytes([
+            dir.stream[at + DIRENT_RECLEN_OFFSET],
+            dir.stream[at + DIRENT_RECLEN_OFFSET + 1],
+        ]) as usize;
+        if n + reclen > count as usize {
+            break;
+        }
+        n += reclen;
+    }
+    if n == 0 {
+        // Nothing fits, and the listing is not empty: Linux says the buffer is too
+        // small rather than returning 0, which reads as end-of-directory.
+        return if dir.pos < dir.stream.len() {
+            errno(LINUX_EINVAL)
+        } else {
+            0
+        };
+    }
+    if mem.copy_to(buf, &dir.stream[dir.pos..dir.pos + n]).is_err() {
+        return errno(LINUX_EFAULT);
+    }
+    dir.pos += n;
+    n as u64
+}
 
 impl Process {
     /// `execve`: re-exec cold with the guest's new image. Everything the host call needs is copied
@@ -1249,45 +1292,13 @@ impl Process {
                 let Some(host) = self.host_fd(guest) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
-                // The listing is read once, on the first call.
+                // The listing is read once, on the first call. `fdopendir`/`readdir` do host I/O
+                // and allocate, so that read leaves the runtime lock as a `BlockingOp`; `commit`
+                // caches the stream, then packs the records like any other call.
                 if self.dir_cache(guest).is_none() {
-                    match sys::read_dir(host) {
-                        Ok(stream) => self.set_dir_cache(guest, stream),
-                        Err(e) => return SysResult::Value(guest_errno(e)),
-                    }
+                    return SysResult::Blocking(BlockingOp::ReadDir { guest, host, buf, count });
                 }
-                let Some(dir) = self.dir_cache(guest) else {
-                    return SysResult::Value(errno(LINUX_EBADF));
-                };
-                // Whole records only: a `d_reclen` straddling the end would be unparseable.
-                let mut n = 0usize;
-                while dir.pos + n < dir.stream.len() {
-                    let at = dir.pos + n;
-                    // `read_dir` writes whole records, so a header always fits.
-                    debug_assert!(at + sys::LINUX_DIRENT_HDR <= dir.stream.len());
-                    let reclen = u16::from_le_bytes([
-                        dir.stream[at + DIRENT_RECLEN_OFFSET],
-                        dir.stream[at + DIRENT_RECLEN_OFFSET + 1],
-                    ]) as usize;
-                    if n + reclen > count as usize {
-                        break;
-                    }
-                    n += reclen;
-                }
-                if n == 0 {
-                    // Nothing fits, and the listing is not empty: Linux says the buffer is too
-                    // small rather than returning 0, which reads as end-of-directory.
-                    return SysResult::Value(if dir.pos < dir.stream.len() {
-                        errno(LINUX_EINVAL)
-                    } else {
-                        0
-                    });
-                }
-                if mem.copy_to(buf, &dir.stream[dir.pos..dir.pos + n]).is_err() {
-                    return SysResult::Value(errno(LINUX_EFAULT));
-                }
-                dir.pos += n;
-                SysResult::Value(n as u64)
+                SysResult::Value(dir_records_out(self, guest, mem, buf, count))
             }
             LINUX_SYS_DUP => {
                 let Some(host) = self.host_fd(a[0]) else {

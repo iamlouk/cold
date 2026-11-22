@@ -963,6 +963,15 @@ pub(crate) enum BlockingOp {
         host_fds: Vec<sys::DarwinPollFd>,
         timeout_ms: i32,
     },
+    /// `getdents64` with no cached listing for `guest`: `fdopendir`/`readdir` do host I/O and
+    /// allocate, so the read happens here, off the runtime lock. `buf`/`count` travel along so
+    /// `commit` can finish the record packing once the listing is cached.
+    ReadDir {
+        guest: u64,
+        host: i32,
+        buf: u64,
+        count: u64,
+    },
 }
 
 /// What a [`BlockingOp`] produced.
@@ -992,6 +1001,14 @@ pub(crate) enum Outcome {
         addr: u64,
         waiter: Arc<FutexWaiter>,
         timed_out: bool,
+    },
+    /// A `getdents64` listing was read. `commit` caches it for `guest` (unless another thread got
+    /// there first) and packs the records into `buf`.
+    Dir {
+        guest: u64,
+        buf: u64,
+        count: u64,
+        stream: Vec<u8>,
     },
 }
 
@@ -1193,6 +1210,20 @@ impl BlockingOp {
                     Err(e) => Outcome::Err(guest_errno(e)),
                 }
             }
+            BlockingOp::ReadDir {
+                guest,
+                host,
+                buf,
+                count,
+            } => match sys::read_dir(*host) {
+                Ok(stream) => Outcome::Dir {
+                    guest: *guest,
+                    buf: *buf,
+                    count: *count,
+                    stream,
+                },
+                Err(e) => Outcome::Err(guest_errno(e)),
+            },
         }
     }
 }
@@ -1306,6 +1337,20 @@ pub(crate) fn commit(out: Outcome, mem: &mut dyn Mem) -> u64 {
             } else {
                 0
             }
+        }
+        Outcome::Dir {
+            guest,
+            buf,
+            count,
+            stream,
+        } => {
+            let mut rt = runtime();
+            // Another thread may have filled the cache while this read was in flight; its cursor
+            // wins, so a shared descriptor is consumed in order.
+            if rt.dir_cache(guest).is_none() {
+                rt.set_dir_cache(guest, stream);
+            }
+            dir_records_out(&mut rt, guest, mem, buf, count)
         }
     }
 }
