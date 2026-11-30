@@ -1,0 +1,119 @@
+; Real Linux binaries: the Debian arm64 sysroot that tests/fetch-real-binaries.sh
+; fetches into ~/dev/sysroots/debian-aarch64, reached through the committed
+; examples/sysroot-debian symlink. Every RUN copies it into the test's own
+; %t.root and chroots the guest into that, so the shared sysroot is never
+; written. Run from a fresh checkout with `tests/fetch-real-binaries.sh` first.
+;
+; What this pins today (main 86bd094):
+;  * the binaries whose .gnu.hash reaches their last .dynsym entry (wc grep sed
+;    sort tar, and ls dir vdir dircolors) load and mostly run on the native
+;    backend; wc also runs to completion on hvf.
+;  * every other Debian PIE executable (cat echo head cp mv rm true false
+;    vim.tiny ...) fails at load with `dynsym index N is out of range`:
+;    Image::dynsym_count (load.rs) derives the count from the highest .gnu.hash
+;    bucket chain, but a PIE's last .dynsym entries are undefined imports, which
+;    the hash does not cover, so the count collapses to symoffset.
+;  * ls does reach the syscall layer and then fails: statx answers ENOSYS and
+;    the newfstatat fallback carries AT_NO_AUTOMOUNT, which host_at_flag
+;    (runtime/syscall.rs) refuses with EINVAL. The TCGETS ioctl it issues first
+;    (0x5401) is refused with ENOTTY by Process::ioctl.
+;  * under hvf, ls dies with a guest data abort right after the second brk;
+;    the real error is masked at teardown by "hv_vm_destroy failed: HV_BUSY".
+;
+; REQUIRES: sysroot-debian
+
+; RUN: rm -rf %t.root
+; RUN: mkdir -p %t.root/tmp %t.root/etc %t.root/dev
+; RUN: cp -a %examples/sysroot-debian/bin %examples/sysroot-debian/usr %examples/sysroot-debian/lib %t.root/
+; RUN: printf 'hello cold\nline2\nline3\n' > %t.root/etc/motd
+; RUN: printf 'b\na\nc\n' > %t.root/tmp/sortme.txt
+; RUN: touch %t.root/dev/null
+
+; ---- binaries that run today (native backend) ----
+
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --env PATH=/usr/bin --verbose 1 %t.root/usr/bin/wc /etc/motd 2>&1 | %FileCheck %s --check-prefix=WC
+; WC: {{^ *3 +4 +23 /etc/motd$}}
+; WC: guest exit code: 0
+
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --env PATH=/usr/bin --verbose 1 %t.root/usr/bin/grep line /etc/motd 2>&1 | %FileCheck %s --check-prefix=GREP
+; GREP: {{^}}line2{{$}}
+; GREP: {{^}}line3{{$}}
+; GREP: guest exit code: 0
+
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --env PATH=/usr/bin --verbose 1 %t.root/usr/bin/sed s/line/LINE/ /etc/motd 2>&1 | %FileCheck %s --check-prefix=SED
+; SED: {{^}}hello cold{{$}}
+; SED: {{^}}LINE2{{$}}
+; SED: {{^}}LINE3{{$}}
+; SED: guest exit code: 0
+
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --env PATH=/usr/bin --verbose 1 %t.root/usr/bin/sort /tmp/sortme.txt 2>&1 | %FileCheck %s --check-prefix=SORT
+; SORT: {{^}}a{{$}}
+; SORT: {{^}}b{{$}}
+; SORT: {{^}}c{{$}}
+; SORT: guest exit code: 0
+
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --env PATH=/usr/bin --verbose 1 %t.root/usr/bin/tar --version 2>&1 | %FileCheck %s --check-prefix=TAR
+; TAR: {{^}}tar (GNU tar) 1.34{{$}}
+; TAR: guest exit code: 0
+
+; sort -o writes through the guest's fs view: the file lands in %t.root.
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --env PATH=/usr/bin --verbose 0 %t.root/usr/bin/sort -o /tmp/out.txt /tmp/sortme.txt > /dev/null 2>&1
+; RUN: cat %t.root/tmp/out.txt | %FileCheck %s --check-prefix=SORTO
+; SORTO: {{^}}a{{$}}
+; SORTO-NEXT: {{^}}b{{$}}
+; SORTO-NEXT: {{^}}c{{$}}
+; SORTO-NOT: {{.}}
+
+; ---- ls: loads, reaches the syscall layer, then fails on statx/AT_NO_AUTOMOUNT ----
+
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --env PATH=/usr/bin --verbose 1 %t.root/usr/bin/ls /etc 2>&1 | %FileCheck %s --check-prefix=LSFAIL
+; LSFAIL: cannot access '/etc': Invalid argument
+; LSFAIL: guest exit code: 2
+
+; The per-syscall trace pins the two refusals: statx -> ENOSYS warning, and the
+; TCGETS ioctl (0x5401) that Process::ioctl answers with ENOTTY.
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --env PATH=/usr/bin --verbose 2 %t.root/usr/bin/ls /etc 2>&1 | %FileCheck %s --check-prefix=LSWARN
+; LSWARN: [svc] brk ioctl(0x1, 0x5401
+; LSWARN: warning: statx: no Darwin equivalent, returning ENOSYS
+
+; ---- binaries that fail at load today: the dynsym-count gap ----
+; Same error on both backends; the number is the first relocation-referenced
+; dynsym index past the mis-derived count.
+
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb %t.root/usr/bin/cat /etc/motd 2>&1 | %FileCheck %s --check-prefix=CAT
+; CAT: error: <main>: dynsym index 11 is out of range
+
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb %t.root/usr/bin/echo hi 2>&1 | %FileCheck %s --check-prefix=ECHO
+; ECHO: error: <main>: dynsym index 10 is out of range
+
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb %t.root/usr/bin/head /etc/motd 2>&1 | %FileCheck %s --check-prefix=HEAD
+; HEAD: error: <main>: dynsym index 11 is out of range
+
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb %t.root/usr/bin/cp /etc/motd /tmp/m 2>&1 | %FileCheck %s --check-prefix=CP
+; CP: error: <main>: dynsym index 16 is out of range
+
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb %t.root/usr/bin/mv /etc/motd /tmp/m 2>&1 | %FileCheck %s --check-prefix=MV
+; MV: error: <main>: dynsym index 16 is out of range
+
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb %t.root/usr/bin/rm /tmp/m 2>&1 | %FileCheck %s --check-prefix=RM
+; RM: error: <main>: dynsym index 12 is out of range
+
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb %t.root/usr/bin/true 2>&1 | %FileCheck %s --check-prefix=TRUE
+; TRUE: error: <main>: dynsym index 10 is out of range
+
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb %t.root/usr/bin/vim.tiny -es -c q! 2>&1 | %FileCheck %s --check-prefix=VIM
+; VIM: error: <main>: dynsym index 21 is out of range
+
+; ---- hvf backend ----
+; The lit driver signs %cold with the hv entitlements, so %cold runs hvf here.
+
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --backend hvf --clear-env --env TERM=dumb --env PATH=/usr/bin --verbose 1 %t.root/usr/bin/wc /etc/motd 2>&1 | %FileCheck %s --check-prefix=WCHVF
+; WCHVF: {{^ *3 +4 +23 /etc/motd$}}
+; WCHVF: guest exit code: 0
+
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --backend hvf --clear-env --env TERM=dumb %t.root/usr/bin/cat /etc/motd 2>&1 | %FileCheck %s --check-prefix=CATHVF
+; CATHVF: error: <main>: dynsym index 11 is out of range
+
+; ls under hvf: guest data abort after the second brk, masked at teardown.
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --backend hvf --clear-env --env TERM=dumb --env PATH=/usr/bin --verbose 1 %t.root/usr/bin/ls /etc 2>&1 | %FileCheck %s --check-prefix=LSHVF
+; LSHVF: error: hv_vm_destroy failed: HV_BUSY (0xfae94002)
