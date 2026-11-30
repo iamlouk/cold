@@ -83,16 +83,19 @@
 ; SIGNAL: guest exit code: 0
 
 ; ---- sigaltstack.test ----
-; A guest that sets an alternate signal stack.
+; A guest that sets an alternate signal stack and runs a handler on it.
 ;
-; cold records the stack rather than using it: its own handlers already own the
-; process's alternate stack, and a guest handler that ran on it would share
-; 64 KiB with the SIGTRAP handler that has to run underneath it. So what this
-; checks is that the syscall round-trips.
+; The syscall round-trips, and a handler installed with `SA_ONSTACK` really
+; runs on the alternate stack: cold builds the signal frame at the top of the
+; registered region — guest memory, not cold's own altstack, which the trap
+; handler keeps — so the handler's sp lands inside it, and `sigaltstack`
+; reports `SS_ONSTACK` while the handler runs. A stack smaller than
+; `MINSIGSTKSZ` is refused with ENOMEM, as on Linux.
 ;
 ; The sysroot has no <asm/sigcontext.h>, so <signal.h> will not compile; the
-; fixture declares `stack_t` with the layout measured from the sysroot's own
-; headers, where `ss_flags` sits between the pointer and the size.
+; fixture declares `stack_t` and `struct sigaction` with the layouts measured
+; from the sysroot's own headers, where `ss_flags` sits between the pointer
+; and the size.
 ;
 ; RUN: mkdir -p %t.d
 ; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/sigaltstack.elf | %FileCheck %s --check-prefix=SIGALTSTACK
@@ -104,7 +107,19 @@
 ; SIGALTSTACK: {{^}}set=0{{$}}
 ; SIGALTSTACK: {{^}}readback sp=1 size=1 flags=0{{$}}
 
-; `SS_DISABLE` takes it back out.
+; `SA_ONSTACK` delivery: the handler's sp is inside the altstack, it saw
+; `SS_ONSTACK` in its own `sigaltstack` read, and the flag is gone after.
+; SIGALTSTACK: {{^}}install=0{{$}}
+; SIGALTSTACK: {{^}}onstack=1 sig=1{{$}}
+; SIGALTSTACK: {{^}}onstack_flag=1{{$}}
+; SIGALTSTACK: {{^}}after_flag=0{{$}}
+
+; The control: without `SA_ONSTACK` the handler runs on the normal stack.
+; SIGALTSTACK: {{^}}install2=0{{$}}
+; SIGALTSTACK: {{^}}plain_off_alt=1 sig=1{{$}}
+
+; A too-small stack is ENOMEM; `SS_DISABLE` takes it back out.
+; SIGALTSTACK: {{^}}small=-1 errno=12{{$}}
 ; SIGALTSTACK: {{^}}disable=0{{$}}
 ; SIGALTSTACK: {{^}}disabled flags=2{{$}}
 ; SIGALTSTACK: guest exit code: 0

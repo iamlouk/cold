@@ -346,8 +346,12 @@ pub(crate) const STACK_T_SP: u64 = 0;
 pub(crate) const STACK_T_FLAGS: u64 = 8;
 pub(crate) const STACK_T_LEN: u64 = 16;
 
-/// `ss_flags`: the guest's alternate stack is disabled.
+/// `ss_flags`: the guest's alternate stack is disabled, or the thread is running on it.
+pub(crate) const LINUX_SS_ONSTACK: u32 = 1;
 pub(crate) const LINUX_SS_DISABLE: u32 = 2;
+/// arm64 Linux's `MINSIGSTKSZ`: a smaller `ss_size` is refused with `ENOMEM`, and a signal
+/// whose handler has `SA_ONSTACK` falls back to the normal stack.
+pub(crate) const LINUX_MINSIGSTKSZ: u64 = 4096;
 
 /// `siginfo_t` is 128 bytes; cold fills the three leading `int`s.
 pub(crate) const SIGINFO_SIZE: usize = 128;
@@ -360,6 +364,7 @@ pub(crate) const LINUX_SI_USER: u32 = 0;
 
 // `sa_flags` bits, from the sysroot's `bits/sigaction.h`.
 pub(crate) const LINUX_SA_SIGINFO: u64 = 4;
+pub(crate) const LINUX_SA_ONSTACK: u64 = 0x0800_0000;
 pub(crate) const LINUX_SA_NODEFER: u64 = 0x4000_0000;
 pub(crate) const LINUX_SA_RESETHAND: u64 = 0x8000_0000;
 

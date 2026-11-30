@@ -14,13 +14,20 @@ pub(crate) struct GuestSigaction {
     pub(crate) mask: u64,
 }
 
-/// A guest's `stack_t`. Recorded for `sigaltstack` fidelity; cold does not run the guest's handler
-/// on it, because cold's own handlers own the alternate stack.
+/// A guest's `stack_t`, as registered with `sigaltstack`. Used when a handler installed with
+/// `SA_ONSTACK` runs: the frame goes at the top of this region, not below the interrupted sp.
 #[derive(Clone, Copy)]
 pub(crate) struct GuestAltStack {
     sp: u64,
     len: u64,
     flags: u32,
+}
+
+impl GuestAltStack {
+    /// Whether `addr` lies in the altstack region.
+    fn contains(&self, addr: u64) -> bool {
+        addr >= self.sp && addr < self.sp.saturating_add(self.len)
+    }
 }
 
 thread_local! {
@@ -208,9 +215,9 @@ impl Process {
         SysResult::Value(0)
     }
 
-    /// `sigaltstack`: record the guest's alternate stack. Recorded, not used: cold's own handlers
-    /// own the process's alternate stack, and a guest handler on it would share 64 KiB with the
-    /// SIGTRAP handler underneath.
+    /// `sigaltstack`: record the guest's alternate stack. Handlers installed with `SA_ONSTACK`
+    /// run on it (see `deliver`); cold's own handlers keep the *process* alternate stack, which
+    /// is a different region — the guest's is ordinary guest memory cold switches sp into.
     pub(crate) fn sigaltstack(
         &mut self,
         thread: &mut Thread,
@@ -219,11 +226,18 @@ impl Process {
         mem: &mut dyn Mem,
     ) -> SysResult {
         if oldss != 0 {
-            let cur = thread.sig_altstack.unwrap_or(GuestAltStack {
+            let mut cur = thread.sig_altstack.unwrap_or(GuestAltStack {
                 sp: 0,
                 len: 0,
                 flags: LINUX_SS_DISABLE,
             });
+            // The kernel reports `SS_ONSTACK` while a handler is running on the altstack; cold
+            // derives it from the innermost frame's address instead of mutating the record.
+            if let Some(ss) = thread.sig_altstack {
+                if ss.contains(thread.sig_frame) {
+                    cur.flags |= LINUX_SS_ONSTACK;
+                }
+            }
             let mut bytes = [0u8; STACK_T_SIZE];
             bytes[STACK_T_SP as usize..][..8].copy_from_slice(&cur.sp.to_le_bytes());
             bytes[STACK_T_FLAGS as usize..][..4].copy_from_slice(&cur.flags.to_le_bytes());
@@ -243,6 +257,9 @@ impl Process {
         let len = u64::from_le_bytes(bytes[STACK_T_LEN as usize..][..8].try_into().unwrap());
         thread.sig_altstack = if flags & LINUX_SS_DISABLE != 0 {
             None
+        } else if len < LINUX_MINSIGSTKSZ {
+            // The kernel refuses a too-small stack outright.
+            return SysResult::Value(errno(LINUX_ENOMEM));
         } else {
             Some(GuestAltStack { sp, len, flags })
         };
@@ -288,8 +305,9 @@ impl Process {
     /// Build the frame a guest handler will run on, and point the interrupted context at it. Called
     /// from a signal handler, so it allocates nothing.
     ///
-    /// The frame goes just below the *interrupted* sp, which is only safe because every caller runs
-    /// on cold's alternate stack (`SA_ONSTACK`).
+    /// The frame goes just below the *interrupted* sp — or below the top of the guest's
+    /// alternate stack for an `SA_ONSTACK` handler, which is only safe because every caller runs
+    /// on cold's own alternate stack, never the guest's.
     ///
     /// `false` means there is nothing to run, and the caller's only recourse is to die.
     pub(crate) fn deliver(
@@ -314,7 +332,23 @@ impl Process {
         // Saturating: `sp` is the guest's own register, and a guest that sets it below the frame
         // size must get a failed mapping check, not a panic.
         let sp = regs.sp();
-        let frame = sp.saturating_sub(SIGFRAME_SIZE) & !(SIGFRAME_ALIGN - 1);
+        // `SA_ONSTACK`: the frame goes at the *top* of the guest's alternate stack, like the
+        // kernel — but only when one is registered and big enough, and the thread is not already
+        // running on it (a nested signal's frame goes below the current sp, which is already the
+        // altstack's). The frame is guest memory, so `copy_to` below still validates the range.
+        let base = if action.flags & LINUX_SA_ONSTACK != 0 {
+            match thread.sig_altstack {
+                Some(ss)
+                    if ss.len >= LINUX_MINSIGSTKSZ && !ss.contains(sp) =>
+                {
+                    ss.sp.saturating_add(ss.len)
+                }
+                _ => sp,
+            }
+        } else {
+            sp
+        };
+        let frame = base.saturating_sub(SIGFRAME_SIZE) & !(SIGFRAME_ALIGN - 1);
         let mut info = [0u8; SIGINFO_SIZE];
         info[SIGINFO_SIGNO as usize..][..4].copy_from_slice(&(sig as u32).to_le_bytes());
         info[SIGINFO_CODE as usize..][..4].copy_from_slice(&LINUX_SI_USER.to_le_bytes());
