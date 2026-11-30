@@ -27,7 +27,7 @@ import platform
 if platform.system() == "Darwin" and platform.machine() == "arm64":
     config.available_features.add("macos-aarch64")
 
-for feature in ("busybox", "sysroot-alpine"):
+for feature in ("busybox", "sysroot-alpine", "sysroot-debian"):
     if os.path.exists(os.path.join(repo, "examples", feature)):
         config.available_features.add(feature)
 
