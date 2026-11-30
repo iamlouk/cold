@@ -274,14 +274,23 @@ fn next_component<'a>(path: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
     Some(&path[start..*at])
 }
 
-/// The root with every symlink resolved, or as given if it cannot be.
+/// The root with every symlink resolved, or as given if it cannot be. A relative root is
+/// joined onto the host's cwd first, so the result is always absolute — the rest of the
+/// type assumes that, and a relative root that does not exist would stay relative.
 fn canonical(root: &[u8]) -> Vec<u8> {
     use std::os::unix::ffi::OsStrExt;
     let given = trim_slashes(root);
     let path = std::path::Path::new(std::ffi::OsStr::from_bytes(given));
-    match std::fs::canonicalize(path) {
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("/"))
+            .join(path)
+    };
+    match std::fs::canonicalize(&path) {
         Ok(p) => trim_slashes(p.as_os_str().as_bytes()).to_vec(),
-        Err(_) => given.to_vec(),
+        Err(_) => trim_slashes(path.as_os_str().as_bytes()).to_vec(),
     }
 }
 
@@ -424,6 +433,14 @@ mod tests {
         assert!(got.starts_with('/'), "{got}");
         assert!(got.ends_with("/x"), "{got}");
         assert!(!got.starts_with("/tmp/"), "{got}");
+    }
+
+    /// A relative `--fs-root` is resolved against the host cwd, so `root` is always absolute
+    /// even when the path does not exist (canonicalize would fail and leave it relative).
+    #[test]
+    fn a_relative_root_is_made_absolute() {
+        let fs = FsRoot::new(FsMode::Chroot, b"definitely-not-here-cold-test");
+        assert!(fs.root.starts_with(b"/"), "{}", String::from_utf8_lossy(&fs.root));
     }
 
     #[test]
