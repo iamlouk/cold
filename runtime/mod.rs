@@ -651,6 +651,11 @@ pub(crate) struct Process {
     inherit_fds: Option<Vec<(u64, i32)>>,
     /// Set in a process this one forked: it loaded nothing, so it prints no report.
     forked: bool,
+    /// Set for a musl `PT_INTERP` handoff: the guest's own ld.so runs, so cold skips every
+    /// glibc-ld.so emulation step and jumps to the interpreter's entry instead.
+    musl: bool,
+    /// `AT_BASE`: the interpreter's load address, for the musl handoff.
+    at_base: u64,
 }
 
 impl Process {
@@ -1460,23 +1465,30 @@ pub(crate) struct ChildEntry {
 /// Returns the stack top and the rtld state (its `slots` is the reported TLS slot count).
 fn prepare_guest(
     rt: &mut Process,
-    entry: u64,
     guest_args: &[String],
     env: &EnvSpec,
     mem: &mut dyn Mem,
 ) -> Result<(u64, RtldGlobal), String> {
     let stack_base = mem.alloc(STACK_SIZE)?;
+    // AT_ENTRY is the *executable's* entry, even when cold starts at the interpreter's:
+    // musl's `__dls3` jumps to auxv AT_ENTRY when its work is done.
     let stack_top = build_initial_stack(
         stack_base,
         guest_args,
         &env.resolve(),
         rt.images[0].bias + rt.images[0].ehdr.phoff,
         rt.images[0].ehdr.phnum as u64,
-        entry,
+        rt.images[0].entry(),
+        rt.at_base,
         mem,
     )?;
     // glibc's startup reads the main image's link map out of ld.so's `_rtld_global`.
-    let rtld = setup_rtld_global(&rt.images, &rt.global, stack_top, mem)?;
+    // A musl handoff has no `_rtld_global`: the guest's ld.so builds its own state.
+    let rtld = if rt.musl {
+        RtldGlobal { addr: 0, maps: vec![0; rt.images.len()], slots: 0 }
+    } else {
+        setup_rtld_global(&rt.images, &rt.global, stack_top, mem)?
+    };
     // Every image's map, not just the main one: `dlopen` hands a map back as the handle,
     // and reads a 0 as "a previous load failed".
     for (img, &map) in rt.images.iter_mut().zip(&rtld.maps) {
@@ -1496,18 +1508,20 @@ pub(crate) fn run_guest(
     env: &EnvSpec,
     mem: &mut dyn Mem,
 ) -> Result<(i32, usize), String> {
-    let (stack_top, rtld) = prepare_guest(&mut rt, entry, guest_args, env, mem)?;
-    // libc's `dlopen` and friends call through `_rtld_global_ro`.
-    let hook = install_dlfcn_hook(&rt.images, &rt.global, mem)?;
+    let (stack_top, rtld) = prepare_guest(&mut rt, guest_args, env, mem)?;
+    // libc's `dlopen` and friends call through `_rtld_global_ro`. A musl guest runs its
+    // own ld.so, which answers `dlopen` itself, so the hook must not fire.
+    let hook = if rt.musl { 0 } else { install_dlfcn_hook(&rt.images, &rt.global, mem)? };
 
     // The stub gets its own JIT page: XNU allows only one non-contiguous RX seal per JIT mapping.
     let stub_addr = emit_code(mem, &aarch64::entry_stub(entry, stack_top, inits, None))?;
 
     if sys::debug_enabled() {
         eprintln!(
-            "[dbg] bias={:#x} entry={entry:#x} stub={stub_addr:#x} sp={stack_top:#x} tp={:#x} inits={} dlfcn={hook}",
+            "[dbg] bias={:#x} entry={entry:#x} stub={stub_addr:#x} sp={stack_top:#x} tp={:#x} at_base={:#x} inits={} dlfcn={hook}",
             rt.images[0].bias,
             rt.tp,
+            rt.at_base,
             inits.len()
         );
     }
@@ -1549,12 +1563,13 @@ pub(crate) fn run_guest_hvf(
     env: &EnvSpec,
     mem: &mut crate::hvf::HvfMem,
 ) -> Result<(i32, usize), String> {
-    let (stack_top, rtld) = prepare_guest(&mut rt, entry, guest_args, env, mem)?;
+    let (stack_top, rtld) = prepare_guest(&mut rt, guest_args, env, mem)?;
     let tp = rt.tp;
     // libc's `dlopen` and friends call through `_rtld_global_ro`. The hook's stubs are
     // `brk`s, which the vCPU loop dispatches as EC_BRK_LOWER exits; the deferred guest
-    // code (resolvers, initialisers) runs on the vCPU before the `brk` resumes.
-    let _hook = install_dlfcn_hook(&rt.images, &rt.global, mem)?;
+    // code (resolvers, initialisers) runs on the vCPU before the `brk` resumes. A musl
+    // guest's own ld.so answers `dlopen`, so the hook must not fire there either.
+    let _hook = if rt.musl { 0 } else { install_dlfcn_hook(&rt.images, &rt.global, mem)? };
 
     // The stub sets SP, runs the initialisers and branches to the entry, so the vCPU can
     // start at it directly.
@@ -1708,6 +1723,7 @@ pub(crate) fn run_guest_interp(
         main.bias + main.ehdr.phoff,
         main.ehdr.phnum as u64,
         entry,
+        0,
         &mut flat,
     )?;
     let rtld = setup_rtld_global(images, scope, stack_top, &mut flat)?;
@@ -1904,7 +1920,16 @@ impl Process {
             exec: None,
             inherit_fds: None,
             forked: false,
+            musl: false,
+            at_base: 0,
         }
+    }
+
+    /// Switch this runtime to the musl handoff: the guest's own ld.so (mapped at `at_base`)
+    /// runs, so cold skips `_rtld_global`, the dlfcn hook, TLS setup and relocation.
+    pub(crate) fn set_musl(&mut self, at_base: u64) {
+        self.musl = true;
+        self.at_base = at_base;
     }
 
     /// The one runtime the global ever holds: empty, with the guest's standard descriptors already in

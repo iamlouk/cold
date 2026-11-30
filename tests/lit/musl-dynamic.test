@@ -1,0 +1,24 @@
+; ---- musl-dynamic.test ----
+; A dynamic musl PIE: PT_INTERP names musl's own ld.so, so cold maps the
+; interpreter, starts there, and hands relocation over to the guest — the
+; opposite of the glibc path, where cold plays ld.so. The tell-tale is that
+; musl's `__dls3` jumps to auxv AT_ENTRY, which must be the *executable's*
+; entry, not the interpreter's.
+; REQUIRES: sysroot-alpine
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot-alpine --fs-mode chroot --fs-root %examples/sysroot-alpine --run --verbose 1 --clear-env %fixtures/hello_musl_dyn.elf one 2>&1 | %FileCheck %s --check-prefix=MUSL_DYN
+
+; MUSL_DYN: {{^}}hello from dynamic musl, argc=2{{$}}
+; MUSL_DYN-NEXT: {{^}}argv[0]=
+; MUSL_DYN-NEXT: {{^}}argv[1]=one{{$}}
+; MUSL_DYN: guest exit code: 0
+
+; Same handoff under the Hypervisor.framework backend. An unsigned binary has
+; no hypervisor entitlement, so the test signs its own copy, as hvf.test does.
+; REQUIRES: macos-aarch64
+; RUN: mkdir -p %t.d
+; RUN: cp %cold %t.d/cold-hvf
+; RUN: codesign -s - -f --entitlements %S/../hv.entitlements %t.d/cold-hvf
+; RUN: %t.d/cold-hvf run --backend hvf --sysroot %examples/sysroot-alpine --fs-mode chroot --fs-root %examples/sysroot-alpine --verbose 1 --clear-env %fixtures/hello_musl_dyn.elf 2>&1 | %FileCheck %s --check-prefix=MUSL_DYN_HVF
+
+; MUSL_DYN_HVF: {{^}}hello from dynamic musl, argc=1{{$}}
+; MUSL_DYN_HVF: guest exit code: 0

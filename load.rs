@@ -706,17 +706,44 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     };
 
     let mut images = vec![Image::load("<main>", file, arch, mem)?];
-    load_needed(&mut images, 0..1, &search.dirs, &root, arch, mem)?;
+    // A `PT_INTERP` naming musl's dynamic linker is handed off to the guest's own ld.so:
+    // cold maps the executable and the interpreter but relocates neither, because musl's
+    // `__dls2` self-relocates and loads `DT_NEEDED` itself through the guest's fs view.
+    // glibc keeps the cold-as-ld.so path.
+    let musl_handoff = arch == ArchKind::AArch64
+        && interp_path(file, &images[0])
+            .is_some_and(|p| p.split(|&b| b == b'/').next_back().unwrap_or(p).starts_with(b"ld-musl-"));
+    let interp_idx = if musl_handoff {
+        let p = interp_path(file, &images[0]).expect("checked above");
+        let mut nul = p.to_vec();
+        nul.push(0);
+        let mut buf = [0u8; 4096];
+        let resolved = fs
+            .resolve(&nul, true, &mut buf)
+            .map_err(|e| format!("PT_INTERP {}: errno {e}", String::from_utf8_lossy(p)))?;
+        let host = Path::new(std::ffi::OsStr::from_bytes(resolved.as_path()));
+        let ifile = read_leaked(host)?;
+        images.push(Image::load("<interp>", ifile, arch, mem)?);
+        Some(images.len() - 1)
+    } else {
+        None
+    };
+    if !musl_handoff {
+        load_needed(&mut images, 0..1, &search.dirs, &root, arch, mem)?;
+    }
 
-    // TLS blocks come before relocation: a TP-relative reloc needs the placement.
+    // TLS blocks come before relocation: a TP-relative reloc needs the placement. A musl
+    // handoff skips this: the guest's ld.so allocates the TLS block and installs the TP.
     let a = arch.make();
     for img in &mut images {
         img.describe_tls(&*a)?;
     }
-    let tp = setup_tls_region(&mut images, &*a, mem)?;
+    let tp = if musl_handoff { 0 } else { setup_tls_region(&mut images, &*a, mem)? };
     // The loader runs guest code (ifunc resolvers, `__libc_early_init`) before
     // `run_guest` builds the runtime, so publish the TP as soon as the block exists.
-    runtime::set_tp(tp);
+    if !musl_handoff {
+        runtime::set_tp(tp);
+    }
 
     let scope = Scope::build(&images);
     let mut relocs_skipped = Vec::new();
@@ -724,25 +751,29 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     // cold's own implementations of guest symbols. Only the native engine can call
     // them (the stubs are host code), so the interpreter and the HVF backend get none:
     // under HVF the guest's own libc answers those symbols via real syscalls.
-    let native_base = if run && arch == ArchKind::AArch64 && backend == Backend::Native {
-        runtime::install_native_stubs(mem)?
-    } else {
-        0
-    };
+    let native_base =
+        if run && arch == ArchKind::AArch64 && backend == Backend::Native && !musl_handoff {
+            runtime::install_native_stubs(mem)?
+        } else {
+            0
+        };
     // Whoever runs the initialisers also relocates: a static PIE's own `__dls2`
     // applies its `DT_RELR`/`DT_RELA`, so doing it here too adds the bias twice.
+    // A musl handoff relocates nothing either: the guest's ld.so does it all.
     let ctx = RelocCtx { images: &images, scope: &scope, a: &*a, native_base, tp };
-    let (mut relocs_applied, pending_ifunc) = if loader_runs_initialisers(&images[0])? {
+    let (mut relocs_applied, pending_ifunc) = if !musl_handoff && loader_runs_initialisers(&images[0])? {
         relocate(&ctx, all.clone(), mem, &mut relocs_skipped)?
     } else {
         (0, Vec::new())
     };
+    // `svc`/`tpidr_el0` patching still applies to a handoff (the guest's syscalls and TLS
+    // access must reach cold), but the images are not relocated: musl's `__dls2` does that.
     let (svc_patched, tp_patched) =
         patch_and_seal(&images, all.clone(), arch, mem, backend == Backend::Native)?;
     // Under HVF cold cannot intercept `pthread_self`, and glibc's returns
     // `TP - 0x740` (struct pthread), not TP. Patch the `sub` to `nop` so it
-    // returns TP, matching `mrs tpidr_el0`.
-    let self_patched = if arch == ArchKind::AArch64 && backend == Backend::Hvf {
+    // returns TP, matching `mrs tpidr_el0`. glibc-only: musl's `pthread_self` is the raw read.
+    let self_patched = if arch == ArchKind::AArch64 && backend == Backend::Hvf && !musl_handoff {
         match crate::rtld::sym_addr(&images, &scope, "pthread_self") {
             Some(addr) => mem
                 .bytes_mut(addr, 16)
@@ -754,13 +785,19 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
         0
     };
     // ld.so's own data: filled in after relocation so a RELATIVE relocation cannot
-    // overwrite it, and before any guest code, which may allocate or lock.
-    install_tls_geometry(&images, &scope, &*a, mem)?;
-    let rtld_hooks = install_rtld_hooks(&images, &scope, mem)?;
+    // overwrite it, and before any guest code, which may allocate or lock. glibc-only:
+    // a musl handoff has no `_rtld_global` to fill.
+    let rtld_hooks = if musl_handoff {
+        0
+    } else {
+        install_tls_geometry(&images, &scope, &*a, mem)?;
+        install_rtld_hooks(&images, &scope, mem)?
+    };
     // A resolver is guest code, so only the native engine can call it, and only
     // when we are going to run. The crash dump is installed first so a faulting
     // resolver is reported rather than taking the loader down silently.
-    let ifuncs = if !run {
+    let ifuncs = if !run || musl_handoff {
+        // A musl handoff resolves ifuncs itself while applying its own relocations.
         0
     } else if arch == ArchKind::AArch64 && backend == Backend::Native {
         sys::install_crash_handlers()?;
@@ -785,13 +822,22 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     };
     // ld.so calls this from `_dl_start`, before any initialiser; it is guest code.
     let early_init =
-        if run && arch == ArchKind::AArch64 && backend == Backend::Native {
+        if run && arch == ArchKind::AArch64 && backend == Backend::Native && !musl_handoff {
             call_libc_early_init(&images, &scope)?
         } else {
             false
         };
-    let entry = images[0].entry();
-    let inits = init_functions(&images, all, mem)?;
+    // A musl handoff starts at the interpreter's entry, not the executable's; musl's
+    // ld.so then relocates the executable, loads its `DT_NEEDED` and runs the initialisers.
+    let entry = match interp_idx {
+        Some(i) => images[i].entry(),
+        None => images[0].entry(),
+    };
+    let inits = if musl_handoff {
+        Initialisers { run: Vec::new(), deferred: 0 }
+    } else {
+        init_functions(&images, all, mem)?
+    };
 
     let mut verify = Vec::new();
     if images.len() > 1 {
@@ -863,7 +909,11 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     if run {
         let (code, rtld_slots) = match arch {
             ArchKind::AArch64 => {
+                let musl_at_base = interp_idx.map(|i| images[i].bias);
                 let mut rt = Process::new(images, scope, search.dirs.clone(), root, tp, native_base, fs);
+                if let Some(at_base) = musl_at_base {
+                    rt.set_musl(at_base);
+                }
                 rt.set_exec(exec.cloned());
                 if !inherit_fds.is_empty() {
                     rt.set_inherit_fds(inherit_fds.to_vec());
@@ -1520,6 +1570,14 @@ pub(crate) fn init_functions(images: &[Image], group: Range<usize>, mem: &dyn Me
 /// Whether cold plays ld.so for this image, and so relocates it and runs its
 /// initialisers.
 ///
+/// The `PT_INTERP` path of an image, without its NUL terminator, or `None` for a static image.
+fn interp_path<'a>(file: &'a [u8], img: &Image) -> Option<&'a [u8]> {
+    let p = img.phdrs.iter().find(|p| p.p_type == PT_INTERP)?;
+    let start = p.offset as usize;
+    let end = file[start..].iter().position(|&b| b == 0)? + start;
+    Some(&file[start..end])
+}
+
 /// A `PT_INTERP` means cold stands in for ld.so; a static PIE carries its own
 /// `__dls2`/`__dls3` and does both itself. ELF has no flag for "I bring a dynamic
 /// linker", so cold reads it off the shape: `DF_1_PIE`, no interpreter, no
@@ -1612,6 +1670,7 @@ const AT_PHDR: u64 = 3;
 const AT_PHENT: u64 = 4;
 const AT_PHNUM: u64 = 5;
 const AT_PAGESZ: u64 = 6;
+const AT_BASE: u64 = 7;
 const AT_ENTRY: u64 = 9;
 const AT_UID: u64 = 11;
 const AT_EUID: u64 = 12;
@@ -1621,11 +1680,13 @@ const AT_SECURE: u64 = 23;
 const AT_RANDOM: u64 = 25;
 const AT_EXECFN: u64 = 31;
 /// How many `(tag, value)` pairs the auxv carries, not counting `AT_NULL`.
-const AUXV_LEN: usize = 12;
+const AUXV_LEN: usize = 13;
 
 /// Build the initial process stack at the top of `stack_base..+STACK_SIZE` and
 /// return the value SP should have at `e_entry` (16-byte aligned). From the top
 /// down: the argv/envp/AT_RANDOM strings, then `[argc][argv..][NULL][envp..]...`.
+/// `at_base` is `AT_BASE`, the interpreter's load address (0 when there is none).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_initial_stack(
     stack_base: u64,
     guest_args: &[String],
@@ -1633,6 +1694,7 @@ pub(crate) fn build_initial_stack(
     phdr: u64,
     phnum: u64,
     entry: u64,
+    at_base: u64,
     mem: &mut dyn Mem,
 ) -> Result<u64, String> {
     let env_strs: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -1672,6 +1734,7 @@ pub(crate) fn build_initial_stack(
         (AT_PHENT, PHDR_SIZE as u64),
         (AT_PHNUM, phnum),
         (AT_PAGESZ, PAGE_SIZE),
+        (AT_BASE, at_base),
         (AT_ENTRY, entry),
         (AT_UID, sys::uid()),
         (AT_EUID, sys::euid()),
@@ -2255,7 +2318,7 @@ mod tests {
         let mut mem = simrv64i::Memory::with_size(1 << 18);
         let base = MemMap::alloc(&mut mem, STACK_SIZE).unwrap();
         let args = ["cold".to_string()];
-        let sp = build_initial_stack(base, &args, &[], 0, 0, 0, &mut mem).unwrap();
+        let sp = build_initial_stack(base, &args, &[], 0, 0, 0, 0, &mut mem).unwrap();
         // argc, argv[0], the argv NULL, the envp NULL, then the auxv pairs.
         let mut at = sp + 8 * 4;
         let mut seen = Vec::new();

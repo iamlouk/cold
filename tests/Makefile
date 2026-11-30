@@ -56,6 +56,7 @@ MUSL_CRT := $(MUSLROOT)/lib/rcrt1.o $(MUSLROOT)/lib/crti.o
 MUSL_CRT_END := $(MUSLROOT)/lib/crtn.o
 ifneq ($(wildcard $(MUSLROOT)/lib/libc.a),)
 MUSL_C := hello_musl pthreads_musl
+MUSL_DYN := hello_musl_dyn
 endif
 
 # Freestanding C fixtures that are complete programs: linked with the shims.
@@ -149,6 +150,15 @@ $(addprefix $(BUILD)/,$(addsuffix .elf,$(LIBC_C))): $(BUILD)/%.elf: $(EXAMPLES)/
 $(addprefix $(BUILD)/,$(addsuffix .elf,$(MUSL_C))): $(BUILD)/%.elf: $(EXAMPLES)/%.c
 	@mkdir -p $(BUILD)
 	$(CLANG) $(TARGET) $(MUSL) -o $@ $< $(MUSL_CRT) -lc -lgcc $(MUSL_CRT_END)
+
+# Dynamic musl: a PIE whose PT_INTERP is musl's own ld.so, so cold hands the
+# guest over to it instead of playing loader. `crt1.o` (not `rcrt1.o`) is the
+# dynamic crt; the sysroot ships no `crtn`-less variant, `crtn.o` closes it.
+$(addprefix $(BUILD)/,$(addsuffix .elf,$(MUSL_DYN))): $(BUILD)/%.elf: $(EXAMPLES)/%.c
+	@mkdir -p $(BUILD)
+	$(CLANG) $(TARGET) -O1 -fuse-ld=lld -nostdlib -isystem $(MUSLROOT)/usr/include -pie \
+	  -Wl,--dynamic-linker=/lib/ld-musl-aarch64.so.1 -o $@ $< \
+	  $(MUSLROOT)/lib/crt1.o $(MUSLROOT)/lib/crti.o -L$(MUSLROOT)/lib -lc -lgcc $(MUSLROOT)/lib/crtn.o
 
 clean:
 	rm -rf $(BUILD)
