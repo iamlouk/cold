@@ -87,6 +87,9 @@ ELF := $(addprefix $(BUILD)/,$(addsuffix .elf,$(FREE_EXE) $(FREE_ASM)))
 ELF += $(addprefix $(BUILD)/,$(addsuffix .elf,$(LIB_EXE)))
 ELF += $(addprefix $(BUILD)/,$(addsuffix .elf,$(LIBC_C)))
 ELF += $(addprefix $(BUILD)/,$(addsuffix .elf,$(MUSL_C)))
+# `MUSL_DYN` is empty without the Alpine sysroot, and `addprefix` of nothing is
+# nothing, so this line is a no-op there like the one above.
+ELF += $(addprefix $(BUILD)/,$(addsuffix .elf,$(MUSL_DYN)))
 SO := $(addprefix $(BUILD)/,$(addsuffix .so,$(FREE_SO)))
 
 .PHONY: all clean
