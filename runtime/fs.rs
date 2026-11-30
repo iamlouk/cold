@@ -103,10 +103,15 @@ impl FsRoot {
         self.cwd = host;
     }
 
-    /// Rewrite a NUL-terminated guest path into the NUL-terminated host path, and return its length
-    /// without the terminator. `follow_last` is whether the syscall follows a symlink in the final
-    /// component: `stat` does, `lstat` not.
-    pub fn resolve(&self, path: &[u8], follow_last: bool, out: &mut [u8]) -> Result<usize, u64> {
+    /// Rewrite a NUL-terminated guest path into the NUL-terminated host path in `out`, returned
+    /// as a `ResolvedPath` borrowing `out`. `follow_last` is whether the syscall follows a
+    /// symlink in the final component: `stat` does, `lstat` not.
+    pub fn resolve<'a>(
+        &self,
+        path: &[u8],
+        follow_last: bool,
+        out: &'a mut [u8],
+    ) -> Result<ResolvedPath<'a>, u64> {
         let path = strip_nul(path);
         let follow_last = follow_last || path.last() == Some(&b'/');
         match self.mode {
@@ -116,17 +121,19 @@ impl FsRoot {
                 }
                 out[..path.len()].copy_from_slice(path);
                 out[path.len()] = 0;
-                Ok(path.len())
+                Ok(ResolvedPath { bytes: &out[..=path.len()] })
             }
             FsMode::Chroot => {
-                self.walk(path, &self.root, &self.cwd, self.root.len(), follow_last, out)
+                let n =
+                    self.walk(path, &self.root, &self.cwd, self.root.len(), follow_last, out)?;
+                Ok(ResolvedPath { bytes: &out[..=n] })
             }
             FsMode::Deny => {
                 let n = self.walk(path, b"/", &self.cwd, 1, follow_last, out)?;
                 if !under(&out[..n], &self.root) {
                     return Err(LINUX_EACCES);
                 }
-                Ok(n)
+                Ok(ResolvedPath { bytes: &out[..=n] })
             }
         }
     }
@@ -233,6 +240,25 @@ impl FsRoot {
     }
 }
 
+/// A resolved host path: the NUL-terminated bytes written into the caller's buffer, so a
+/// caller never re-slices with a returned length.
+#[derive(Debug)]
+pub struct ResolvedPath<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> ResolvedPath<'a> {
+    /// The resolved path including its NUL terminator, as the host syscalls want it.
+    pub fn as_bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// The resolved path without the NUL terminator.
+    pub fn as_path(&self) -> &'a [u8] {
+        &self.bytes[..self.bytes.len() - 1]
+    }
+}
+
 /// The next `/`-separated component of `path` from `*at`, or `None` at the end.
 fn next_component<'a>(path: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
     while *at < path.len() && path[*at] == b'/' {
@@ -293,8 +319,8 @@ mod tests {
         let mut out = [0u8; GUEST_PATH_MAX];
         let mut input = path.as_bytes().to_vec();
         input.push(0);
-        let n = fs.resolve(&input, true, &mut out)?;
-        Ok(String::from_utf8(out[..n].to_vec()).unwrap())
+        let p = fs.resolve(&input, true, &mut out)?;
+        Ok(String::from_utf8(p.as_path().to_vec()).unwrap())
     }
 
     #[test]
@@ -350,7 +376,7 @@ mod tests {
         let mut out = [0u8; 8];
         let mut input = b"/aaaaaaaaaaaaaaaaaaaa".to_vec();
         input.push(0);
-        assert_eq!(fs.resolve(&input, true, &mut out), Err(LINUX_ENAMETOOLONG));
+        assert_eq!(fs.resolve(&input, true, &mut out).unwrap_err(), LINUX_ENAMETOOLONG);
     }
 
     #[test]
@@ -373,8 +399,8 @@ mod tests {
 
         let fs = FsRoot::new(FsMode::Chroot, dir.as_os_str().as_bytes());
         let mut out = [0u8; GUEST_PATH_MAX];
-        let n = fs.resolve(b"/link/x\0", true, &mut out).expect("resolve");
-        let got = String::from_utf8(out[..n].to_vec()).unwrap();
+        let p = fs.resolve(b"/link/x\0", true, &mut out).expect("resolve");
+        let got = String::from_utf8(p.as_path().to_vec()).unwrap();
         let want = format!("{}/sub/target/x", String::from_utf8_lossy(&fs.root));
         assert_eq!(got, want);
         let _ = std::fs::remove_dir_all(&dir);
@@ -393,8 +419,8 @@ mod tests {
         }
         let fs = FsRoot::new(FsMode::Chroot, b"/");
         let mut out = [0u8; GUEST_PATH_MAX];
-        let n = fs.resolve(b"/tmp/x\0", true, &mut out).unwrap();
-        let got = String::from_utf8(out[..n].to_vec()).unwrap();
+        let p = fs.resolve(b"/tmp/x\0", true, &mut out).unwrap();
+        let got = String::from_utf8(p.as_path().to_vec()).unwrap();
         assert!(got.starts_with('/'), "{got}");
         assert!(got.ends_with("/x"), "{got}");
         assert!(!got.starts_with("/tmp/"), "{got}");

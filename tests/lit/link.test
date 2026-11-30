@@ -196,8 +196,7 @@
 ; `st_shndx` indexes the *output* section table. Emitting the input object's index
 ; instead made `readelf` report a `.text` symbol as `.rodata` and a `.data` symbol
 ; as `.bss`, so every tool that resolves a symbol through its section disagreed
-; with the image. An undefined symbol's `st_value` is 0, not the address it
-; resolved to.
+; with the image.
 ; RUN: mkdir -p %t.d
 ; RUN: %cold link --arch aarch64 -o %t.d/sum.elf %fixtures/sum.o %fixtures/shims.o
 ; RUN: %cold inspect %t.d/sum.elf | %FileCheck %s --check-prefix=SYMTAB_SHNDX
@@ -205,7 +204,12 @@
 ; SYMTAB_SHNDX: LOCAL ptr shndx 3 value 0x{{[0-9a-f]+}}
 ; SYMTAB_SHNDX: GLOBAL guest_main shndx 1 value 0x{{[0-9a-f]+}}
 ; SYMTAB_SHNDX: GLOBAL guest_child_sp shndx 4 value 0x{{[0-9a-f]+}}
-; SYMTAB_SHNDX: GLOBAL guest_main shndx 0 value 0x0
+; One entry per name within a bind class: the UND reference to guest_main in shims.o
+; collapses into sum.o's definition (as in lld), so the output can be fed back as a
+; link input without a duplicate-symbol error. The NOT is bracketed by `relocations:`
+; so its search range covers the rest of the symbol list.
+; SYMTAB_SHNDX-NOT: GLOBAL guest_main shndx 0
+; SYMTAB_SHNDX: relocations:
 
 ; ---- ordinary-object.test ----
 ; An object straight out of `clang -c` carries `.eh_frame`, whose FDE fields are

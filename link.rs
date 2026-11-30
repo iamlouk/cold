@@ -503,6 +503,10 @@ fn build_symtab(
     let mut entries = vec![(0u32, STB_LOCAL, SHN_UNDEF, 0u64)];
     let mut first_global = 1u32;
     for want_local in [true, false] {
+        // Dedupe within each bind class (a local and a global may share a name): same-named
+        // locals from different objects are distinct symbols, but one entry is enough — the
+        // first wins, as in lld. Unnamed symbols are never deduped.
+        let mut seen: HashMap<&str, usize> = HashMap::new();
         for (oi, obj) in objects.iter().enumerate() {
             for sym in &obj.symbols {
                 if (sym.bind == STB_LOCAL) != want_local {
@@ -512,6 +516,25 @@ fn build_symtab(
                     continue;
                 };
                 let off = intern(&mut strtab, &mut name_off, sym.name);
+                if !sym.name.is_empty() {
+                    match seen.get(sym.name) {
+                        Some(_) if want_local => continue,
+                        // A definition replaces an earlier UND reference or a weak one that
+                        // lost the resolution, so the output names the real address.
+                        Some(&i)
+                            if sym.bind == STB_GLOBAL
+                                && shndx != SHN_UNDEF
+                                && (entries[i].2 == SHN_UNDEF || entries[i].1 == STB_WEAK) =>
+                        {
+                            entries[i] = (off, sym.bind, shndx, value);
+                            continue;
+                        }
+                        Some(_) => continue,
+                        None => {
+                            seen.insert(sym.name, entries.len());
+                        }
+                    }
+                }
                 entries.push((off, sym.bind, shndx, value));
                 if want_local {
                     first_global += 1;
@@ -777,6 +800,53 @@ mod tests {
         let objs = vec![object(vec![], vec![sym("maybe", STB_WEAK, SHN_UNDEF, 0)])];
         let placed = vec![Vec::new()];
         assert!(resolve_globals(&objs, &placed).unwrap().is_empty());
+    }
+
+    /// The output symtab keeps one entry per name within a bind class: two same-named locals
+    /// collapse to the first, and a strong global replaces the weak one that lost — so the
+    /// output can be fed back as a link input without a duplicate-symbol error.
+    #[test]
+    fn symtab_is_deduped_by_name_within_a_bind_class() {
+        let objs = vec![
+            object(
+                vec![],
+                vec![
+                    sym("helper", STB_LOCAL, SHN_ABS, 0x10),
+                    sym("f", STB_WEAK, SHN_ABS, 1),
+                    sym("g", STB_GLOBAL, SHN_UNDEF, 0),
+                ],
+            ),
+            object(
+                vec![],
+                vec![
+                    sym("helper", STB_LOCAL, SHN_ABS, 0x20),
+                    sym("f", STB_GLOBAL, SHN_ABS, 2),
+                    sym("g", STB_GLOBAL, SHN_ABS, 7),
+                ],
+            ),
+        ];
+        let placed = vec![Vec::new(), Vec::new()];
+        let g = resolve_globals(&objs, &placed).unwrap();
+        let tab = build_symtab(&objs, &placed, &g).unwrap();
+        let name = |off: u32| -> &str {
+            let bytes = &tab.strtab[off as usize..];
+            let end = bytes.iter().position(|&b| b == 0).unwrap();
+            std::str::from_utf8(&bytes[..end]).unwrap()
+        };
+        let locals: Vec<&str> = tab.entries[1..tab.first_global as usize]
+            .iter()
+            .map(|e| name(e.0))
+            .collect();
+        let globals: Vec<(&str, u8, u16, u64)> = tab.entries[tab.first_global as usize..]
+            .iter()
+            .map(|e| (name(e.0), e.1, e.2, e.3))
+            .collect();
+        assert_eq!(locals, ["helper"], "same-named locals collapse to the first");
+        assert_eq!(
+            globals,
+            [("f", STB_GLOBAL, SHN_ABS, 2), ("g", STB_GLOBAL, SHN_ABS, 7)],
+            "a definition replaces the weak/UND entry that came first"
+        );
     }
 
     /// A real object's section 0 is the null header, so a symbol's index is never 0.

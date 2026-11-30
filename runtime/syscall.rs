@@ -210,8 +210,7 @@ pub(crate) fn guest_path<'b>(
 ) -> Result<&'b [u8], u64> {
     let mut raw = [0u8; GUEST_PATH_MAX];
     let raw = guest_path_raw(mem, addr, &mut raw)?;
-    let n = fs.resolve(raw, follow_last, buf)?;
-    Ok(&buf[..=n])
+    Ok(fs.resolve(raw, follow_last, buf)?.as_bytes())
 }
 
 /// Linux's `wait4` option bits as Darwin's, or `None` for a bit neither defines.
