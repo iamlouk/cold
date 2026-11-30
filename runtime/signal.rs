@@ -379,7 +379,7 @@ impl Process {
             regs.set(2, frame + SIGFRAME_UCONTEXT);
         }
         // x30: where the handler returns to.
-        regs.set(30, self.sig_restorer);
+        regs.set(REG_LR, self.sig_restorer);
         // Linux blocks the signal for the handler unless SA_NODEFER, plus the action's mask.
         if action.flags & LINUX_SA_NODEFER == 0 {
             thread.sig_blocked |= 1u128 << sig;

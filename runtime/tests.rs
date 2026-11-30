@@ -7,6 +7,9 @@
 use super::*;
 use crate::rtld::dlfcn;
 
+/// `POLLIN`: readable. The same value on both systems; only this file's ppoll test needs it.
+const POLLIN: i16 = 0x001;
+
 /// The trap immediate *is* the `dlfcn` table index, so the enum, `ALL` and
 /// the decoder have to agree. An entry added to the enum but not to `ALL`
 /// would make that hook call unreachable, and the guest would trap into the
@@ -925,7 +928,7 @@ fn a_short_writev_reports_what_it_wrote_and_stops() {
     let mut drained = [0u8; ROOM];
     assert_eq!(sys::read_fd(read, &mut drained).expect("drain"), ROOM);
 
-    let op = BlockingOp::Writev {
+    let mut op = BlockingOp::Writev {
         host: write,
         chunks: vec![vec![b'a'; CHUNK], vec![b'b'; CHUNK]],
     };
@@ -943,4 +946,56 @@ fn a_short_writev_reports_what_it_wrote_and_stops() {
 
     let _ = sys::close_fd(read);
     let _ = sys::close_fd(write);
+}
+
+/// `ppoll`'s `perform` polls the op's own host array in place — the op is `&mut self` for
+/// exactly this — and a guest descriptor with no host fd answers `POLLNVAL`, which `poll`
+/// itself cannot say.
+#[test]
+fn ppoll_perform_fills_revents_and_marks_missing_descriptors() {
+    let (read, write) = sys::pipe_pair().expect("pipe");
+    sys::write_fd(write, b"x").expect("write a byte");
+    let mut mem = HostMem;
+    let buf = mem.alloc(2 * POLLFD_SIZE).expect("alloc");
+    let mut op = BlockingOp::Ppoll {
+        buf,
+        guest_fds: vec![3, 4],
+        host_fds: vec![
+            sys::DarwinPollFd { fd: read, events: POLLIN, revents: 0 },
+            // A guest number with no host descriptor behind it.
+            sys::DarwinPollFd { fd: -1, events: POLLIN, revents: 0 },
+        ],
+        timeout_ms: 0,
+    };
+    let Outcome::Copy { buf: got_buf, data, value } = op.perform() else {
+        panic!("ppoll did not copy the array back");
+    };
+    assert_eq!(got_buf, buf);
+    assert_eq!(value, 1, "only the readable descriptor is ready");
+    assert_eq!(data.len(), 2 * POLLFD_SIZE);
+    let revents = |i: usize| i16::from_ne_bytes([data[i + 6], data[i + 7]]);
+    assert_eq!(revents(0), POLLIN, "the readable pipe reports POLLIN");
+    assert_eq!(revents(POLLFD_SIZE), POLLNVAL, "a missing descriptor reports POLLNVAL");
+
+    let _ = sys::close_fd(read);
+    let _ = sys::close_fd(write);
+}
+
+/// `set_guest_cwd` joins the guest's path onto the root in `cwd` itself — no copy of the root
+/// beyond the prefix — and `..` stops at the root, or every later `resolve` of a relative path
+/// would escape the chroot.
+#[test]
+fn set_guest_cwd_joins_onto_the_root_and_clamps_dotdot() {
+    let mut fs = FsRoot::new(FsMode::Chroot, b"/r");
+    fs.set_guest_cwd(b"/a/b");
+    assert_eq!(fs.cwd(), b"/a/b");
+    fs.set_guest_cwd(b"../c");
+    assert_eq!(fs.cwd(), b"/c", "`..` stops at the root");
+    fs.set_guest_cwd(b"../../..");
+    assert_eq!(fs.cwd(), b"/");
+    // The host path is what `resolve` walks, so it has to carry the root prefix.
+    fs.set_guest_cwd(b"/a");
+    let mut out = [0u8; GUEST_PATH_MAX];
+    let p = fs.resolve(b"b\0", true, &mut out).expect("resolve");
+    assert_eq!(p.as_path(), b"/r/a/b");
 }

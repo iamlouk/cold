@@ -21,6 +21,16 @@ pub(crate) enum IoctlArg {
 /// `FUTEX_OP_OPARG_SHIFT`: the op's argument is shifted left by 12, not used as-is.
 pub(crate) const FUTEX_OP_OPARG_SHIFT: u32 = 8;
 
+/// `FUTEX_WAKE_OP` packs `val3`: the op in bits 28..31, the comparison in 24..27, `op_arg` in
+/// 12..23 and `cmp_arg` in 0..11.
+const FUTEX_WAKE_OP_OP_SHIFT: u32 = 28;
+const FUTEX_WAKE_OP_CMP_SHIFT: u32 = 24;
+const FUTEX_WAKE_OP_ARG_SHIFT: u32 = 12;
+const FUTEX_WAKE_OP_ARG_MASK: u64 = 0xfff;
+
+/// A second's worth of nanoseconds: `timespec.tv_nsec` past this is `EINVAL`, not a carry.
+const NSEC_PER_SEC: u64 = 1_000_000_000;
+
 /// The arithmetic half of `FUTEX_WAKE_OP`: apply `op` to `current` with `arg`. The
 /// read-modify-write is atomic with the wake; `None` is an op Linux does not define.
 pub(crate) fn futex_op_apply(current: u32, op: u32, arg: u32) -> Option<u32> {
@@ -318,7 +328,7 @@ pub(crate) fn guest_duration(mem: &dyn Mem, addr: u64) -> Result<Duration, u64> 
     let Ok(nsec) = mem.read_u64(addr + 8) else {
         return Err(LINUX_EFAULT);
     };
-    if nsec >= 1_000_000_000 {
+    if nsec >= NSEC_PER_SEC {
         return Err(LINUX_EINVAL);
     }
     Ok(Duration::new(sec, nsec as u32))
@@ -738,19 +748,24 @@ impl Process {
     /// `execve`: re-exec cold with the guest's new image. Everything the host call needs is copied
     /// out here, under the lock, so `execv` runs with nothing held.
     pub(crate) fn exec_op(&mut self, mem: &mut dyn Mem, path: u64, argv: u64, envp: u64) -> SysResult {
-        let Some(spec) = self.exec.clone() else {
+        if self.exec.is_none() {
             self.warn_once(
                 LINUX_SYS_EXECVE,
                 "execve: cold cannot name its own binary, returning ENOSYS",
             );
             return SysResult::Value(errno(LINUX_ENOSYS));
-        };
+        }
+        // Only read from here on, so the spec stays borrowed; `ExecOp` is performed after the
+        // lock is released, so the exe path is the one thing copied out of it.
+        let spec = self.exec.as_ref().expect("checked above");
+        let exe = spec.exe.clone();
         // A real `execve` reports a missing or unexecutable image to the guest, which then carries
         // on — `sh` prints "not found" and keeps going. Cold re-execs itself instead, so without
         // this check the whole process would end with a loader error. The new cold is given the
         // *host* path, which is what `load` reads.
-        let image = match self.resolve_executable(mem, path) {
-            Ok(p) => String::from_utf8_lossy(&p).into_owned(),
+        let mut pbuf = [0u8; PATH_BUF];
+        let image = match self.resolve_executable(mem, path, &mut pbuf) {
+            Ok(p) => String::from_utf8_lossy(p).into_owned(),
             Err(e) => return SysResult::Value(errno(e)),
         };
         let guest_argv = match guest_string_array(mem, argv) {
@@ -767,49 +782,60 @@ impl Process {
         // What kind of image is this? Only a Linux ELF of the guest's own arch goes through
         // cold's re-exec wrapper; a host-native executable is exec'd directly; anything else
         // is ENOEXEC, like Linux.
-        let host_image = match classify_image(&image, self.arch()) {
-            ImageKind::LinuxElf => None,
-            ImageKind::HostNative => Some(image.clone()),
-            ImageKind::NotExecutable => return SysResult::Value(errno(LINUX_ENOEXEC)),
-        };
-        if host_image.is_some() {
-            // The host program inherits the guest's descriptors at the guest's numbers.
-            let mut argv = vec![argv0];
-            argv.extend(guest_argv.into_iter().skip(1));
-            return SysResult::Exec(ExecOp {
-                exe: spec.exe,
-                argv,
-                envp,
-                fds,
-                host_image,
-            });
+        match classify_image(&image, self.arch()) {
+            ImageKind::HostNative => {
+                // The host program inherits the guest's descriptors at the guest's numbers.
+                let mut argv = vec![argv0];
+                argv.extend(guest_argv.into_iter().skip(1));
+                SysResult::Exec(ExecOp {
+                    exe,
+                    argv,
+                    envp,
+                    fds,
+                    host_image: Some(image),
+                })
+            }
+            ImageKind::NotExecutable => SysResult::Value(errno(LINUX_ENOEXEC)),
+            ImageKind::LinuxElf => {
+                let mut cold_argv = vec![exe.display().to_string(), "load".to_string()];
+                cold_argv.extend(spec.flags.iter().cloned());
+                cold_argv.push("--run".to_string());
+                cold_argv.push("--argv0".to_string());
+                cold_argv.push(argv0);
+                // The descriptor table travels as guest=host pairs. `O_CLOEXEC` needs no bookkeeping: cold
+                // already set `FD_CLOEXEC`, so `execv` closes it.
+                for (guest, host) in &fds {
+                    cold_argv.push("--inherit-fd".to_string());
+                    cold_argv.push(format!("{guest}={host}"));
+                }
+                // Only chroot mode tracks the cwd; the other two follow the host's, which `execv`
+                // preserves.
+                if self.fs().mode() == FsMode::Chroot {
+                    cold_argv.push("--guest-cwd".to_string());
+                    cold_argv.push(String::from_utf8_lossy(self.fs().cwd()).into_owned());
+                }
+                cold_argv.push(image);
+                cold_argv.extend(guest_argv.into_iter().skip(1));
+                SysResult::Exec(ExecOp {
+                    exe,
+                    argv: cold_argv,
+                    envp,
+                    fds,
+                    host_image: None,
+                })
+            }
         }
-        let mut cold_argv = vec![spec.exe.display().to_string(), "load".to_string()];
-        cold_argv.extend(spec.flags.iter().cloned());
-        cold_argv.push("--run".to_string());
-        cold_argv.push("--argv0".to_string());
-        cold_argv.push(argv0);
-        // The descriptor table travels as guest=host pairs. `O_CLOEXEC` needs no bookkeeping: cold
-        // already set `FD_CLOEXEC`, so `execv` closes it.
-        for (guest, host) in &fds {
-            cold_argv.push("--inherit-fd".to_string());
-            cold_argv.push(format!("{guest}={host}"));
-        }
-        // Only chroot mode tracks the cwd; the other two follow the host's, which `execv`
-        // preserves.
-        if self.fs().mode() == FsMode::Chroot {
-            cold_argv.push("--guest-cwd".to_string());
-            cold_argv.push(String::from_utf8_lossy(self.fs().cwd()).into_owned());
-        }
-        cold_argv.push(image);
-        cold_argv.extend(guest_argv.into_iter().skip(1));
-        SysResult::Exec(ExecOp { exe: spec.exe, argv: cold_argv, envp, fds, host_image })
     }
 
     /// The host path `path` names, if `execve` could run it, or the errno Linux would give.
-    fn resolve_executable(&self, mem: &dyn Mem, path: u64) -> Result<Vec<u8>, u64> {
-        let mut buf = [0u8; PATH_BUF];
-        let host = guest_path(self.fs(), mem, path, true, &mut buf)?;
+    /// The path lands in `buf` and is returned without its NUL, borrowing `buf`.
+    fn resolve_executable<'b>(
+        &self,
+        mem: &dyn Mem,
+        path: u64,
+        buf: &'b mut [u8],
+    ) -> Result<&'b [u8], u64> {
+        let host = guest_path(self.fs(), mem, path, true, buf)?;
         let st = sys::fstatat_path(sys::AT_FDCWD, host).map_err(linux_errno)?;
         if st.st_mode & sys::S_IFMT != sys::S_IFREG {
             return Err(LINUX_EACCES);
@@ -818,7 +844,7 @@ impl Process {
             return Err(LINUX_EACCES);
         }
         // Drop the terminator: the caller takes a path, not a C string.
-        Ok(host[..host.len() - 1].to_vec())
+        Ok(&host[..host.len() - 1])
     }
 
     /// The guest's descriptor table as guest=host pairs, for an exec'd image.
@@ -1096,12 +1122,12 @@ impl Process {
                 // The atomic op on `uaddr2` is what makes this different from a plain wake: it is
                 // how glibc's condvar signals "the mutex is free" without a second syscall. `val3`
                 // packs the op, the comparison and both arguments.
-                let op = ((val3 >> 28) & 0xf) as u32;
-                let cmp = ((val3 >> 24) & 0xf) as u32;
-                let mut op_arg = ((val3 >> 12) & 0xfff) as u32;
-                let cmp_arg = (val3 & 0xfff) as u32;
+                let op = ((val3 >> FUTEX_WAKE_OP_OP_SHIFT) & 0xf) as u32;
+                let cmp = ((val3 >> FUTEX_WAKE_OP_CMP_SHIFT) & 0xf) as u32;
+                let mut op_arg = ((val3 >> FUTEX_WAKE_OP_ARG_SHIFT) & FUTEX_WAKE_OP_ARG_MASK) as u32;
+                let cmp_arg = (val3 & FUTEX_WAKE_OP_ARG_MASK) as u32;
                 if op & FUTEX_OP_OPARG_SHIFT != 0 {
-                    op_arg <<= 12;
+                    op_arg <<= FUTEX_WAKE_OP_ARG_SHIFT;
                 }
                 let current = match mem.read_u32(uaddr2) {
                     Ok(w) => w,
@@ -1144,7 +1170,7 @@ impl Process {
         }
         let sec = mem.read_u64(ptr).map_err(|_| errno(LINUX_EFAULT))?;
         let nsec = mem.read_u64(ptr + 8).map_err(|_| errno(LINUX_EFAULT))?;
-        if nsec >= 1_000_000_000 {
+        if nsec >= NSEC_PER_SEC {
             return Err(errno(LINUX_EINVAL));
         }
         let rel = Duration::new(sec, nsec as u32);
@@ -1206,7 +1232,8 @@ impl Process {
                     return SysResult::Value(errno(LINUX_EINVAL));
                 }
                 // Every iovec is copied out before the first write, so a bad pointer is `EFAULT`
-                // with nothing written rather than a partial write.
+                // with nothing written rather than a partial write. Owned like `write`'s: the
+                // guard drops before `perform`.
                 let mut chunks = Vec::with_capacity(count as usize);
                 for i in 0..count {
                     // Checked: `iov` is the guest's, and a vector near the top would wrap.
@@ -1248,6 +1275,8 @@ impl Process {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
                 let mut buf = [0u8; PATH_BUF];
+                // Owned: `OpenAt` is performed after the guard drops, so the path cannot
+                // borrow this stack buffer.
                 let path = match guest_path(self.fs(), mem, path, flags & LINUX_O_NOFOLLOW == 0, &mut buf) {
                     Ok(p) => p.to_vec(),
                     Err(e) => return SysResult::Value(errno(e)),
@@ -1795,6 +1824,8 @@ impl Process {
                 if (off as i64) < 0 {
                     return SysResult::Value(errno(LINUX_EINVAL));
                 }
+                // Copied out like `write`: `perform` runs after the guard drops, so it needs
+                // an owned buffer, not a slice of the guest's.
                 let data = match mem.bytes(buf, count as usize) {
                     Ok(src) => src.to_vec(),
                     Err(_) => return SysResult::Value(errno(LINUX_EFAULT)),
@@ -1837,13 +1868,17 @@ impl Process {
                     let Ok(raw) = mem.bytes(at, POLLFD_SIZE) else {
                         return SysResult::Value(errno(LINUX_EFAULT));
                     };
-                    let guest = i32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                    let guest = i32::from_ne_bytes(
+                        raw[POLLFD_FD..POLLFD_FD + 4].try_into().unwrap(),
+                    );
                     guest_fds.push(guest);
                     host_fds.push(sys::DarwinPollFd {
                         // A guest number with no host descriptor stays `-1`, which `poll` skips;
                         // `perform` turns it into `POLLNVAL`.
                         fd: self.host_fd(guest as u64).unwrap_or(-1),
-                        events: i16::from_ne_bytes([raw[4], raw[5]]),
+                        events: i16::from_ne_bytes(
+                            raw[POLLFD_EVENTS..POLLFD_EVENTS + 2].try_into().unwrap(),
+                        ),
                         revents: 0,
                     });
                 }
@@ -2014,13 +2049,15 @@ impl Process {
                 // Free memory would need the mach host statistics API, a second FFI surface.
                 self.warn_once(nr, "sysinfo: freeram, sharedram, bufferram and swap are reported as zero");
                 let mut out = [0u8; SYSINFO_SIZE];
-                out[..8].copy_from_slice(&(uptime as i64).to_le_bytes());
+                out[SYSINFO_UPTIME..SYSINFO_UPTIME + 8]
+                    .copy_from_slice(&(uptime as i64).to_le_bytes());
                 for (i, load) in sys::load_averages().iter().enumerate() {
-                    out[8 + i * 8..16 + i * 8].copy_from_slice(&load.to_le_bytes());
+                    out[SYSINFO_LOADS + i * 8..SYSINFO_LOADS + 8 + i * 8]
+                        .copy_from_slice(&load.to_le_bytes());
                 }
-                out[32..40].copy_from_slice(&total.to_le_bytes());
-                out[80..82].copy_from_slice(&1u16.to_le_bytes());
-                out[104..108].copy_from_slice(&1u32.to_le_bytes());
+                out[SYSINFO_TOTALRAM..SYSINFO_TOTALRAM + 8].copy_from_slice(&total.to_le_bytes());
+                out[SYSINFO_PROCS..SYSINFO_PROCS + 2].copy_from_slice(&1u16.to_le_bytes());
+                out[SYSINFO_MEM_UNIT..SYSINFO_MEM_UNIT + 4].copy_from_slice(&1u32.to_le_bytes());
                 match mem.copy_to(a[0], &out) {
                     Ok(()) => SysResult::Value(0),
                     Err(_) => SysResult::Value(errno(LINUX_EFAULT)),
@@ -2421,8 +2458,10 @@ impl Process {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
                 let mut pbuf = [0u8; PATH_BUF];
+                // Borrowed, not copied out: `readlinkat` runs here under the lock, so the
+                // buffer can stay on this stack (unlike a `BlockingOp`'s bounce buffer).
                 let path = match guest_path(self.fs(), mem, path, false, &mut pbuf) {
-                    Ok(p) => p.to_vec(),
+                    Ok(p) => p,
                     Err(e) => return SysResult::Value(errno(e)),
                 };
                 if len == 0 {
@@ -2432,7 +2471,7 @@ impl Process {
                 // the answer: allocating it would let a guest ask for a terabyte.
                 let mut out = [0u8; GUEST_PATH_MAX];
                 let cap = (len as usize).min(GUEST_PATH_MAX);
-                match sys::readlink_at(host_dir, &path, &mut out[..cap]) {
+                match sys::readlink_at(host_dir, path, &mut out[..cap]) {
                     Ok(n) => {
                         if mem.copy_to(buf, &out[..n]).is_err() {
                             return SysResult::Value(errno(LINUX_EFAULT));

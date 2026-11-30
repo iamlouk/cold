@@ -292,6 +292,13 @@ pub(crate) const LINUX_PR_SET_VMA_ANON_NAME: u64 = 0;
 
 /// `struct sysinfo` is 112 bytes.
 pub(crate) const SYSINFO_SIZE: usize = 112;
+/// Field offsets of `struct sysinfo` cold fills: `uptime`, the three `loads`, `totalram`,
+/// `procs` (a u16) and `mem_unit` (a u32).
+pub(crate) const SYSINFO_UPTIME: usize = 0;
+pub(crate) const SYSINFO_LOADS: usize = 8;
+pub(crate) const SYSINFO_TOTALRAM: usize = 32;
+pub(crate) const SYSINFO_PROCS: usize = 80;
+pub(crate) const SYSINFO_MEM_UNIT: usize = 104;
 
 /// Linux `struct statfs` is 120 bytes on a 64-bit arch.
 pub(crate) const STATFS_SIZE: usize = 120;
@@ -319,6 +326,9 @@ pub(crate) fn rusage_bytes(mut usage: [i64; 18]) -> [u8; RUSAGE_SIZE] {
 
 /// `struct pollfd` is `{ int fd; short events; short revents; }` on both systems.
 pub(crate) const POLLFD_SIZE: usize = 8;
+/// `pollfd`'s `fd` and `events` offsets; `revents` follows at 6.
+pub(crate) const POLLFD_FD: usize = 0;
+pub(crate) const POLLFD_EVENTS: usize = 4;
 /// `POLLNVAL`: the descriptor is not open. The same value on both systems.
 pub(crate) const POLLNVAL: i16 = 0x020;
 
@@ -1036,7 +1046,8 @@ pub(crate) enum Outcome {
 
 impl BlockingOp {
     /// Do the host call. No lock is held: the caller dropped the runtime guard first.
-    fn perform(&self) -> Outcome {
+    /// `&mut self` because `poll` writes the `revents` into the op's own array in place.
+    fn perform(&mut self) -> Outcome {
         match self {
             BlockingOp::Read { host, buf, len } => {
                 let mut data = vec![0u8; *len];
@@ -1195,6 +1206,7 @@ impl BlockingOp {
                         out[8..].copy_from_slice(&e.tv_nsec.to_le_bytes());
                         Outcome::Copy {
                             buf: *rem,
+                            // Owned: the outcome outlives `perform`'s frame into `commit`.
                             data: out.to_vec(),
                             value: errno(LINUX_EINTR),
                         }
@@ -1208,11 +1220,11 @@ impl BlockingOp {
                 host_fds,
                 timeout_ms,
             } => {
-                let mut host_fds = host_fds.clone();
-                match sys::poll_fds(&mut host_fds, *timeout_ms) {
+                // Polled in place: the op is `&mut` here, so the array is not copied first.
+                match sys::poll_fds(host_fds, *timeout_ms) {
                     Ok(n) => {
                         let mut data = Vec::with_capacity(host_fds.len() * POLLFD_SIZE);
-                        for (guest, host) in guest_fds.iter().zip(&host_fds) {
+                        for (guest, host) in guest_fds.iter().zip(host_fds.iter()) {
                             // A descriptor the guest does not have is `POLLNVAL`, which `poll` cannot say.
                             let revents = if host.fd < 0 {
                                 POLLNVAL
@@ -1605,7 +1617,7 @@ pub(crate) fn run_guest_hvf(
     crate::hvf::vm_create()?;
     mem.publish_all()?;
     *crate::hvf::HVF_MEM.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::mem::take(mem));
-    if crate::hvf::HVF_START.set(start.clone()).is_err() {
+    if crate::hvf::HVF_START.set(start).is_err() {
         return Err("HVF_START already set: two HVF runs in one process".into());
     }
     crate::hvf::HVF_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);

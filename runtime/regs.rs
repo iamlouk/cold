@@ -10,6 +10,8 @@ use super::*;
 
 /// x0..x30: the general-purpose registers a syscall or a signal frame can name.
 pub(crate) const NREGS: usize = 31;
+/// x30, the link register: where a guest handler returns to, so `deliver` points it at the restorer.
+pub(crate) const REG_LR: usize = 30;
 
 /// The guest's register file.
 pub(crate) trait RegFile {
