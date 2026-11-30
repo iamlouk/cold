@@ -6,6 +6,7 @@
 //! VM from the inherited pages without copying them.
 
 use super::api::*;
+use crate::elf::PAGE_SIZE;
 use crate::mem::{Mem, MemAccess, MemMap, MAP_FIXED, PROT_EXEC, PROT_READ, PROT_WRITE};
 use crate::runtime::LINUX_ENOMEM;
 use crate::sys;
@@ -364,7 +365,9 @@ impl MemMap for HvfMem {
         let raw_len = len as u64;
         let len = round_up(len as u64, self.page());
         let ipa = if flags & MAP_FIXED != 0 {
-            if !addr.is_multiple_of(self.page()) {
+            // Linux aligns MAP_FIXED at the guest's 4 KiB page, not the host's 16 KiB
+            // one: the loop below remaps per host page and skips partial ones.
+            if !addr.is_multiple_of(PAGE_SIZE) {
                 return Err(format!("MAP_FIXED at {addr:#x} is not page-aligned"));
             }
             let (first, last) = self.page_range(addr, len);

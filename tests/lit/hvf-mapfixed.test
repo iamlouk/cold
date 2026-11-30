@@ -1,0 +1,23 @@
+; MAP_FIXED at a guest-page (4 KiB) address inside a 16 KiB host page: the
+; request partially covers that host page, so the loader must accept the
+; guest-page-aligned address and leave the host page's existing mapping alone
+; (Linux aligns MAP_FIXED at the guest page; the native backend warns and skips
+; the partial host page). Under HVF this was refused with ENOMEM because the
+; backend checked host-page alignment.
+;
+; REQUIRES: macos-aarch64
+
+; RUN: mkdir -p %t.d
+; RUN: cp %cold %t.d/cold-hvf
+; RUN: codesign -s - -f --entitlements %S/../hv.entitlements %t.d/cold-hvf
+; RUN: %t.d/cold-hvf run --backend hvf %fixtures/partialfix.elf 2>/dev/null | %FileCheck %s --check-prefix=HVF
+; RUN: %cold run --backend native %fixtures/partialfix.elf 2>/dev/null | %FileCheck %s --check-prefix=NATIVE
+
+; The call returned the requested address and the partial host page kept its
+; old contents, so neither failure line may appear.
+; HVF-NOT: {{^}}fixed addr{{$}}
+; HVF-NOT: {{^}}partial host page clobbered{{$}}
+; HVF: {{^}}partialfix{{$}}
+; NATIVE-NOT: {{^}}fixed addr{{$}}
+; NATIVE-NOT: {{^}}partial host page clobbered{{$}}
+; NATIVE: {{^}}partialfix{{$}}
