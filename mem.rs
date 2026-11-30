@@ -343,13 +343,17 @@ impl MemMap for HostMem {
 
     fn unmap_guest(&mut self, addr: u64, len: usize) -> Result<(), String> {
         // Checked: both come from the guest, and a wrap would panic rather than fail.
-        let end = addr
-            .checked_add(len as u64)
-            .ok_or_else(|| format!("munmap({addr:#x}, {len:#x}) wraps"))?;
+        if addr.checked_add(len as u64).is_none() {
+            return Err(format!("munmap({addr:#x}, {len:#x}) wraps"));
+        }
+        // The registry is whole host pages, so round out exactly as the host's munmap does —
+        // a non-rounded length would leave a slice of a page registered that the host has
+        // already taken back.
+        let (start, end) = self.page_range(addr, len as u64);
         // `munmap` of a hole is a no-op on Linux, so the registry is updated even when the host
         // refuses.
-        let _ = sys::munmap_range(addr, len);
-        replace_range(addr, end, None);
+        let _ = sys::munmap_range(start, (end - start) as usize);
+        replace_range(start, end, None);
         Ok(())
     }
 

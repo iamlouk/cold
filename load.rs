@@ -1777,7 +1777,7 @@ fn parse_dynamic(file: &'static [u8], phdrs: &[Phdr]) -> Result<Option<DynInfo>,
         let val = r.u64()?;
         match tag {
             DT_NULL => break,
-            DT_NEEDED => needed_offs.push(val as u32),
+            DT_NEEDED => needed_offs.push(val),
             DT_SYMTAB => info.symtab = val,
             DT_STRTAB => info.strtab = val,
             DT_RELA => info.rela = val,
@@ -1805,6 +1805,8 @@ fn parse_dynamic(file: &'static [u8], phdrs: &[Phdr]) -> Result<Option<DynInfo>,
             .get(info.strtab as usize..)
             .ok_or("DT_STRTAB out of range")?;
         for off in needed_offs {
+            // The offset is a u64 in the file; truncating it could name a different string.
+            let off = u32::try_from(off).map_err(|_| "DT_NEEDED offset too large".to_string())?;
             info.needed.push(str_at(strtab, off)?);
         }
     }

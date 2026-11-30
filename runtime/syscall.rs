@@ -602,9 +602,6 @@ pub(crate) const TIMESPEC_SIZE: usize = 16;
 /// `struct utsname`: six 65-byte fields.
 const UTSNAME_SIZE: usize = UTSNAME_FIELD_LEN * UTSNAME_FIELDS;
 
-/// `ru_maxrss` is bytes on Darwin and KiB on Linux.
-const BYTES_PER_KIB: i64 = 1024;
-
 /// `sched_getaffinity`'s mask: Linux refuses less than one word and caps at its own CPU count.
 const AFFINITY_MIN_LEN: u64 = 8;
 const AFFINITY_MAX_LEN: u64 = 128;
@@ -1955,16 +1952,11 @@ impl Process {
                     LINUX_RUSAGE_THREAD => 1,
                     _ => return SysResult::Value(errno(LINUX_EINVAL)),
                 };
-                let mut ru = match sys::getrusage_host(host_who) {
+                let ru = match sys::getrusage_host(host_who) {
                     Ok(v) => v,
                     Err(e) => return SysResult::Value(guest_errno(e)),
                 };
-                // `ru_maxrss` is bytes here and KiB on Linux.
-                ru[2] /= BYTES_PER_KIB;
-                let mut out = [0u8; RUSAGE_SIZE];
-                for (i, v) in ru.iter().enumerate() {
-                    out[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
-                }
+                let out = rusage_bytes(ru);
                 match mem.copy_to(usage, &out) {
                     Ok(()) => SysResult::Value(0),
                     Err(_) => SysResult::Value(errno(LINUX_EFAULT)),

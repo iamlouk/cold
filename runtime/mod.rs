@@ -306,6 +306,17 @@ pub(crate) const RUSAGE_MAXRSS: usize = 2;
 /// Darwin reports `ru_maxrss` in bytes, Linux in KiB.
 pub(crate) const BYTES_PER_KIB: i64 = 1024;
 
+/// Serialize a host `rusage` into the guest's 144-byte `struct rusage`, converting
+/// `ru_maxrss` from bytes to KiB. Shared by `getrusage` and `wait4`'s commit.
+pub(crate) fn rusage_bytes(mut usage: [i64; 18]) -> [u8; RUSAGE_SIZE] {
+    usage[RUSAGE_MAXRSS] /= BYTES_PER_KIB;
+    let mut out = [0u8; RUSAGE_SIZE];
+    for (i, v) in usage.iter().enumerate() {
+        out[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
 /// `struct pollfd` is `{ int fd; short events; short revents; }` on both systems.
 pub(crate) const POLLFD_SIZE: usize = 8;
 /// `POLLNVAL`: the descriptor is not open. The same value on both systems.
@@ -1306,12 +1317,8 @@ pub(crate) fn commit(out: Outcome, mem: &mut dyn Mem) -> u64 {
             if status_buf != 0 && mem.write_u32(status_buf, wstatus as u32).is_err() {
                 return errno(LINUX_EFAULT);
             }
-            if let Some(mut usage) = usage {
-                usage[RUSAGE_MAXRSS] /= BYTES_PER_KIB;
-                let mut out = [0u8; RUSAGE_SIZE];
-                for (i, v) in usage.iter().enumerate() {
-                    out[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
-                }
+            if let Some(usage) = usage {
+                let out = rusage_bytes(usage);
                 if mem.copy_to(rusage_buf, &out).is_err() {
                     return errno(LINUX_EFAULT);
                 }
