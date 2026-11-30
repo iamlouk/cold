@@ -6,6 +6,7 @@
 //!   cold run     [--sysroot DIR] [-L DIR]... [--clear-env] [--env K=V]... FILE.elf [ARGS...]
 //!   cold inspect FILE.elf
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -197,14 +198,15 @@ fn cmd_link(
     objects: &[PathBuf],
 ) -> Result<u8, String> {
     // Read every object up front: the linker borrows from these buffers.
-    let files: Vec<Vec<u8>> = objects
+    let files: Vec<(String, Vec<u8>)> = objects
         .iter()
-        .map(|p| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display())))
-        .collect::<Result<_, _>>()?;
-    let names: Vec<String> = objects.iter().map(|p| p.display().to_string()).collect();
-    let inputs: Vec<Input<'_>> = names
+        .map(|p| {
+            let data = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            Ok((p.display().to_string(), data))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let inputs: Vec<Input<'_>> = files
         .iter()
-        .zip(&files)
         .map(|(name, data)| Input { name, data })
         .collect();
     let linked = cold::link::link(arch, &inputs, entry)?;
@@ -244,16 +246,14 @@ impl<'a> LoadOpts<'a> {
 
 fn cmd_load(opts: &LoadOpts<'_>) -> Result<u8, String> {
     let g = opts.guest;
-    let mut vars = Vec::new();
+    let mut vars = Vec::with_capacity(g.env.len());
     for kv in &g.env {
         let (k, v) = kv.split_once('=').ok_or_else(|| format!("--env {kv}: want KEY=VAL"))?;
         vars.push((k.to_string(), v.to_string()));
     }
     // The ELF path is the guest's argv[0] unless `--argv0` says otherwise.
-    let mut guest_args = vec![g
-        .argv0
-        .clone()
-        .unwrap_or_else(|| g.file.to_string_lossy().into_owned())];
+    let mut guest_args = Vec::with_capacity(1 + g.args.len());
+    guest_args.push(g.argv0.clone().unwrap_or_else(|| g.file.to_string_lossy().into_owned()));
     guest_args.extend(g.args.iter().cloned());
     // The report is the whole output of a load that does not run, so it is on by default.
     let verbose = g.verbose.unwrap_or(if opts.run { 0 } else { 1 });
@@ -368,49 +368,49 @@ fn sh_type_name(t: u32) -> &'static str {
     }
 }
 
-fn dyn_tag_name(t: i64) -> String {
+fn dyn_tag_name(t: i64) -> Cow<'static, str> {
     match t {
-        DT_NEEDED => "DT_NEEDED".into(),
-        DT_PLTRELSZ => "DT_PLTRELSZ".into(),
-        DT_PLTGOT => "DT_PLTGOT".into(),
-        DT_HASH => "DT_HASH".into(),
-        DT_STRTAB => "DT_STRTAB".into(),
-        DT_SYMTAB => "DT_SYMTAB".into(),
-        DT_RELA => "DT_RELA".into(),
-        DT_RELASZ => "DT_RELASZ".into(),
-        DT_RELAENT => "DT_RELAENT".into(),
-        DT_STRSZ => "DT_STRSZ".into(),
-        DT_SYMENT => "DT_SYMENT".into(),
-        DT_INIT => "DT_INIT".into(),
-        DT_FINI => "DT_FINI".into(),
-        DT_SONAME => "DT_SONAME".into(),
-        DT_RPATH => "DT_RPATH".into(),
-        DT_REL => "DT_REL".into(),
-        DT_RELSZ => "DT_RELSZ".into(),
-        DT_RELENT => "DT_RELENT".into(),
-        DT_PLTREL => "DT_PLTREL".into(),
-        DT_TEXTREL => "DT_TEXTREL".into(),
-        DT_JMPREL => "DT_JMPREL".into(),
-        DT_BIND_NOW => "DT_BIND_NOW".into(),
-        DT_INIT_ARRAY => "DT_INIT_ARRAY".into(),
-        DT_FINI_ARRAY => "DT_FINI_ARRAY".into(),
-        DT_INIT_ARRAYSZ => "DT_INIT_ARRAYSZ".into(),
-        DT_FINI_ARRAYSZ => "DT_FINI_ARRAYSZ".into(),
-        DT_RUNPATH => "DT_RUNPATH".into(),
-        DT_FLAGS => "DT_FLAGS".into(),
-        DT_PREINIT_ARRAY => "DT_PREINIT_ARRAY".into(),
-        DT_PREINIT_ARRAYSZ => "DT_PREINIT_ARRAYSZ".into(),
-        DT_RELRSZ => "DT_RELRSZ".into(),
-        DT_RELR => "DT_RELR".into(),
-        DT_RELRENT => "DT_RELRENT".into(),
-        DT_FLAGS_1 => "DT_FLAGS_1".into(),
-        DT_VERSYM => "DT_VERSYM".into(),
-        DT_GNU_HASH => "DT_GNU_HASH".into(),
-        DT_VERDEF => "DT_VERDEF".into(),
-        DT_VERDEFNUM => "DT_VERDEFNUM".into(),
-        DT_VERNEED => "DT_VERNEED".into(),
-        DT_VERNEEDNUM => "DT_VERNEEDNUM".into(),
-        other => format!("DT_{other}"),
+        DT_NEEDED => Cow::Borrowed("DT_NEEDED"),
+        DT_PLTRELSZ => Cow::Borrowed("DT_PLTRELSZ"),
+        DT_PLTGOT => Cow::Borrowed("DT_PLTGOT"),
+        DT_HASH => Cow::Borrowed("DT_HASH"),
+        DT_STRTAB => Cow::Borrowed("DT_STRTAB"),
+        DT_SYMTAB => Cow::Borrowed("DT_SYMTAB"),
+        DT_RELA => Cow::Borrowed("DT_RELA"),
+        DT_RELASZ => Cow::Borrowed("DT_RELASZ"),
+        DT_RELAENT => Cow::Borrowed("DT_RELAENT"),
+        DT_STRSZ => Cow::Borrowed("DT_STRSZ"),
+        DT_SYMENT => Cow::Borrowed("DT_SYMENT"),
+        DT_INIT => Cow::Borrowed("DT_INIT"),
+        DT_FINI => Cow::Borrowed("DT_FINI"),
+        DT_SONAME => Cow::Borrowed("DT_SONAME"),
+        DT_RPATH => Cow::Borrowed("DT_RPATH"),
+        DT_REL => Cow::Borrowed("DT_REL"),
+        DT_RELSZ => Cow::Borrowed("DT_RELSZ"),
+        DT_RELENT => Cow::Borrowed("DT_RELENT"),
+        DT_PLTREL => Cow::Borrowed("DT_PLTREL"),
+        DT_TEXTREL => Cow::Borrowed("DT_TEXTREL"),
+        DT_JMPREL => Cow::Borrowed("DT_JMPREL"),
+        DT_BIND_NOW => Cow::Borrowed("DT_BIND_NOW"),
+        DT_INIT_ARRAY => Cow::Borrowed("DT_INIT_ARRAY"),
+        DT_FINI_ARRAY => Cow::Borrowed("DT_FINI_ARRAY"),
+        DT_INIT_ARRAYSZ => Cow::Borrowed("DT_INIT_ARRAYSZ"),
+        DT_FINI_ARRAYSZ => Cow::Borrowed("DT_FINI_ARRAYSZ"),
+        DT_RUNPATH => Cow::Borrowed("DT_RUNPATH"),
+        DT_FLAGS => Cow::Borrowed("DT_FLAGS"),
+        DT_PREINIT_ARRAY => Cow::Borrowed("DT_PREINIT_ARRAY"),
+        DT_PREINIT_ARRAYSZ => Cow::Borrowed("DT_PREINIT_ARRAYSZ"),
+        DT_RELRSZ => Cow::Borrowed("DT_RELRSZ"),
+        DT_RELR => Cow::Borrowed("DT_RELR"),
+        DT_RELRENT => Cow::Borrowed("DT_RELRENT"),
+        DT_FLAGS_1 => Cow::Borrowed("DT_FLAGS_1"),
+        DT_VERSYM => Cow::Borrowed("DT_VERSYM"),
+        DT_GNU_HASH => Cow::Borrowed("DT_GNU_HASH"),
+        DT_VERDEF => Cow::Borrowed("DT_VERDEF"),
+        DT_VERDEFNUM => Cow::Borrowed("DT_VERDEFNUM"),
+        DT_VERNEED => Cow::Borrowed("DT_VERNEED"),
+        DT_VERNEEDNUM => Cow::Borrowed("DT_VERNEEDNUM"),
+        other => Cow::Owned(format!("DT_{other}")),
     }
 }
 
@@ -494,7 +494,7 @@ fn cmd_inspect(file: &Path) -> Result<u8, String> {
         for sh in &shdrs {
             let name = str_at(shstr, sh.name_off).unwrap_or_default();
             // Which PT_LOAD would a loader put this section in?
-            let seg = phdrs
+            let seg: Cow<'_, str> = phdrs
                 .iter()
                 .position(|p| {
                     p.p_type == PT_LOAD
@@ -505,8 +505,8 @@ fn cmd_inspect(file: &Path) -> Result<u8, String> {
                             .checked_add(sh.size)
                             .is_some_and(|end| end <= p.vaddr.saturating_add(p.memsz))
                 })
-                .map(|i| format!("load {i}"))
-                .unwrap_or_else(|| "-".into());
+                .map(|i| Cow::Owned(format!("load {i}")))
+                .unwrap_or(Cow::Borrowed("-"));
             println!(
                 "  {:<12} {:<9} addr {:#08x} off {:#08x} size {:#06x} flags {:#x} {seg}",
                 name,
@@ -590,8 +590,10 @@ mod tests {
     const DEFAULT_LLVM_BIN: &str = "/Users/lou/dev/llvm-project/build/rel+deb/bin";
 
     fn llvm_lit() -> String {
-        let dir = std::env::var("COLD_LLVM_BIN").unwrap_or_else(|_| DEFAULT_LLVM_BIN.to_string());
-        format!("{dir}/llvm-lit")
+        match std::env::var("COLD_LLVM_BIN") {
+            Ok(dir) => format!("{dir}/llvm-lit"),
+            Err(_) => format!("{DEFAULT_LLVM_BIN}/llvm-lit"),
+        }
     }
 
     #[test]
@@ -600,12 +602,12 @@ mod tests {
         // The binary under test. `CARGO_BIN_EXE_<name>` is only set for integration
         // tests, so derive it from this test executable's path. An explicit COLD_BIN
         // wins; lit.cfg.py reads the same variable.
-        let cold = std::env::var("COLD_BIN").unwrap_or_else(|_| {
+        let cold = std::env::var_os("COLD_BIN").unwrap_or_else(|| {
             let mut path = std::env::current_exe().expect("test executable path");
             path.pop(); // the test binary
             path.pop(); // deps/
             path.push("cold");
-            path.to_string_lossy().into_owned()
+            path.into_os_string()
         });
         // arm64 macOS only executes MAP_JIT memory in signed processes. The
         // `com.apple.security.hypervisor` entitlement (written to OUT_DIR by build.rs
@@ -613,7 +615,8 @@ mod tests {
         // because a plain ad-hoc signature would drop it and `--backend hvf` needs it.
         let ent = concat!(env!("OUT_DIR"), "/hv.entitlements");
         let _ = Command::new("codesign")
-            .args(["-s", "-", "-f", "--entitlements", ent, &cold])
+            .args(["-s", "-", "-f", "--entitlements", ent])
+            .arg(&cold)
             .status();
         // The guest fixtures: `tests/Makefile` builds them into `tests/build/` for lit.
         let make = Command::new("make")

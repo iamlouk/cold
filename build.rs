@@ -18,7 +18,8 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=SDKROOT");
 
-    let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR")).join("hvf_bindings.rs");
+    let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
+    let out = PathBuf::from(&out_dir).join("hvf_bindings.rs");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     if target_os != "macos" || target_arch != "aarch64" {
@@ -29,10 +30,12 @@ fn main() {
 
     let sdk = sdk_path();
     let framework = sdk.join("System/Library/Frameworks");
-    let includes: String = HEADERS
-        .iter()
-        .map(|h| format!("#include <Hypervisor/{h}>\n"))
-        .collect();
+    let mut includes = String::new();
+    for h in HEADERS {
+        includes.push_str("#include <Hypervisor/");
+        includes.push_str(h);
+        includes.push_str(">\n");
+    }
     let bindings = bindgen::Builder::default()
         .header_contents("hvf.h", &includes)
         .clang_arg(format!("-F{}", framework.display()))
@@ -54,7 +57,7 @@ fn main() {
     // section AND write it to OUT_DIR: a plain ad-hoc `codesign -s -` drops the embedded
     // section (measured: HV_DENIED despite it), so signing must still pass
     // `--entitlements $OUT_DIR/hv.entitlements` once per build.
-    let ent = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR")).join("hv.entitlements");
+    let ent = PathBuf::from(&out_dir).join("hv.entitlements");
     std::fs::write(&ent, ENTITLEMENTS).expect("cannot write hv.entitlements");
     println!("cargo:rustc-link-arg=-Wl,-sectcreate,__TEXT,__entitlements,{}", ent.display());
 }
