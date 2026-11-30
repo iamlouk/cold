@@ -10,9 +10,11 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 #[cfg(feature = "rv64")]
 use simrv64i::{Memory, MEMORY_BASE};
 
-#[cfg(feature = "rv64")]
 use crate::elf::PAGE_SIZE;
 use crate::sys;
+
+/// How much [`MemAccess::copy_within`] moves per step: one guest page.
+const COPY_WITHIN_CHUNK: usize = PAGE_SIZE as usize;
 
 // The guest's `PROT_*` and `MAP_*` bits; `translate` passes them straight through.
 pub const PROT_NONE: u64 = 0;
@@ -36,6 +38,39 @@ pub trait MemAccess {
     fn write_u16(&mut self, addr: u64, v: u16) -> Result<(), String>;
     fn write_u8(&mut self, addr: u64, v: u8) -> Result<(), String>;
     fn copy_to(&mut self, addr: u64, src: &[u8]) -> Result<(), String>;
+    /// Copy `len` bytes from `src` to `dst` inside guest memory, memmove-style (overlapping
+    /// ranges are fine). `bytes` borrows the memory immutably and `copy_to` mutably, so a
+    /// direct copy cannot go through both; this goes through a stack buffer, not a heap one.
+    fn copy_within(&mut self, src: u64, dst: u64, len: usize) -> Result<(), String> {
+        // Validate both ends up front, as `bytes` then `copy_to` would, so a bad range
+        // fails before anything is written (a hole in the middle of dst is only possible
+        // on the host backend, but the check is free).
+        self.bytes(src, len)?;
+        self.bytes(dst, len)?;
+        if len == 0 || src == dst {
+            return Ok(());
+        }
+        let mut buf = [0u8; COPY_WITHIN_CHUNK];
+        if dst > src {
+            // Backwards, so a dst inside src is read before it is overwritten.
+            let mut done = len;
+            while done > 0 {
+                let n = done.min(buf.len());
+                done -= n;
+                buf[..n].copy_from_slice(self.bytes(src + done as u64, n)?);
+                self.copy_to(dst + done as u64, &buf[..n])?;
+            }
+        } else {
+            let mut done = 0;
+            while done < len {
+                let n = (len - done).min(buf.len());
+                buf[..n].copy_from_slice(self.bytes(src + done as u64, n)?);
+                self.copy_to(dst + done as u64, &buf[..n])?;
+                done += n;
+            }
+        }
+        Ok(())
+    }
     fn bytes(&self, addr: u64, len: usize) -> Result<&[u8], String>;
     fn bytes_mut(&mut self, addr: u64, len: usize) -> Result<&mut [u8], String>;
     /// Is `addr..addr+len` entirely inside something we handed out? A bad guest pointer becomes
@@ -645,6 +680,43 @@ mod tests {
         assert_eq!(flat.page_size(), PAGE_SIZE);
         assert_eq!(flat.page_range(0x1001, 1), (0x1000, 0x2000));
         assert_eq!(flat.page_range(0x1000, 0x1000), (0x1000, 0x2000));
+    }
+
+    /// `copy_within` moves bytes inside the address space, memmove-style for overlapping
+    /// ranges (the copy is larger than one chunk, so a chunked copy has to pick a direction),
+    /// and refuses a range that is not guest memory before writing anything.
+    #[cfg(feature = "rv64")]
+    #[test]
+    fn copy_within_moves_bytes_and_refuses_a_bad_range() {
+        let mut mem = simrv64i::Memory::with_size(1 << 20);
+        let base = MemMap::alloc(&mut mem, 0x4000).unwrap();
+        // Longer than COPY_WITHIN_CHUNK, and with a non-repeating tail so a wrong
+        // chunk lands somewhere detectable.
+        let n = 0x2000;
+        let pattern: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+        mem.copy_to(base, &pattern).unwrap();
+        // Disjoint ranges, across more than one chunk.
+        mem.copy_within(base, base + 0x3000, n).unwrap();
+        assert_eq!(mem.bytes(base + 0x3000, n).unwrap(), &pattern[..]);
+        // Overlap with dst > src by less than a chunk: must copy backwards.
+        mem.copy_within(base, base + 4, n).unwrap();
+        assert_eq!(mem.bytes(base + 4, n).unwrap(), &pattern[..], "dst > src overlap");
+        // Overlap with dst < src.
+        mem.copy_within(base + 0x3000, base + 0x3000 - 4, n).unwrap();
+        assert_eq!(mem.bytes(base + 0x3000 - 4, n).unwrap(), &pattern[..], "dst < src overlap");
+        // A range past the end of the address space fails, and fails before writing.
+        let past_end = mem.size() as u64;
+        let mut before = [0u8; 8];
+        before.copy_from_slice(mem.bytes(base + 0x400, 8).unwrap());
+        assert!(mem.copy_within(base + 0x400, past_end, 8).is_err(), "dst is out of range");
+        assert!(mem.copy_within(past_end, base + 0x400, 8).is_err(), "src is out of range");
+        assert_eq!(mem.bytes(base + 0x400, 8).unwrap(), &before, "a refused copy wrote");
+        // A long copy whose dst runs off the end halfway must not write the first half either.
+        let dst_tail = past_end - COPY_WITHIN_CHUNK as u64;
+        let mut before_tail = [0u8; 8];
+        before_tail.copy_from_slice(mem.bytes(dst_tail, 8).unwrap());
+        assert!(mem.copy_within(base, dst_tail, n).is_err(), "dst runs off the end halfway");
+        assert_eq!(mem.bytes(dst_tail, 8).unwrap(), &before_tail, "a half-valid dst was written");
     }
 
     /// A zero-length access does not validate the pointer: musl's `__stdio_write` passes a `{NULL,

@@ -38,6 +38,8 @@ pub(crate) const STACK_SIZE: usize = 128 * 1024;
 const TCB_HEADROOM: u64 = PAGE_SIZE;
 const STACK_ALIGN: usize = 16;
 const AT_RANDOM_LEN: usize = 16;
+/// Out-buffer for resolving `PT_INTERP` to a host path: sysroot prefix + guest path.
+const INTERP_RESOLVE_BUF: usize = 4096;
 
 /// The symbol a libc defines to run its own initialisers; a guest that defines
 /// it would run `.init_array` twice if the loader did too.
@@ -77,6 +79,7 @@ impl EnvSpec {
                 })
                 .collect()
         };
+        // The result is owned while the spec is borrowed, so each --env var is copied in.
         for (k, v) in &self.vars {
             match env.iter_mut().find(|(ek, _)| ek == k) {
                 Some(e) => e.1 = v.clone(),
@@ -665,6 +668,7 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
             )
         })?,
     };
+    // Owned because Process::new takes it into the 'static runtime.
     let root = search.root.clone().unwrap_or_else(|| default_sysroot(arch));
     let fs = fs.resolve(&root);
     // A natively executed guest must be position-independent: XNU rejects
@@ -715,11 +719,10 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
             .is_some_and(|p| p.split(|&b| b == b'/').next_back().unwrap_or(p).starts_with(b"ld-musl-"));
     let interp_idx = if musl_handoff {
         let p = interp_path(file, &images[0]).expect("checked above");
-        let mut nul = p.to_vec();
-        nul.push(0);
-        let mut buf = [0u8; 4096];
+        // No NUL to append: `resolve` strips one itself and `interp_path` already cut at it.
+        let mut buf = [0u8; INTERP_RESOLVE_BUF];
         let resolved = fs
-            .resolve(&nul, true, &mut buf)
+            .resolve(p, true, &mut buf)
             .map_err(|e| format!("PT_INTERP {}: errno {e}", String::from_utf8_lossy(p)))?;
         let host = Path::new(std::ffi::OsStr::from_bytes(resolved.as_path()));
         let ifile = read_leaked(host)?;
@@ -762,14 +765,14 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     // A musl handoff relocates nothing either: the guest's ld.so does it all.
     let ctx = RelocCtx { images: &images, scope: &scope, a: &*a, native_base, tp };
     let (mut relocs_applied, pending_ifunc) = if !musl_handoff && loader_runs_initialisers(&images[0])? {
-        relocate(&ctx, all.clone(), mem, &mut relocs_skipped)?
+        relocate(&ctx, all.start..all.end, mem, &mut relocs_skipped)?
     } else {
         (0, Vec::new())
     };
     // `svc`/`tpidr_el0` patching still applies to a handoff (the guest's syscalls and TLS
     // access must reach cold), but the images are not relocated: musl's `__dls2` does that.
     let (svc_patched, tp_patched) =
-        patch_and_seal(&images, all.clone(), arch, mem, backend == Backend::Native)?;
+        patch_and_seal(&images, all.start..all.end, arch, mem, backend == Backend::Native)?;
     // Under HVF cold cannot intercept `pthread_self`, and glibc's returns
     // `TP - 0x740` (struct pthread), not TP. Patch the `sub` to `nop` so it
     // returns TP, matching `mrs tpidr_el0`. glibc-only: musl's `pthread_self` is the raw read.
@@ -910,12 +913,14 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
         let (code, rtld_slots) = match arch {
             ArchKind::AArch64 => {
                 let musl_at_base = interp_idx.map(|i| images[i].bias);
+                // Cloned into the 'static Process (as is `exec` next); the borrowed config keeps its own.
                 let mut rt = Process::new(images, scope, search.dirs.clone(), root, tp, native_base, fs);
                 if let Some(at_base) = musl_at_base {
                     rt.set_musl(at_base);
                 }
                 rt.set_exec(exec.cloned());
                 if !inherit_fds.is_empty() {
+                    // Owned for the same reason: the table lives in the 'static Process.
                     rt.set_inherit_fds(inherit_fds.to_vec());
                 }
                 match backend {
@@ -981,27 +986,31 @@ pub(crate) fn read_leaked(path: &Path) -> Result<&'static [u8], String> {
     Ok(Box::leak(bytes.into_boxed_slice()))
 }
 
-/// The same for a name that came from guest memory, which has no lifetime to borrow.
+/// The same for a name that came from guest memory, which has no lifetime to borrow. The
+/// leak is load-bearing: the loader never unmaps anything, so the bytes stay resident anyway.
 pub(crate) fn leak_str(s: &str) -> &'static str {
-    Box::leak(s.to_string().into_boxed_str())
+    Box::leak(Box::from(s))
 }
 
 pub(crate) fn find_library(dirs: &[PathBuf], root: &Path, name: &str) -> Result<PathBuf, String> {
+    // Paths are moved, not rendered, so a miss costs no allocation; the message is
+    // built only when every candidate has failed.
     let mut tried = Vec::new();
     for dir in dirs {
         let path = dir.join(name);
         if path.is_file() {
             return Ok(path);
         }
-        tried.push(path.display().to_string());
+        tried.push(path);
     }
     for sub in SYSROOT_SUBDIRS {
         let path = root.join(sub).join(name);
         if path.is_file() {
             return Ok(path);
         }
-        tried.push(path.display().to_string());
+        tried.push(path);
     }
+    let tried: Vec<String> = tried.iter().map(|p| p.display().to_string()).collect();
     Err(format!("{name}: not found (tried {})", tried.join(", ")))
 }
 
@@ -1192,7 +1201,7 @@ pub(crate) fn relocate(
     let mut ifuncs = Vec::new();
     let mut applied = 0;
     // Libraries first, then main: both see the full scope.
-    for idx in group.clone().rev() {
+    for idx in (group.start..group.end).rev() {
         let img = &images[idx];
         let Some(d) = &img.dyninfo else { continue };
         for (off, size) in [(d.rela, d.relasz), (d.jmprel, d.pltrelsz)] {
@@ -1214,8 +1223,7 @@ pub(crate) fn relocate(
         if t.filesz == 0 {
             continue;
         }
-        let bytes = mem.bytes(ctx.tp + t.tp_offset, t.filesz as usize)?.to_vec();
-        mem.copy_to(img.bias + t.vaddr, &bytes)?;
+        mem.copy_within(ctx.tp + t.tp_offset, img.bias + t.vaddr, t.filesz as usize)?;
     }
     Ok((applied, ifuncs))
 }
@@ -1321,11 +1329,10 @@ fn apply_rela_table(
                     name,
                 }),
                 None => {
-                    let what = match want {
-                        Some(v) => format!("{name}@{v}"),
-                        None => name.to_string(),
-                    };
-                    return Err(format!("{}: unresolved symbol '{what}'", img.name));
+                    return Err(match want {
+                        Some(v) => format!("{}: unresolved symbol '{name}@{v}'", img.name),
+                        None => format!("{}: unresolved symbol '{name}'", img.name),
+                    });
                 }
             }
         };
@@ -1360,8 +1367,7 @@ fn apply_rela_table(
                 } else {
                     images[r.owner].bias + r.value
                 };
-                let bytes = mem.bytes(src, r.size as usize)?.to_vec();
-                mem.copy_to(target, &bytes)?;
+                mem.copy_within(src, target, r.size as usize)?;
             }
             // TP-relative: where the owner's block sits, plus the symbol's offset.
             DynKind::TlsTprel => {
@@ -1611,11 +1617,13 @@ pub(crate) fn patch_and_seal(
     if arch != ArchKind::AArch64 {
         return Ok((0, 0));
     }
-    check_seal_ranges(&images[group.clone()], mem)?;
+    // One slice borrow for all three passes over the group.
+    let imgs = &images[group];
+    check_seal_ranges(imgs, mem)?;
     let mut patched = 0;
     let mut tp_patched = 0;
     if patch {
-        for img in &images[group.clone()] {
+        for img in imgs {
             for p in img.exec_loads() {
                 let seg = img.addr(p.vaddr);
                 // Still writable here: the seal below happens after the patch.
@@ -1625,7 +1633,7 @@ pub(crate) fn patch_and_seal(
             }
         }
     }
-    for img in &images[group] {
+    for img in imgs {
         for p in img.exec_loads() {
             mem.seal_exec(img.addr(p.vaddr), p.memsz)?;
         }
@@ -1687,9 +1695,9 @@ const AUXV_LEN: usize = 13;
 /// down: the argv/envp/AT_RANDOM strings, then `[argc][argv..][NULL][envp..]...`.
 /// `at_base` is `AT_BASE`, the interpreter's load address (0 when there is none).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_initial_stack(
+pub(crate) fn build_initial_stack<S: AsRef<str>>(
     stack_base: u64,
-    guest_args: &[String],
+    guest_args: &[S],
     env: &[(String, String)],
     phdr: u64,
     phnum: u64,
@@ -1700,7 +1708,7 @@ pub(crate) fn build_initial_stack(
     let env_strs: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     // argc, argv, NULL, envp, NULL, the auxv pairs, AT_NULL, and one spare word.
     let ptrs_len = (1 + guest_args.len() + 1 + env_strs.len() + 1 + AUXV_LEN * 2 + 2) * 8;
-    let strings_len = guest_args.iter().map(|s| s.len() + 1).sum::<usize>()
+    let strings_len = guest_args.iter().map(|s| s.as_ref().len() + 1).sum::<usize>()
         + env_strs.iter().map(|s| s.len() + 1).sum::<usize>()
         + AT_RANDOM_LEN
         + 1;
@@ -1721,7 +1729,7 @@ pub(crate) fn build_initial_stack(
     };
     let mut argv = Vec::with_capacity(guest_args.len());
     for a in guest_args {
-        argv.push(place_str(a, mem)?);
+        argv.push(place_str(a.as_ref(), mem)?);
     }
     let mut envp = Vec::with_capacity(env_strs.len());
     for e in &env_strs {
@@ -2317,7 +2325,7 @@ mod tests {
     fn the_auxv_reports_the_hosts_identity() {
         let mut mem = simrv64i::Memory::with_size(1 << 18);
         let base = MemMap::alloc(&mut mem, STACK_SIZE).unwrap();
-        let args = ["cold".to_string()];
+        let args = ["cold"];
         let sp = build_initial_stack(base, &args, &[], 0, 0, 0, 0, &mut mem).unwrap();
         // argc, argv[0], the argv NULL, the envp NULL, then the auxv pairs.
         let mut at = sp + 8 * 4;
