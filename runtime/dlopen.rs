@@ -102,7 +102,11 @@ pub(crate) fn guest_str(mem: &dyn Mem, addr: u64) -> Result<String, String> {
             .ok_or_else(|| format!("the string at {addr:#x} wraps the address space"))?;
         let b = mem.bytes(at, 1)?[0];
         if b == 0 {
-            return Ok(String::from_utf8_lossy(&out).into_owned());
+            // Strict, like `guest_string`: two different guest strings must never compare
+            // equal because both were mangled lossily.
+            return std::str::from_utf8(&out)
+                .map(|s| s.to_string())
+                .map_err(|_| format!("the string at {addr:#x} is not UTF-8"));
         }
         out.push(b);
     }
