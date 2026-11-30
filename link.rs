@@ -20,6 +20,8 @@ use crate::elf::*;
 /// PT_LOAD (R-X), PT_LOAD (RW-), PT_DYNAMIC.
 const PHDR_COUNT: usize = 3;
 const SECTION_ALIGN: u64 = 16;
+/// Elf64_Rela/Dyn/Sym/Shdr entries all require 8-byte alignment (each holds a u64).
+const TABLE_ALIGN: u64 = 8;
 const DYN_COUNT: usize = 4; // DT_RELA, DT_RELASZ, DT_RELAENT, DT_NULL
 pub const ENTRY_DEFAULT: &str = "_start";
 
@@ -53,14 +55,15 @@ struct Region {
     size: u64,
 }
 
+/// Sizes and offsets come out of the input files, so every step of the layout is
+/// checked: `SHT_NOBITS` has no file bytes to bound it.
+const LAYOUT_OVERFLOW: &str = "image layout overflows 64 bits";
+
 impl Region {
-    /// Reserve `size` bytes at `cursor`, aligned up to `align`. Checked: `SHT_NOBITS` has
-    /// no file bytes to bound it.
+    /// Reserve `size` bytes at `cursor`, aligned up to `align`.
     fn at(cursor: &mut u64, size: u64, align: u64) -> Result<Region, String> {
-        let offset = align_up(*cursor, align);
-        *cursor = offset
-            .checked_add(size)
-            .ok_or("image layout overflows 64 bits")?;
+        let offset = checked_align_up(*cursor, align).ok_or(LAYOUT_OVERFLOW)?;
+        *cursor = offset.checked_add(size).ok_or(LAYOUT_OVERFLOW)?;
         Ok(Region { offset, size })
     }
     fn end(&self) -> u64 {
@@ -193,8 +196,8 @@ fn layout(objects: &[Object<'_>], nrel: usize) -> Result<(Layout, Vec<Vec<u64>>)
     let mut cursor = align_up((EHDR_SIZE + PHDR_SIZE * PHDR_COUNT) as u64, SECTION_ALIGN);
     let text = Region::at(&mut cursor, sizes[BUCKET_TEXT], base_align[BUCKET_TEXT])?;
     let rodata = Region::at(&mut cursor, sizes[BUCKET_RODATA], base_align[BUCKET_RODATA])?;
-    let rela = Region::at(&mut cursor, (nrel * RELA_SIZE) as u64, 8)?;
-    let dynamic = Region::at(&mut cursor, (DYN_COUNT * DYN_SIZE) as u64, 8)?;
+    let rela = Region::at(&mut cursor, (nrel * RELA_SIZE) as u64, TABLE_ALIGN)?;
+    let dynamic = Region::at(&mut cursor, (DYN_COUNT * DYN_SIZE) as u64, TABLE_ALIGN)?;
     let data = Region::at(&mut cursor, sizes[BUCKET_DATA], base_align[BUCKET_DATA])?;
     let bss = Region::at(&mut cursor, sizes[BUCKET_BSS], base_align[BUCKET_BSS])?;
     let layout = Layout { text, rodata, data, bss, rela, dynamic };
@@ -210,9 +213,12 @@ fn layout(objects: &[Object<'_>], nrel: usize) -> Result<(Layout, Vec<Vec<u64>>)
                 continue;
             }
             let bi = bucket_of(sec);
-            fill[bi] = align_up(fill[bi], sec.addralign.max(1));
-            placed[oi][si] = fill[bi];
-            fill[bi] += sec.image_len();
+            let at = checked_align_up(fill[bi], sec.addralign.max(1))
+                .ok_or_else(|| format!("section '{}' does not fit its bucket", sec.name))?;
+            fill[bi] = at
+                .checked_add(sec.image_len())
+                .ok_or_else(|| format!("section '{}' does not fit its bucket", sec.name))?;
+            placed[oi][si] = at;
         }
     }
     for (bi, region) in [text, rodata, data, bss].iter().enumerate() {
@@ -280,12 +286,10 @@ fn sym_place(
     if sym.shndx == SHN_ABS {
         return Ok(Some((SHN_ABS, sym.value)));
     }
-    let sec = obj.sections.get(sym.shndx as usize).ok_or_else(|| {
-        format!(
-            "symbol '{}': section index {} is out of range",
-            sym.name, sym.shndx
-        )
-    })?;
+    let sec = obj
+        .sections
+        .get(sym.shndx as usize)
+        .ok_or_else(|| bad_shndx(sym))?;
     if placed[sym.shndx as usize] == u64::MAX {
         return Ok(None);
     }
@@ -299,19 +303,19 @@ fn sym_place(
     Ok(Some((bucket_shndx(bucket_of(sec)), value)))
 }
 
+/// Both `sym_place` and `local_sym_value` need this: `st_shndx` comes from the file.
+fn bad_shndx(sym: &Symbol<'_>) -> String {
+    format!(
+        "symbol '{}': section index {} is out of range",
+        sym.name, sym.shndx
+    )
+}
+
 fn local_sym_value(placed: &[u64], sym: &Symbol<'_>) -> Result<u64, String> {
     if sym.shndx == SHN_ABS {
         return Ok(sym.value);
     }
-    let base = placed
-        .get(sym.shndx as usize)
-        .copied()
-        .ok_or_else(|| {
-            format!(
-                "symbol '{}': section index {} is out of range",
-                sym.name, sym.shndx
-            )
-        })?;
+    let base = placed.get(sym.shndx as usize).copied().ok_or_else(|| bad_shndx(sym))?;
     if base == u64::MAX {
         return Err(format!("symbol '{}' in non-allocatable section", sym.name));
     }
@@ -589,7 +593,7 @@ fn emit(
     // Section header index to name offset; they differ by the null header.
     let name_of = |sh: usize| shnames[sh - 1];
     cursor += shstrtab.len() as u64;
-    let shoff = align_up(cursor, 8);
+    let shoff = align_up(cursor, TABLE_ALIGN);
     let shnum = 1 + OUT_NAMES.len();
 
     let mut w = Writer::with_capacity(shoff as usize + shnum * SHDR_SIZE);
@@ -635,7 +639,14 @@ fn emit(
     );
     serialize_phdr(
         &mut hdr,
-        &phdr(PT_DYNAMIC, PF_R, layout.dynamic.offset, layout.dynamic.size, layout.dynamic.size, 8),
+        &phdr(
+            PT_DYNAMIC,
+            PF_R,
+            layout.dynamic.offset,
+            layout.dynamic.size,
+            layout.dynamic.size,
+            TABLE_ALIGN,
+        ),
     );
     w.write_at(0, &hdr.buf);
 
@@ -683,17 +694,18 @@ fn emit(
     serialize_shdr(&mut shdrs, &Shdr {
         name_off: name_of(SH_RELA_DYN), sh_type: SHT_RELA, flags: SHF_ALLOC,
         addr: layout.rela.offset, offset: layout.rela.offset, size: relasz,
-        link: SH_SYMTAB as u32, info: 0, addralign: 8, entsize: RELA_SIZE as u64,
+        link: SH_SYMTAB as u32, info: 0, addralign: TABLE_ALIGN, entsize: RELA_SIZE as u64,
     });
     serialize_shdr(&mut shdrs, &Shdr {
         name_off: name_of(SH_DYNAMIC), sh_type: SHT_DYNAMIC, flags: SHF_ALLOC,
         addr: layout.dynamic.offset, offset: layout.dynamic.offset, size: layout.dynamic.size,
-        link: SH_STRTAB as u32, info: 0, addralign: 8, entsize: DYN_SIZE as u64,
+        link: SH_STRTAB as u32, info: 0, addralign: TABLE_ALIGN, entsize: DYN_SIZE as u64,
     });
     serialize_shdr(&mut shdrs, &Shdr {
         name_off: name_of(SH_SYMTAB), sh_type: SHT_SYMTAB, flags: 0, addr: 0,
         offset: symtab_off, size: (symtab.entries.len() * SYM_SIZE) as u64,
-        link: SH_STRTAB as u32, info: symtab.first_global, addralign: 8, entsize: SYM_SIZE as u64,
+        link: SH_STRTAB as u32, info: symtab.first_global, addralign: TABLE_ALIGN,
+        entsize: SYM_SIZE as u64,
     });
     serialize_shdr(&mut shdrs, &Shdr {
         name_off: name_of(SH_STRTAB), sh_type: SHT_STRTAB, flags: 0, addr: 0,
@@ -925,6 +937,35 @@ mod tests {
         let err = reject_tls(&objs).unwrap_err();
         assert!(err.contains(".tdata"), "{err}");
         assert!(err.contains("link TLS guests with lld"), "{err}");
+    }
+
+    /// `Region::at` is documented as checked: a cursor near the top of the address
+    /// space must be an error, not `align_up` wrapping the offset back to 0.
+    #[test]
+    fn region_at_refuses_a_cursor_that_would_wrap() {
+        let mut cursor = u64::MAX;
+        assert!(Region::at(&mut cursor, 0, 16).is_err());
+        // `x + align - 1` overflows from `u64::MAX - 14` up: old `align_up` wrapped to 0.
+        let mut cursor = u64::MAX - 14;
+        assert!(Region::at(&mut cursor, 0, 16).is_err(), "align_up would wrap to 0");
+        // The last cursor whose alignment still fits is accepted, pinned at the boundary.
+        let mut cursor = u64::MAX - 15;
+        assert_eq!(Region::at(&mut cursor, 0, 16).unwrap().offset, u64::MAX - 15);
+        // A size that does not fit after a valid offset is an error too.
+        let mut cursor = 0x1000;
+        assert!(Region::at(&mut cursor, u64::MAX, 16).is_err());
+    }
+
+    /// A `.bss` whose size would overflow the layout is a clean error, not a
+    /// wrapped image.
+    #[test]
+    fn layout_refuses_a_bss_that_overflows_64_bits() {
+        let objs = vec![object(
+            vec![section(".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, 8, u64::MAX)],
+            vec![],
+        )];
+        let err = layout(&objs, 0).err().unwrap();
+        assert!(err.contains("overflows 64 bits"), "{err}");
     }
 
     /// A bucket's base must be a multiple of every alignment inside it.
