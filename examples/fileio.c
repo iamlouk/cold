@@ -35,6 +35,9 @@ extern DIR *opendir(const char *name);
 extern struct dirent *readdir(DIR *dirp);
 extern int closedir(DIR *dirp);
 extern void rewinddir(DIR *dirp);
+extern long telldir(DIR *dirp);
+extern void seekdir(DIR *dirp, long loc);
+extern int dirfd(DIR *dirp);
 #define DT_DIR 4
 
 int main(int argc, char **argv) {
@@ -171,6 +174,28 @@ int main(int argc, char **argv) {
             again++;
         }
         printf("rewound=%d\n", again > 0);
+
+        // `telldir`/`seekdir`: glibc's telldir hands back the last record's `d_off`
+        // and seekdir is `lseek(fd, loc, SEEK_SET)`. cold's cookies are byte offsets
+        // into its cached stream, so the round trip has to land on the same record.
+        rewinddir(d);
+        e = readdir(d);
+        long loc = telldir(d);
+        e = readdir(d);
+        char second[256] = {0};
+        int seekok = 0;
+        if (e) {
+            strncpy(second, e->d_name, sizeof second - 1);
+            seekdir(d, loc);
+            e = readdir(d);
+            seekok = e && strcmp(e->d_name, second) == 0;
+        }
+        printf("seekdir=%d\n", seekok);
+        // A raw `lseek(fd, 0, SEEK_CUR)` on the dir fd reads the cached cursor, not
+        // the host descriptor's (the whole listing was read on a copy).
+        printf("cur0=%d\n", lseek(dirfd(d), 0, SEEK_CUR) >= 0);
+        rewinddir(d);
+        printf("rewind0=%d\n", lseek(dirfd(d), 0, SEEK_CUR) == 0);
         closedir(d);
     }
     return 0;

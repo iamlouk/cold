@@ -391,6 +391,7 @@ pub(crate) const LINUX_AT_EMPTY_PATH: u64 = 0x1000;
 /// `SEEK_SET`, the same number on both.
 pub(crate) const SEEK_SET: i32 = 0;
 pub(crate) const SEEK_CUR: i32 = 1;
+pub(crate) const SEEK_END: i32 = 2;
 
 /// `struct iovec` is `{ void *base; size_t len; }`.
 pub(crate) const IOVEC_SIZE: u64 = 16;

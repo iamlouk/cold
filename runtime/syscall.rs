@@ -602,7 +602,10 @@ pub(crate) const TIMESPEC_SIZE: usize = 16;
 /// `struct utsname`: six 65-byte fields.
 const UTSNAME_SIZE: usize = UTSNAME_FIELD_LEN * UTSNAME_FIELDS;
 
-/// `sched_getaffinity`'s mask: Linux refuses less than one word and caps at its own CPU count.
+/// `sched_getaffinity`'s mask: Linux refuses less than one word (`EINVAL` below 8) and its
+/// real cap is `nr_cpu_ids`-based, not a fixed constant. cold caps at 128 bytes = 1024 CPUs
+/// (userspace `CPU_SETSIZE`): accepted, because no reachable host has more CPUs than that, so
+/// the cap is indistinguishable from Linux's own `min(len, cpumask_bytes)` for any real guest.
 const AFFINITY_MIN_LEN: u64 = 8;
 const AFFINITY_MAX_LEN: u64 = 128;
 
@@ -1271,14 +1274,27 @@ impl Process {
                 let Some(host) = self.host_fd(a[0]) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
-                // A cached listing is served from the stream, so `SEEK_SET` moves its cursor:
-                // 0 is `rewinddir`, and any other offset is a `d_off` cookie `read_dir` wrote
-                // (the byte offset of a record boundary), which is what `seekdir` passes back.
-                if a[2] as i32 == SEEK_SET {
-                    if let Some(d) = self.dir_cache(a[0]) {
-                        d.pos = (a[1] as usize).min(d.stream.len());
-                        return SysResult::Value(0);
+                // A cached listing is served from the stream, so `lseek` moves its cursor the
+                // way the kernel moves a directory's: `SEEK_SET` names a `d_off` cookie
+                // `read_dir` wrote (the byte offset of a record boundary — what `seekdir`
+                // passes back; 0 is `rewinddir`), `SEEK_CUR` is relative to the cursor, and
+                // `SEEK_END` to the end of the listing. The result is the new cursor, which
+                // is also what a raw `lseek(fd, 0, SEEK_CUR)` — some libcs' `telldir` — reads.
+                if let Some(d) = self.dir_cache(a[0]) {
+                    let len = d.stream.len() as i64;
+                    let new = match a[2] as i32 {
+                        SEEK_SET => a[1] as i64,
+                        SEEK_CUR => d.pos as i64 + a[1] as i64,
+                        SEEK_END => len + a[1] as i64,
+                        _ => return SysResult::Value(errno(LINUX_EINVAL)),
+                    };
+                    // The kernel clamps the result to the directory's size and refuses a
+                    // negative position.
+                    if new < 0 {
+                        return SysResult::Value(errno(LINUX_EINVAL));
                     }
+                    d.pos = new.min(len) as usize;
+                    return SysResult::Value(d.pos as u64);
                 }
                 match sys::lseek_fd(host, a[1] as i64, a[2] as i32) {
                     Ok(off) => SysResult::Value(off as u64),

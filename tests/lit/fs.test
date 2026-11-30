@@ -69,6 +69,12 @@
 ; `struct dirent`, and `rewinddir` has to rewind the cache.
 ; FILE_IO: {{^}}listed files=2 dirs=1{{$}}
 ; FILE_IO: {{^}}rewound=1{{$}}
+; `telldir`/`seekdir` round-trip through a `d_off` cookie, and a raw
+; `lseek(fd, 0, SEEK_CUR)` on the dir fd reads the cached cursor (0 after
+; `rewinddir`), not the host descriptor's.
+; FILE_IO: {{^}}seekdir=1{{$}}
+; FILE_IO: {{^}}cur0=1{{$}}
+; FILE_IO: {{^}}rewind0=1{{$}}
 
 ; FILE_IO: guest exit code: 0
 
