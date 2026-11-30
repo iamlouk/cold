@@ -211,7 +211,7 @@ fn dl_open_hvf(file: u64, mode: i32, mem: &mut dyn Mem) -> (u64, Vec<PendingStep
                 }
             }
             Err(e) => {
-                runtime().abandon(opened.group);
+                runtime().abandon(opened.group, mem);
                 return (fail(e, 0), Vec::new());
             }
         }
@@ -262,7 +262,7 @@ pub(crate) fn dl_open(file: u64, mode: i32, mem: &mut dyn Mem) -> u64 {
     };
     if let Err(e) = run_pending(&opened.pending, mem) {
         // The initialisers never ran, so mark them as not loaded: a second `dlopen` reports it.
-        runtime().abandon(opened.group);
+        runtime().abandon(opened.group, mem);
         return fail(e, 0);
     }
     opened.handle
@@ -405,12 +405,44 @@ impl Process {
 
     /// Mark a `dlopen`ed group as not loaded, so a second `dlopen` of it reports the failure
     /// instead of handing back a handle. The images stay in the list: dropping them would make the
-    /// next `dlopen` map a second, half-initialised copy. Nothing walks the namespace (`_dl_nns` is
-    /// 0), so a stale map is inert.
-    pub(crate) fn abandon(&mut self, group: Range<usize>) {
+    /// next `dlopen` map a second, half-initialised copy. The group's maps are unlinked from
+    /// `_dl_ns[0]`, so the namespace never describes a load that failed.
+    pub(crate) fn abandon(&mut self, group: Range<usize>, mem: &mut dyn Mem) {
+        let _ = self.unlink_from_namespace(group.clone(), mem);
         for img in &mut self.images[group] {
             img.map = 0;
         }
+    }
+
+    /// Unlink a failed group's maps from `_dl_ns[0]`'s list and decrement `_ns_nloaded`.
+    fn unlink_from_namespace(&self, group: Range<usize>, mem: &mut dyn Mem) -> Result<(), String> {
+        if self.rtld_global == 0 {
+            return Ok(());
+        }
+        let head = mem.read_u64(self.rtld_global + global::NS0_LOADED)?;
+        if head == 0 {
+            return Ok(());
+        }
+        let maps: Vec<u64> =
+            self.images[group].iter().map(|i| i.map).filter(|&m| m != 0).collect();
+        if maps.is_empty() {
+            return Ok(());
+        }
+        // Walk with a "previous" field pointer so a matched entry can be unlinked in place.
+        let mut prev = self.rtld_global + global::NS0_LOADED;
+        let mut cur = head;
+        while cur != 0 {
+            let next = mem.read_u64(cur + linkmap::L_NEXT)?;
+            if maps.contains(&cur) {
+                mem.write_u64(prev, next)?;
+                let n = mem.read_u32(self.rtld_global + global::NS0_NLOADED)?;
+                mem.write_u32(self.rtld_global + global::NS0_NLOADED, n.saturating_sub(1))?;
+            } else {
+                prev = cur + linkmap::L_NEXT;
+            }
+            cur = next;
+        }
+        Ok(())
     }
 
     /// The body of `open`, split out so a failure can roll the image list back.
