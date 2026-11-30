@@ -1271,10 +1271,12 @@ impl Process {
                 let Some(host) = self.host_fd(a[0]) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
-                // `rewinddir` is `lseek(fd, 0, SEEK_SET)`: a cached listing moves its cursor.
-                if a[2] as i32 == SEEK_SET && a[1] == 0 {
+                // A cached listing is served from the stream, so `SEEK_SET` moves its cursor:
+                // 0 is `rewinddir`, and any other offset is a `d_off` cookie `read_dir` wrote
+                // (the byte offset of a record boundary), which is what `seekdir` passes back.
+                if a[2] as i32 == SEEK_SET {
                     if let Some(d) = self.dir_cache(a[0]) {
-                        d.pos = 0;
+                        d.pos = (a[1] as usize).min(d.stream.len());
                         return SysResult::Value(0);
                     }
                 }
