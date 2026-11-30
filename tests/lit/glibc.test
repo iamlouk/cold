@@ -82,15 +82,15 @@
 ; Host env vars are forwarded when --clear-env is absent, and --env overrides
 ; an existing one.
 ; RUN: env FOO=host %coldok load --arch aarch64 --run --verbose 1 --env FOO=override %examples/hello_musl.elf 2>&1 | %FileCheck %s --check-prefix=MUSL_HELLO_AARCH64_OVERRIDE
-; MUSL_HELLO_AARCH64_OVERRIDE: env: FOO=override
 ; MUSL_HELLO_AARCH64_OVERRIDE-NOT: env: FOO=host
+; MUSL_HELLO_AARCH64_OVERRIDE: {{^}}env: FOO=override{{$}}
 
 ; This guest is a static-PIE: it has a `.dynamic` with DT_INIT_ARRAY, but no
 ; PT_INTERP, and it carries musl. musl's `__libc_start_main` runs `.init_array`
 ; itself, so the loader must leave it alone — running it here as well would run
 ; it twice. The guest still prints, which is the proof that nothing was lost.
 ; RUN: %coldok load --arch aarch64 --run --verbose 1 %examples/hello_musl.elf 2>&1 | %FileCheck %s --check-prefix=MUSL_HELLO_AARCH64_DEFER
-; MUSL_HELLO_AARCH64_DEFER: hello from musl printf, argc=1
+; MUSL_HELLO_AARCH64_DEFER: {{^}}hello from musl printf, argc=1{{$}}
 ; MUSL_HELLO_AARCH64_DEFER: initialisers: {{[1-9][0-9]*}} left to the guest's libc
 ; MUSL_HELLO_AARCH64_DEFER-NOT: initialisers: {{[0-9]+}}{{$}}
 ; MUSL_HELLO_AARCH64_DEFER: guest exit code: 0

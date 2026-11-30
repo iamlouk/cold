@@ -13,16 +13,23 @@ const VECTOR_ENTRY: [u32; 12] = [
     0xD100_C3FF, // sub sp, sp, #48
     0xF900_03E9, // str x9, [sp]
     0xD538_4029, // mrs x9, elr_el1
-    0xF900_07E9, // str x9, [sp, #8]
+    0xF900_07E9, // str x9, [sp, #FRAME_ELR]
     0xD538_5209, // mrs x9, esr_el1
     0xF900_0BE9, // str x9, [sp, #16]
     0xD538_4009, // mrs x9, spsr_el1
-    0xF900_0FE9, // str x9, [sp, #24]
+    0xF900_0FE9, // str x9, [sp, #FRAME_SPSR]
     0xD538_6009, // mrs x9, far_el1
     0xF900_13E9, // str x9, [sp, #32]
     0xF940_03E9, // ldr x9, [sp]
     INSN_HVC_0,  // hvc #0
 ];
+
+/// Offsets in the vector entry's `SP_EL1` frame, as `VECTOR_ENTRY` writes them:
+/// x9 at 0, `ELR_EL1` at [`FRAME_ELR`], `ESR_EL1` at 16, `SPSR_EL1` at
+/// [`FRAME_SPSR`], `FAR_EL1` at 32. The run loop reads the guest's pc/pstate back
+/// from there, because the `hvc` clobbered `ELR_EL1`.
+pub const FRAME_ELR: u64 = 8;
+pub const FRAME_SPSR: u64 = 24;
 
 /// Where the vector page and its `eret` trampoline live.
 pub struct Vectors {
@@ -40,10 +47,10 @@ pub fn alloc_scratch_page(mem: &mut HvfMem) -> Result<u64, String> {
 }
 
 /// Mark one host page EL1-only (`AP=0b00`) in the stage-1 map rooted at `ttbr0`: every 4 KiB
-/// granule the host page covers, descending block levels (allocating tables) as needed. The
-/// vector page and every vCPU's `SP_EL1` scratch need it — HVF faults EL1 data accesses to
-/// EL0-writable (`AP=0b01`) pages, measured, not just instruction fetches. Child vCPUs allocate
-/// their scratch after the map is built, so this runs at runtime under the guest-memory lock.
+/// granule the host page covers, descending block levels (allocating tables) as needed.
+/// The vector page and every vCPU's `SP_EL1` scratch need it — HVF faults EL1 accesses to
+/// EL0-writable (`AP=0b01`) pages too, measured. Runs at runtime under the mem lock, because
+/// child vCPUs allocate their scratch after the map is built.
 pub fn mark_page_el1(mem: &mut HvfMem, ttbr0: u64, addr: u64) -> Result<(), String> {
     let page = mem.page_size();
     let base = addr & !(page - 1);
@@ -87,9 +94,9 @@ fn mark_4k_el1(mem: &mut HvfMem, ttbr0: u64, addr: u64) -> Result<(), String> {
     }
 }
 
-/// Install the EL1 vector page. Every vector
-/// slot is `hvc #0`, so any guest exception reaches cold as an `HVC64` exit; `HCR_EL2` is not
-/// writable, so routing `svc` straight to EL2 is not an option.
+/// Install the EL1 vector page: every slot is `hvc #0`, so any guest exception reaches cold
+/// as an `HVC64` exit. `HCR_EL2` is not writable, so routing `svc` straight to EL2 is not an
+/// option.
 pub fn install_vector_page(mem: &mut HvfMem) -> Result<Vectors, String> {
     let page = mem.page_size();
     let at = mem.alloc_code(page as usize)?;
@@ -135,12 +142,11 @@ const EL1_PAGE_ATTRS: u64 = (1 << 10) | 0b11;
 
 /// Identity-map the guest's address space at stage 1 and return the `TTBR0_EL1` root.
 ///
-/// With the MMU off the architecture treats every access as Device-nGnRnE, which faults on
-/// unaligned loads — and real guests do unaligned loads. Linux runs with Normal memory, so
-/// the guest needs a stage-1 map. It is a flat identity map: 1 GiB blocks with `AP=0b01`
-/// for guest memory, except that the 2 MiB regions holding `el1_pages` (the vector page)
-/// descend to 4 KiB pages with `AP=0b00`, because HVF will not fetch EL1 code from an
-/// EL0-writable page. Stage 2 is where cold enforces the real permissions.
+/// With the MMU off every access is Device-nGnRnE, which faults on unaligned loads, and real
+/// guests do unaligned loads — so the guest needs a stage-1 map even though stage 2 is where
+/// cold enforces the real permissions. Flat 1 GiB `AP=0b01` blocks, except that the 2 MiB
+/// regions holding `el1_pages` descend to 4 KiB `AP=0b00` pages: HVF will not fetch EL1 code
+/// from an EL0-writable page (measured).
 pub fn install_identity_map(mem: &mut HvfMem, el1_pages: &[u64]) -> Result<u64, String> {
     let page = mem.page_size();
     assert!(page >= 4096, "a host page must hold a 4 KiB table");
@@ -227,9 +233,13 @@ impl Vcpu {
         Ok(unsafe { &*self.exit })
     }
 
-    /// Destroy the vCPU. `hv_vm_destroy` stays `HV_BUSY` until every vCPU is gone.
-    pub fn destroy(self) -> Result<(), String> {
-        vcpu_destroy(self.vcpu).map_err(|e| format!("hv_vcpu_destroy failed: {e}"))
+    /// Destroy the vCPU. `hv_vm_destroy` stays `HV_BUSY` until every vCPU is gone. On
+    /// failure the vCPU is left intact, so a caller can put it back and keep running.
+    pub fn destroy(&mut self) -> Result<(), String> {
+        vcpu_destroy(self.vcpu).map_err(|e| format!("hv_vcpu_destroy failed: {e}"))?;
+        self.vcpu = 0;
+        self.exit = std::ptr::null_mut();
+        Ok(())
     }
 }
 
@@ -384,7 +394,6 @@ impl RegFile for HvfRegs {
     fn set_sp(&mut self, v: u64) {
         self.set_sys(HV_SYS_REG_SP_EL0, v);
     }
-
 
     fn set_pstate(&mut self, v: u64) {
         self.set_reg(HV_REG_CPSR, v);

@@ -229,5 +229,5 @@
 ; RUN: sh %S/crashthread.sh %cold %fixtures/crashthread.elf | %FileCheck %s --check-prefix=CRASH_THREAD_AARCH64
 
 ; 128 + 11.
-; CRASH_THREAD_AARCH64: {{^}}exit=139{{$}}
 ; CRASH_THREAD_AARCH64-NOT: survived the crash
+; CRASH_THREAD_AARCH64: {{^}}exit=139{{$}}

@@ -16,7 +16,7 @@ mod vcpu;
 pub use mem::{HvfMem, HvfMemGuard};
 pub use vcpu::{
     alloc_scratch_page, enable_mmu, install_identity_map, install_vector_page, mark_page_el1,
-    HvfRegs, Vcpu, PSTATE_EL1H,
+    HvfRegs, Vcpu, FRAME_ELR, FRAME_SPSR, PSTATE_EL1H,
 };
 
 use api::*;
@@ -66,7 +66,8 @@ struct HvfEngine<'a> {
     pc: u64,
 }
 
-/// `COLD_HVF_TRACE=1`: one line per vCPU exit. Debug scaffolding, not for commit.
+/// `COLD_HVF_TRACE=1`: one line per vCPU exit, plus a 2 s watchdog that cancels a spinning
+/// vCPU so its state can be read (see the project memory's debugging notes).
 fn trace() -> bool {
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TRACE.get_or_init(|| std::env::var_os("COLD_HVF_TRACE").is_some())
@@ -198,11 +199,14 @@ impl Engine for HvfEngine<'_> {
         let saved = snapshot_regs(&self.vcpu.regs(), self.vcpu.regs().sp(), self.pc);
         let sysregs = snapshot_sysregs(&self.vcpu.regs());
         // Destroy this thread's vCPU, then the VM: `hv_vm_destroy` is HV_BUSY while any
-        // vCPU exists. After this, `fork` works on both sides (measured).
-        let old = std::mem::replace(self.vcpu, Vcpu::none());
+        // vCPU exists. After this, `fork` works on both sides (measured). A failed destroy
+        // leaves the vCPU intact, so the engine keeps a runnable one instead of a dead
+        // placeholder.
+        let mut old = std::mem::replace(self.vcpu, Vcpu::none());
         let old_id = old.id();
         if let Err(e) = old.destroy() {
             eprintln!("error: hvf fork: vcpu destroy: {e}");
+            *self.vcpu = old;
             return errno(LINUX_ENOMEM);
         }
         unregister_vcpu(old_id);
@@ -271,7 +275,7 @@ impl Engine for HvfEngine<'_> {
     /// `execve`: the address space is replaced, so the VM dies with it. Tear it down,
     /// then re-exec cold itself with the new image, exactly as the native engine does.
     fn exec(&mut self, op: ExecOp) -> u64 {
-        let old = std::mem::replace(self.vcpu, Vcpu::none());
+        let mut old = std::mem::replace(self.vcpu, Vcpu::none());
         let old_id = old.id();
         let _ = old.destroy();
         unregister_vcpu(old_id);
@@ -402,86 +406,87 @@ fn start_pending_step(
 /// land here, with the syscall number in x8. Returns `Ok(Some(code))` when the guest
 /// exits, `Ok(None)` to run the vCPU again.
 fn handle_syscall_exit(vcpu: &mut Vcpu, start: &HvfStart) -> Result<Option<i32>, String> {
-                // The vector entry stashed the guest's `ELR_EL1` on the `SP_EL1` frame,
-                // because the `hvc` overwrote it with its own return address.
-                let (pc, spsr, nr, a) = {
-                    let regs = vcpu.regs();
-                    let frame = regs.sp_el1();
-                    let mem = lock_mem();
-                    (
-                        mem.read_u64(frame + 8)?,
-                        mem.read_u64(frame + 24)?,
-                        regs.nr(),
-                        regs.args(),
-                    )
-                };
-                if trace() {
-                    let r = vcpu.regs();
-                    let insn = lock_mem().read_u32(pc.wrapping_sub(4)).unwrap_or(0);
-                    eprintln!(
-                        "[hvf] hvc pc={pc:#x} insn={insn:#010x} spsr={spsr:#x} nr={nr} \
-                         elr={:#x} esr={:#x} far={:#x} args={a:?}",
-                        r.elr(), r.esr(), r.far()
-                    );
-                } else if crate::sys::verbose() >= 2 {
-                    let name = crate::runtime::syscall_name(nr).unwrap_or("?");
-                    eprintln!(
-                        "[svc] hvf {name}({:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x})",
-                        a[0], a[1], a[2], a[3], a[4], a[5]
-                    );
+    // The vector entry stashed the guest's `ELR_EL1` on the `SP_EL1` frame,
+    // because the `hvc` overwrote it with its own return address.
+    let (pc, spsr, nr, a) = {
+        let regs = vcpu.regs();
+        let frame = regs.sp_el1();
+        let mem = lock_mem();
+        (
+            mem.read_u64(frame + FRAME_ELR)?,
+            mem.read_u64(frame + FRAME_SPSR)?,
+            regs.nr(),
+            regs.args(),
+        )
+    };
+    if trace() {
+        let r = vcpu.regs();
+        let insn = lock_mem().read_u32(pc.wrapping_sub(4)).unwrap_or(0);
+        eprintln!(
+            "[hvf] hvc pc={pc:#x} insn={insn:#010x} spsr={spsr:#x} nr={nr} \
+             elr={:#x} esr={:#x} far={:#x} args={a:?}",
+            r.elr(), r.esr(), r.far()
+        );
+    } else if crate::sys::verbose() >= 2 {
+        let name = crate::runtime::syscall_name(nr).unwrap_or("?");
+        eprintln!(
+            "[svc] hvf {name}({:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x})",
+            a[0], a[1], a[2], a[3], a[4], a[5]
+        );
+    }
+    let resume = {
+        let mut engine = HvfEngine { vcpu: &mut *vcpu, pc };
+        drive(&mut engine, nr, a)
+    };
+    if trace() {
+        let desc = match &resume {
+            Resume::Continue(v) => format!("continue({v:#x})"),
+            Resume::Resumed => "resumed".to_string(),
+            Resume::Exit(c) => format!("exit({c})"),
+            Resume::ExitProcess(c) => format!("exit_process({c})"),
+        };
+        eprintln!("[hvf]   -> {desc}");
+    }
+    match resume {
+        // `ELR_EL1` already points past the `svc`, so resuming there is the
+        // whole of "advance".
+        Resume::Continue(v) => {
+            let mut regs = vcpu.regs();
+            regs.set_ret(v);
+            // At an exception exit PC is the EL1 vector and CPSR is EL1h;
+            // the guest's pc/pstate are the frame's ELR/SPSR, and `deliver`
+            // saves `pc`/`pstate` into the frame.
+            regs.set_pc(pc);
+            regs.set_pstate(spsr);
+            // A pending signal preempts the return, as the native trap
+            // handler delivers before resuming. Fold in anything a host
+            // signal parked in HELD_SIGNALS (cross-thread tgkill). The mem
+            // lock is taken before the runtime lock, as in `drive` — the
+            // opposite order deadlocks against a translating vCPU thread.
+            let delivered = with_thread(|thread| {
+                let mem = &mut *lock_mem();
+                let mut rt = runtime();
+                thread.add_pending(crate::runtime::take_held_signals());
+                match rt.take_pending(thread) {
+                    Some(sig) => rt.deliver(thread, sig, &mut regs, mem),
+                    None => false,
                 }
-                let resume = {
-                    let mut engine = HvfEngine { vcpu: &mut *vcpu, pc };
-                    drive(&mut engine, nr, a)
-                };
-                if trace() {
-                    let desc = match &resume {
-                        Resume::Continue(v) => format!("continue({v:#x})"),
-                        Resume::Resumed => "resumed".to_string(),
-                        Resume::Exit(c) => format!("exit({c})"),
-                        Resume::ExitProcess(c) => format!("exit_process({c})"),
-                    };
-                    eprintln!("[hvf]   -> {desc}");
-                }
-                match resume {
-                    // `ELR_EL1` already points past the `svc`, so resuming there is the
-                    // whole of "advance".
-                    Resume::Continue(v) => {
-                        let mut regs = vcpu.regs();
-                        regs.set_ret(v);
-                        // At an exception exit PC is the EL1 vector and CPSR is EL1h;
-                        // the guest's pc/pstate are the frame's ELR/SPSR, and `deliver`
-                        // saves `pc`/`pstate` into the frame.
-                        regs.set_pc(pc);
-                        regs.set_pstate(spsr);
-                        // A pending signal preempts the return, as the native trap
-                        // handler delivers before resuming. Fold in anything a host
-                        // signal parked in HELD_SIGNALS (cross-thread tgkill).
-                        let delivered = with_thread(|thread| {
-                            let mut rt = runtime();
-                            thread.add_pending(crate::runtime::take_held_signals());
-                            match rt.take_pending(thread) {
-                                Some(sig) => {
-                                    rt.deliver(thread, sig, &mut regs, &mut *lock_mem())
-                                }
-                                None => false,
-                            }
-                        });
-                        let (rpc, rspsr) = (regs.pc(), regs.pstate());
-                        if delivered {
-                            resume_guest(&mut regs, start.trampoline, rpc, rspsr);
-                        } else {
-                            resume_guest(&mut regs, start.trampoline, pc, spsr);
-                        }
-                    }
-                    Resume::Resumed => {
-                        let mut regs = vcpu.regs();
-                        let (rpc, rspsr) = (regs.pc(), regs.pstate());
-                        resume_guest(&mut regs, start.trampoline, rpc, rspsr);
-                    }
-                    Resume::Exit(code) | Resume::ExitProcess(code) => return Ok(Some(code)),
-                }
-            
+            });
+            let (rpc, rspsr) = (regs.pc(), regs.pstate());
+            if delivered {
+                resume_guest(&mut regs, start.trampoline, rpc, rspsr);
+            } else {
+                resume_guest(&mut regs, start.trampoline, pc, spsr);
+            }
+        }
+        Resume::Resumed => {
+            let mut regs = vcpu.regs();
+            let (rpc, rspsr) = (regs.pc(), regs.pstate());
+            resume_guest(&mut regs, start.trampoline, rpc, rspsr);
+        }
+        Resume::Exit(code) | Resume::ExitProcess(code) => return Ok(Some(code)),
+    }
+
     Ok(None)
 }
 
@@ -575,8 +580,8 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
                         let frame = regs.sp_el1();
                         let mem = lock_mem();
                         (
-                            mem.read_u64(frame + 8)?,
-                            mem.read_u64(frame + 24)?,
+                            mem.read_u64(frame + FRAME_ELR)?,
+                            mem.read_u64(frame + FRAME_SPSR)?,
                             (regs.esr() & 0xffff) as u16,
                         )
                     };
@@ -666,10 +671,12 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
                 EC_DATA_ABORT_LOWER | EC_DATA_ABORT_SAME => {
                     // A fault on an address the guest may not touch is SIGSEGV: build the
                     // frame and point the vCPU at the handler, no host signal involved.
+                    // Mem lock before the runtime lock, as in `drive` (see above).
                     let delivered = with_thread(|thread| {
+                        let mem = &mut *lock_mem();
                         let mut rt = runtime();
                         let mut regs = vcpu.regs();
-                        rt.deliver(thread, LINUX_SIGSEGV, &mut regs, &mut *lock_mem())
+                        rt.deliver(thread, LINUX_SIGSEGV, &mut regs, mem)
                     });
                     if delivered {
                         let mut regs = vcpu.regs();
@@ -756,27 +763,33 @@ pub(crate) fn run_child(start_regs: u64, tls: Option<u64>) -> Result<i32, String
 }
 
 // ---------------------------------------------------------------------------
-// Post-fork os_log repair.
+// HACK: post-fork os_log repair.
 //
-// Hypervisor.framework's hv_vcpu_create calls os_log_create("com.apple.HypervisorCore",
-// "Emulator"), and libsystem_trace caches that in a hash table. In a process forked
-// after HVF used os_log, a bucket can hold a node whose key string page was freed and
-// unmapped in the parent already at fork time (verified with vm_region_64: the faulting
-// page is a hole; even the parent's own os_log_release on that key segfaults, so the
-// registry cannot be cleaned up before fork). The child's first hv_vcpu_create then dies
-// in _os_log_find reading that key.
-//
-// The handler below skips exactly that node: at the fault x20 holds the node, so the
-// walk is advanced (x20 = [x20+0x10]) and execution resumes at the loop head. Recognition
-// is deliberately cheap and conservative: the faulting instruction must be exactly
-// `ldrh w9, [x8, #2]` (`0x79400509`) inside libsystem_trace (image base cached once at
-// install time — no pattern scanning, no hardcoded function offsets; the resume targets
-// are pc-relative). If Apple's codegen changes the instruction, the handler simply does
-// not fire and the child dies as it did before — never worse than the status quo.
+// `hv_vcpu_create` calls `os_log_create`, and libsystem_trace caches that in a hash table.
+// In a process forked after HVF used os_log, a bucket can hold a node whose key string page
+// was already unmapped in the parent at fork time, so the child's first `hv_vcpu_create`
+// dies in `_os_log_find` reading that key (verified with vm_region_64; the registry cannot
+// be cleaned up before fork — even the parent's own `os_log_release` on the key segfaults).
+// The handler below skips exactly that node. Recognition is cheap and conservative: the
+// faulting instruction must be exactly `ldrh w9, [x8, #2]` inside libsystem_trace (image
+// base cached at install time; resume targets are pc-relative, no function offsets). If
+// Apple's codegen changes the instruction the handler simply does not fire — never worse
+// than the status quo.
 // ---------------------------------------------------------------------------
 
 /// `ldrh w9, [x8, #2]` — the one instruction that faults on the dangling key.
 const LDRH_W9_X8_2: u32 = 0x7940_0509;
+/// Anything within this far of libsystem_trace's base counts as "inside it" (the image is
+/// small).
+const OS_LOG_WINDOW: u64 = 0x40_0000;
+/// The registry node's next pointer, at +0x10 in the node (the dangling key is at +0x18).
+const NODE_NEXT: u64 = 0x10;
+/// `_os_log_find` walk offsets from the faulting pc: loop head back 4, not-found exit
+/// forward 0x30 (fault at +0x40, loop at +0x3c, not-found at +0x70 in the disassembly).
+const LOOP_HEAD_BACK: u64 = 4;
+const MISS_EXIT_FWD: u64 = 0x30;
+/// x20 in the saved ucontext (`sys::UC_X0` is x0's offset).
+const UC_X20: usize = sys::UC_X0 + 8 * 20;
 
 /// libsystem_trace's image base in this process, cached when the child handler is
 /// installed. 0 = unknown, handler stays out of the way.
@@ -801,32 +814,32 @@ fn cache_os_log_image_base() {
     if real.is_null() {
         return;
     }
-    let mut di = DlInfo { dli_fname: std::ptr::null(), dli_fbase: std::ptr::null_mut(), dli_sname: std::ptr::null(), dli_saddr: std::ptr::null_mut() };
+    let mut di = DlInfo {
+        dli_fname: std::ptr::null(),
+        dli_fbase: std::ptr::null_mut(),
+        dli_sname: std::ptr::null(),
+        dli_saddr: std::ptr::null_mut(),
+    };
     unsafe { dladdr(real, &mut di) };
     OS_LOG_IMAGE_BASE.store(di.dli_fbase as u64, Ordering::Relaxed);
 }
 
 /// Child-side SIGSEGV handler installed right after `fork`: if the fault is the known
-/// dangling-key read in libsystem_trace's `_os_log_find`, skip the node — advance the
-/// walk (x20 = [x20+0x10]) and resume at the loop head (pc-4), or at the not-found exit
-/// (pc+0x30) when the node was the last. The lookup then misses and os_log_create inserts
-/// a fresh node. Anything else is fatal as usual.
+/// dangling-key read in `_os_log_find`, skip the node — advance the walk (x20 = [x20 +
+/// NODE_NEXT]) and resume at the loop head, or at the not-found exit when the node was the
+/// last. The lookup then misses and `os_log_create` inserts a fresh node. Anything else is
+/// fatal as usual.
 extern "C" fn os_log_skip_dangling_node(sig: i32, _info: *mut std::ffi::c_void, uc: *mut std::ffi::c_void) {
     use std::sync::atomic::Ordering;
     let pc = sys::uc_get(uc, sys::UC_PC);
     let base = OS_LOG_IMAGE_BASE.load(Ordering::Relaxed);
-    // The image is small; anything within 4 MiB of its base counts as "inside it".
-    let in_trace = base != 0 && pc.wrapping_sub(base) < 0x40_0000;
+    let in_trace = base != 0 && pc.wrapping_sub(base) < OS_LOG_WINDOW;
     let insn = unsafe { std::ptr::read_unaligned(pc as *const u32) };
     if in_trace && insn == LDRH_W9_X8_2 {
-        // x20 holds the registry node. The node itself is mapped; only its key pointer
-        // (+0x18) dangles. Walk offsets are pc-relative: loop head = pc-4, miss exit =
-        // pc+0x30 (from _os_log_find's disassembly: fault at +0x40, loop at +0x3c,
-        // not-found at +0x70).
-        let node = sys::uc_get(uc, sys::UC_X0 + 8 * 20);
-        let next = unsafe { std::ptr::read_unaligned((node + 0x10) as *const u64) };
-        sys::uc_set(uc, sys::UC_X0 + 8 * 20, next);
-        let resume = if next == 0 { pc + 0x30 } else { pc - 4 };
+        let node = sys::uc_get(uc, UC_X20);
+        let next = unsafe { std::ptr::read_unaligned((node + NODE_NEXT) as *const u64) };
+        sys::uc_set(uc, UC_X20, next);
+        let resume = if next == 0 { pc + MISS_EXIT_FWD } else { pc - LOOP_HEAD_BACK };
         sys::uc_set(uc, sys::UC_PC, resume);
         return;
     }

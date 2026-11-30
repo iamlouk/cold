@@ -6,11 +6,17 @@ int guest_main(u64 *stack) {
     u64 argc = stack[0];
     char **argv = (char **)&stack[1];
     if (argc >= 2) {
+        // The whole line in one write: two writes can interleave with another
+        // writer's output between them, and a line split that way no longer
+        // matches an anchored FileCheck pattern.
+        char line[256];
         u64 n = 0;
-        while (argv[1][n] != '\0') {
+        while (argv[1][n] != '\0' && n + 1 < sizeof(line)) {
+            line[n] = argv[1][n];
             n++;
         }
-        write_fd(1, argv[1], n);
+        line[n] = '\n';
+        write_fd(1, line, n + 1);
     }
     exit_group((int)argc);
     return 0;

@@ -10,5 +10,5 @@
 ; RUN: codesign -s - -f --entitlements %S/../hv.entitlements %t.d/cold-hvf
 ; RUN: %t.d/cold-hvf run --backend hvf %fixtures/pthreads.elf 2>/dev/null | %FileCheck %s
 
-; CHECK: main tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=1 self_ok=1
-; CHECK: worker 7 tid={{[0-9]+}} self=0x{{[0-9a-f]+}} tls=700 self_ok=1
+; CHECK: {{^}}main tid={{[1-9][0-9]*}} self=0x{{[1-9a-f][0-9a-f]*}} tls=1 self_ok=1{{$}}
+; CHECK: {{^}}worker 7 tid={{[1-9][0-9]*}} self=0x{{[1-9a-f][0-9a-f]*}} tls=700 self_ok=1{{$}}

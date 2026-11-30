@@ -28,9 +28,9 @@
 
 ; EXEC_AARCH64: {{^}}exec{{$}}
 ; EXEC_AARCH64: {{^}}execchild{{$}}
-; EXEC_AARCH64: argv: custom-argv0{{$}}
-; EXEC_AARCH64: argv: {{.*}}execchild.elf{{$}}
-; EXEC_AARCH64: argv: extra{{$}}
+; EXEC_AARCH64: {{^}}argv: custom-argv0{{$}}
+; EXEC_AARCH64: {{^}}argv: {{.*}}execchild.elf{{$}}
+; EXEC_AARCH64: {{^}}argv: extra{{$}}
 ; EXEC_AARCH64: guest exit code: 42
 
 ; ---- exec-pipe-aarch64.test ----

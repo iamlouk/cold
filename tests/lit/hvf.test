@@ -14,4 +14,4 @@
 ; A static musl guest runs to completion under the VM and its write(2)
 ; reached the host through the syscall path.
 ; HVF: {{^}}hello from musl printf, argc=1{{$}}
-; HVF: argv{{.*}}hello_musl.elf
+; HVF: {{^}}argv{{.*}}hello_musl.elf{{$}}

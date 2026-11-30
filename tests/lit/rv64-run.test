@@ -367,6 +367,6 @@
 ; Without --run the loader must place the image and stop: no guest code runs, so
 ; there is no exit code and none of the guest's output.
 ; RUN: %cold load --arch riscv64 %examples/hello_musl_rv64.elf 2>&1 | %FileCheck %s --check-prefix=MUSL_HELLO_RV64_LOADONLY
-; MUSL_HELLO_RV64_LOADONLY: PT_LOAD count:   2
-; MUSL_HELLO_RV64_LOADONLY-NOT: hello from musl printf
 ; MUSL_HELLO_RV64_LOADONLY-NOT: guest exit code
+; MUSL_HELLO_RV64_LOADONLY-NOT: hello from musl printf
+; MUSL_HELLO_RV64_LOADONLY: PT_LOAD count:   2

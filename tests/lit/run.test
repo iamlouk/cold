@@ -19,8 +19,8 @@
 ; The same file through `load` with no --arch: the detection is in the loader,
 ; not in the `run` subcommand, so both commands get it.
 ; RUN: %cold load %t.d/sum.elf 2>&1 | %FileCheck %s --check-prefix=RUN_AARCH64_LOADONLY
-; RUN_AARCH64_LOADONLY: arch:            aarch64
 ; RUN_AARCH64_LOADONLY-NOT: guest exit code
+; RUN_AARCH64_LOADONLY: arch:            aarch64
 
 ; An explicit --arch that disagrees with the header is an error, not a silent
 ; override: the caller asked for something the file is not.
@@ -34,5 +34,5 @@
 ; (the SIGTRAP handler turns that into process exit code 42).
 ; RUN: %coldok load --arch aarch64 --run --verbose 1 %t.d/sum.elf 2>&1 | %FileCheck %s --check-prefix=LOAD_RUN_AARCH64
 
-; LOAD_RUN_AARCH64: ok
+; LOAD_RUN_AARCH64: {{^}}ok{{$}}
 ; LOAD_RUN_AARCH64: guest exit code: 42

@@ -6,10 +6,7 @@
 //! VM from the inherited pages without copying them.
 
 use super::api::*;
-use crate::mem::{
-    Mem, MemAccess, MemMap, MAP_FIXED, MAP_NORESERVE, MAP_PRIVATE, MAP_SHARED, PROT_EXEC,
-    PROT_READ, PROT_WRITE,
-};
+use crate::mem::{Mem, MemAccess, MemMap, MAP_FIXED, PROT_EXEC, PROT_READ, PROT_WRITE};
 use crate::runtime::LINUX_ENOMEM;
 use crate::sys;
 
@@ -96,13 +93,32 @@ impl HvfMem {
         sys::host_page_size() as u64
     }
 
+    /// Advance the bump pointer by `len` host pages and return the old `next_ipa`,
+    /// refusing a wrap or a range past the stage-1 identity map.
+    fn bump(&mut self, len: u64) -> Result<u64, String> {
+        let ipa = self.next_ipa;
+        let Some(end) = ipa.checked_add(len) else {
+            return Err(format!("guest memory at {ipa:#x}+{len:#x} wraps"));
+        };
+        if end > IPA_BASE + IDENTITY_WINDOW {
+            return Err(format!(
+                "guest memory at {ipa:#x}..{end:#x} is past the stage-1 identity map"
+            ));
+        }
+        self.next_ipa = end;
+        Ok(ipa)
+    }
+
     /// Allocate `len` host pages and record them at `ipa`. Does not publish.
     fn carve(&mut self, ipa: u64, len: u64, prot: u64) -> Result<(), String> {
         if !len.is_multiple_of(self.page()) {
             return Err(format!("a region must be whole host pages ({len:#x})"));
         }
-        if let Some(r) = self.regions.iter().find(|r| r.ipa < ipa + len && r.ipa + r.len > ipa) {
-            return Err(format!("region {ipa:#x}..{:#x} overlaps {:#x}..{:#x}", ipa + len, r.ipa, r.ipa + r.len));
+        let Some(end) = ipa.checked_add(len) else {
+            return Err(format!("region {ipa:#x}+{len:#x} wraps"));
+        };
+        if let Some(r) = self.regions.iter().find(|r| r.ipa < end && r.ipa + r.len > ipa) {
+            return Err(format!("region {ipa:#x}..{end:#x} overlaps {:#x}..{:#x}", r.ipa, r.ipa + r.len));
         }
         let host = vm_allocate(len as usize)
             .map_err(|e| format!("hv_vm_allocate({len:#x}) failed: {e}"))?;
@@ -110,8 +126,8 @@ impl HvfMem {
         self.regions.sort_unstable_by_key(|r| r.ipa);
         // A fixed-address carve (brk heap, loaded image) must not be handed out again
         // by the next anonymous `map_guest`.
-        if ipa + len > self.next_ipa {
-            self.next_ipa = ipa + len;
+        if end > self.next_ipa {
+            self.next_ipa = end;
         }
         if self.live {
             self.publish(ipa, len, prot)?;
@@ -306,19 +322,13 @@ impl MemMap for HvfMem {
     }
 
     fn alloc(&mut self, len: usize) -> Result<u64, String> {
-        self.register_guest_range(self.next_ipa, self.next_ipa + len as u64);
-        let len = round_up(len as u64, self.page());
-        let ipa = self.next_ipa;
-        let Some(end) = ipa.checked_add(len) else {
-            return Err(format!("guest memory at {ipa:#x} wraps"));
-        };
-        if end > IPA_BASE + IDENTITY_WINDOW {
-            return Err(format!(
-                "guest memory at {ipa:#x}..{end:#x} is past the stage-1 identity map"
-            ));
-        }
-        self.next_ipa = end;
+        let raw_len = len as u64;
+        let len = round_up(raw_len, self.page());
+        let ipa = self.bump(len)?;
         self.carve(ipa, len, PROT_READ | PROT_WRITE)?;
+        // Recorded at guest granularity, like the native registry, and only once the
+        // carve succeeded so a failed alloc leaves no phantom mapping behind.
+        self.register_guest_range(ipa, ipa + raw_len);
         Ok(ipa)
     }
 
@@ -331,12 +341,12 @@ impl MemMap for HvfMem {
         let Some(end) = addr.checked_add(len as u64) else {
             return Err(format!("reserve({addr:#x}, {len:#x}) wraps"));
         };
-        self.register_guest_range(addr, end);
-        let len = round_up(len as u64, self.page());
         if !addr.is_multiple_of(self.page()) {
             return Err(format!("reserve({addr:#x}) is not page-aligned"));
         }
+        let len = round_up(len as u64, self.page());
         self.carve(addr, len, PROT_READ | PROT_WRITE)?;
+        self.register_guest_range(addr, end);
         Ok(addr)
     }
 
@@ -383,15 +393,12 @@ impl MemMap for HvfMem {
             }
             return Ok(addr);
         } else {
-            let ipa = self.next_ipa;
-            self.next_ipa += len;
-            ipa
+            self.bump(len)?
         };
         // `MAP_SHARED` and `MAP_PRIVATE` differ only for file-backed mappings, and cold
         // fills those in itself, so both are anonymous here.
-        let _ = (MAP_SHARED, MAP_PRIVATE, MAP_NORESERVE);
-        self.register_guest_range(ipa, ipa + raw_len);
         self.carve(ipa, len, prot)?;
+        self.register_guest_range(ipa, ipa + raw_len);
         Ok(ipa)
     }
 
