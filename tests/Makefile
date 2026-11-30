@@ -63,7 +63,7 @@ endif
 FREE_EXE := sum args brk badsys badptr bss align tp \
             threads threads3 threadsig tgkill settid \
             clonerefuse clonenested clonesettls clonedetached clonesettid \
-            crashthread wx sigfatal init dtinit \
+            crashthread wx sigfatal init dtinit partialfix \
             futexwait futexeagain futextimeout futexjoin futexrequeue \
             futexbitset futexwakeop syscalls clocks sysinfo \
             fsops timesys poll nosys fork exec execchild execwriter execpipe execfail
