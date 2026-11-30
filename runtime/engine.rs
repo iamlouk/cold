@@ -43,7 +43,7 @@ pub(crate) fn drive<E: Engine>(engine: &mut E, nr: u64, a: [u64; 6]) -> Resume {
         SysResult::Value(v) => Resume::Continue(v),
         // The borrow from `translate` is gone and `perform` runs without it: a blocking
         // op must not hold guest memory, or no other guest thread can make progress.
-        SysResult::Blocking(op) => {
+        SysResult::Blocking(mut op) => {
             let out = op.perform();
             Resume::Continue(engine.with_mem(|mem| commit(out, mem)))
         }

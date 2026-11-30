@@ -80,27 +80,29 @@ impl FsRoot {
     }
 
     /// Record the guest's working directory, given as the guest sees it. Joined onto the canonical
-    /// root, so `cwd` can strip it back off; `..` stops at the root.
+    /// root, so `cwd` can strip it back off; `..` stops at the root. Built in `cwd` in place: the
+    /// root prefix is copied, not cloned, because `cwd` is its own buffer.
     pub fn set_guest_cwd(&mut self, guest: &[u8]) {
-        let mut host = self.root.clone();
+        self.cwd.clear();
+        self.cwd.extend_from_slice(&self.root);
+        let root_len = self.root.len();
         for part in guest.split(|&b| b == b'/') {
             match part {
                 b"" | b"." => {}
                 b".." => {
-                    if host.len() > self.root.len() {
-                        let cut = host.iter().rposition(|&b| b == b'/').unwrap_or(0);
-                        host.truncate(cut.max(self.root.len()));
+                    if self.cwd.len() > root_len {
+                        let cut = self.cwd.iter().rposition(|&b| b == b'/').unwrap_or(0);
+                        self.cwd.truncate(cut.max(root_len));
                     }
                 }
                 _ => {
-                    if host.last() != Some(&b'/') {
-                        host.push(b'/');
+                    if self.cwd.last() != Some(&b'/') {
+                        self.cwd.push(b'/');
                     }
-                    host.extend_from_slice(part);
+                    self.cwd.extend_from_slice(part);
                 }
             }
         }
-        self.cwd = host;
     }
 
     /// Rewrite a NUL-terminated guest path into the NUL-terminated host path in `out`, returned
@@ -326,10 +328,11 @@ mod tests {
         let mut fs = FsRoot::new(mode, root.as_bytes());
         fs.set_cwd(cwd.as_bytes());
         let mut out = [0u8; GUEST_PATH_MAX];
-        let mut input = path.as_bytes().to_vec();
-        input.push(0);
-        let p = fs.resolve(&input, true, &mut out)?;
-        Ok(String::from_utf8(p.as_path().to_vec()).unwrap())
+        let mut input = [0u8; GUEST_PATH_MAX];
+        input[..path.len()].copy_from_slice(path.as_bytes());
+        input[path.len()] = 0;
+        let p = fs.resolve(&input[..path.len() + 1], true, &mut out)?;
+        Ok(String::from_utf8_lossy(p.as_path()).into_owned())
     }
 
     #[test]
@@ -383,9 +386,13 @@ mod tests {
     fn a_path_that_does_not_fit_is_named_too_long() {
         let fs = FsRoot::new(FsMode::Chroot, b"/r");
         let mut out = [0u8; 8];
-        let mut input = b"/aaaaaaaaaaaaaaaaaaaa".to_vec();
-        input.push(0);
-        assert_eq!(fs.resolve(&input, true, &mut out).unwrap_err(), LINUX_ENAMETOOLONG);
+        let mut input = [0u8; 32];
+        input[..21].copy_from_slice(b"/aaaaaaaaaaaaaaaaaaaa");
+        input[21] = 0;
+        assert_eq!(
+            fs.resolve(&input[..22], true, &mut out).unwrap_err(),
+            LINUX_ENAMETOOLONG
+        );
     }
 
     #[test]
@@ -409,7 +416,7 @@ mod tests {
         let fs = FsRoot::new(FsMode::Chroot, dir.as_os_str().as_bytes());
         let mut out = [0u8; GUEST_PATH_MAX];
         let p = fs.resolve(b"/link/x\0", true, &mut out).expect("resolve");
-        let got = String::from_utf8(p.as_path().to_vec()).unwrap();
+        let got = String::from_utf8_lossy(p.as_path()).into_owned();
         let want = format!("{}/sub/target/x", String::from_utf8_lossy(&fs.root));
         assert_eq!(got, want);
         let _ = std::fs::remove_dir_all(&dir);
@@ -429,7 +436,7 @@ mod tests {
         let fs = FsRoot::new(FsMode::Chroot, b"/");
         let mut out = [0u8; GUEST_PATH_MAX];
         let p = fs.resolve(b"/tmp/x\0", true, &mut out).unwrap();
-        let got = String::from_utf8(p.as_path().to_vec()).unwrap();
+        let got = String::from_utf8_lossy(p.as_path()).into_owned();
         assert!(got.starts_with('/'), "{got}");
         assert!(got.ends_with("/x"), "{got}");
         assert!(!got.starts_with("/tmp/"), "{got}");

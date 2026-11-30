@@ -103,10 +103,12 @@ pub(crate) fn guest_str(mem: &dyn Mem, addr: u64) -> Result<String, String> {
         let b = mem.bytes(at, 1)?[0];
         if b == 0 {
             // Strict, like `guest_string`: two different guest strings must never compare
-            // equal because both were mangled lossily.
-            return std::str::from_utf8(&out)
-                .map(|s| s.to_string())
-                .map_err(|_| format!("the string at {addr:#x} is not UTF-8"));
+            // equal because both were mangled lossily. `from_utf8` takes the buffer, so the
+            // string does not copy it a second time.
+            return match String::from_utf8(out) {
+                Ok(s) => Ok(s),
+                Err(_) => Err(format!("the string at {addr:#x} is not UTF-8")),
+            };
         }
         out.push(b);
     }
@@ -412,14 +414,14 @@ impl Process {
     /// next `dlopen` map a second, half-initialised copy. The group's maps are unlinked from
     /// `_dl_ns[0]`, so the namespace never describes a load that failed.
     pub(crate) fn abandon(&mut self, group: Range<usize>, mem: &mut dyn Mem) {
-        let _ = self.unlink_from_namespace(group.clone(), mem);
+        let _ = self.unlink_from_namespace(&group, mem);
         for img in &mut self.images[group] {
             img.map = 0;
         }
     }
 
     /// Unlink a failed group's maps from `_dl_ns[0]`'s list and decrement `_ns_nloaded`.
-    fn unlink_from_namespace(&self, group: Range<usize>, mem: &mut dyn Mem) -> Result<(), String> {
+    fn unlink_from_namespace(&self, group: &Range<usize>, mem: &mut dyn Mem) -> Result<(), String> {
         if self.rtld_global == 0 {
             return Ok(());
         }
@@ -428,7 +430,7 @@ impl Process {
             return Ok(());
         }
         let maps: Vec<u64> =
-            self.images[group].iter().map(|i| i.map).filter(|&m| m != 0).collect();
+            self.images[group.start..group.end].iter().map(|i| i.map).filter(|&m| m != 0).collect();
         if maps.is_empty() {
             return Ok(());
         }
@@ -460,17 +462,18 @@ impl Process {
         let start = self.images.len();
         self.images.push(Image::load(name, file, arch, mem)?);
         load_needed(&mut self.images, start..start + 1, &self.dirs, &self.root, arch, mem)?;
-        let group = start..self.images.len();
+        let end = self.images.len();
+        let group = start..end;
         let a = arch.make();
         // `Image::load` leaves `tls` empty; only `describe_tls` fills it. Without this the refusal
         // below never fires, and a `TPREL64` resolves against 0.
-        for img in &mut self.images[group.clone()] {
+        for img in &mut self.images[start..end] {
             img.describe_tls(&*a)?;
         }
         // A thread-local block would have to be placed relative to a thread pointer that is already
         // fixed, and a library built for the general-dynamic model reaches it through a DTV cold
         // does not build.
-        if self.images[group.clone()].iter().any(|i| i.tls.is_some()) {
+        if self.images[start..end].iter().any(|i| i.tls.is_some()) {
             return Err(format!(
                 "{name}: thread-local storage in a dlopen'd library is not supported"
             ));
@@ -484,7 +487,7 @@ impl Process {
             native_base: self.native_base,
             tp: self.tp,
         };
-        let (_, ifuncs) = relocate(&ctx, group.clone(), mem, &mut skipped)?;
+        let (_, ifuncs) = relocate(&ctx, start..end, mem, &mut skipped)?;
         if !skipped.is_empty() {
             return Err(format!("{name}: unsupported relocation type(s) {skipped:?}"));
         }
@@ -495,12 +498,12 @@ impl Process {
         let patch = !crate::hvf::active();
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         let patch = true;
-        patch_and_seal(&self.images, group.clone(), arch, mem, patch)?;
-        let inits = init_functions(&self.images, group.clone(), mem)?.run;
+        patch_and_seal(&self.images, start..end, arch, mem, patch)?;
+        let inits = init_functions(&self.images, start..end, mem)?.run;
         // Every image in the group gets its map, not just the one the guest named: a map left at 0
         // makes a later `dlopen` report a previous load failure.
         let mut maps = Vec::with_capacity(group.len());
-        for i in group.clone() {
+        for i in start..end {
             let (map, _) = build_link_map(&self.images[i], mem)?;
             self.images[i].map = map;
             maps.push(map);
