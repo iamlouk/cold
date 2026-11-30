@@ -28,10 +28,9 @@ pub const R_AARCH64_IRELATIVE: u32 = 1032;
 
 // Instruction encodings the loader patches (see load.rs).
 pub const AARCH64_SVC0: u32 = 0xD400_0001; // svc #0
-/// The `brk` immediate the loader rewrites every `svc #0` into, and emulates the
-/// syscall from a SIGTRAP handler. A register trampoline (`blr x16`) cannot work:
-/// x16/x17 are scratch registers real guests use for their own tail calls.
-/// The immediate tells our traps apart from a guest's own `brk #0` (`a_crash()`).
+/// The `brk` immediate every `svc #0` is rewritten into. The immediate tells our
+/// traps apart from a guest's own `brk #0`; a `blr x16` trampoline cannot work
+/// because x16/x17 are guest scratch registers.
 pub const BRK_SYSCALL: u16 = 0x100;
 /// The `brk` range the loader's own call stubs use: `BRK_LOADER + i` is `dlfcn` hook `i`.
 pub const BRK_LOADER: u16 = 0x200;
@@ -80,31 +79,23 @@ pub const INSN_SIZE: usize = 4;
 /// A literal-pool entry: `ldr` (literal) loads 64 bits.
 const LITERAL_SIZE: usize = 8;
 
-/// LDR (literal) 64-bit: `ldr x<rt>, <byte_off>` (byte_off must be 4-aligned).
+/// LDR (literal) 64-bit: `ldr x<rt>, <byte_off>` (byte_off must be instruction-aligned).
 fn ldr_literal(rt: u32, byte_off: i64) -> u32 {
-    debug_assert!(byte_off % 4 == 0);
-    let imm19 = ((byte_off / 4) as u32) & 0x7_ffff;
+    let insn = INSN_SIZE as i64;
+    debug_assert!(byte_off % insn == 0);
+    let imm19 = ((byte_off / insn) as u32) & 0x7_ffff;
     0x5800_0000 | (imm19 << 5) | rt
 }
 
-/// The stub every new guest thread starts on.
-///
-/// It traps, and the trap handler installs the register file the parent had at
-/// `clone`: a *copy* of the parent's registers, with x0 zeroed and sp replaced by
-/// the stack the parent asked for. glibc's `clone` wrapper depends on it.
-/// The second `brk` is unreachable; it reports a returning stub as a trap.
+/// The stub every new guest thread starts on: trap, and the handler installs the
+/// register file the parent had at `clone` (a copy, x0 zeroed, sp replaced) —
+/// glibc's `clone` wrapper depends on it. The second `brk` reports a returning stub.
 pub const THREAD_STUB_WORDS: [u32; 2] = [brk(BRK_THREAD_START), brk(0)];
 
-/// The entry stub: install the guest stack pointer, run the image's initialisers,
-/// then branch to `entry`.
-///
-/// The initialisers run *here* rather than from the loader because they are guest
-/// code: they may execute `svc`, so the rewrite and the SIGTRAP handler must
-/// already be in place.
-///
-/// `TPIDR_EL0` is left alone: the guest reads its thread pointer from the `adrp`
-/// that `patch_thread_pointer` substituted for `mrs`, and writing it would hand
-/// the guest's TLS block to the SIGTRAP handler's allocator.
+/// Install the guest stack pointer, run the image's initialisers, branch to `entry`.
+/// Initialisers run here, not in the loader, because they are guest code that may
+/// `svc` — the rewrite and SIGTRAP handler must already be in place. `TPIDR_EL0`
+/// is left alone: the SIGTRAP handler allocates on it.
 pub fn entry_stub(entry: u64, sp: u64, inits: &[u64], early_init: Option<u64>) -> Vec<u8> {
     /// `ldr` + `mov` for sp, `ldr` + `blr` per initialiser, `mov x0, 0` and
     /// `ldr` + `br` for the entry. An `early_init` call adds `mov x0, #1`, `ldr`, `blr`.
@@ -170,9 +161,8 @@ pub fn entry_stub(entry: u64, sp: u64, inits: &[u64], early_init: Option<u64>) -
     out
 }
 
-/// The thread control block: two pointers, `TP[0]` the dynamic thread vector and
-/// `TP[8]` reserved. Variant-1 TLS puts the static block after it.
-/// `TP[0]` is the DTV, not a self-pointer — that is x86-64's variant-2 layout.
+/// The thread control block: `TP[0]` the DTV, `TP[8]` reserved; variant-1 TLS puts
+/// the static block after it. `TP[0]` is the DTV, not a self-pointer (that is x86-64).
 pub const AARCH64_TCB_SIZE: u64 = 2 * 8;
 
 /// `mrs x<rt>, tpidr_el0` and `msr tpidr_el0, x<rt>`; the register is the low five bits.
@@ -203,39 +193,36 @@ fn page_delta(pc: u64, target: u64) -> Option<i64> {
         .map(|d| d / ADRP_PAGE as i64)
 }
 
-/// Rewrite every `mrs x<rt>, tpidr_el0` in `code` into `brk #(BRK_TPIDR + rt)`,
-/// and every `msr tpidr_el0, x<rt>` into `brk #(BRK_TPIDR_SET + rt)`.
-///
-/// macOS reserves `TPIDR_EL0`: the kernel restores its own value whenever the
-/// thread is rescheduled, so a guest reading it gets a small integer instead of
-/// its thread pointer. The pointer is per thread, so the trap carries the register
-/// in its immediate instead. `rt == 31` is `xzr`, so both forms become a `nop`.
-///
-/// The trap reads the thread-local slot (see `runtime::current_tp`), not the runtime lock.
+/// Rewrite every `mrs x<rt>, tpidr_el0` into `brk #(BRK_TPIDR + rt)` and every
+/// `msr tpidr_el0, x<rt>` into `brk #(BRK_TPIDR_SET + rt)`. macOS reserves
+/// `TPIDR_EL0` (the kernel restores its own value on reschedule), so the pointer
+/// is per thread and the trap carries the register in its immediate; the trap
+/// reads the thread-local slot, not the runtime lock.
 pub fn patch_thread_pointer(code: &mut [u8]) -> usize {
+    patch_words(code, |word| {
+        let rt = word & 0x1f;
+        match word & 0xffff_ffe0 {
+            // `rt == 31` is `xzr`: there is no slot to fill, so both become a `nop`.
+            AARCH64_MRS_TPIDR_EL0 => Some(if rt == 31 { AARCH64_NOP } else { brk(BRK_TPIDR + rt as u16) }),
+            AARCH64_MSR_TPIDR_EL0 => {
+                Some(if rt == 31 { AARCH64_NOP } else { brk(BRK_TPIDR_SET + rt as u16) })
+            }
+            _ => None,
+        }
+    })
+}
+
+/// Rewrite every 4-byte word `f` maps to a replacement; returns the count. A
+/// trailing partial word is left alone.
+fn patch_words(code: &mut [u8], mut f: impl FnMut(u32) -> Option<u32>) -> usize {
     let mut patched = 0;
     let mut off = 0usize;
     while off + INSN_SIZE <= code.len() {
         let word = u32::from_le_bytes(code[off..off + INSN_SIZE].try_into().unwrap());
-        let rt = word & 0x1f;
-        let new = if word & 0xffff_ffe0 == AARCH64_MRS_TPIDR_EL0 {
-            if rt == 31 {
-                AARCH64_NOP
-            } else {
-                brk(BRK_TPIDR + rt as u16)
-            }
-        } else if word & 0xffff_ffe0 == AARCH64_MSR_TPIDR_EL0 {
-            if rt == 31 {
-                AARCH64_NOP
-            } else {
-                brk(BRK_TPIDR_SET + rt as u16)
-            }
-        } else {
-            off += INSN_SIZE;
-            continue;
-        };
-        code[off..off + INSN_SIZE].copy_from_slice(&new.to_le_bytes());
-        patched += 1;
+        if let Some(new) = f(word) {
+            code[off..off + INSN_SIZE].copy_from_slice(&new.to_le_bytes());
+            patched += 1;
+        }
         off += INSN_SIZE;
     }
     patched
@@ -272,8 +259,9 @@ pub fn loader_stub(imm: u16) -> [u32; LOADER_STUB_WORDS] {
 pub const NATIVE_STUB_WORDS: usize = 4;
 
 pub fn native_stub(shim: u64) -> [u32; NATIVE_STUB_WORDS] {
+    // The literal sits after the two code words.
     [
-        ldr_literal(16, 8),
+        ldr_literal(16, 2 * INSN_SIZE as i64),
         br_x(16),
         shim as u32,
         (shim >> 32) as u32,
@@ -285,27 +273,14 @@ pub fn native_stub(shim: u64) -> [u32; NATIVE_STUB_WORDS] {
 /// TODO: this scans every 4-byte word, so a literal pool or jump table that happens
 /// to encode `svc #0` is rewritten too.
 pub fn patch_syscalls(code: &mut [u8]) -> usize {
-    let mut patched = 0;
-    let mut off = 0usize;
-    while off + INSN_SIZE <= code.len() {
-        let word = u32::from_le_bytes(code[off..off + INSN_SIZE].try_into().unwrap());
-        if word == AARCH64_SVC0 {
-            code[off..off + INSN_SIZE].copy_from_slice(&brk(BRK_SYSCALL).to_le_bytes());
-            patched += 1;
-        }
-        off += INSN_SIZE;
-    }
-    patched
+    patch_words(code, |word| (word == AARCH64_SVC0).then(|| brk(BRK_SYSCALL)))
 }
 
-/// Neutralize glibc's `pthread_self` under backends where cold cannot intercept it
-/// (HVF): glibc's aarch64 `pthread_self` is `mrs x0, tpidr_el0; sub x0, x0, #0x740;
-/// ret` — it returns `struct pthread` (TP - 0x740), not TP. On native cold intercepts
-/// the symbol and returns TP; under HVF the guest runs unmodified, so the `sub` is
-/// patched to `nop` and `pthread_self()` returns TP, matching `mrs tpidr_el0`.
-///
-/// `code` is the function's own bytes (a few instructions). Returns how many sites
-/// were patched (0 or 1).
+/// Under HVF cold cannot intercept the `pthread_self` symbol, so glibc's own
+/// `mrs x0, tpidr_el0; sub x0, x0, #0x740; ret` — which returns `struct pthread`
+/// (TP - 0x740), not TP — gets its `sub` patched to a `nop`, making it return TP
+/// like the native interception does. `code` is the function's own bytes.
+/// Returns how many sites were patched (0 or 1).
 pub fn patch_pthread_self(code: &mut [u8]) -> usize {
     let mut patched = 0;
     let mut off = 0usize;
@@ -570,7 +545,7 @@ mod tests {
     /// must not trap.
     #[test]
     fn patch_thread_pointer_turns_a_read_into_xzr_into_a_nop() {
-        let mut code = (AARCH64_MRS_TPIDR_EL0 | 31).to_le_bytes().to_vec();
+        let mut code = (AARCH64_MRS_TPIDR_EL0 | 31).to_le_bytes();
         assert_eq!(patch_thread_pointer(&mut code), 1);
         assert_eq!(word(&code, 0), AARCH64_NOP);
     }
@@ -579,7 +554,7 @@ mod tests {
     /// it must not trap either.
     #[test]
     fn patch_thread_pointer_turns_a_write_of_xzr_into_a_nop() {
-        let mut code = (AARCH64_MSR_TPIDR_EL0 | 31).to_le_bytes().to_vec();
+        let mut code = (AARCH64_MSR_TPIDR_EL0 | 31).to_le_bytes();
         assert_eq!(patch_thread_pointer(&mut code), 1);
         assert_eq!(word(&code, 0), AARCH64_NOP);
     }
@@ -664,5 +639,48 @@ mod tests {
         assert_eq!(mov_sp_x(0), 0x9100_001F); // mov sp, x0
         assert_eq!(br_x(9), 0xD61F_0120); // br x9
         assert_eq!(br_x(1), 0xD61F_0020); // br x1
+    }
+
+    /// glibc's `pthread_self` is `mrs x0, tpidr_el0; sub x0, x0, #imm; ret`: the
+    /// `sub` (the struct-pthread offset) must go, the `mrs` and `ret` must stay.
+    #[test]
+    fn patch_pthread_self_nops_only_the_sub() {
+        // mrs x0, tpidr_el0 = 0xD53BD040 ; sub x0, x0, #0x740 = 0xD10E8400 ; ret
+        let mut code = Vec::new();
+        for w in [AARCH64_MRS_TPIDR_EL0, 0xD10E_8400, AARCH64_RET] {
+            code.extend_from_slice(&w.to_le_bytes());
+        }
+        assert_eq!(patch_pthread_self(&mut code), 1);
+        assert_eq!(word(&code, 0), AARCH64_MRS_TPIDR_EL0, "mrs must survive");
+        assert_eq!(word(&code, 1), AARCH64_NOP, "the sub must become a nop");
+        assert_eq!(word(&code, 2), AARCH64_RET, "ret must survive");
+
+        // A lone `sub` without the `mrs` is not pthread_self.
+        let mut code = 0xD10E_8400u32.to_le_bytes();
+        assert_eq!(patch_pthread_self(&mut code), 0);
+        assert_eq!(word(&code, 0), 0xD10E_8400);
+    }
+
+    /// The stub tail-calls the shim address from its literal: word 0 loads x16 from
+    /// the literal after the code, word 1 is `br x16` (`blr` would clobber x30).
+    #[test]
+    fn native_stub_loads_and_tail_calls_the_shim() {
+        let shim = 0x1_2345_6789_abcd_u64;
+        let stub = native_stub(shim);
+        assert_eq!(stub.len(), NATIVE_STUB_WORDS);
+        let bytes: Vec<u8> = stub.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(ldr_target(&bytes, 0), 2 * INSN_SIZE, "the literal is after the code");
+        assert_eq!(quad(&bytes, ldr_target(&bytes, 0)), shim);
+        assert_eq!(stub[1], 0xD61F_0200, "br x16, not blr (which sets x30)");
+    }
+
+    /// A trailing partial word is not an instruction and must be left alone.
+    #[test]
+    fn patch_syscalls_leaves_a_trailing_partial_word_alone() {
+        let mut code = AARCH64_SVC0.to_le_bytes().to_vec();
+        code.push(0xAB); // half an instruction
+        assert_eq!(patch_syscalls(&mut code), 1);
+        assert_eq!(word(&code, 0), brk(BRK_SYSCALL));
+        assert_eq!(&code[4..], &[0xAB]);
     }
 }

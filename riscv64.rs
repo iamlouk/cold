@@ -22,6 +22,8 @@ pub const R_RISCV_IRELATIVE: u32 = 58;
 /// `auipc`'s 20-bit page offset: the delta rounded to the nearest page.
 const HI20_ROUND: i64 = 0x800;
 const PAGE_SHIFT: i64 = 12;
+/// Every rv64 instruction is 4 bytes; a call pair is `auipc` at `p`, `jalr` at `p+4`.
+const INSN_SIZE: u64 = 4;
 
 /// `None` when the rounding would overflow, which a top-bit-set symbol value can do.
 fn hi20(delta: i64) -> Option<i64> {
@@ -112,8 +114,13 @@ impl Arch for Riscv64 {
                 }
                 let auipc = read_u32(image, r.p)?;
                 write_u32(image, r.p, (auipc & 0xfff) | (((hi as u32) & 0xf_ffff) << 12))?;
-                let jalr = read_u32(image, r.p + 4)?;
-                write_u32(image, r.p + 4, (jalr & 0x000f_ffff) | (((lo as u32) & 0xfff) << 20))
+                // `r.p + INSN_SIZE` is checked: `p` comes from the file via `r_offset`.
+                let jalr_at = r
+                    .p
+                    .checked_add(INSN_SIZE)
+                    .ok_or_else(|| format!("call place {:#x} overflows", r.p))?;
+                let jalr = read_u32(image, jalr_at)?;
+                write_u32(image, jalr_at, (jalr & 0x000f_ffff) | (((lo as u32) & 0xfff) << 20))
             }
             // Relaxation hints, not relocations: a non-relaxing linker must ignore both.
             R_RISCV_ALIGN | R_RISCV_RELAX => Ok(()),
@@ -175,7 +182,7 @@ mod tests {
     /// Bits 6:0 are the opcode and bits 14:12 the width, so mask the immediate.
     #[test]
     fn lo12_s_keeps_the_store_opcode() {
-        let mut image = SD_A0_0_SP.to_le_bytes().to_vec();
+        let mut image = SD_A0_0_SP.to_le_bytes();
         let r = reloc(R_RISCV_PCREL_LO12_S, 0, 0, 0, Some(0x801));
         Riscv64.apply(&r, &mut image).unwrap();
         let insn = u32::from_le_bytes(image[..4].try_into().unwrap());
@@ -187,7 +194,7 @@ mod tests {
     /// The I-type immediate is bits 31:20; opcode, funct3, rs1 and rd live below it.
     #[test]
     fn lo12_i_keeps_the_load_operands() {
-        let mut image = LD_A0_0_SP.to_le_bytes().to_vec();
+        let mut image = LD_A0_0_SP.to_le_bytes();
         let r = reloc(R_RISCV_PCREL_LO12_I, 0, 0, 0, Some(0x801));
         Riscv64.apply(&r, &mut image).unwrap();
         let insn = u32::from_le_bytes(image[..4].try_into().unwrap());
@@ -236,11 +243,11 @@ mod tests {
     /// Every RISC-V assembler emits these, so a non-relaxing linker must ignore them.
     #[test]
     fn relaxation_hints_are_ignored() {
-        let mut image = vec![0u8; 4];
+        let mut image = [0u8; 4];
         for rtype in [R_RISCV_ALIGN, R_RISCV_RELAX] {
             Riscv64.apply(&reloc(rtype, 0, 0, 0, None), &mut image).unwrap();
         }
-        assert_eq!(image, vec![0u8; 4]);
+        assert_eq!(image, [0u8; 4]);
     }
 
     #[test]
@@ -254,5 +261,32 @@ mod tests {
     fn a_place_past_the_image_is_an_error() {
         let e = Riscv64.apply(&reloc(R_RISCV_64, 0, 0, 0x100, None), &mut [0u8; 8]).unwrap_err();
         assert!(e.contains("out of bounds"), "{e}");
+    }
+
+    /// `r_offset` comes from the file: a call pair at the top of the address space
+    /// must be an error, not `p + 4` wrapping back to a low offset.
+    #[test]
+    fn a_call_at_the_top_of_the_address_space_is_an_error() {
+        let e = Riscv64
+            .apply(&reloc(R_RISCV_CALL, 0, 0, u64::MAX - 3, None), &mut [0u8; 8])
+            .unwrap_err();
+        assert!(e.contains("out of bounds") || e.contains("overflows"), "{e}");
+        let e = Riscv64
+            .apply(&reloc(R_RISCV_CALL, 0, 0, u64::MAX, None), &mut [0u8; 8])
+            .unwrap_err();
+        assert!(e.contains("out of bounds") || e.contains("overflows"), "{e}");
+    }
+
+    /// `R_RISCV_CALL_PLT` has the same encoding as `R_RISCV_CALL`.
+    #[test]
+    fn call_plt_encodes_like_call() {
+        let mut a = [0u8; 8];
+        let mut b = [0u8; 8];
+        a[0..4].copy_from_slice(&0x0000_0097u32.to_le_bytes()); // auipc ra, 0
+        a[4..8].copy_from_slice(&0x0000_80e7u32.to_le_bytes()); // jalr ra, 0(ra)
+        b.copy_from_slice(&a);
+        Riscv64.apply(&reloc(R_RISCV_CALL, 0x1234, 0, 0, None), &mut a).unwrap();
+        Riscv64.apply(&reloc(R_RISCV_CALL_PLT, 0x1234, 0, 0, None), &mut b).unwrap();
+        assert_eq!(a, b);
     }
 }

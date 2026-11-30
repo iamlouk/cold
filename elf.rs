@@ -616,13 +616,13 @@ mod tests {
             assert!(parse_ehdr(&w.buf[..cut]).is_err(), "{cut} bytes was accepted");
         }
         // The magic alone is not enough: the class and the byte order are checked
-        // before anything is read at an offset.
-        let mut bad = w.buf.clone();
-        bad[4] = 1; // ELFCLASS32
-        assert!(parse_ehdr(&bad).is_err());
-        let mut bad = w.buf.clone();
-        bad[5] = 2; // ELFDATA2MSB
-        assert!(parse_ehdr(&bad).is_err());
+        // before anything is read at an offset. Mutate in place and restore, so
+        // there is no copy to keep alive.
+        w.buf[4] = 1; // ELFCLASS32
+        assert!(parse_ehdr(&w.buf).is_err());
+        w.buf[4] = ELFCLASS64;
+        w.buf[5] = 2; // ELFDATA2MSB
+        assert!(parse_ehdr(&w.buf).is_err());
     }
 
     #[test]
