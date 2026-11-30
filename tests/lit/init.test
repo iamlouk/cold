@@ -26,8 +26,8 @@
 ; RUN: %cold inspect %fixtures/dtinit.elf | %FileCheck %s --check-prefix=INIT_DT_INIT_INSPECT
 ; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/dtinit.elf | %FileCheck %s --check-prefix=INIT_DT_INIT_EXEC
 
-; INIT_DT_INIT_INSPECT: DT_INIT 0x{{[0-9a-f]+}}
 ; INIT_DT_INIT_INSPECT-NOT: DT_INIT_ARRAY
+; INIT_DT_INIT_INSPECT: DT_INIT 0x{{[0-9a-f]+}}
 
 ; INIT_DT_INIT_EXEC: IS
 ; INIT_DT_INIT_EXEC: initialisers: 1

@@ -72,8 +72,8 @@
 ; The link step on its own: a RELR table and no RELA table at all, which is the
 ; point of packing them.
 ; RELR_INSPECT: DT_RELR
-; RELR_INSPECT: DT_RELRSZ 0x18
 ; RELR_INSPECT-NOT: DT_RELA
+; RELR_INSPECT: DT_RELRSZ 0x18
 
 ; Every pointer resolved, in order. The guest writes before the loader prints
 ; its report, so these come first. The first line proves the address word was

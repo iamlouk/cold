@@ -7,7 +7,7 @@
 ; RUN: mkdir -p %t.d
 ; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/args.elf hello 2>&1 | %FileCheck %s --check-prefix=ARGS_AUXV_AARCH64
 
-; ARGS_AUXV_AARCH64: hello
+; ARGS_AUXV_AARCH64: {{^}}hello{{$}}
 ; ARGS_AUXV_AARCH64: guest exit code: 2
 
 ; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/args.elf 2>&1 | %FileCheck %s --check-prefix=ARGS_AUXV_AARCH64_NOARG

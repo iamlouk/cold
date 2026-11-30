@@ -19,7 +19,7 @@
 
 ; `--verbose 1` is the report, and the status is still the guest's.
 ; RUN: sh -c '%cold run --verbose 1 %fixtures/args.elf hello 2>&1; echo "exit=$?"' | %FileCheck %s --check-prefix=REPORT
-; REPORT: hello
+; REPORT: {{^}}hello{{$}}
 ; REPORT: arch:            aarch64
 ; REPORT: guest exit code: 2
 ; REPORT: exit=2
@@ -27,8 +27,8 @@
 ; A load that does not run has no guest output to protect, so the report is on
 ; unless it is asked for silence.
 ; RUN: %cold load %fixtures/args.elf | %FileCheck %s --check-prefix=LOADONLY
-; LOADONLY: arch:            aarch64
 ; LOADONLY-NOT: guest exit code
+; LOADONLY: arch:            aarch64
 ; RUN: sh -c 'test -z "$(%cold load --verbose 0 %fixtures/args.elf)"'
 
 ; `--verbose 2` names each syscall and says it was trapped.
