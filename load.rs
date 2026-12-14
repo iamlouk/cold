@@ -225,47 +225,68 @@ impl Image {
         self.loads().map(|p| p.vaddr + p.memsz).max().unwrap_or(0) - self.min_vaddr()
     }
 
-    /// How many entries the dynsym table has: `DT_HASH`'s `nchain`, or
-    /// `DT_GNU_HASH` by walking the longest bucket chain. "It ends where DT_STRTAB
-    /// starts" is wrong — `.gnu.version` sits between them.
+    /// How many entries the dynsym table has. `DT_HASH`'s `nchain` is exact, but
+    /// `DT_GNU_HASH` only indexes *defined* symbols, so its bucket walk undershoots
+    /// when the last entries are undefined imports — which every PIE has. The table
+    /// itself is bounded by the next dynamic table after it: linkers place `.dynstr`
+    /// (GNU ld) or `.gnu.version` (lld) immediately after `.dynsym`, so the smallest
+    /// `(DT_* - DT_SYMTAB) / SYM_SIZE` over the address-valued dynamic entries is a
+    /// tight upper bound (the strtab-adjacency technique). Assumes the usual layout:
+    /// the DT_* values are file offsets (vaddr == offset in the first `PT_LOAD`) and
+    /// no dynamic table overlaps `.dynsym`.
     fn dynsym_count(&self, d: &DynInfo) -> Result<u64, String> {
-        if d.hash != 0 {
+        let hash_count = if d.hash != 0 {
             // SysV hash: nbucket, nchain, then the tables. nchain is the count.
             let mut r = Reader::at(self.file, d.hash as usize);
             let _nbucket = r.u32()?;
-            return Ok(r.u32()? as u64);
-        }
-        if d.gnu_hash == 0 {
+            r.u32()? as u64
+        } else if d.gnu_hash != 0 {
+            let mut r = Reader::at(self.file, d.gnu_hash as usize);
+            let nbuckets = r.u32()? as u64;
+            let symoffset = r.u32()? as u64;
+            let bloom_size = r.u32()? as u64;
+            let _bloom_shift = r.u32()?;
+            // Skip the bloom filter, then read the buckets.
+            let buckets_at = d.gnu_hash + 16 + bloom_size * 8;
+            let mut max_sym = 0u64;
+            for i in 0..nbuckets {
+                let mut b = Reader::at(self.file, (buckets_at + i * 4) as usize);
+                max_sym = max_sym.max(b.u32()? as u64);
+            }
+            if max_sym < symoffset {
+                symoffset
+            } else {
+                // Walk the chain of the highest bucket until its terminator bit is set.
+                let chains_at = buckets_at + nbuckets * 4;
+                let mut i = max_sym - symoffset;
+                loop {
+                    let mut c = Reader::at(self.file, (chains_at + i * 4) as usize);
+                    if c.u32()? & 1 != 0 {
+                        break symoffset + i + 1;
+                    }
+                    i += 1;
+                }
+            }
+        } else {
             return Err(format!(
                 "{}: no DT_HASH or DT_GNU_HASH, so the dynsym count is unknown",
                 self.name
             ));
-        }
-        let mut r = Reader::at(self.file, d.gnu_hash as usize);
-        let nbuckets = r.u32()? as u64;
-        let symoffset = r.u32()? as u64;
-        let bloom_size = r.u32()? as u64;
-        let _bloom_shift = r.u32()?;
-        // Skip the bloom filter, then read the buckets.
-        let buckets_at = d.gnu_hash + 16 + bloom_size * 8;
-        let mut max_sym = 0u64;
-        for i in 0..nbuckets {
-            let mut b = Reader::at(self.file, (buckets_at + i * 4) as usize);
-            max_sym = max_sym.max(b.u32()? as u64);
-        }
-        if max_sym < symoffset {
-            return Ok(symoffset);
-        }
-        // Walk the chain of the highest bucket until its terminator bit is set.
-        let chains_at = buckets_at + nbuckets * 4;
-        let mut i = max_sym - symoffset;
-        loop {
-            let mut c = Reader::at(self.file, (chains_at + i * 4) as usize);
-            if c.u32()? & 1 != 0 {
-                return Ok(symoffset + i + 1);
+        };
+        // Tightest bound from the dynamic tables that follow the symtab. Tables never
+        // overlap `.dynsym`, so each gap is at least the real count; the nearest one
+        // is exact when it sits right after the table (the usual layout).
+        let mut bound = u64::MAX;
+        for a in [
+            d.strtab, d.rela, d.jmprel, d.relr, d.init, d.init_array, d.hash, d.gnu_hash,
+            d.versym, d.verneed, d.verdef,
+        ] {
+            if a > d.symtab {
+                bound = bound.min((a - d.symtab) / SYM_SIZE as u64);
             }
-            i += 1;
         }
+        let bound = if bound == u64::MAX { 0 } else { bound };
+        Ok(hash_count.max(bound))
     }
 
     /// The `.dynsym` table, in file order.
@@ -1961,6 +1982,127 @@ mod tests {
     /// One defined global symbol, for the scope tests.
     fn global_sym(name: &'static str, value: u64) -> DynSym {
         DynSym { name, value, size: 0, stype: 0, bind: STB_GLOBAL, defined: true }
+    }
+
+    /// A `DynInfo` with only the fields `dynsym_count` reads.
+    fn dyninfo(symtab: u64, strtab: u64, hash: u64, gnu_hash: u64) -> DynInfo {
+        DynInfo {
+            needed: Vec::new(),
+            symtab,
+            strtab,
+            rela: 0,
+            relasz: 0,
+            jmprel: 0,
+            pltrelsz: 0,
+            init: 0,
+            init_array: 0,
+            init_arraysz: 0,
+            hash,
+            gnu_hash,
+            relr: 0,
+            relrsz: 0,
+            flags_1: 0,
+            versym: 0,
+            verneed: 0,
+            verneednum: 0,
+            verdef: 0,
+            verdefnum: 0,
+        }
+    }
+
+    fn put_u32(file: &mut [u8], at: usize, v: u32) {
+        file[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// A PIE's last `.dynsym` entries are undefined imports, which `.gnu.hash` never
+    /// indexes, so the bucket walk stops at symoffset; the strtab-adjacency bound must
+    /// win. Layout: gnu.hash at 0x40 whose single bucket names sym 1 with a terminated
+    /// chain (walk derives 2), then 5 syms at 0x100 — two defined, three imports —
+    /// with the strtab immediately after them.
+    #[test]
+    fn dynsym_count_covers_undefined_imports_beyond_the_gnu_hash_walk() {
+        const GNU_HASH: usize = 0x40;
+        const SYMTAB: usize = 0x100;
+        const TOTAL: u64 = 5;
+        let strtab = (SYMTAB + TOTAL as usize * SYM_SIZE) as u64;
+        let names = b"\0foo\0bar\0imp1\0imp2\0imp3\0";
+        let mut file = vec![0u8; strtab as usize + names.len()];
+        put_u32(&mut file, GNU_HASH, 1); // nbuckets
+        put_u32(&mut file, GNU_HASH + 4, 1); // symoffset
+        put_u32(&mut file, GNU_HASH + 8, 1); // bloom_size
+        put_u32(&mut file, GNU_HASH + 12, 0); // bloom_shift
+        put_u32(&mut file, GNU_HASH + 24, 1); // bucket[0] = sym 1 (bloom occupies +16..+24)
+        put_u32(&mut file, GNU_HASH + 28, 1); // chain[0] terminated -> the walk yields 2
+        for i in 0..TOTAL as usize {
+            let at = SYMTAB + i * SYM_SIZE;
+            let (name, shndx) = match i {
+                0 => (1, 1),            // "foo", defined
+                1 => (5, 1),            // "bar", defined
+                2 => (9, SHN_UNDEF),    // "imp1"
+                3 => (14, SHN_UNDEF),   // "imp2"
+                _ => (19, SHN_UNDEF),   // "imp3"
+            };
+            file[at..at + 4].copy_from_slice(&(name as u32).to_le_bytes());
+            file[at + 6..at + 8].copy_from_slice(&shndx.to_le_bytes());
+        }
+        file[strtab as usize..].copy_from_slice(names);
+        let d = dyninfo(SYMTAB as u64, strtab, 0, GNU_HASH as u64);
+        let mut img = image("t", file, 0, 0, strtab + names.len() as u64);
+        assert_eq!(img.dynsym_count(&d).unwrap(), TOTAL);
+        img.dyninfo = Some(d);
+        let syms = img.parse_dynsyms().unwrap();
+        assert_eq!(syms.len() as u64, TOTAL, "the imports must parse too");
+        assert!(syms[..2].iter().all(|s| s.defined));
+        assert!(syms[2..].iter().all(|s| !s.defined));
+        assert_eq!(syms[4].name, "imp3");
+    }
+
+    /// `DT_HASH`'s nchain and the strtab bound are maxed, and a strtab that does not
+    /// follow the symtab contributes nothing rather than underflowing.
+    #[test]
+    fn dynsym_count_takes_the_max_of_nchain_and_the_strtab_bound() {
+        const SYMTAB: u64 = 0x100;
+        const HASH: usize = 0x40;
+        const TOTAL: u64 = 5;
+        let strtab = SYMTAB + TOTAL * SYM_SIZE as u64;
+        let mk = |nchain: u32| {
+            let mut file = vec![0u8; strtab as usize + 8];
+            put_u32(&mut file, HASH, 7); // nbucket
+            put_u32(&mut file, HASH + 4, nchain);
+            image("t", file, 0, 0, strtab + 8)
+        };
+        // nchain 3 < strtab bound 5: the bound wins.
+        let img = mk(3);
+        assert_eq!(img.dynsym_count(&dyninfo(SYMTAB, strtab, HASH as u64, 0)).unwrap(), TOTAL);
+        // nchain 7 > strtab bound 5: nchain is exact, the bound must not shrink it.
+        let img = mk(7);
+        assert_eq!(img.dynsym_count(&dyninfo(SYMTAB, strtab, HASH as u64, 0)).unwrap(), 7);
+        // strtab before symtab: no bound, nchain stands alone.
+        let img = mk(3);
+        assert_eq!(img.dynsym_count(&dyninfo(SYMTAB, 0x80, HASH as u64, 0)).unwrap(), 3);
+    }
+
+    /// lld's layout puts `.gnu.version` between `.dynsym` and `.dynstr`, so the strtab
+    /// gap alone would overcount and parse garbage; the nearest following dynamic
+    /// table bounds the symtab instead.
+    #[test]
+    fn dynsym_count_uses_the_nearest_following_table_not_just_strtab() {
+        const GNU_HASH: usize = 0x40;
+        const SYMTAB: usize = 0x100;
+        const TOTAL: u64 = 5;
+        let versym = (SYMTAB + TOTAL as usize * SYM_SIZE) as u64; // right after the symtab
+        let strtab = versym + 0x40; // .gnu.hash and friends in between
+        let mut file = vec![0u8; strtab as usize + 8];
+        put_u32(&mut file, GNU_HASH, 1); // nbuckets
+        put_u32(&mut file, GNU_HASH + 4, 1); // symoffset
+        put_u32(&mut file, GNU_HASH + 8, 1); // bloom_size
+        put_u32(&mut file, GNU_HASH + 24, 1); // bucket[0] = sym 1
+        put_u32(&mut file, GNU_HASH + 28, 1); // chain[0] terminated -> the walk yields 2
+        let img = image("t", file, 0, 0, strtab + 8);
+        let mut d = dyninfo(SYMTAB as u64, strtab, 0, GNU_HASH as u64);
+        d.versym = versym;
+        // The strtab gap alone would give (0x140)/24 = 8; the versym bound gives 5.
+        assert_eq!(img.dynsym_count(&d).unwrap(), TOTAL);
     }
 
     /// `DT_RELR` packs `R_*_RELATIVE` into a bitmap: an even word is an address, an odd
