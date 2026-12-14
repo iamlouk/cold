@@ -312,8 +312,10 @@ fn darwin_rlimit(resource: u64) -> Option<i32> {
 
 /// Translate the one Linux `AT_*` flag a syscall takes into Darwin's. One flag, named by the
 /// caller, rather than a table keyed on the value: `AT_EACCESS` and `AT_REMOVEDIR` are both `0x200`
-/// on Linux. Any other bit is `EINVAL`.
+/// on Linux. Any other bit is `EINVAL` — except `AT_NO_AUTOMOUNT`, which is accepted and dropped:
+/// macOS has no automounts, so the flag cannot change what the host does.
 pub(crate) fn host_at_flag(flags: u64, linux: u64, darwin: i32) -> Result<i32, u64> {
+    let flags = flags & !LINUX_AT_NO_AUTOMOUNT;
     if flags & !linux != 0 {
         return Err(LINUX_EINVAL);
     }
@@ -547,7 +549,6 @@ pub(crate) const UNSUPPORTED_SYSCALLS: &[(u64, &str)] = &[
     (288, "pkey_mprotect"),
     (289, "pkey_alloc"),
     (290, "pkey_free"),
-    (291, "statx"),
     (292, "io_pgetevents"),
     (294, "kexec_file_load"),
     (424, "pidfd_send_signal"),
@@ -663,6 +664,254 @@ pub(crate) fn write_stat(mem: &mut dyn Mem, addr: u64, st: &sys::DarwinStat) -> 
     }
 }
 
+/// Linux aarch64's `struct statx` (asm-generic): 256 bytes, `stx_mask` first and four
+/// 16-byte timestamps after `stx_attributes_mask`.
+pub(crate) const STATX_SIZE: usize = 256;
+pub(crate) const STATX_OFF_MASK: usize = 0;
+pub(crate) const STATX_OFF_BLKSIZE: usize = 4;
+pub(crate) const STATX_OFF_NLINK: usize = 16;
+pub(crate) const STATX_OFF_UID: usize = 20;
+pub(crate) const STATX_OFF_GID: usize = 24;
+pub(crate) const STATX_OFF_MODE: usize = 28;
+pub(crate) const STATX_OFF_INO: usize = 32;
+pub(crate) const STATX_OFF_SIZE: usize = 40;
+pub(crate) const STATX_OFF_BLOCKS: usize = 48;
+pub(crate) const STATX_OFF_ATIME: usize = 64;
+pub(crate) const STATX_OFF_BTIME: usize = 80;
+pub(crate) const STATX_OFF_CTIME: usize = 96;
+pub(crate) const STATX_OFF_MTIME: usize = 112;
+pub(crate) const STATX_OFF_RDEV_MAJOR: usize = 128;
+pub(crate) const STATX_OFF_RDEV_MINOR: usize = 132;
+pub(crate) const STATX_OFF_DEV_MAJOR: usize = 136;
+pub(crate) const STATX_OFF_DEV_MINOR: usize = 140;
+/// `stx_mask` bits for the fields cold fills: everything in `struct stat` plus the birth time,
+/// which Darwin always has.
+pub(crate) const STATX_BASIC_STATS: u32 = 0x7ff;
+pub(crate) const STATX_BTIME: u32 = 0x800;
+
+/// Linux's `MKDEV` split of a `dev_t`: major in bits 8..20, minor in bits 0..8 and 12..32.
+pub(crate) const DEV_MAJOR_SHIFT: u64 = 8;
+pub(crate) const DEV_MAJOR_MASK: u64 = 0xfff;
+pub(crate) const DEV_MINOR_LOW_MASK: u64 = 0xff;
+pub(crate) const DEV_MINOR_HIGH_MASK: u64 = 0xffff_ff00;
+pub(crate) const DEV_MINOR_HIGH_SHIFT: u64 = 12;
+
+pub(crate) fn gnu_dev_major(dev: u64) -> u32 {
+    ((dev >> DEV_MAJOR_SHIFT) & DEV_MAJOR_MASK) as u32
+}
+
+pub(crate) fn gnu_dev_minor(dev: u64) -> u32 {
+    ((dev & DEV_MINOR_LOW_MASK) | ((dev >> DEV_MINOR_HIGH_SHIFT) & DEV_MINOR_HIGH_MASK)) as u32
+}
+
+/// Rebuild the guest's `struct statx` from Darwin's `struct stat`. The mask argument is ignored:
+/// cold fills every basic field, so it reports `STATX_BASIC_STATS | STATX_BTIME` back.
+pub(crate) fn write_statx(mem: &mut dyn Mem, addr: u64, st: &sys::DarwinStat) -> SysResult {
+    let mut out = [0u8; STATX_SIZE];
+    let mut put = |off: usize, bytes: &[u8]| out[off..off + bytes.len()].copy_from_slice(bytes);
+    put(STATX_OFF_MASK, &(STATX_BASIC_STATS | STATX_BTIME).to_le_bytes());
+    put(STATX_OFF_BLKSIZE, &(st.st_blksize as u32).to_le_bytes());
+    // `stx_attributes` stays zero: no STATX_ATTR_* bit is derivable from a Darwin `stat`.
+    put(STATX_OFF_NLINK, &st.st_nlink.to_le_bytes());
+    put(STATX_OFF_UID, &st.st_uid.to_le_bytes());
+    put(STATX_OFF_GID, &st.st_gid.to_le_bytes());
+    put(STATX_OFF_MODE, &st.st_mode.to_le_bytes());
+    put(STATX_OFF_INO, &st.st_ino.to_le_bytes());
+    put(STATX_OFF_SIZE, &st.st_size.to_le_bytes());
+    put(STATX_OFF_BLOCKS, &st.st_blocks.to_le_bytes());
+    for (off, ts) in [
+        (STATX_OFF_ATIME, &st.st_atimespec),
+        (STATX_OFF_BTIME, &st.st_birthtimespec),
+        (STATX_OFF_CTIME, &st.st_ctimespec),
+        (STATX_OFF_MTIME, &st.st_mtimespec),
+    ] {
+        put(off, &ts.tv_sec.to_le_bytes());
+        put(off + 8, &(ts.tv_nsec as u32).to_le_bytes());
+    }
+    put(STATX_OFF_RDEV_MAJOR, &gnu_dev_major(st.st_rdev as u64).to_le_bytes());
+    put(STATX_OFF_RDEV_MINOR, &gnu_dev_minor(st.st_rdev as u64).to_le_bytes());
+    put(STATX_OFF_DEV_MAJOR, &gnu_dev_major(st.st_dev as u64).to_le_bytes());
+    put(STATX_OFF_DEV_MINOR, &gnu_dev_minor(st.st_dev as u64).to_le_bytes());
+    match mem.copy_to(addr, &out) {
+        Ok(()) => SysResult::Value(0),
+        Err(_) => SysResult::Value(errno(LINUX_EFAULT)),
+    }
+}
+
+/// Linux aarch64's `struct termios` (glibc's NCCS=32 layout): 60 bytes, `tcflag_t`/`speed_t`
+/// 4-byte, `c_line` at 16, `c_cc` at 17.
+pub(crate) const LINUX_TERMIOS_SIZE: usize = 60;
+pub(crate) const TERMIOS_OFF_IFLAG: usize = 0;
+pub(crate) const TERMIOS_OFF_OFLAG: usize = 4;
+pub(crate) const TERMIOS_OFF_CFLAG: usize = 8;
+pub(crate) const TERMIOS_OFF_LFLAG: usize = 12;
+pub(crate) const TERMIOS_OFF_CC: usize = 17;
+pub(crate) const TERMIOS_OFF_ISPEED: usize = 52;
+pub(crate) const TERMIOS_OFF_OSPEED: usize = 56;
+
+/// One flag bit on each side, as `(linux, darwin)` pairs, from the two systems' `termbits.h`.
+/// Bits with no counterpart on the other side are dropped: this is a read-only report, so a
+/// dropped bit loses information but cannot change the host's terminal.
+pub(crate) const TERMIOS_IFLAG_MAP: &[(u32, u64)] = &[
+    (0x1, 0x1),       // IGNBRK
+    (0x2, 0x2),       // BRKINT
+    (0x4, 0x4),       // IGNPAR
+    (0x8, 0x8),       // PARMRK
+    (0x10, 0x10),     // INPCK
+    (0x20, 0x20),     // ISTRIP
+    (0x40, 0x40),     // INLCR
+    (0x80, 0x80),     // IGNCR
+    (0x100, 0x100),   // ICRNL
+    // No IUCLC: Darwin's 0x200 is IXON, and Linux's IUCLC has no Darwin bit.
+    (0x400, 0x200),   // IXON
+    (0x800, 0x800),   // IXANY
+    (0x1000, 0x400),  // IXOFF
+    (0x2000, 0x2000), // IMAXBEL
+    (0x4000, 0x4000), // IUTF8
+];
+pub(crate) const TERMIOS_OFLAG_MAP: &[(u32, u64)] = &[
+    (0x1, 0x1),     // OPOST
+    (0x4, 0x2),     // ONLCR
+    (0x8, 0x10),    // OCRNL
+    (0x10, 0x20),   // ONOCR
+    (0x20, 0x40),   // ONLRET
+    (0x40, 0x80),   // OFILL
+    (0x80, 0x20000), // OFDEL; the NLDLY..FFDLY delay fields only matter for writes
+];
+pub(crate) const TERMIOS_CFLAG_MAP: &[(u32, u64)] = &[
+    (0x40, 0x400),       // CSTOPB
+    (0x80, 0x800),       // CREAD
+    (0x100, 0x1000),     // PARENB
+    (0x200, 0x2000),     // PARODD
+    (0x400, 0x4000),     // HUPCL
+    (0x800, 0x8000),     // CLOCAL
+    (0x8000_0000, 0x3_0000), // CRTSCTS
+];
+pub(crate) const TERMIOS_LFLAG_MAP: &[(u32, u64)] = &[
+    (0x1, 0x80),         // ISIG
+    (0x2, 0x100),        // ICANON
+    (0x8, 0x8),          // ECHO
+    (0x10, 0x2),         // ECHOE
+    (0x20, 0x4),         // ECHOK
+    (0x40, 0x10),        // ECHONL
+    (0x80, 0x8000_0000), // NOFLSH
+    (0x100, 0x40_0000),  // TOSTOP
+    (0x200, 0x40),       // ECHOCTL
+    (0x400, 0x20),       // ECHOPRT
+    (0x800, 0x1),        // ECHOKE
+    (0x1000, 0x80_0000), // FLUSHO
+    (0x4000, 0x2000_0000), // PENDIN
+    (0x8000, 0x400),     // IEXTEN
+    (0x1_0000, 0x800),   // EXTPROC
+];
+/// `c_cc` index on each side, as `(linux, darwin)` pairs. Linux's `VSWTC` has no Darwin slot.
+pub(crate) const TERMIOS_CC_MAP: &[(usize, usize)] = &[
+    (0, 8),   // VINTR
+    (1, 9),   // VQUIT
+    (2, 3),   // VERASE
+    (3, 5),   // VKILL
+    (4, 0),   // VEOF
+    (5, 17),  // VTIME
+    (6, 16),  // VMIN
+    (8, 12),  // VSTART
+    (9, 13),  // VSTOP
+    (10, 10), // VSUSP
+    (11, 1),  // VEOL
+    (12, 6),  // VREPRINT
+    (13, 15), // VDISCARD
+    (14, 4),  // VWERASE
+    (15, 14), // VLNEXT
+    (16, 2),  // VEOL2
+];
+/// `(linux B* constant, rate)`: Darwin's `B*` constants are the rates themselves, Linux's are
+/// indices into this table.
+pub(crate) const TERMIOS_BAUD_MAP: &[(u32, u32)] = &[
+    (0x0, 0), // B0
+    (0x1, 50),
+    (0x2, 75),
+    (0x3, 110),
+    (0x4, 134),
+    (0x5, 150),
+    (0x6, 200),
+    (0x7, 300),
+    (0x8, 600),
+    (0x9, 1200),
+    (0xa, 1800),
+    (0xb, 2400),
+    (0xc, 4800),
+    (0xd, 9600),
+    (0xe, 19200),
+    (0xf, 38400),
+    (0x1001, 57600),
+    (0x1002, 115200),
+    (0x1003, 230400),
+    (0x1004, 460800),
+    (0x1005, 500000),
+    (0x1006, 576000),
+    (0x1007, 921600),
+    (0x1008, 1000000),
+    (0x1009, 1152000),
+    (0x100a, 1500000),
+    (0x100b, 2000000),
+    (0x100c, 2500000),
+    (0x100d, 3000000),
+    (0x100e, 3500000),
+    (0x100f, 4000000),
+];
+/// `CSIZE` is a two-bit field, not a flag, so it is mapped by value. Darwin's `CS5` is zero like
+/// Linux's, so only the other three need names.
+pub(crate) const DARWIN_CS_SIZE: u64 = 0x300;
+pub(crate) const DARWIN_CS6: u64 = 0x100;
+pub(crate) const DARWIN_CS7: u64 = 0x200;
+pub(crate) const DARWIN_CS8: u64 = 0x300;
+pub(crate) const LINUX_CS6: u32 = 0x10;
+pub(crate) const LINUX_CS7: u32 = 0x20;
+pub(crate) const LINUX_CS8: u32 = 0x30;
+/// `B0`, the index an unknown rate reports as.
+pub(crate) const LINUX_B0: u32 = 0;
+
+/// Translate a Darwin `termios` into the guest's 60-byte Linux one, for read-only `TCGETS`.
+pub(crate) fn linux_termios_bytes(t: &sys::DarwinTermios) -> [u8; LINUX_TERMIOS_SIZE] {
+    fn map_flags(map: &[(u32, u64)], darwin: u64) -> u32 {
+        let mut out = 0;
+        for (linux, darwin_bit) in map {
+            if darwin & darwin_bit != 0 {
+                out |= linux;
+            }
+        }
+        out
+    }
+    let mut out = [0u8; LINUX_TERMIOS_SIZE];
+    let mut put = |off: usize, bytes: &[u8]| out[off..off + bytes.len()].copy_from_slice(bytes);
+    put(TERMIOS_OFF_IFLAG, &map_flags(TERMIOS_IFLAG_MAP, t.c_iflag).to_le_bytes());
+    put(TERMIOS_OFF_OFLAG, &map_flags(TERMIOS_OFLAG_MAP, t.c_oflag).to_le_bytes());
+    let csize = match t.c_cflag & DARWIN_CS_SIZE {
+        DARWIN_CS6 => LINUX_CS6,
+        DARWIN_CS7 => LINUX_CS7,
+        DARWIN_CS8 => LINUX_CS8,
+        _ => 0, // CS5 is zero on both
+    };
+    let rate = t.c_ospeed as u32;
+    let baud = TERMIOS_BAUD_MAP
+        .iter()
+        .find(|(_, r)| *r == rate)
+        .map(|(b, _)| *b)
+        .unwrap_or(LINUX_B0);
+    put(
+        TERMIOS_OFF_CFLAG,
+        &(csize | map_flags(TERMIOS_CFLAG_MAP, t.c_cflag) | baud).to_le_bytes(),
+    );
+    put(TERMIOS_OFF_LFLAG, &map_flags(TERMIOS_LFLAG_MAP, t.c_lflag).to_le_bytes());
+    // Linux's speed fields hold the rate, like Darwin's.
+    put(TERMIOS_OFF_ISPEED, &(t.c_ispeed as u32).to_le_bytes());
+    put(TERMIOS_OFF_OSPEED, &(t.c_ospeed as u32).to_le_bytes());
+    // Darwin has no `c_line`, so it stays zero.
+    for (linux, darwin) in TERMIOS_CC_MAP {
+        out[TERMIOS_OFF_CC + linux] = t.c_cc[*darwin];
+    }
+    out
+}
+
 /// What an exec target is, from its first bytes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ImageKind {
@@ -677,7 +926,15 @@ enum ImageKind {
 /// Classify `path` by its magic bytes. `arch` is the guest's arch; `None` before load.
 fn classify_image(path: &str, arch: Option<crate::arch::ArchKind>) -> ImageKind {
     let mut hdr = [0u8; 20];
-    if sys::read_at_path(path.as_ref(), &mut hdr).is_err() {
+    // `openat` reads the path to its NUL, and a `&str`'s bytes have none: copy it into a
+    // NUL-terminated buffer first. Reading past the end is UB that only *sometimes* fails —
+    // it depends on the byte the allocator happens to put after the string.
+    let mut nbuf = [0u8; PATH_BUF];
+    if path.len() + 1 > nbuf.len() {
+        return ImageKind::NotExecutable;
+    }
+    nbuf[..path.len()].copy_from_slice(path.as_bytes());
+    if sys::read_at_path(&nbuf[..path.len() + 1], &mut hdr).is_err() {
         return ImageKind::NotExecutable;
     }
     if &hdr[..4] == b"\x7fELF" {
@@ -1003,13 +1260,18 @@ impl Process {
     /// refuse the rest. The five below take a plain `int`, a `struct winsize` (four `unsigned
     /// short`s on both), or nothing at all, so only the request number has to be translated.
     ///
-    /// `TCGETS`/`TCSETS` are deliberately not among them: `struct termios` differs in size, flag
-    /// bits, baud rates and `c_cc` order, and a half-translated one would silently change the
-    /// terminal. `ENOTTY` is the fallback, as on Linux.
+    /// `TCGETS`/`TCGETS2` are forwarded read-only, with the host's `struct termios` translated
+    /// into the guest's (see `linux_termios_bytes`); on a non-terminal the host itself refuses
+    /// with `ENOTTY`, which is passed through. `TCSETS`/`TCSETSW`/`TCSETSF` (0x5402..=0x5404)
+    /// stay refused: a translated *write* could silently change the host's terminal, and a
+    /// half-translated one is worse than none. `ENOTTY` is the fallback, as on Linux.
     pub(crate) fn ioctl(&mut self, fd: u64, request: u64, arg: u64, mem: &mut dyn Mem) -> SysResult {
         let Some(host) = self.host_fd(fd) else {
             return SysResult::Value(errno(LINUX_EBADF));
         };
+        if request == LINUX_TCGETS || request == LINUX_TCGETS2 {
+            return self.tcgets(host, arg, mem);
+        }
         let (host_request, kind) = match request {
             LINUX_TIOCGWINSZ => (sys::TIOCGWINSZ, IoctlArg::Out(WINSIZE_SIZE)),
             LINUX_FIONREAD => (sys::FIONREAD, IoctlArg::Out(INT_SIZE)),
@@ -1042,6 +1304,19 @@ impl Process {
                 SysResult::Value(0)
             }
             Err(e) => SysResult::Value(guest_errno(e)),
+        }
+    }
+
+    /// `TCGETS`/`TCGETS2`: the host's terminal attributes, translated into the guest's
+    /// `struct termios`. Read-only, so this is what makes `isatty()` able to return true.
+    fn tcgets(&mut self, host: i32, arg: u64, mem: &mut dyn Mem) -> SysResult {
+        let tio = match sys::tcgeta_fd(host) {
+            Ok(t) => t,
+            Err(e) => return SysResult::Value(guest_errno(e)),
+        };
+        match mem.copy_to(arg, &linux_termios_bytes(&tio)) {
+            Ok(()) => SysResult::Value(0),
+            Err(_) => SysResult::Value(errno(LINUX_EFAULT)),
         }
     }
 
@@ -1475,6 +1750,40 @@ impl Process {
                 };
                 match sys::fstatat_path_flags(host_dir, path, host_flags) {
                     Ok(st) => write_stat(mem, buf, &st),
+                    Err(e) => SysResult::Value(guest_errno(e)),
+                }
+            }
+            // `statx`: the same host `fstatat` as `newfstatat`, into the 256-byte `statx`
+            // layout. `AT_NO_AUTOMOUNT` is accepted and dropped by `host_at_flag`.
+            LINUX_SYS_STATX => {
+                let (dirfd, path, flags, buf) = (a[0], a[1], a[2], a[4]);
+                let mut pbuf = [0u8; PATH_BUF];
+                let path = match guest_path(self.fs(), mem, path, flags & LINUX_AT_SYMLINK_NOFOLLOW == 0, &mut pbuf) {
+                    Ok(p) => p,
+                    Err(e) => return SysResult::Value(errno(e)),
+                };
+                if path.len() == 1 && flags & LINUX_AT_EMPTY_PATH != 0 {
+                    let Some(host) = self.host_fd(dirfd) else {
+                        return SysResult::Value(errno(LINUX_EBADF));
+                    };
+                    return match sys::fstat_fd(host) {
+                        Ok(st) => write_statx(mem, buf, &st),
+                        Err(e) => SysResult::Value(guest_errno(e)),
+                    };
+                }
+                let Some(host_dir) = self.host_dirfd(dirfd) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
+                let host_flags = match host_at_flag(
+                    flags & !LINUX_AT_EMPTY_PATH,
+                    LINUX_AT_SYMLINK_NOFOLLOW,
+                    sys::AT_SYMLINK_NOFOLLOW,
+                ) {
+                    Ok(f) => f,
+                    Err(e) => return SysResult::Value(errno(e)),
+                };
+                match sys::fstatat_path_flags(host_dir, path, host_flags) {
+                    Ok(st) => write_statx(mem, buf, &st),
                     Err(e) => SysResult::Value(guest_errno(e)),
                 }
             }

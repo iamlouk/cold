@@ -4,21 +4,21 @@
 ; %t.root and chroots the guest into that, so the shared sysroot is never
 ; written. Run from a fresh checkout with `tests/fetch-real-binaries.sh` first.
 ;
-; What this pins today (main 86bd094):
+; What this pins today (r11-b1 + r11-b2 merged):
 ;  * the binaries whose .gnu.hash reaches their last .dynsym entry (wc grep sed
 ;    sort tar, and ls dir vdir dircolors) load and mostly run on the native
 ;    backend; wc also runs to completion on hvf.
 ;  * every Debian PIE now loads: Image::dynsym_count (load.rs) takes the max of
-;    the .gnu.hash walk and (DT_STRTAB - DT_SYMTAB) / sizeof(Elf64_Sym), so the
+;    the .gnu.hash walk and the nearest dynamic table after .dynsym, so the
 ;    trailing undefined imports the hash never indexes are covered too.
 ;    cat echo head mv true run to completion (native and hvf); cp trips a
 ;    statx gap ("replaced while being copied"), rm an EBADF on unlink, and
 ;    vim.tiny a glibc assertion on the missing AT_MINSIGSTKSZ auxv — syscall
-;    layer gaps (lane B2), no longer load failures.
-;  * ls does reach the syscall layer and then fails: statx answers ENOSYS and
-;    the newfstatat fallback carries AT_NO_AUTOMOUNT, which host_at_flag
-;    (runtime/syscall.rs) refuses with EINVAL. The TCGETS ioctl it issues first
-;    (0x5401) is refused with ENOTTY by Process::ioctl.
+;    layer gaps, no longer load failures.
+;  * ls runs to completion on the native backend: statx (291) is answered from
+;    the host fstatat, AT_NO_AUTOMOUNT is accepted and dropped (macOS has no
+;    automounts), and TCGETS (0x5401) is forwarded read-only, so isatty() can
+;    return true on a real terminal.
 ;  * under hvf, ls dies with a guest data abort right after the second brk;
 ;    the real error is masked at teardown by "hv_vm_destroy failed: HV_BUSY".
 ;
@@ -66,17 +66,19 @@
 ; SORTO-NEXT: {{^}}c{{$}}
 ; SORTO-NOT: {{.}}
 
-; ---- ls: loads, reaches the syscall layer, then fails on statx/AT_NO_AUTOMOUNT ----
+; ---- ls: runs to completion now that statx, AT_NO_AUTOMOUNT and TCGETS work ----
 
-; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --env PATH=/usr/bin --verbose 1 %t.root/usr/bin/ls /etc 2>&1 | %FileCheck %s --check-prefix=LSFAIL
-; LSFAIL: cannot access '/etc': Invalid argument
-; LSFAIL: guest exit code: 2
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --env PATH=/usr/bin --verbose 1 %t.root/usr/bin/ls /etc 2>&1 | %FileCheck %s --check-prefix=LS
+; LS: {{^}}motd{{$}}
+; LS: guest exit code: 0
 
-; The per-syscall trace pins the two refusals: statx -> ENOSYS warning, and the
-; TCGETS ioctl (0x5401) that Process::ioctl answers with ENOTTY.
-; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --env PATH=/usr/bin --verbose 2 %t.root/usr/bin/ls /etc 2>&1 | %FileCheck %s --check-prefix=LSWARN
-; LSWARN: [svc] brk ioctl(0x1, 0x5401
-; LSWARN: warning: statx: no Darwin equivalent, returning ENOSYS
+; The per-syscall trace pins that ls's statx call carries AT_NO_AUTOMOUNT
+; (0x800) and is answered, not warned about; the TCGETS ioctl it issues first
+; is still forwarded (off a tty the host itself answers ENOTTY).
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --env PATH=/usr/bin --verbose 2 %t.root/usr/bin/ls /etc 2>&1 | %FileCheck %s --check-prefix=LSTRACE
+; LSTRACE: [svc] brk ioctl(0x1, 0x5401
+; LSTRACE: [svc] brk statx({{.*}}, 0x800
+; LSTRACE-NOT: warning: statx: no Darwin equivalent, returning ENOSYS
 
 ; ---- binaries that used to die at load with "dynsym index N out of range" ----
 ; They all load now; what is pinned is where each gets to in the syscall layer.

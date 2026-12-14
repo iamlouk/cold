@@ -802,6 +802,107 @@ fn the_statfs_layout_is_linuxs() {
     assert_eq!(i32::from_le_bytes(out[60..64].try_into().unwrap()), 8);
 }
 
+/// `struct statx` is 256 bytes on asm-generic, and a field at the wrong offset is a wrong
+/// answer, not a crash — same reason as the `statfs` test above.
+#[test]
+fn the_statx_layout_is_linuxs() {
+    let mut mem = HostMem;
+    let page = mem.alloc(STATX_SIZE).expect("alloc");
+    let st = sys::DarwinStat {
+        st_dev: 0x1_0203,
+        st_mode: sys::S_IFREG | 0o644,
+        st_nlink: 2,
+        st_ino: 0x1122_3344_5566_7788,
+        st_uid: 501,
+        st_gid: 20,
+        st_rdev: 0x5_0607,
+        st_atimespec: sys::Timespec { tv_sec: 11, tv_nsec: 12 },
+        st_mtimespec: sys::Timespec { tv_sec: 21, tv_nsec: 22 },
+        st_ctimespec: sys::Timespec { tv_sec: 31, tv_nsec: 32 },
+        st_birthtimespec: sys::Timespec { tv_sec: 41, tv_nsec: 42 },
+        st_size: 4096,
+        st_blocks: 8,
+        st_blksize: 4096,
+        st_flags: 0,
+        st_gen: 0,
+        st_lspare: 0,
+        st_qspare: [0; 2],
+    };
+    assert!(matches!(write_statx(&mut mem, page, &st), SysResult::Value(0)));
+    let out = mem.bytes(page, STATX_SIZE).expect("read");
+    let u32at = |o: usize| u32::from_le_bytes(out[o..o + 4].try_into().unwrap());
+    let u64at = |o: usize| u64::from_le_bytes(out[o..o + 8].try_into().unwrap());
+    assert_eq!(u32at(STATX_OFF_MASK), STATX_BASIC_STATS | STATX_BTIME);
+    assert_eq!(u32at(STATX_OFF_BLKSIZE), 4096);
+    assert_eq!(u32at(STATX_OFF_NLINK), 2);
+    assert_eq!(u32at(STATX_OFF_UID), 501);
+    assert_eq!(u32at(STATX_OFF_GID), 20);
+    assert_eq!(u32::from(u16::from_le_bytes(out[STATX_OFF_MODE..STATX_OFF_MODE + 2].try_into().unwrap())), u32::from(sys::S_IFREG | 0o644));
+    assert_eq!(u64at(STATX_OFF_INO), 0x1122_3344_5566_7788);
+    assert_eq!(u64at(STATX_OFF_SIZE), 4096);
+    assert_eq!(u64at(STATX_OFF_BLOCKS), 8);
+    assert_eq!(u64at(STATX_OFF_ATIME), 11);
+    assert_eq!(u32at(STATX_OFF_ATIME + 8), 12);
+    assert_eq!(u64at(STATX_OFF_BTIME), 41);
+    assert_eq!(u64at(STATX_OFF_CTIME), 31);
+    assert_eq!(u64at(STATX_OFF_MTIME), 21);
+    // `MKDEV`: major in bits 8..20, minor in 0..8 and 12..32.
+    assert_eq!(u32at(STATX_OFF_DEV_MAJOR), gnu_dev_major(0x1_0203));
+    assert_eq!(u32at(STATX_OFF_DEV_MINOR), gnu_dev_minor(0x1_0203));
+    assert_eq!(u32at(STATX_OFF_RDEV_MAJOR), gnu_dev_major(0x5_0607));
+    assert_eq!(u32at(STATX_OFF_RDEV_MINOR), gnu_dev_minor(0x5_0607));
+}
+
+/// `AT_NO_AUTOMOUNT` is accepted and dropped on this host (macOS has no automounts), and any
+/// other unknown bit is still `EINVAL`.
+#[test]
+fn at_no_automount_is_accepted_and_dropped() {
+    assert_eq!(host_at_flag(LINUX_AT_NO_AUTOMOUNT, LINUX_AT_SYMLINK_NOFOLLOW, 1), Ok(0));
+    assert_eq!(
+        host_at_flag(
+            LINUX_AT_NO_AUTOMOUNT | LINUX_AT_SYMLINK_NOFOLLOW,
+            LINUX_AT_SYMLINK_NOFOLLOW,
+            sys::AT_SYMLINK_NOFOLLOW
+        ),
+        Ok(sys::AT_SYMLINK_NOFOLLOW)
+    );
+    assert_eq!(host_at_flag(0x10000, LINUX_AT_SYMLINK_NOFOLLOW, 1), Err(LINUX_EINVAL));
+}
+
+/// The flag bits, the `c_cc` indices and the baud rate all live at different places on the
+/// two systems, so a pass-through would report wrong values. Pin the ones a terminal's
+/// default settings actually use.
+#[test]
+fn the_termios_translation_maps_flags_cc_and_baud() {
+    let mut t = sys::DarwinTermios {
+        c_iflag: 0x100 | 0x200 | 0x4000, // ICRNL | IXON | IUTF8
+        c_oflag: 0x1 | 0x2,              // OPOST | ONLCR
+        c_cflag: 0x300 | 0x800 | 0x30000, // CS8 | CREAD | CRTSCTS
+        c_lflag: 0x80 | 0x100 | 0x8,    // ISIG | ICANON | ECHO
+        c_cc: [0; sys::DARWIN_NCCS],
+        c_ispeed: 9600,
+        c_ospeed: 9600,
+    };
+    t.c_cc[8] = 3; // VINTR
+    t.c_cc[16] = 1; // VMIN
+    let out = linux_termios_bytes(&t);
+    let u32at = |o: usize| u32::from_le_bytes(out[o..o + 4].try_into().unwrap());
+    assert_eq!(u32at(TERMIOS_OFF_IFLAG), 0x100 | 0x400 | 0x4000, "ICRNL IXON IUTF8");
+    assert_eq!(u32at(TERMIOS_OFF_OFLAG), 0x1 | 0x4, "OPOST ONLCR");
+    assert_eq!(u32at(TERMIOS_OFF_CFLAG), 0x30 | 0x80 | 0x8000_0000 | 0xd, "CS8 CREAD CRTSCTS B9600");
+    assert_eq!(u32at(TERMIOS_OFF_LFLAG), 0x1 | 0x2 | 0x8, "ISIG ICANON ECHO");
+    assert_eq!(out[16], 0, "c_line: Darwin has none, so it stays zero");
+    assert_eq!(out[TERMIOS_OFF_CC], 3, "VINTR");
+    assert_eq!(out[TERMIOS_OFF_CC + 6], 1, "VMIN");
+    assert_eq!(u32at(TERMIOS_OFF_ISPEED), 9600);
+    assert_eq!(u32at(TERMIOS_OFF_OSPEED), 9600);
+    // A rate neither side names reports as B0 rather than a made-up index.
+    t.c_ospeed = 12345;
+    let out = linux_termios_bytes(&t);
+    let u32at = |o: usize| u32::from_le_bytes(out[o..o + 4].try_into().unwrap());
+    assert_eq!(u32at(TERMIOS_OFF_CFLAG) & 0x100f, LINUX_B0);
+}
+
 /// Every number in the unsupported table has to be a real Linux syscall
 /// number, and none of them may also be implemented: a duplicate would make the
 /// arm unreachable and the table a lie.
@@ -832,6 +933,7 @@ fn the_unsupported_table_is_disjoint_from_the_implemented_ones() {
         LINUX_SYS_PIPE2,
         LINUX_SYS_PRCTL,
         LINUX_SYS_STATFS,
+        LINUX_SYS_STATX,
         LINUX_SYS_UTIMENSAT,
     ] {
         assert!(

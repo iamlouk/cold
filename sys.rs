@@ -1394,11 +1394,37 @@ pub fn setsid_host() -> Result<u64, i32> {
 
 /// Darwin's request numbers for the `ioctl`s cold forwards. Measured, not guessed: Linux and Darwin
 /// share no value here, and neither side `_IOC`-encodes these requests.
+pub const TIOCGETA: u64 = 0x40487413;
 pub const TIOCGWINSZ: u64 = 0x40087468;
 pub const FIONREAD: u64 = 0x4004667f;
 pub const FIONBIO: u64 = 0x8004667e;
 pub const FIOCLEX: u64 = 0x20006601;
 pub const FIONCLEX: u64 = 0x20006602;
+
+/// Darwin arm64's `struct termios`: 72 bytes. `tcflag_t`/`speed_t` are 8-byte here (4-byte on
+/// Linux), `NCCS` is 20 (32 there), and there is no `c_line` field.
+pub const DARWIN_NCCS: usize = 20;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DarwinTermios {
+    pub c_iflag: u64,
+    pub c_oflag: u64,
+    pub c_cflag: u64,
+    pub c_lflag: u64,
+    pub c_cc: [u8; DARWIN_NCCS],
+    pub c_ispeed: u64,
+    pub c_ospeed: u64,
+}
+
+/// `ioctl(fd, TIOCGETA, ...)`: the host's terminal attributes.
+pub fn tcgeta_fd(fd: i32) -> Result<DarwinTermios, i32> {
+    let mut t: DarwinTermios = unsafe { std::mem::zeroed() };
+    if unsafe { ioctl(fd, TIOCGETA, &mut t as *mut DarwinTermios as *mut c_void) } != 0 {
+        return Err(last_errno());
+    }
+    Ok(t)
+}
 
 /// `ioctl` with an argument buffer, or `None` for a request that takes none. The buffer *is* the
 /// argument, not a pointer to it: `FIONBIO` takes an `int`, `TIOCGWINSZ` a `winsize`.
@@ -1690,5 +1716,19 @@ mod tests {
         assert_eq!(offset_of!(DarwinStat, st_gen), 120);
         assert_eq!(offset_of!(DarwinStat, st_lspare), 124);
         assert_eq!(offset_of!(DarwinStat, st_qspare), 128);
+    }
+
+    /// `TIOCGETA` writes into this struct, so a wrong layout is memory corruption. The offsets
+    /// come from a C harness; the padding after `c_cc` is what makes it 72 and not 64.
+    #[test]
+    fn darwin_termios_matches_the_platform() {
+        assert_eq!(size_of::<DarwinTermios>(), 72);
+        assert_eq!(offset_of!(DarwinTermios, c_iflag), 0);
+        assert_eq!(offset_of!(DarwinTermios, c_oflag), 8);
+        assert_eq!(offset_of!(DarwinTermios, c_cflag), 16);
+        assert_eq!(offset_of!(DarwinTermios, c_lflag), 24);
+        assert_eq!(offset_of!(DarwinTermios, c_cc), 32);
+        assert_eq!(offset_of!(DarwinTermios, c_ispeed), 56);
+        assert_eq!(offset_of!(DarwinTermios, c_ospeed), 64);
     }
 }
