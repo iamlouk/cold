@@ -12,29 +12,6 @@
 #define O_CREAT 0o100
 #define O_TRUNC 0o1000
 
-// Linux's `struct stat`, 128 bytes. The whole thing, not just the fields this
-// fixture reads: `fstat` writes all of it, and a short struct is a buffer
-// overflow that lands on whatever the compiler put next.
-struct stat_min {
-    u64 st_dev;
-    u64 st_ino;
-    u32 st_mode;
-    u32 st_nlink;
-    u32 st_uid;
-    u32 st_gid;
-    u64 st_rdev;
-    u64 __pad1;
-    i64 st_size;
-    u32 st_blksize;
-    u32 __pad2;
-    i64 st_blocks;
-    i64 st_atim[2];
-    i64 st_mtim[2];
-    i64 st_ctim[2];
-    u32 __unused4;
-    u32 __unused5;
-};
-
 // Linux's `struct statfs`, 120 bytes.
 struct statfs_min {
     i64 f_type;
@@ -141,7 +118,7 @@ int guest_main(u64 *stack) {
     if (sys2(SYS_FTRUNCATE, fd, 2) != 0) {
         fail("ftruncate\n", 8);
     }
-    struct stat_min st;
+    struct linux_stat st;
     if (sys2(SYS_FSTAT, fd, &st) != 0 || st.st_size != 2) {
         fail("ftruncate size\n", 9);
     }

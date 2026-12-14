@@ -110,3 +110,31 @@
 
 ; FSOPS: {{^}}fsops{{$}}
 ; FSOPS: guest exit code: 0
+
+; ---- statx.test ----
+; `statx`, `newfstatat` with `AT_NO_AUTOMOUNT`, and the read-only `TCGETS` —
+; the three syscall gaps that kept glibc's `ls` from finishing (see
+; sysroot-bins.test). The fixture checks each one itself and prints one
+; marker, so a failure names the check and its exit code.
+;
+; RUN: mkdir -p %t.d
+; RUN: printf 'hello' > %t.d/input.txt
+; RUN: ln -sfn input.txt %t.d/link
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/statx.elf -- %t.d/input.txt %t.d/link 2>&1 | %FileCheck %s --check-prefix=STATX
+
+; TCGETS on a regular file is the host's own ENOTTY, passed through; on a
+; non-terminal stdout the tty probe reports `tty=0`.
+; STATX: {{^}}tty=0{{$}}
+; STATX: {{^}}statx{{$}}
+; STATX: guest exit code: 0
+
+; The same fixture under `script`, whose pty makes fd 1 a real terminal:
+; TCGETS must now succeed, and the translated termios must read back with
+; CS8, ISIG and ONLCR set — all three sit at different bits on Darwin, so a
+; pass-through would clear them. (The pty turns \n into \r\n, hence no
+; end-of-line anchors.)
+; RUN: script -q /dev/null %coldok load --arch aarch64 --run --verbose 1 %fixtures/statx.elf -- %t.d/input.txt %t.d/link 2>&1 | %FileCheck %s --check-prefix=STATXTTY
+
+; STATXTTY: tty=1
+; STATXTTY: statx
+; STATXTTY: guest exit code: 0

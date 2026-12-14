@@ -103,6 +103,7 @@ typedef unsigned char u8;
 #define SYS_RENAMEAT2 276
 #define SYS_GETRANDOM 278
 #define SYS_MEMBARRIER 283
+#define SYS_STATX 291
 #define SYS_CLONE3 435
 
 // `clone` flags. The thread set is the one cold accepts.
@@ -130,6 +131,33 @@ typedef unsigned char u8;
 #define AT_REMOVEDIR 0x200
 #define AT_EACCESS 0x200
 #define AT_SYMLINK_FOLLOW 0x400
+#define AT_NO_AUTOMOUNT 0x800
+#define AT_EMPTY_PATH 0x1000
+
+// asm-generic `ioctl` requests (aarch64 and riscv64 share these literals).
+#define TCGETS 0x5401
+#define TCSETS 0x5402
+#define TCGETS2 0x802A
+
+// `st_mode`'s file-type bits, the same values as the kernel's `S_IF*`.
+#define S_IFMT 0170000
+#define S_IFREG 0100000
+#define S_IFLNK 0120000
+
+// `statx`'s `stx_mask` bits.
+#define STATX_TYPE 0x1
+#define STATX_MODE 0x2
+#define STATX_INO 0x100
+#define STATX_SIZE 0x200
+#define STATX_BLOCKS 0x400
+#define STATX_BASIC_STATS 0x7ff
+#define STATX_BTIME 0x800
+
+// Linux's `c_cflag`/`c_lflag` bits the termios check reads: the positions
+// differ from Darwin's, which is what a pass-through would get wrong.
+#define LINUX_CS8 0x30
+#define LINUX_ISIG 0x1
+#define LINUX_ONLCR 0x4
 
 // `renameat2` flags.
 #define RENAME_NOREPLACE 1
@@ -211,6 +239,73 @@ struct kernel_sigaction {
     u64 flags;
     void (*restorer)(void);
     u64 mask;
+};
+
+// Linux aarch64's `struct stat`, 128 bytes. The whole thing, not just the
+// fields a fixture reads: `fstat` writes all of it, and a short struct is a
+// buffer overflow that lands on whatever the compiler put next.
+struct linux_stat {
+    u64 st_dev;
+    u64 st_ino;
+    u32 st_mode;
+    u32 st_nlink;
+    u32 st_uid;
+    u32 st_gid;
+    u64 st_rdev;
+    u64 __pad1;
+    i64 st_size;
+    u32 st_blksize;
+    u32 __pad2;
+    i64 st_blocks;
+    i64 st_atim[2];
+    i64 st_mtim[2];
+    i64 st_ctim[2];
+    u32 __unused4;
+    u32 __unused5;
+};
+
+// A `statx_timestamp`: `{ i64 tv_sec; u32 tv_nsec; i32 reserved }`, 16 bytes.
+struct statx_timestamp {
+    i64 tv_sec;
+    u32 tv_nsec;
+    u32 __reserved;
+};
+
+// Linux's `struct statx`, 256 bytes, asm-generic layout.
+struct linux_statx {
+    u32 stx_mask;
+    u32 stx_blksize;
+    u64 stx_attributes;
+    u32 stx_nlink;
+    u32 stx_uid;
+    u32 stx_gid;
+    u16 stx_mode;
+    u16 __spare0;
+    u64 stx_ino;
+    u64 stx_size;
+    u64 stx_blocks;
+    u64 stx_attributes_mask;
+    struct statx_timestamp stx_atime;
+    struct statx_timestamp stx_btime;
+    struct statx_timestamp stx_ctime;
+    struct statx_timestamp stx_mtime;
+    u32 stx_rdev_major;
+    u32 stx_rdev_minor;
+    u32 stx_dev_major;
+    u32 stx_dev_minor;
+    u64 __spare2[14];
+};
+
+// Linux aarch64's `struct termios` (glibc's NCCS=32 layout), 60 bytes.
+struct linux_termios {
+    u32 c_iflag;
+    u32 c_oflag;
+    u32 c_cflag;
+    u32 c_lflag;
+    u8 c_line;
+    u8 c_cc[32];
+    u32 c_ispeed;
+    u32 c_ospeed;
 };
 
 // The kernel's `struct clone_args`, in the order `clone3` reads it.

@@ -155,6 +155,7 @@ pub(crate) const LINUX_SYS_PRLIMIT64: u64 = 261;
 pub(crate) const LINUX_SYS_RENAMEAT2: u64 = 276;
 pub(crate) const LINUX_SYS_GETRANDOM: u64 = 278;
 pub(crate) const LINUX_SYS_MEMBARRIER: u64 = 283;
+pub(crate) const LINUX_SYS_STATX: u64 = 291;
 /// `rseq`: glibc calls it from every new thread and treats failure as fatal.
 pub(crate) const LINUX_SYS_RSEQ: u64 = 293;
 /// `struct rseq`'s size, which is also its required alignment.
@@ -245,6 +246,8 @@ pub(crate) const LINUX_F_GETOWN: u64 = 9;
 pub(crate) const LINUX_F_DUPFD_CLOEXEC: u64 = 1030;
 
 // Linux aarch64 `ioctl` requests. asm-generic spells these as literals, so aarch64 and riscv64 share them.
+pub(crate) const LINUX_TCGETS: u64 = 0x5401;
+pub(crate) const LINUX_TCGETS2: u64 = 0x802A;
 pub(crate) const LINUX_TIOCGWINSZ: u64 = 0x5413;
 pub(crate) const LINUX_FIONREAD: u64 = 0x541B;
 pub(crate) const LINUX_FIONBIO: u64 = 0x5421;
@@ -255,6 +258,8 @@ pub(crate) const LINUX_FIOCLEX: u64 = 0x5451;
 pub(crate) const LINUX_AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 pub(crate) const LINUX_AT_REMOVEDIR: u64 = 0x200;
 pub(crate) const LINUX_AT_SYMLINK_FOLLOW: u64 = 0x400;
+/// Accepted and dropped: macOS has no automounts, so the flag cannot change what the host does.
+pub(crate) const LINUX_AT_NO_AUTOMOUNT: u64 = 0x800;
 
 // `renameat2` flags.
 pub(crate) const LINUX_RENAME_NOREPLACE: u64 = 1;
