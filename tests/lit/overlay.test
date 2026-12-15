@@ -11,6 +11,7 @@
 ; RUN: rm -rf %t.base %t.rw
 ; RUN: mkdir -p %t.base/etc %t.base/usr/bin %t.base/list/sub %t.rw/etc
 ; RUN: printf 'base motd\n' > %t.base/etc/motd
+; RUN: printf 'zzshadowed\n' > %t.base/etc/zzshadowed
 ; RUN: printf 'note\n' > %t.base/note
 ; RUN: printf 'ls\n' > %t.base/usr/bin/ls
 ; RUN: touch %t.base/list/a %t.base/list/b
@@ -80,11 +81,12 @@
 ; RUN: grep -qx 'base motd' %t.base/etc/motd
 
 ; ---- overlay-dirs: getdents64 is first-hit per directory, no merging ----
-; The upper now has /etc, so `ls /etc` sees only the upper's entries (the base's esc2 is
-; shadowed); /usr/bin exists only in the base, so `ls /usr/bin` falls through to it.
+; The upper now has /etc, so `ls /etc` sees only the upper's entries — the base's
+; zzshadowed is shadowed (it sorts after motd, so the trailing NOT catches a
+; merge); /usr/bin exists only in the base, so `ls /usr/bin` falls through to it.
 ; RUN: %coldok load --arch aarch64 --layer overlay:%t.base:%t.rw --run %examples/busybox -- ls /etc 2>&1 | %FileCheck %s --check-prefix=LSETC
 ; LSETC: {{^}}motd{{$}}
-; LSETC-NOT: esc2
+; LSETC-NOT: zzshadowed
 ; RUN: %coldok load --arch aarch64 --layer overlay:%t.base:%t.rw --run %examples/busybox -- ls /usr/bin 2>&1 | %FileCheck %s --check-prefix=LSUSR
 ; LSUSR: {{^}}ls{{$}}
 

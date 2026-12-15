@@ -122,7 +122,8 @@ struct GuestArgs {
     /// seed the guest's descriptor table from these host descriptors (GUEST=HOST)
     #[arg(long = "inherit-fd", value_name = "GUEST=HOST")]
     inherit_fd: Vec<String>,
-    /// the guest's working directory; only meaningful with --fs-mode chroot
+    /// the guest's working directory; only meaningful with a confined view
+    /// (--fs-mode chroot or --layer)
     #[arg(long, value_name = "DIR")]
     guest_cwd: Option<PathBuf>,
     /// how much to say: 0 nothing, 1 the load report, 2 a line per syscall
