@@ -47,7 +47,7 @@ mod regs;
 
 pub use fs::{FsMode, FsRoot, FsView};
 // Shared with `layer.rs`, which implements the stack over these helpers.
-pub(crate) use fs::{canonical, next_component, strip_nul, walk, NAME_MAX};
+pub(crate) use fs::{canonical, next_component, strip_nul, walk, NAME_MAX, READ_CHUNK};
 mod signal;
 mod syscall;
 mod sysnames;
@@ -201,11 +201,14 @@ pub(crate) const LINUX_ENAMETOOLONG: u64 = 36;
 pub(crate) const LINUX_ENOSYS: u64 = 38;
 pub(crate) const LINUX_ENOTEMPTY: u64 = 39;
 pub(crate) const LINUX_ELOOP: u64 = 40;
+pub(crate) const LINUX_EPROTO: u64 = 71;
 pub(crate) const LINUX_EOVERFLOW: u64 = 75;
 pub(crate) const LINUX_ESTALE: u64 = 116;
 pub(crate) const LINUX_EDQUOT: u64 = 122;
 pub(crate) const LINUX_ETIMEDOUT: u64 = 110;
 pub(crate) const LINUX_EEXIST: u64 = 17;
+pub(crate) const LINUX_EXDEV: u64 = 18;
+pub(crate) const LINUX_EISDIR: u64 = 21;
 pub(crate) const LINUX_EINTR: u64 = 4;
 
 // `futex` operations. The low seven bits are the command; the flags above are orthogonal.
@@ -1145,16 +1148,79 @@ pub(crate) enum BlockingOp {
         off: u64,
         prot: u64,
     },
+    /// Stack-mode path resolution, done here rather than in `translate`: a layer's walk
+    /// (a 9p walk is a network round trip per component) allocates and blocks, so it must
+    /// never run in the handler. The resolved paths are staged for the next `translate` pass.
+    LayerResolve { raws: Vec<ResolveReq> },
+    /// `stat` by resolved path in Stack mode, off the handler for the same reason.
+    LayerStatPath { path: Vec<u8>, follow_last: bool },
+    /// `readlinkat` by resolved path in Stack mode, off the handler.
+    LayerReadlink { path: Vec<u8> },
+    /// `execve`'s image check/read in Stack mode: resolve happened, now stat, read and
+    /// spool to a temp file — all of which allocate.
+    LayerExecImage { path: Vec<u8> },
+}
+
+/// One path a [`BlockingOp::LayerResolve`] resolves: the raw guest path (NUL-terminated),
+/// the `dirfd` base (`None` = the tracked cwd), and whether the last component is followed.
+pub(crate) struct ResolveReq {
+    pub(crate) raw: Vec<u8>,
+    pub(crate) base: Option<Vec<u8>>,
+    pub(crate) follow_last: bool,
 }
 
 /// One mutating operation on the layer stack, performed off the SIGTRAP handler.
 pub(crate) enum LayerOp {
     Mkdir { path: Vec<u8>, mode: u32 },
     Unlink { path: Vec<u8>, dir: bool },
-    Rename { old: Vec<u8>, new: Vec<u8> },
+    Rename { old: Vec<u8>, new: Vec<u8>, noreplace: bool },
     Symlink { target: Vec<u8>, path: Vec<u8> },
     Link { old: Vec<u8>, new: Vec<u8> },
     SetAttr { path: Vec<u8>, attr: SetAttr },
+    /// `chdir` by resolved path: stat, require a directory, set the tracked cwd.
+    Chdir { path: Vec<u8> },
+}
+
+/// The staged result of one Stack-mode layer call, carried to the next `translate` pass of
+/// the same syscall (see `drive`): the layer work ran in `perform`, with no lock held, and
+/// this is what `translate` consumes on re-entry. Per-thread, because the runtime lock is
+/// dropped between the two passes.
+pub(crate) enum LayerStage {
+    /// Resolved guest paths (NUL-free), in the order the arm asked for them.
+    Paths(Vec<Vec<u8>>),
+    /// A `stat` result.
+    Stat(LayerStat),
+    /// A symlink target.
+    Link(Vec<u8>),
+    /// `execve`'s spooled image path in Stack mode.
+    Image(String),
+}
+
+thread_local! {
+    /// The pending [`LayerStage`]. `const` init: no lazy allocation on the trap path.
+    static LAYER_STAGE: RefCell<Option<LayerStage>> = const { RefCell::new(None) };
+}
+
+/// Take the pending [`LayerStage`], leaving none.
+pub(crate) fn take_layer_stage() -> Option<LayerStage> {
+    LAYER_STAGE.with(|s| s.borrow_mut().take())
+}
+
+/// Take the pending stage only when `pred` says it is the one this pass wants; otherwise leave
+/// it in place for the next check (a pass that consumed the wrong variant would loop forever).
+pub(crate) fn take_layer_stage_if(pred: impl FnOnce(&LayerStage) -> bool) -> Option<LayerStage> {
+    LAYER_STAGE.with(|s| {
+        let mut b = s.borrow_mut();
+        match b.as_ref() {
+            Some(st) if pred(st) => b.take(),
+            _ => None,
+        }
+    })
+}
+
+/// Put a stage back (a pass that found the wrong one), or clear it with `None`.
+pub(crate) fn set_layer_stage(stage: Option<LayerStage>) {
+    LAYER_STAGE.with(|s| *s.borrow_mut() = stage);
 }
 
 /// What a [`BlockingOp`] produced.
@@ -1208,6 +1274,8 @@ pub(crate) enum Outcome {
         prot: u64,
         data: Vec<u8>,
     },
+    /// Not a guest answer: a staged layer result. `drive` stores it and re-enters `translate`.
+    Stage(LayerStage),
 }
 
 impl BlockingOp {
@@ -1475,20 +1543,90 @@ impl BlockingOp {
                 }
             }
             BlockingOp::LayerOp(op) => {
-                let rt = runtime();
-                let Some(stack) = rt.stack() else {
+                let mut rt = runtime();
+                let Some(stack) = rt.stack_mut() else {
                     return Outcome::Err(errno(LINUX_EBADF));
                 };
                 let r = match op {
                     LayerOp::Mkdir { path, mode } => stack.mkdir(path, *mode),
-                    LayerOp::Unlink { path, dir } => stack.unlink(path, *dir),
-                    LayerOp::Rename { old, new } => stack.rename(old, new),
+                    LayerOp::Unlink { path, dir } => {
+                        // Linux answers ENOENT for a path that exists nowhere; the stack's
+                        // unlink turns a lower-layer-only hit into a tombstone, so check first.
+                        match stack.stat(path, false) {
+                            Err(e) => Err(e),
+                            Ok(_) => stack.unlink(path, *dir),
+                        }
+                    }
+                    LayerOp::Rename { old, new, noreplace } => {
+                        // `RENAME_NOREPLACE` is a check followed by a plain rename: the window
+                        // between them is not atomic, but nothing else in cold is either.
+                        if *noreplace && stack.stat(new, false).is_ok() {
+                            Err(LINUX_EEXIST)
+                        } else {
+                            stack.rename(old, new)
+                        }
+                    }
                     LayerOp::Symlink { target, path } => stack.symlink(target, path),
                     LayerOp::Link { old, new } => stack.link(old, new),
                     LayerOp::SetAttr { path, attr } => stack.set_attr(path, attr),
+                    LayerOp::Chdir { path } => match stack.stat(path, true) {
+                        Ok(st) if st.mode & sys::S_IFMT as u32 == sys::S_IFDIR as u32 => {
+                            stack.set_guest_cwd(path);
+                            Ok(())
+                        }
+                        Ok(_) => Err(LINUX_ENOTDIR),
+                        Err(e) => Err(e),
+                    },
                 };
                 match r {
                     Ok(()) => Outcome::Value(0),
+                    Err(e) => Outcome::Err(errno(e)),
+                }
+            }
+            BlockingOp::LayerResolve { raws } => {
+                let rt = runtime();
+                let Some(stack) = rt.stack() else {
+                    return Outcome::Err(errno(LINUX_EBADF));
+                };
+                let mut out = Vec::with_capacity(raws.len());
+                for req in raws {
+                    let mut buf = [0u8; PATH_BUF];
+                    match stack.resolve(&req.raw, req.base.as_deref(), req.follow_last, &mut buf) {
+                        // `resolve` returns the NUL's index, so `buf[..n]` is NUL-free.
+                        Ok(n) => out.push(buf[..n].to_vec()),
+                        Err(e) => return Outcome::Err(errno(e)),
+                    }
+                }
+                Outcome::Stage(LayerStage::Paths(out))
+            }
+            BlockingOp::LayerStatPath { path, follow_last } => {
+                let rt = runtime();
+                let Some(stack) = rt.stack() else {
+                    return Outcome::Err(errno(LINUX_EBADF));
+                };
+                match stack.stat(path, *follow_last) {
+                    Ok(st) => Outcome::Stage(LayerStage::Stat(st)),
+                    Err(e) => Outcome::Err(errno(e)),
+                }
+            }
+            BlockingOp::LayerReadlink { path } => {
+                let rt = runtime();
+                let Some(stack) = rt.stack() else {
+                    return Outcome::Err(errno(LINUX_EBADF));
+                };
+                let mut out = [0u8; GUEST_PATH_MAX];
+                match stack.readlink(path, &mut out) {
+                    Ok(n) => Outcome::Stage(LayerStage::Link(out[..n].to_vec())),
+                    Err(e) => Outcome::Err(errno(e)),
+                }
+            }
+            BlockingOp::LayerExecImage { path } => {
+                let rt = runtime();
+                let Some(stack) = rt.stack() else {
+                    return Outcome::Err(errno(LINUX_EBADF));
+                };
+                match exec_image_temp(stack, path) {
+                    Ok(tmp) => Outcome::Stage(LayerStage::Image(tmp)),
                     Err(e) => Outcome::Err(errno(e)),
                 }
             }
@@ -1742,6 +1880,8 @@ pub(crate) fn commit(out: Outcome, mem: &mut dyn Mem) -> u64 {
                 _ => errno(LINUX_EFAULT),
             }
         }
+        // `drive` intercepts `Stage` and re-enters `translate`, so this never reaches `commit`.
+        Outcome::Stage(_) => errno(LINUX_EINVAL),
         Outcome::MmapFill { base, len, prot, data } => {
             // A short file leaves the rest of the mapping zeroed, as the kernel does.
             let copy = data.len().min(len);

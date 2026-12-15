@@ -27,11 +27,11 @@ use std::os::unix::net::UnixListener;
 use std::sync::Arc;
 use std::thread;
 
-use crate::layer::{FileHandle, Layer, LayerStat, LErr, SetAttr};
+use crate::layer::{FileHandle, Layer, LayerStat, LErr, SetAttr, MODE_PERMS};
 use crate::p9::{self, Msg, Qid, Stat};
 use crate::runtime::{
-    GUEST_PATH_MAX, LINUX_EBADF, LINUX_EINVAL, LINUX_EPERM, LINUX_EROFS, LINUX_ENOSYS,
-    LINUX_O_ACCMODE, LINUX_O_CREAT, LINUX_O_TRUNC,
+    GUEST_PATH_MAX, LINUX_EBADF, LINUX_EINVAL, LINUX_EPERM, LINUX_EPROTO, LINUX_EROFS,
+    LINUX_ENOSYS, LINUX_O_ACCMODE, LINUX_O_CREAT, LINUX_O_TRUNC,
 };
 use crate::sys;
 
@@ -56,11 +56,6 @@ const ROOT_PATH: &[u8] = b"/";
 const QID_VERSION: u32 = 0;
 /// `Rlopen.iounit`: 0 = the server picks, and the client reads in msize chunks anyway.
 const IOUNIT: u32 = 0;
-/// Permission bits of a mode word (the S_IFMT bits are never applied by Twstat).
-const PERM_BITS: u32 = 0o7777;
-/// Linux `EPROTO`, used for protocol-level faults (a second Tversion, attach before version).
-/// Not in the runtime's `pub(crate)` errno set, so it lives here.
-const EPROTO: u32 = 71;
 /// The `Rversion` version string for a client that did not offer 9P2000.L, with `msize`
 /// `u32::MAX` ("not negotiated"), per the 9P2000 spec.
 const UNKNOWN_VERSION: &[u8] = b"unknown";
@@ -211,7 +206,7 @@ impl<L: Layer + 'static> P9Server<L> {
                 Ok(None) => return, // clean EOF
                 Err(_) => {
                     // A bad size desyncs the stream: one last Rerror, then close.
-                    let _ = stream.write_all(&rerr(p9::NOTAG, EPROTO as LErr).encode());
+                    let _ = stream.write_all(&rerr(p9::NOTAG, LINUX_EPROTO).encode());
                     return;
                 }
             };
@@ -227,7 +222,7 @@ impl<L: Layer + 'static> P9Server<L> {
                 }
                 // A decodable-size frame with a bad body: Rerror, connection survives.
                 Err(_) => {
-                    if stream.write_all(&rerr(tag, EPROTO as LErr).encode()).is_err() {
+                    if stream.write_all(&rerr(tag, LINUX_EPROTO).encode()).is_err() {
                         return;
                     }
                 }
@@ -239,7 +234,7 @@ impl<L: Layer + 'static> P9Server<L> {
         match msg {
             Msg::Tversion { tag, msize, version } => {
                 if s.versioned {
-                    return rerr(tag, EPROTO as LErr);
+                    return rerr(tag, LINUX_EPROTO);
                 }
                 s.versioned = true;
                 if version != p9::VERSION_9P2000L.as_bytes() {
@@ -254,7 +249,7 @@ impl<L: Layer + 'static> P9Server<L> {
             }
             Msg::Tattach { tag, fid, afid, .. } => {
                 if !s.versioned || afid != p9::NOFID {
-                    return rerr(tag, EPROTO as LErr);
+                    return rerr(tag, LINUX_EPROTO);
                 }
                 match self.layer.stat(ROOT_PATH, true) {
                     Ok(st) => {
@@ -351,7 +346,7 @@ impl<L: Layer + 'static> P9Server<L> {
                     .map(|st| st.mode & u32::from(sys::S_IFMT) == u32::from(sys::S_IFDIR))
                     .unwrap_or(false);
                 let attr = SetAttr {
-                    mode: Some(stat.mode & PERM_BITS),
+                    mode: Some(stat.mode & MODE_PERMS),
                     uid: id(&stat.uid),
                     gid: id(&stat.gid),
                     size: if is_dir { None } else { Some(stat.length) },
@@ -375,7 +370,7 @@ impl<L: Layer + 'static> P9Server<L> {
                     Err(e) => return rerr(tag, e),
                 };
                 let path = join_path(&dir, &name);
-                match self.layer.mkdir(&path, mode & PERM_BITS) {
+                match self.layer.mkdir(&path, mode & MODE_PERMS) {
                     Ok(()) => match self.layer.stat(&path, true) {
                         Ok(st) => Msg::Rmkdir { tag, qid: qid_of(&st) },
                         Err(e) => rerr(tag, e),
@@ -875,7 +870,7 @@ mod tests {
         let r = rpc(&mut c, Msg::Tattach {
             tag: 0, fid: 0, afid: p9::NOFID, uname: b"c".to_vec(), aname: Vec::new(),
         });
-        assert!(matches!(r, Msg::Rerror { ecode, .. } if ecode == EPROTO));
+        assert!(matches!(r, Msg::Rerror { ecode, .. } if ecode == LINUX_EPROTO as u32));
         handshake(&mut c);
         // A second Tversion is refused.
         let r = rpc(&mut c, Msg::Tversion {
@@ -883,7 +878,7 @@ mod tests {
             msize: p9::DEFAULT_MSIZE,
             version: p9::VERSION_9P2000L.as_bytes().to_vec(),
         });
-        assert!(matches!(r, Msg::Rerror { ecode, .. } if ecode == EPROTO));
+        assert!(matches!(r, Msg::Rerror { ecode, .. } if ecode == LINUX_EPROTO as u32));
         // A walk with a bad component name, and a walk from an unknown fid.
         assert!(matches!(
             rpc(&mut c, Msg::Twalk { tag: 2, fid: 0, newfid: 1, names: vec![b"..".to_vec()] }),

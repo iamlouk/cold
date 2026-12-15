@@ -665,6 +665,7 @@ rtld.rs       glibc's internal layout: _rtld_global(_ro), link_map, slotinfo,
               dlfcn_hook — every hardcoded offset in one file
 layer.rs      the layer-based filesystem: the Layer trait, LayerStack, disk
               layers, .cold.meta.json tombstones, the --layer spec parser
+procfs.rs     the synthetic /proc layer (`--layer proc`)
 p9.rs         the pure 9P2000.L wire codec (encode/decode, no I/O)
 p9client.rs   the 9P2000.L client as a Layer (unix socket / TCP), wired to the
               `9p:unix:`/`9p:tcp:` --layer specs

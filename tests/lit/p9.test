@@ -92,6 +92,9 @@
 ; P9OV2: guest exit code: 0
 ; RUN: test -d %t.rw/up
 ; RUN: test ! -e %t.base/up
+; (Copy-up on a mutating open of a base-only file is pinned in overlay.test; over 9p it is
+; unreachable client-side because `O_CREAT` is the known Tlcreate codec gap, refused ENOSYS
+; before any server contact.)
 
 ; ---- teardown: kill the servers (their sockets live under %t, nothing leaks) ----
 ; RUN: sh -c 'for p in $(cat %t.pids); do kill "$p" 2>/dev/null; done; true'

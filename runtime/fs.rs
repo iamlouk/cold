@@ -31,8 +31,8 @@ const MAX_SYMLINKS: usize = 40;
 /// Linux's `NAME_MAX`: the longest single path component.
 pub(crate) const NAME_MAX: usize = 255;
 
-/// Read chunk for `FsView::read_file`'s stack arm.
-const READ_CHUNK: usize = 64 * 1024;
+/// Read chunk for `FsView::read_file`'s stack arm and stack-mode `execve`.
+pub(crate) const READ_CHUNK: usize = 64 * 1024;
 
 /// The guest's filesystem view: the legacy mode/root/cwd triple, or a layer stack. With no
 /// `--layer` flag the runtime holds `Legacy`, built from `--fs-mode`/`--fs-root` exactly as

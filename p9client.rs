@@ -14,9 +14,9 @@
 //! `Tlopen`+`Tread` on the link fid (the c-design §5.2 convention) and `open` with
 //! `O_CREAT` returns ENOSYS; `read_dir` is a `Treaddir` loop over dirent records. `lseek` is
 //! emulated client-side: 9P2000.L has no `Tlseek`, so the handle tracks the offset and
-//! issues `Tread`/`Twrite` at it. `stat`/`readlink` necessarily allocate (the reply is
-//! heap-decoded) — the wave-4 wiring must route them off the inline SIGTRAP path or
-//! accept that.
+//! issues `Tread`/`Twrite` at it. Every call allocates and blocks on the socket (the reply
+//! is heap-decoded), which is why the runtime reaches this layer only from a `BlockingOp`'s
+//! `perform`, never inline in the SIGTRAP handler (see `layer.rs`'s module doc).
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -24,11 +24,12 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::layer::{FileHandle, Layer, LayerStat, LErr, SetAttr};
+use crate::layer::{FileHandle, Layer, LayerStat, LErr, SetAttr, MODE_PERMS};
 use crate::p9::{self, Msg, Stat};
 use crate::runtime::{
     LINUX_EINVAL, LINUX_EIO, LINUX_ENOENT, LINUX_ENOSYS, LINUX_EROFS, LINUX_O_ACCMODE,
-    LINUX_O_APPEND, LINUX_O_CREAT, LINUX_O_DIRECTORY, LINUX_O_EXCL, LINUX_O_TRUNC,
+    LINUX_O_APPEND, LINUX_O_CREAT, LINUX_O_DIRECTORY, LINUX_O_EXCL, LINUX_O_TRUNC, SEEK_CUR,
+    SEEK_END, SEEK_SET,
 };
 use crate::sys;
 
@@ -43,12 +44,6 @@ const ANAME: &[u8] = b"";
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// `Tmkdir`/`Tsymlink` gid field: -1, "the server's choice".
 const NEW_ENTRY_GID: u32 = u32::MAX;
-/// Linux SEEK_* values; Darwin numbers them the same (layer.rs relies on this too).
-const SEEK_SET: i32 = 0;
-const SEEK_CUR: i32 = 1;
-const SEEK_END: i32 = 2;
-/// Permission bits of a mode word (the S_IFMT bits stay from the wire).
-const PERM_BITS: u32 = 0o7777;
 /// The `count:4` field of `Tread`/`Rread`/`Twrite`.
 const COUNT_LEN: usize = 4;
 /// The `O_*` bits 9P2000.L `Tlopen` understands; the numeric space is Linux's (design §5.2).
@@ -567,7 +562,7 @@ impl Layer for P9ClientLayer {
         };
         let secs = |t: i64| t.clamp(0, i64::from(u32::MAX)) as u32;
         if let Some(mode) = attr.mode {
-            stat.mode = (stat.mode & u32::from(sys::S_IFMT)) | (mode & PERM_BITS);
+            stat.mode = (stat.mode & u32::from(sys::S_IFMT)) | (mode & MODE_PERMS);
         }
         if let Some(uid) = attr.uid {
             stat.uid = uid.to_string().into_bytes();

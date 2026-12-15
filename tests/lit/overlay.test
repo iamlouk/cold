@@ -90,6 +90,25 @@
 ; RUN: %coldok load --arch aarch64 --layer overlay:%t.base:%t.rw --run %examples/busybox -- ls /usr/bin 2>&1 | %FileCheck %s --check-prefix=LSUSR
 ; LSUSR: {{^}}ls{{$}}
 
+; ---- overlay-copyup: appending to a base-only file copies it up, the base is untouched ----
+; `>>` opens O_WRONLY|O_CREAT|O_APPEND — a mutating open — so the stack copies /note up into
+; the upper (preserving its mode) instead of answering ENOENT.
+; RUN: %coldok load --arch aarch64 --layer overlay:%t.base:%t.rw --run --verbose 1 %examples/busybox -- sh -c 'echo more >> /note' 2>&1 | %FileCheck %s --check-prefix=COPYUP
+; COPYUP: guest exit code: 0
+; RUN: grep -qx note %t.base/note
+; RUN: grep -qx note %t.rw/note
+; RUN: grep -qx more %t.rw/note
+
+; ---- overlay-xrename: mv of a base-only file is copy-up + tombstone, not a host error ----
+; RUN: %coldok load --arch aarch64 --layer overlay:%t.base:%t.rw --run --verbose 1 %examples/busybox -- mv /note /moved 2>&1 | %FileCheck %s --check-prefix=XMV
+; XMV: guest exit code: 0
+; RUN: test -f %t.rw/moved
+; RUN: test ! -e %t.base/moved
+; RUN: grep -qx more %t.rw/moved
+; RUN: grep -qx note %t.base/note
+; RUN: %coldok load --arch aarch64 --layer overlay:%t.base:%t.rw --run %examples/busybox -- cat /note 2>&1 | %FileCheck %s --check-prefix=XGONE
+; XGONE: No such file or directory
+
 ; ---- overlay-confinement: absolute symlink targets re-root at the guest root ----
 ; /esc2 points at /etc/hostname, which is not in the stack (the base has no etc/hostname),
 ; so the guest gets ENOENT — and `..` is clamped at the guest root, so
