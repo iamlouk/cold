@@ -609,7 +609,7 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
                 }
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 EC_BRK_LOWER => {
-                    use crate::runtime::{dispatch_hvf, DlCall, PendingStep};
+                    use crate::runtime::{dispatch_hvf, PendingStep, Trap};
                     // The vector entry stashed the guest's ELR/ESR/SPSR on the SP_EL1 frame.
                     let (pc, spsr, imm) = {
                         let regs = vcpu.regs();
@@ -623,7 +623,8 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
                     };
                     // The signal restorer invokes `rt_sigreturn` with `brk #BRK_SYSCALL`:
                     // same handling as a syscall, with the number in x8.
-                    if imm == crate::aarch64::BRK_SYSCALL {
+                    let kind = crate::runtime::decode_trap(imm);
+                    if kind == Trap::Syscall {
                         if let Some(code) = handle_syscall_exit(vcpu, start)? {
                             return Ok(code);
                         }
@@ -667,7 +668,7 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
                         }
                         continue;
                     }
-                    let Some(call) = DlCall::from_imm(imm) else {
+                    let Trap::Dlfcn(call) = kind else {
                         return Err(format!(
                             "guest brk #{imm:#x} at {brk_pc:#x} is not a loader stub"
                         ));
@@ -827,8 +828,8 @@ const NODE_NEXT: u64 = 0x10;
 /// forward 0x30 (fault at +0x40, loop at +0x3c, not-found at +0x70 in the disassembly).
 const LOOP_HEAD_BACK: u64 = 4;
 const MISS_EXIT_FWD: u64 = 0x30;
-/// x20 in the saved ucontext (`sys::UC_X0` is x0's offset).
-const UC_X20: usize = sys::UC_X0 + 8 * 20;
+/// x20 in the saved ucontext (`sys::ucontext::UC_X0` is x0's offset).
+const UC_X20: usize = sys::ucontext::UC_X0 + 8 * 20;
 
 /// libsystem_trace's image base in this process, cached when the child handler is
 /// installed. 0 = unknown, handler stays out of the way.
@@ -870,7 +871,7 @@ fn cache_os_log_image_base() {
 /// fatal as usual.
 extern "C" fn os_log_skip_dangling_node(sig: i32, _info: *mut std::ffi::c_void, uc: *mut std::ffi::c_void) {
     use std::sync::atomic::Ordering;
-    let pc = sys::uc_get(uc, sys::UC_PC);
+    let pc = sys::uc_get(uc, sys::ucontext::UC_PC);
     let base = OS_LOG_IMAGE_BASE.load(Ordering::Relaxed);
     let in_trace = base != 0 && pc.wrapping_sub(base) < OS_LOG_WINDOW;
     let insn = unsafe { std::ptr::read_unaligned(pc as *const u32) };
@@ -879,7 +880,7 @@ extern "C" fn os_log_skip_dangling_node(sig: i32, _info: *mut std::ffi::c_void, 
         let next = unsafe { std::ptr::read_unaligned((node + NODE_NEXT) as *const u64) };
         sys::uc_set(uc, UC_X20, next);
         let resume = if next == 0 { pc + MISS_EXIT_FWD } else { pc - LOOP_HEAD_BACK };
-        sys::uc_set(uc, sys::UC_PC, resume);
+        sys::uc_set(uc, sys::ucontext::UC_PC, resume);
         return;
     }
     sys::exit_now(128 + sig);

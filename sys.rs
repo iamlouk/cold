@@ -273,27 +273,32 @@ pub fn verbose() -> u8 {
     VERBOSE.load(Ordering::Relaxed)
 }
 
-// arm64 Darwin ucontext_t -> mcontext offsets, verified against a C harness.
-pub const UC_X0: usize = 0x48;
-/// x8 holds the Linux syscall number.
-pub const UC_X8: usize = UC_X0 + 8 * 8;
-/// x29, the frame pointer.
-pub const UC_FP: usize = 0x130;
-pub const UC_LR: usize = 0x138;
-pub const UC_SP: usize = 0x140;
-pub const UC_PC: usize = 0x148;
-/// `cpsr` in the low 32 bits, `__pad` in the high; read and written as one word.
-pub const UC_CPSR: usize = 0x150;
-pub const UC_FAR: usize = 0x38;
-/// `__es.__esr` and `__es.__exception`, adjacent 32-bit words written as one 64-bit store.
-pub const UC_ESR: usize = 0x40;
-/// The mcontext is stored inline in the ucontext; the kernel reads it there, so a saved copy must
-/// be written back in place.
-pub const UC_MC: usize = 0x38;
-/// `sizeof(struct __darwin_mcontext64)`, measured.
-pub const MCONTEXT_SIZE: usize = 816;
-/// A saved ucontext: the header plus the mcontext, so every `UC_*` offset applies unchanged.
-pub const SAVED_UC_SIZE: usize = UC_MC + MCONTEXT_SIZE;
+/// arm64 Darwin `ucontext_t` -> `mcontext` offsets, verified against a C harness.
+/// ISA- and OS-specific, so they live in their own module rather than with the
+/// portable FFI constants above; users reach them as `sys::ucontext::*`.
+pub(crate) mod ucontext {
+    pub const UC_X0: usize = 0x48;
+    /// x8 holds the Linux syscall number.
+    pub const UC_X8: usize = UC_X0 + 8 * 8;
+    /// x30.
+    pub const UC_LR: usize = 0x138;
+    pub const UC_SP: usize = 0x140;
+    pub const UC_PC: usize = 0x148;
+    /// `cpsr` in the low 32 bits, `__pad` in the high; read and written as one word.
+    pub const UC_CPSR: usize = 0x150;
+    pub const UC_FAR: usize = 0x38;
+    /// `__es.__esr` and `__es.__exception`, adjacent 32-bit words written as one 64-bit store.
+    pub const UC_ESR: usize = 0x40;
+    /// The mcontext is stored inline in the ucontext; the kernel reads it there, so a saved copy
+    /// must be written back in place.
+    pub const UC_MC: usize = 0x38;
+    /// `sizeof(struct __darwin_mcontext64)`, measured.
+    pub const MCONTEXT_SIZE: usize = 816;
+    /// A saved ucontext: the header plus the mcontext, so every `UC_*` offset applies unchanged.
+    pub const SAVED_UC_SIZE: usize = UC_MC + MCONTEXT_SIZE;
+}
+
+use ucontext::*;
 
 /// `struct timespec` is the same on both systems, so the guest's buffer is filled in place.
 #[repr(C)]

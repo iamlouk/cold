@@ -1746,7 +1746,7 @@ impl BlockingOp {
                 let saved = h.lseek(0, SEEK_CUR).ok();
                 let r = h.lseek(*off as i64, SEEK_SET).and_then(|_| {
                     let mut data = Vec::with_capacity(*len);
-                    let mut buf = [0u8; 65536];
+                    let mut buf = [0u8; READ_CHUNK];
                     while data.len() < *len {
                         let want = (*len - data.len()).min(buf.len());
                         match h.read(&mut buf[..want]) {
@@ -2039,7 +2039,7 @@ fn prepare_guest(
         stack_base,
         guest_args,
         &env.resolve(),
-        rt.images[0].bias + rt.images[0].ehdr.phoff,
+        rt.images[0].phdr_addr(),
         rt.images[0].ehdr.phnum as u64,
         rt.images[0].entry(),
         rt.at_base,
@@ -2332,7 +2332,7 @@ pub(crate) fn run_guest_interp(
         stack_base,
         guest_args,
         &env.resolve(),
-        main.bias + main.ehdr.phoff,
+        main.phdr_addr(),
         main.ehdr.phnum as u64,
         entry,
         0,
@@ -2399,6 +2399,47 @@ fn insn_at(pc: u64) -> Option<u32> {
     Some(unsafe { std::ptr::read_volatile(pc as *const u32) })
 }
 
+/// What a `brk` immediate decodes to. One decoder for both CPU engines — the native
+/// SIGTRAP handler and the HVF vCPU loop read the same immediates, so the slicing of
+/// the immediate space lives here once. The ranges are disjoint by construction
+/// (`the_brk_slices_hold_their_tables` pins it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Trap {
+    /// The syscall trampoline's `brk #BRK_RESUME`: resume the saved context.
+    Resume,
+    /// `brk #(BRK_LOADER + i)`: entry `i` of the `dlfcn` hook.
+    Dlfcn(DlCall),
+    /// A rewritten `mrs x<rt>, tpidr_el0`.
+    TpRead(u32),
+    /// A rewritten `msr tpidr_el0, x<rt>`.
+    TpWrite(u32),
+    /// A new guest thread's first instruction.
+    ThreadStart,
+    /// A rewritten `svc #0`: a syscall, number in x8.
+    Syscall,
+    /// The guest's own `brk` (musl's `a_crash()` is literally `brk #0`).
+    Guest(u16),
+}
+
+/// Decode a `brk` immediate into its [`Trap`].
+pub(crate) fn decode_trap(imm: u16) -> Trap {
+    if imm == aarch64::BRK_RESUME {
+        Trap::Resume
+    } else if let Some(call) = DlCall::from_imm(imm) {
+        Trap::Dlfcn(call)
+    } else if let Some(rt) = tpidr_reg(imm) {
+        Trap::TpRead(rt)
+    } else if let Some(rt) = tpidr_set_reg(imm) {
+        Trap::TpWrite(rt)
+    } else if imm == aarch64::BRK_THREAD_START {
+        Trap::ThreadStart
+    } else if imm == aarch64::BRK_SYSCALL {
+        Trap::Syscall
+    } else {
+        Trap::Guest(imm)
+    }
+}
+
 /// SIGTRAP handler: every `svc #0` in the guest was rewritten to `brk #BRK_SYSCALL`, so this is
 /// where Linux syscalls get emulated.
 ///
@@ -2410,56 +2451,63 @@ fn insn_at(pc: u64) -> Option<u32> {
 ///
 /// `pthread_create` is not safe here, which is why `clone` leaves the handler first.
 pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_void) {
-    let pc = sys::uc_get(uc, sys::UC_PC);
+    let pc = sys::uc_get(uc, sys::ucontext::UC_PC);
     let imm = insn_at(pc).and_then(aarch64::brk_imm);
-    if imm == Some(aarch64::BRK_RESUME) {
-        // The trampoline is done. A signal that arrived meanwhile is folded in first.
-        sys::tramp_resume(uc);
-        deliver_or_die(uc);
-        return;
-    }
-    if let Some(call) = imm.and_then(DlCall::from_imm) {
-        let mut regs = UcontextRegs::new(uc);
-        let ret = dispatch(call, &regs.args(), &mut HostMem);
-        regs.set_ret(ret);
-        regs.set_pc(pc + 4);
-    } else if let Some(rt) = imm.and_then(tpidr_reg) {
-        // A rewritten `mrs x<rt>, tpidr_el0`. The pointer is per-thread, so the trap names the
-        // destination; it comes from the thread-local, not the runtime lock (see `current_tp`).
-        let tp = current_tp();
-        let mut regs = UcontextRegs::new(uc);
-        regs.set(rt as usize, tp);
-        regs.set_pc(pc + 4);
-    } else if let Some(rt) = imm.and_then(tpidr_set_reg) {
-        // A rewritten `msr tpidr_el0, x<rt>`: a static libc installs its own thread pointer once per thread.
-        let mut regs = UcontextRegs::new(uc);
-        let tp = regs.get(rt as usize);
-        set_thread_tp(tp);
-        regs.set_pc(pc + 4);
-    } else if imm == Some(aarch64::BRK_THREAD_START) {
-        // A new guest thread's first instruction. The pc comes out of the register file,
-        // so this does not resume at pc + 4.
-        with_thread(|thread| install_start_regs(thread, uc));
-    } else if imm != Some(aarch64::BRK_SYSCALL) {
-        sys::write_str(2, "error: guest trapped at ");
-        sys::write_hex(2, pc);
-        match imm {
-            Some(imm) => {
-                sys::write_str(2, " (brk #");
-                sys::write_dec(2, imm as u64);
-                sys::write_str(2, ")\n");
+    match imm.map(decode_trap) {
+        Some(Trap::Resume) => {
+            // The trampoline is done. A signal that arrived meanwhile is folded in first.
+            sys::tramp_resume(uc);
+        }
+        Some(Trap::Dlfcn(call)) => {
+            let mut regs = UcontextRegs::new(uc);
+            let ret = dispatch(call, &regs.args(), &mut HostMem);
+            regs.set_ret(ret);
+            regs.set_pc(pc + 4);
+        }
+        Some(Trap::TpRead(rt)) => {
+            // A rewritten `mrs x<rt>, tpidr_el0`. The pointer is per-thread, so the trap names the
+            // destination; it comes from the thread-local, not the runtime lock (see `current_tp`).
+            let tp = current_tp();
+            let mut regs = UcontextRegs::new(uc);
+            regs.set(rt as usize, tp);
+            regs.set_pc(pc + 4);
+        }
+        Some(Trap::TpWrite(rt)) => {
+            // A rewritten `msr tpidr_el0, x<rt>`: a static libc installs its own thread pointer once per thread.
+            let mut regs = UcontextRegs::new(uc);
+            let tp = regs.get(rt as usize);
+            set_thread_tp(tp);
+            regs.set_pc(pc + 4);
+        }
+        Some(Trap::ThreadStart) => {
+            // A new guest thread's first instruction. The pc comes out of the register file,
+            // so this does not resume at pc + 4.
+            with_thread(|thread| install_start_regs(thread, uc));
+        }
+        Some(Trap::Syscall) => {
+            // A syscall. It is translated in ordinary context, on a cold stack, so `fork` and
+            // `pthread_create` are legal there.
+            if !sys::tramp_enter(uc, syscall_trampoline as extern "C" fn() -> ! as usize) {
+                sys::write_str(2, "error: syscall trampolines nested too deep\n");
+                sys::jump_out(EXIT_GUEST_TRAP);
             }
-            None => sys::write_str(2, " (not a brk)\n"),
+            return;
         }
-        sys::jump_out(EXIT_GUEST_TRAP)
-    } else {
-        // A syscall. It is translated in ordinary context, on a cold stack, so `fork` and
-        // `pthread_create` are legal there.
-        if !sys::tramp_enter(uc, syscall_trampoline as extern "C" fn() -> ! as usize) {
-            sys::write_str(2, "error: syscall trampolines nested too deep\n");
-            sys::jump_out(EXIT_GUEST_TRAP);
+        // The guest's own trap: report it as a crash, not as a syscall.
+        trap => {
+            sys::write_str(2, "error: guest trapped at ");
+            sys::write_hex(2, pc);
+            match trap {
+                Some(Trap::Guest(imm)) => {
+                    sys::write_str(2, " (brk #");
+                    sys::write_dec(2, imm as u64);
+                    sys::write_str(2, ")\n");
+                }
+                None => sys::write_str(2, " (not a brk)\n"),
+                _ => unreachable!("handled above"),
+            }
+            sys::jump_out(EXIT_GUEST_TRAP)
         }
-        return;
     }
     // Last, because `deliver` rewrites the context the guest is about to resume from.
     deliver_or_die(uc);

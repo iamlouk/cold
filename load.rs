@@ -198,6 +198,17 @@ impl Image {
         self.bias + self.ehdr.entry
     }
 
+    /// Runtime address of the program header table, what the auxv's `AT_PHDR` reports.
+    /// A `PT_PHDR` segment names it directly; without one the table sits at `e_phoff`
+    /// inside the first `PT_LOAD`, which is where every linker puts it.
+    pub(crate) fn phdr_addr(&self) -> u64 {
+        self.phdrs
+            .iter()
+            .find(|p| p.p_type == PT_PHDR)
+            .map(|p| self.addr(p.vaddr))
+            .unwrap_or_else(|| self.bias + self.ehdr.phoff)
+    }
+
     fn loads(&self) -> impl Iterator<Item = &Phdr> {
         self.phdrs.iter().filter(|p| p.p_type == PT_LOAD)
     }
@@ -723,9 +734,12 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     // Owned because Process::new takes it into the 'static runtime.
     let root = search.root.clone().unwrap_or_else(|| default_sysroot(arch));
     let fs = fs.resolve(&root)?;
+    // Whether the guest runs in this process (the SIGTRAP engine), as opposed to the
+    // HVF VM or the rv64 interpreter: only an aarch64 guest with the native backend does.
+    let in_process = arch == ArchKind::AArch64 && backend == Backend::Native;
     // A natively executed guest must be position-independent: XNU rejects
     // MAP_JIT|MAP_FIXED, so the kernel has to choose the base address.
-    if ehdr.e_type != ET_DYN && arch == ArchKind::AArch64 && backend == Backend::Native {
+    if ehdr.e_type != ET_DYN && in_process {
         return Err(format!(
             "e_type {}: only ET_DYN (position-independent) guests can run natively — \
              XNU rejects MAP_JIT|MAP_FIXED, so the kernel must choose the base address",
@@ -738,6 +752,7 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     if backend == Backend::Hvf && arch != ArchKind::AArch64 {
         return Err("the hvf backend runs aarch64 guests only".into());
     }
+    // From here on `backend == Backend::Hvf` implies aarch64.
     let mut host = HostMem;
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let mut hvf_mem = (backend == Backend::Hvf).then(crate::hvf::HvfMem::new);
@@ -804,7 +819,7 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     // them (the stubs are host code), so the interpreter and the HVF backend get none:
     // under HVF the guest's own libc answers those symbols via real syscalls.
     let native_base =
-        if run && arch == ArchKind::AArch64 && backend == Backend::Native && !musl_handoff {
+        if run && in_process && !musl_handoff {
             runtime::install_native_stubs(mem)?
         } else {
             0
@@ -821,11 +836,11 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     // `svc`/`tpidr_el0` patching still applies to a handoff (the guest's syscalls and TLS
     // access must reach cold), but the images are not relocated: musl's `__dls2` does that.
     let (svc_patched, tp_patched) =
-        patch_and_seal(&images, all.start..all.end, arch, mem, backend == Backend::Native)?;
+        patch_and_seal(&images, all.start..all.end, arch, mem, in_process)?.unwrap_or_default();
     // Under HVF cold cannot intercept `pthread_self`, and glibc's returns
     // `TP - 0x740` (struct pthread), not TP. Patch the `sub` to `nop` so it
     // returns TP, matching `mrs tpidr_el0`. glibc-only: musl's `pthread_self` is the raw read.
-    let self_patched = if arch == ArchKind::AArch64 && backend == Backend::Hvf && !musl_handoff {
+    let self_patched = if backend == Backend::Hvf && !musl_handoff {
         match crate::rtld::sym_addr(&images, &scope, "pthread_self") {
             Some(addr) => mem
                 .bytes_mut(addr, 16)
@@ -851,12 +866,12 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     let ifuncs = if !run || musl_handoff {
         // A musl handoff resolves ifuncs itself while applying its own relocations.
         0
-    } else if arch == ArchKind::AArch64 && backend == Backend::Native {
+    } else if in_process {
         sys::install_crash_handlers()?;
         let n = apply_ifuncs(&pending_ifunc, mem)?;
         relocs_applied += n;
         n
-    } else if arch == ArchKind::AArch64 && backend == Backend::Hvf {
+    } else if backend == Backend::Hvf {
         // cold cannot run guest code on the host, so the VM runs the resolvers on
         // the vCPU before the entry stub; run_vcpu seeds its pending queue from the
         // list handed over here, and each result is stored into its GOT slot.
@@ -875,7 +890,7 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     };
     // ld.so calls this from `_dl_start`, before any initialiser; it is guest code.
     let early_init =
-        if run && arch == ArchKind::AArch64 && backend == Backend::Native && !musl_handoff {
+        if run && in_process && !musl_handoff {
             call_libc_early_init(&images, &scope)?
         } else {
             false
@@ -1666,6 +1681,8 @@ fn loader_runs_initialisers(img: &Image) -> Result<bool, String> {
 }
 
 /// Rewrite every `svc #0` to `brk #BRK_SYSCALL` in exec segments, then seal them RX.
+/// Returns `None` for an arch with no CPU engine: the interpreter's flat memory is
+/// never executed, so it has no trap sites and nothing to seal.
 ///
 /// The patching is the in-process engine's trap mechanism; the HVF backend gets its
 /// syscalls from the EL1 vector instead and runs `tpidr_el0` natively, so for it only
@@ -1676,9 +1693,9 @@ pub(crate) fn patch_and_seal(
     arch: ArchKind,
     mem: &mut dyn Mem,
     patch: bool,
-) -> Result<(usize, usize), String> {
+) -> Result<Option<(usize, usize)>, String> {
     if arch != ArchKind::AArch64 {
-        return Ok((0, 0));
+        return Ok(None);
     }
     // One slice borrow for all three passes over the group.
     let imgs = &images[group];
@@ -1701,7 +1718,7 @@ pub(crate) fn patch_and_seal(
             mem.seal_exec(img.addr(p.vaddr), p.memsz)?;
         }
     }
-    Ok((patched, tp_patched))
+    Ok(Some((patched, tp_patched)))
 }
 
 /// `mprotect` rounds the range *out* to whole pages of the address space's own
@@ -2509,6 +2526,51 @@ mod tests {
         assert_eq!(v.wanted(1), None);
         assert_eq!(v.defined_as(2), None);
         assert_eq!(v.wanted(2), Some(("libver.so", "V2")));
+    }
+
+    /// `AT_PHDR` is the runtime address of the phdr table: `PT_PHDR`'s vaddr when the
+    /// image has one (which is where the kernel reports it), `e_phoff` otherwise.
+    #[test]
+    fn phdr_addr_prefers_pt_phdr_and_falls_back_to_e_phoff() {
+        let img = |phdrs: Vec<Phdr>, phoff: u64| Image {
+            name: "<t>",
+            file: &[],
+            ehdr: Ehdr {
+                e_type: ET_DYN,
+                machine: EM_AARCH64,
+                entry: 0,
+                phoff,
+                shoff: 0,
+                phnum: phdrs.len() as u16,
+                shnum: 0,
+                shstrndx: 0,
+            },
+            phdrs,
+            bias: 0x1_0000,
+            dyninfo: None,
+            dynsyms: Vec::new(),
+            versions: Versions::default(),
+            tls: None,
+            map: 0,
+        };
+        let phdr = |p_type: u32, vaddr: u64| Phdr {
+            p_type,
+            flags: 0,
+            offset: 0,
+            vaddr,
+            filesz: 0,
+            memsz: 0,
+            align: 0,
+        };
+        // The usual layout: PT_PHDR's vaddr *is* e_phoff, so both formulas agree.
+        let with = img(vec![phdr(PT_PHDR, 0x40), phdr(PT_LOAD, 0)], 0x40);
+        assert_eq!(with.phdr_addr(), 0x1_0040);
+        // No PT_PHDR: the table is at e_phoff in the first PT_LOAD.
+        let without = img(vec![phdr(PT_LOAD, 0)], 0x40);
+        assert_eq!(without.phdr_addr(), 0x1_0040);
+        // A PT_PHDR elsewhere wins: that is the address the table is mapped at.
+        let moved = img(vec![phdr(PT_PHDR, 0x200), phdr(PT_LOAD, 0)], 0x40);
+        assert_eq!(moved.phdr_addr(), 0x1_0200);
     }
 
     /// The auxv tells the guest who it is, and the answer has to be the host
