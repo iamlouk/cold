@@ -18,6 +18,12 @@
 ;    abort (a jump to an unmapped link-time PLT address) right after its first
 ;    TCGETS ioctl. The teardown no longer masks it with HV_BUSY: the vCPU is
 ;    destroyed on the error path too, so the real error is what cold reports.
+;  * the binutils block below (r11-d): the real Debian arm64 as/ld/objdump/
+;    readelf/nm run a small workload end to end in the chroot — as assembles a
+;    .s to a real .o (pinned by its size and by nm reading it), ld links a static
+;    executable out of it (using the ldscripts fetched into
+;    usr/lib/aarch64-linux-gnu/ldscripts), and objdump -d / readelf -h / nm
+;    read the result back.
 ;
 ; REQUIRES: sysroot-debian
 
@@ -117,6 +123,42 @@
 ; asserts on the latter).
 ; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --verbose 1 %t.root/usr/bin/vim.tiny -es -c q! 2>&1 | %FileCheck %s --check-prefix=VIM
 ; VIM: guest exit code: 0
+
+; ---- binutils: the real Debian arm64 as/ld/objdump/readelf/nm (r11-d) ----
+; One small workload end to end in the chroot. `--` keeps clap from eating the
+; guest's own dash-flags (`readelf -h` would otherwise print cold's usage).
+
+; RUN: printf '.text\n.globl _start\n_start:\n\tmov x0, #42\n\tmov x8, #93\n\tsvc #0\n' > %t.root/tmp/tiny.s
+
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env PATH=/usr/bin --verbose 1 %t.root/usr/bin/as -- -o /tmp/tiny.o /tmp/tiny.s 2>&1 | %FileCheck %s --check-prefix=AS
+; AS: guest exit code: 0
+; as really wrote through the guest's fs view: the .o landed in %t.root.
+; RUN: test -s %t.root/tmp/tiny.o
+
+; nm reads what as wrote: one global text symbol at address 0.
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env PATH=/usr/bin %t.root/usr/bin/nm -- /tmp/tiny.o 2>&1 | %FileCheck %s --check-prefix=NM
+; NM: {{^}}0000000000000000 T _start{{$}}
+
+; ld links the .o into a static executable (it finds its default script in
+; usr/lib/aarch64-linux-gnu/ldscripts inside the chroot).
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env PATH=/usr/bin --verbose 1 %t.root/usr/bin/ld -- -o /tmp/tiny /tmp/tiny.o 2>&1 | %FileCheck %s --check-prefix=LD
+; LD: guest exit code: 0
+; RUN: test -x %t.root/tmp/tiny
+
+; objdump disassembles what ld produced: the three instructions verbatim.
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env PATH=/usr/bin %t.root/usr/bin/objdump -- -d /tmp/tiny 2>&1 | %FileCheck %s --check-prefix=DISASM
+; DISASM: {{^}}0000000000400078 <_start>:{{$}}
+; DISASM: mov{{ *}}x0, #0x2a
+; DISASM: mov{{ *}}x8, #0x5d
+; DISASM: svc{{ *}}#0x0
+
+; readelf reads the ELF header ld emitted.
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env PATH=/usr/bin %t.root/usr/bin/readelf -- -h /tmp/tiny 2>&1 | %FileCheck %s --check-prefix=EHDR
+; EHDR: {{^}}ELF Header:{{$}}
+; EHDR: {{^}}  Class:                             ELF64{{$}}
+; EHDR: {{^}}  Type:                              EXEC (Executable file){{$}}
+; EHDR: {{^}}  Machine:                           AArch64{{$}}
+; EHDR: {{^}}  Entry point address:               0x400078{{$}}
 
 ; ---- hvf backend ----
 ; The lit driver signs %cold with the hv entitlements, so %cold runs hvf here.
