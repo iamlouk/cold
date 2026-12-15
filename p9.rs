@@ -54,6 +54,16 @@ pub const QTDIR: u8 = 0x80;
 // ---- string: [len:2][bytes] ----
 pub const STR_LEN_LEN: usize = 2;
 
+// ---- dirent record inside Rreaddir data: qid[13] offset[8] type[1] name[s] ----
+pub const DIRENT_OFFSET_LEN: usize = 8;
+pub const DIRENT_TYPE_LEN: usize = 1;
+pub const DIRENT_OFF_QID: usize = 0;
+pub const DIRENT_OFF_OFFSET: usize = DIRENT_OFF_QID + QID_LEN;
+pub const DIRENT_OFF_TYPE: usize = DIRENT_OFF_OFFSET + DIRENT_OFFSET_LEN;
+pub const DIRENT_OFF_NAME: usize = DIRENT_OFF_TYPE + DIRENT_TYPE_LEN;
+/// Everything before the name string.
+pub const DIRENT_FIXED_LEN: usize = DIRENT_OFF_NAME;
+
 // ---- stat, as carried by Rlstat/Twstat ----
 // size:2 type:1 qid:13 mode:4 atime:4 mtime:4 length:8 name:s dev:s uid:s gid:s muid:s
 // The leading size field counts the bytes after it, not the whole stat.
@@ -84,6 +94,8 @@ pub const T_LINK: u8 = 70;
 pub const R_LINK: u8 = 71;
 pub const T_MKDIR: u8 = 72;
 pub const R_MKDIR: u8 = 73;
+pub const T_READDIR: u8 = 40;
+pub const R_READDIR: u8 = 41;
 pub const T_VERSION: u8 = 100;
 pub const R_VERSION: u8 = 101;
 pub const T_ATTACH: u8 = 104;
@@ -202,6 +214,10 @@ pub enum Msg {
     Rlink { tag: u16 },
     Trename { tag: u16, fid: u32, dfid: u32, name: Vec<u8> },
     Rrename { tag: u16 },
+    Treaddir { tag: u16, fid: u32, offset: u64, count: u32 },
+    /// The data is a sequence of dirent records (`qid` `offset` `type` `name`); the codec
+    /// stores them as raw bytes, exactly as on the wire.
+    Rreaddir { tag: u16, data: Vec<u8> },
     Rerror { tag: u16, ecode: u32 },
 }
 
@@ -238,6 +254,8 @@ impl Msg {
             Msg::Rlink { .. } => R_LINK,
             Msg::Trename { .. } => T_RENAME,
             Msg::Rrename { .. } => R_RENAME,
+            Msg::Treaddir { .. } => T_READDIR,
+            Msg::Rreaddir { .. } => R_READDIR,
             Msg::Rerror { .. } => R_ERROR,
         }
     }
@@ -274,6 +292,8 @@ impl Msg {
             | Msg::Rlink { tag }
             | Msg::Trename { tag, .. }
             | Msg::Rrename { tag }
+            | Msg::Treaddir { tag, .. }
+            | Msg::Rreaddir { tag, .. }
             | Msg::Rerror { tag, .. } => *tag,
         }
     }
@@ -309,6 +329,8 @@ impl Msg {
             }
             Msg::Tlink { name, .. } => 4 + 4 + STR_LEN_LEN + name.len(),
             Msg::Trename { name, .. } => 4 + 4 + STR_LEN_LEN + name.len(),
+            Msg::Treaddir { .. } => 4 + 8 + 4,
+            Msg::Rreaddir { data, .. } => 4 + data.len(),
             Msg::Rerror { .. } => 4,
         }
     }
@@ -409,6 +431,15 @@ impl Msg {
                 w.u32(*fid);
                 w.u32(*dfid);
                 w.string(name);
+            }
+            Msg::Treaddir { fid, offset, count, .. } => {
+                w.u32(*fid);
+                w.u64(*offset);
+                w.u32(*count);
+            }
+            Msg::Rreaddir { data, .. } => {
+                w.u32(data.len() as u32);
+                w.bytes(data);
             }
             Msg::Rerror { ecode, .. } => w.u32(*ecode),
         }
@@ -527,6 +558,13 @@ impl Msg {
                 name: r.string()?.to_vec(),
             },
             R_RENAME => Msg::Rrename { tag },
+            T_READDIR => {
+                Msg::Treaddir { tag, fid: r.u32()?, offset: r.u64()?, count: r.u32()? }
+            }
+            R_READDIR => {
+                let count = r.u32()? as usize;
+                Msg::Rreaddir { tag, data: r.bytes(count)?.to_vec() }
+            }
             R_ERROR => Msg::Rerror { tag, ecode: r.u32()? },
             other => return Err(P9Error::UnknownType(other)),
         };
@@ -571,6 +609,8 @@ pub fn type_name(ty: u8) -> Option<&'static str> {
         R_REMOVE => "Rremove",
         T_WSTAT => "Twstat",
         R_WSTAT => "Rwstat",
+        T_READDIR => "Treaddir",
+        R_READDIR => "Rreaddir",
         _ => return None,
     })
 }
@@ -779,8 +819,20 @@ mod tests {
             Msg::Rlink { tag: 13 },
             Msg::Trename { tag: 14, fid: 1, dfid: 0, name: b"renamed".to_vec() },
             Msg::Rrename { tag: 14 },
-            Msg::Rerror { tag: 15, ecode: 2 },
+            Msg::Treaddir { tag: 15, fid: 1, offset: 0, count: 8192 },
+            Msg::Rreaddir { tag: 15, data: dirent_record(&qid(), 1, QTDIR, b"etc") },
+            Msg::Rerror { tag: 16, ecode: 2 },
         ]
+    }
+
+    /// One dirent record as it appears in `Rreaddir` data: qid, offset, type, name.
+    fn dirent_record(q: &Qid, offset: u64, ty: u8, name: &[u8]) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.qid(q);
+        w.u64(offset);
+        w.u8(ty);
+        w.string(name);
+        w.into_vec()
     }
 
     /// Build a raw frame with a chosen size field, for malformed-input tests.
@@ -815,6 +867,7 @@ mod tests {
         assert_eq!((T_CLUNK, R_CLUNK), (120, 121));
         assert_eq!((T_REMOVE, R_REMOVE), (122, 123));
         assert_eq!((T_WSTAT, R_WSTAT), (126, 127));
+        assert_eq!((T_READDIR, R_READDIR), (40, 41));
     }
 
     #[test]
@@ -1039,6 +1092,34 @@ mod tests {
         let mut r = Reader::at(&buf, 0);
         assert_eq!(r.stat().unwrap(), stat());
         assert_eq!(r.pos(), buf.len());
+    }
+
+    #[test]
+    fn rreaddir_dirent_records_round_trip_through_the_reader() {
+        // Two records concatenated, as one Rreaddir data blob.
+        let mut data = dirent_record(&qid(), 1, QTDIR, b"etc");
+        data.extend_from_slice(&dirent_record(&Qid { ty: QTFILE, ..qid() }, 2, QTFILE, b"hosts"));
+        let enc = Msg::Rreaddir { tag: 7, data: data.clone() }.encode();
+        let (dec, used) = Msg::decode(&enc).unwrap();
+        assert_eq!(used, enc.len());
+        let Msg::Rreaddir { data: back, .. } = dec else { panic!("want Rreaddir") };
+        assert_eq!(back, data);
+        // Unpack the records the way a consumer does.
+        let mut r = Reader::at(&back, 0);
+        let mut names = Vec::new();
+        while r.pos() < back.len() {
+            let q = r.qid().unwrap();
+            let off = r.u64().unwrap();
+            let ty = r.u8().unwrap();
+            let name = r.string().unwrap();
+            assert_eq!(off as usize, names.len() + 1);
+            assert_eq!(q.ty, ty);
+            names.push(name.to_vec());
+        }
+        assert_eq!(names, vec![b"etc".to_vec(), b"hosts".to_vec()]);
+        assert_eq!(r.pos(), back.len());
+        // A record truncated mid-qid is Overrun, not a panic.
+        assert_eq!(Reader::at(&back[..QID_LEN - 1], 0).qid(), Err(P9Error::Overrun));
     }
 
     #[test]

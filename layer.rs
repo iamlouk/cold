@@ -24,6 +24,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use crate::p9client::P9ClientLayer;
 use crate::procfs::ProcLayer;
 use crate::runtime::{
     canonical, host_open_flags, linux_errno, next_component, strip_nul, walk, GUEST_PATH_MAX,
@@ -160,9 +161,7 @@ impl LayerStack {
         LayerStack { layers, cwd: ROOT_CWD.to_vec() }
     }
 
-    /// Build a stack from parsed `--layer` specs, in stack order (first spec = topmost). `9p:*`
-    /// parses but its layer impl lands in wave 5, so constructing it fails with a "not wired
-    /// yet" error for now.
+    /// Build a stack from parsed `--layer` specs, in stack order (first spec = topmost).
     pub fn from_specs(specs: &[LayerSpec]) -> Result<LayerStack, String> {
         let mut layers: Vec<Box<dyn Layer>> = Vec::with_capacity(specs.len());
         for spec in specs {
@@ -170,10 +169,19 @@ impl LayerStack {
                 LayerSpec::Proc => {
                     layers.push(Box::new(ProcLayer::new()));
                 }
-                LayerSpec::NinePUnix { .. } | LayerSpec::NinePTcp { .. } => {
-                    return Err(
-                        "the 9p client layer lands in wave 5 (p9client.rs); not wired yet".into()
-                    )
+                LayerSpec::NinePUnix { socket, writable } => {
+                    let sock = String::from_utf8_lossy(socket).into_owned();
+                    let layer = P9ClientLayer::connect_unix(&sock)
+                        .map_err(|e| format!("9p:unix:{sock}: {e}"))?
+                        .with_writable(*writable);
+                    layers.push(Box::new(layer));
+                }
+                LayerSpec::NinePTcp { host, port, writable } => {
+                    let host = String::from_utf8_lossy(host).into_owned();
+                    let layer = P9ClientLayer::connect_tcp(&host, *port)
+                        .map_err(|e| format!("9p:tcp:{host}:{port}: {e}"))?
+                        .with_writable(*writable);
+                    layers.push(Box::new(layer));
                 }
                 LayerSpec::Dir { path, writable } => {
                     layers.push(Box::new(DiskLayer::new(path, *writable)?));
@@ -306,6 +314,58 @@ impl LayerStack {
 
     fn first_writable(&self) -> Option<&dyn Layer> {
         self.layers.iter().find(|l| l.writable()).map(|l| &**l)
+    }
+}
+
+/// A stack is itself a layer, so `cold-9p` can serve a whole stack (overlay included) through
+/// the same [`Layer`] interface: every method is the stack's inherent first-hit/routing rule.
+impl Layer for LayerStack {
+    fn name(&self) -> &'static str {
+        "stack"
+    }
+
+    fn writable(&self) -> bool {
+        self.layers.iter().any(|l| l.writable())
+    }
+
+    fn stat(&self, path: &[u8], follow_last: bool) -> Result<LayerStat, LErr> {
+        LayerStack::stat(self, path, follow_last)
+    }
+
+    fn readlink(&self, path: &[u8], out: &mut [u8]) -> Result<usize, LErr> {
+        LayerStack::readlink(self, path, out)
+    }
+
+    fn read_dir(&self, path: &[u8]) -> Result<Vec<DirEnt>, LErr> {
+        LayerStack::read_dir(self, path)
+    }
+
+    fn open(&self, path: &[u8], flags: u32, mode: u32) -> Result<Box<dyn FileHandle>, LErr> {
+        LayerStack::open(self, path, flags, mode)
+    }
+
+    fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), LErr> {
+        LayerStack::mkdir(self, path, mode)
+    }
+
+    fn unlink(&self, path: &[u8], dir: bool) -> Result<(), LErr> {
+        LayerStack::unlink(self, path, dir)
+    }
+
+    fn rename(&self, old: &[u8], new: &[u8]) -> Result<(), LErr> {
+        LayerStack::rename(self, old, new)
+    }
+
+    fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), LErr> {
+        LayerStack::symlink(self, target, path)
+    }
+
+    fn link(&self, old: &[u8], new: &[u8]) -> Result<(), LErr> {
+        LayerStack::link(self, old, new)
+    }
+
+    fn set_attr(&self, path: &[u8], attr: &SetAttr) -> Result<(), LErr> {
+        LayerStack::set_attr(self, path, attr)
     }
 }
 
@@ -890,9 +950,9 @@ pub enum LayerSpec {
     Dir { path: Vec<u8>, writable: bool },
     /// `overlay:BASE:RW`: a read-only base with an RW upper carrying the tombstones.
     Overlay { base: Vec<u8>, rw: Vec<u8> },
-    /// `9p:unix:SOCK[:ro|:rw]` (default rw): a 9P2000.L client layer over a unix socket (wave 5).
+    /// `9p:unix:SOCK[:ro|:rw]` (default rw): a 9P2000.L client layer over a unix socket.
     NinePUnix { socket: Vec<u8>, writable: bool },
-    /// `9p:tcp:HOST:PORT[:ro|:rw]` (default rw): the same over TCP (wave 5).
+    /// `9p:tcp:HOST:PORT[:ro|:rw]` (default rw): the same over TCP.
     NinePTcp { host: Vec<u8>, port: u16, writable: bool },
 }
 
@@ -1130,7 +1190,7 @@ mod tests {
     }
 
     #[test]
-    fn from_specs_builds_disk_and_proc_stacks_and_defers_9p() {
+    fn from_specs_builds_disk_and_proc_stacks_and_connects_9p() {
         let root = temp_root("from-specs");
         let d = root.join("d");
         std::fs::create_dir_all(&d).expect("d");
@@ -1156,8 +1216,11 @@ mod tests {
         assert_eq!(stack.layers()[0].name(), "proc");
         assert!(!stack.layers()[0].writable());
         assert!(stack.stat(b"/proc/version", true).is_ok());
+        // 9p specs are wired: a dead socket fails at connect time with the spec in the error.
         let e = LayerStack::from_specs(&[spec("9p:unix:/nope")]).err().expect("9p must fail");
-        assert!(e.contains("wave 5"), "{e}");
+        assert!(e.contains("9p:unix:/nope") && e.contains("cannot connect"), "{e}");
+        let e = LayerStack::from_specs(&[spec("9p:tcp:127.0.0.1:1")]).err().expect("must fail");
+        assert!(e.contains("9p:tcp:127.0.0.1:1"), "{e}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

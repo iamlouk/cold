@@ -1,0 +1,97 @@
+; One file per mechanism: the 9P2000.L server (`cold-9p`, p9server.rs) wired to the guest
+; through the `9p:unix:`/`9p:tcp:` layer specs, end to end. The server serves %t.tree over
+; a unix socket in %t with a --ready-file, so the test waits on the file (a bounded poll, no
+; fixed sleeps) instead of a port. Each block keeps its own FileCheck prefix so its RUN
+; lines stay independent. Host-side `test`/`grep` assertions prove the mutations really
+; landed in (or were refused for) the served tree.
+;
+; lit's internal shell has no variables or `&`, so every multi-statement line runs inside
+; `sh -c '...'`; `%t`/`%cold`/`%FileCheck` expand before that, so they work unchanged inside
+; the quotes. The server binary is `cold-9p` next to `$COLD_BIN`.
+;
+; REQUIRES: busybox
+
+; ---- setup: the served tree, an overlay pair, and the ready/pid files ----
+; RUN: rm -rf %t.tree %t.base %t.rw %t.sock %t.sock2 %t.sock3 %t.ready %t.ready2 %t.ready3 %t.tcpready %t.port %t.pids %t.server*.log
+; RUN: mkdir -p %t.tree/sub %t.base/etc %t.rw
+; RUN: printf 'via ninep\n' > %t.tree/hello.txt
+; RUN: printf 'keep me\n' > %t.tree/keep.txt
+; RUN: printf 'a\n' > %t.tree/sub/a.txt
+; RUN: printf 'b\n' > %t.tree/sub/b.txt
+; RUN: printf 'base motd\n' > %t.base/etc/motd
+
+; ---- start the RW server over a unix socket; the ready file replaces any sleep ----
+; RUN: sh -c 'c9p="${COLD_BIN:-../../target/debug/cold}"; c9p="${c9p%/*}/cold-9p"; "$c9p" --root %t.tree --unix %t.sock --ready-file %t.ready > %t.server1.log 2>&1 & echo $! >> %t.pids'
+; RUN: sh -c 'i=0; while [ ! -f %t.ready ]; do i=$((i+1)); if [ $i -gt 100 ]; then echo "server not ready"; cat %t.server1.log; exit 1; fi; sleep 0.05; done'
+; RUN: grep -qx 'unix %t.sock' %t.server1.log
+
+; ---- p9read: read a served file and getdents64-list a served dir through the 9p layer ----
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --layer 9p:unix:%t.sock:rw --run --verbose 1 %fixtures/fileio.elf -- /hello.txt /sub 2>&1 | %FileCheck %s --check-prefix=P9READ
+; P9READ: {{^}}size=10{{$}}
+; P9READ: {{^}}regular=1{{$}}
+; P9READ: {{^}}same=1{{$}}
+; P9READ: read=via ninep
+; P9READ: {{^}}listed files=2 dirs=0{{$}}
+; P9READ: {{^}}rewound=1{{$}}
+; P9READ: guest exit code: 0
+
+; ---- p9write: mutations through the client land in the served tree (host-side checks) ----
+; mkdir, symlink, rename and touch (Twstat) all go over 9p; O_CREAT is the known Tlcreate
+; gap, so no new *file* is made here — byte-level Twrite is covered host-side by the
+; p9server unit tests.
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock:rw --run --verbose 1 %examples/busybox -- mkdir /d 2>&1 | %FileCheck %s --check-prefix=MKD
+; MKD: guest exit code: 0
+; RUN: test -d %t.tree/d
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock:rw --run --verbose 1 %examples/busybox -- ln -s keep.txt /link 2>&1 | %FileCheck %s --check-prefix=LNK
+; LNK: guest exit code: 0
+; RUN: sh -c 'test -L %t.tree/link && test "$(readlink %t.tree/link)" = keep.txt'
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock:rw --run --verbose 1 %examples/busybox -- mv /hello.txt /moved.txt 2>&1 | %FileCheck %s --check-prefix=MV
+; MV: guest exit code: 0
+; RUN: test -f %t.tree/moved.txt
+; RUN: test ! -e %t.tree/hello.txt
+; RUN: grep -qx 'via ninep' %t.tree/moved.txt
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock:rw --run --verbose 1 %examples/busybox -- touch /moved.txt 2>&1 | %FileCheck %s --check-prefix=TOUCH
+; TOUCH: guest exit code: 0
+
+; ---- p9rm: deletion through the client removes the file on the server side ----
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock:rw --run --verbose 1 %examples/busybox -- rm /moved.txt 2>&1 | %FileCheck %s --check-prefix=RM
+; RM: guest exit code: 0
+; RUN: test ! -e %t.tree/moved.txt
+
+; ---- p9ro-client: a `:ro` spec refuses mutations client-side with EROFS ----
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock:ro --run %examples/busybox -- touch /keep.txt 2>&1 | %FileCheck %s --check-prefix=ROCLI
+; ROCLI: Read-only file system
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock:ro --run %examples/busybox -- cat /keep.txt 2>&1 | %FileCheck %s --check-prefix=ROCLI2
+; ROCLI2: {{^}}keep me{{$}}
+
+; ---- p9ro-server: a server-side RO tree refuses even an `:rw` client at the protocol ----
+; RUN: sh -c 'c9p="${COLD_BIN:-../../target/debug/cold}"; c9p="${c9p%/*}/cold-9p"; "$c9p" --layer dir:%t.tree:ro --unix %t.sock2 --ready-file %t.ready2 > %t.server2.log 2>&1 & echo $! >> %t.pids'
+; RUN: sh -c 'i=0; while [ ! -f %t.ready2 ]; do i=$((i+1)); if [ $i -gt 100 ]; then echo "server not ready"; cat %t.server2.log; exit 1; fi; sleep 0.05; done'
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock2:rw --run %examples/busybox -- touch /keep.txt 2>&1 | %FileCheck %s --check-prefix=ROSRV
+; ROSRV: Read-only file system
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock2:rw --run %examples/busybox -- rm /keep.txt 2>&1 | %FileCheck %s --check-prefix=ROSRV2
+; ROSRV2: Read-only file system
+; RUN: test -f %t.tree/keep.txt
+
+; ---- p9tcp: the TCP transport, port 0 reported through the ready file ----
+; RUN: sh -c 'c9p="${COLD_BIN:-../../target/debug/cold}"; c9p="${c9p%/*}/cold-9p"; "$c9p" --root %t.tree --tcp 127.0.0.1:0 --ready-file %t.tcpready > %t.server3.log 2>&1 & echo $! >> %t.pids'
+; RUN: sh -c 'i=0; while [ ! -f %t.tcpready ]; do i=$((i+1)); if [ $i -gt 100 ]; then echo "server not ready"; cat %t.server3.log; exit 1; fi; sleep 0.05; done'
+; RUN: sh -c 'awk "/^tcp /{print \$2}" %t.tcpready > %t.port'
+; RUN: sh -c 'port=$(cat %t.port); %cold load --arch aarch64 --sysroot %examples/sysroot --layer "9p:tcp:127.0.0.1:$port:rw" --run --verbose 1 %fixtures/fileio.elf -- /keep.txt 2>&1 | %FileCheck %s --check-prefix=P9TCP'
+; P9TCP: {{^}}size=8{{$}}
+; P9TCP: read=keep me
+; P9TCP: guest exit code: 0
+
+; ---- p9overlay: the served tree may itself be a LayerStack (an overlay) ----
+; RUN: sh -c 'c9p="${COLD_BIN:-../../target/debug/cold}"; c9p="${c9p%/*}/cold-9p"; "$c9p" --layer overlay:%t.base:%t.rw --unix %t.sock3 --ready-file %t.ready3 > %t.server4.log 2>&1 & echo $! >> %t.pids'
+; RUN: sh -c 'i=0; while [ ! -f %t.ready3 ]; do i=$((i+1)); if [ $i -gt 100 ]; then echo "server not ready"; cat %t.server4.log; exit 1; fi; sleep 0.05; done'
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock3:rw --run --verbose 1 %examples/busybox -- cat /etc/motd 2>&1 | %FileCheck %s --check-prefix=P9OV
+; P9OV: {{^}}base motd{{$}}
+; P9OV: guest exit code: 0
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock3:rw --run --verbose 1 %examples/busybox -- mkdir /up 2>&1 | %FileCheck %s --check-prefix=P9OV2
+; P9OV2: guest exit code: 0
+; RUN: test -d %t.rw/up
+; RUN: test ! -e %t.base/up
+
+; ---- teardown: kill the servers (their sockets live under %t, nothing leaks) ----
+; RUN: sh -c 'for p in $(cat %t.pids); do kill "$p" 2>/dev/null; done; true'

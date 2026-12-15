@@ -10,13 +10,13 @@
 //! done, and open handles clunk on drop. `Rerror.ecode` is already a Linux errno in
 //! 9P2000.L, so it passes straight through as the layer's `LErr`.
 //!
-//! Codec gaps (p9.rs speaks no `Treadlink`/`Treaddir`/`Tlcreate`; wave 4 may add them —
-//! this file does not edit p9.rs): `readlink` reads the target via `Tlopen`+`Tread` on the
-//! link fid (the c-design §5.2 convention), `read_dir` returns ENOSYS, and `open` with
-//! `O_CREAT` returns ENOSYS. `lseek` is emulated client-side: 9P2000.L has no `Tlseek`,
-//! so the handle tracks the offset and issues `Tread`/`Twrite` at it. `stat`/`readlink`
-//! necessarily allocate (the reply is heap-decoded) — the wave-4 wiring must route them
-//! off the inline SIGTRAP path or accept that.
+//! Codec gaps (p9.rs speaks no `Treadlink`/`Tlcreate`): `readlink` reads the target via
+//! `Tlopen`+`Tread` on the link fid (the c-design §5.2 convention) and `open` with
+//! `O_CREAT` returns ENOSYS; `read_dir` is a `Treaddir` loop over dirent records. `lseek` is
+//! emulated client-side: 9P2000.L has no `Tlseek`, so the handle tracks the offset and
+//! issues `Tread`/`Twrite` at it. `stat`/`readlink` necessarily allocate (the reply is
+//! heap-decoded) — the wave-4 wiring must route them off the inline SIGTRAP path or
+//! accept that.
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -360,9 +360,19 @@ impl Layer for P9ClientLayer {
     }
 
     fn readlink(&self, path: &[u8], out: &mut [u8]) -> Result<usize, LErr> {
-        // No Treadlink in the codec: open the link and read its target (design §5.2).
+        // No Treadlink in the codec: open the link and read its target (design §5.2). The
+        // path walk probes readlink on every component, so a non-symlink must answer EINVAL
+        // (the probe's "not a link") — only then is Tlopen+Tread the target.
         let mut c = self.lock();
         let fid = walk_path(&mut c, path)?;
+        let tag = c.tag();
+        let r = c.call(Msg::Tlstat { tag, fid }, p9::R_LSTAT);
+        let is_link = matches!(&r, Ok(Msg::Rlstat { stat, .. })
+            if stat.mode & u32::from(sys::S_IFMT) == u32::from(sys::S_IFLNK));
+        if !is_link {
+            let _ = clunk(&mut c, fid);
+            return Err(r.err().unwrap_or(LINUX_EINVAL));
+        }
         let tag = c.tag();
         let r = c.call(Msg::Tlopen { tag, fid, flags: 0 }, p9::R_LOPEN);
         if let Err(e) = r {
@@ -391,9 +401,54 @@ impl Layer for P9ClientLayer {
     }
 
     fn read_dir(&self, path: &[u8]) -> Result<Vec<crate::layer::DirEnt>, LErr> {
-        // p9.rs has no Treaddir — wave-4 gap.
-        let _ = path;
-        Err(LINUX_ENOSYS)
+        // Treaddir loop: each reply carries dirent records up to `count`, the record's
+        // own offset is the cookie for the next call, and an empty reply ends the listing.
+        let mut c = self.lock();
+        let fid = walk_path(&mut c, path)?;
+        let mut ents = Vec::new();
+        let mut offset = 0u64;
+        let mut result = Ok(());
+        loop {
+            let count = max_read_count(c.msize) as u32;
+            let tag = c.tag();
+            let data = match c.call(Msg::Treaddir { tag, fid, offset, count }, p9::R_READDIR) {
+                Ok(Msg::Rreaddir { data, .. }) => data,
+                Ok(_) => {
+                    result = Err(LINUX_EIO);
+                    break;
+                }
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            if data.is_empty() {
+                break;
+            }
+            let mut at = 0usize;
+            while at < data.len() {
+                let mut r = p9::Reader::at(&data, at);
+                let parsed: Result<(p9::Qid, u64, u8, Vec<u8>), p9::P9Error> = (|| {
+                    Ok((r.qid()?, r.u64()?, r.u8()?, r.string()?.to_vec()))
+                })();
+                match parsed {
+                    Ok((qid, next, kind, name)) if next > offset => {
+                        offset = next;
+                        at = r.pos();
+                        ents.push(crate::layer::DirEnt { name, kind, ino: qid.path });
+                    }
+                    _ => {
+                        result = Err(LINUX_EIO);
+                        break;
+                    }
+                }
+            }
+            if result.is_err() {
+                break;
+            }
+        }
+        let _ = clunk(&mut c, fid);
+        result.map(|_| ents)
     }
 
     fn open(&self, path: &[u8], flags: u32, _mode: u32) -> Result<Box<dyn FileHandle>, LErr> {
@@ -977,10 +1032,79 @@ mod tests {
             Some(LINUX_ENOSYS)
         );
         assert_eq!(sent_msgs(&mock).len(), 2);
+    }
 
-        // read_dir is the Treaddir gap.
-        assert_eq!(rw.read_dir(b"/"), Err(LINUX_ENOSYS));
-        assert_eq!(sent_msgs(&mock).len(), 2);
+    #[test]
+    fn read_dir_loops_treaddir_until_an_empty_reply() {
+        let rec = |offset: u64, ty: u8, name: &[u8]| {
+            let mut w = p9::Writer::new();
+            w.qid(&qid());
+            w.u64(offset);
+            w.u8(ty);
+            w.string(name);
+            w.into_vec()
+        };
+        let mut first = rec(1, p9::QTDIR, b"sub");
+        first.extend_from_slice(&rec(2, p9::QTFILE, b"f"));
+        let mut script = handshake();
+        script.extend([
+            Msg::Rwalk { tag: 1, qids: vec![qid()] },
+            Msg::Rreaddir { tag: 2, data: first },
+            // A non-empty reply whose last cookie asks for more: one more call, then done.
+            Msg::Rreaddir { tag: 3, data: rec(3, p9::QTFILE, b"g") },
+            Msg::Rreaddir { tag: 4, data: Vec::new() },
+            Msg::Rclunk { tag: 5 },
+        ]);
+        let (layer, mock) = scripted(&script, false);
+        let ents = layer.read_dir(b"/d").expect("read_dir");
+        assert_eq!(
+            ents,
+            vec![
+                crate::layer::DirEnt { name: b"sub".to_vec(), kind: p9::QTDIR, ino: 42 },
+                crate::layer::DirEnt { name: b"f".to_vec(), kind: p9::QTFILE, ino: 42 },
+                crate::layer::DirEnt { name: b"g".to_vec(), kind: p9::QTFILE, ino: 42 },
+            ]
+        );
+        let sent = sent_msgs(&mock);
+        let count = max_read_count(p9::DEFAULT_MSIZE) as u32;
+        assert_eq!(
+            &sent[2..],
+            &[
+                Msg::Twalk { tag: 1, fid: ROOT_FID, newfid: 1, names: vec![b"d".to_vec()] },
+                Msg::Treaddir { tag: 2, fid: 1, offset: 0, count },
+                Msg::Treaddir { tag: 3, fid: 1, offset: 2, count },
+                Msg::Treaddir { tag: 4, fid: 1, offset: 3, count },
+                Msg::Tclunk { tag: 5, fid: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn read_dir_rejects_a_malformed_record_and_a_stuck_cookie() {
+        // A record truncated inside its qid.
+        let mut script = handshake();
+        script.extend([
+            Msg::Rwalk { tag: 1, qids: vec![qid()] },
+            Msg::Rreaddir { tag: 2, data: vec![0xAA; p9::QID_LEN - 1] },
+            Msg::Rclunk { tag: 3 },
+        ]);
+        let (layer, _) = scripted(&script, false);
+        assert_eq!(layer.read_dir(b"/d"), Err(LINUX_EIO));
+
+        // A record whose cookie does not advance would loop forever.
+        let mut stuck = p9::Writer::new();
+        stuck.qid(&qid());
+        stuck.u64(0);
+        stuck.u8(p9::QTFILE);
+        stuck.string(b"x");
+        let mut script = handshake();
+        script.extend([
+            Msg::Rwalk { tag: 1, qids: vec![qid()] },
+            Msg::Rreaddir { tag: 2, data: stuck.into_vec() },
+            Msg::Rclunk { tag: 3 },
+        ]);
+        let (layer, _) = scripted(&script, false);
+        assert_eq!(layer.read_dir(b"/d"), Err(LINUX_EIO));
     }
 
     #[test]
@@ -1061,14 +1185,16 @@ mod tests {
     }
 
     #[test]
-    fn readlink_reads_the_target_via_lopen_and_tread() {
+    fn readlink_lstats_first_then_reads_the_target_via_lopen_and_tread() {
+        let link_stat = Stat { mode: 0o120777, ..file_stat(b"l", 0o100644, 6) };
         let mut script = handshake();
         script.extend([
             Msg::Rwalk { tag: 1, qids: vec![qid()] },
-            Msg::Rlopen { tag: 2, qid: qid(), iounit: 0 },
-            Msg::Rread { tag: 3, data: b"target".to_vec() },
-            Msg::Rread { tag: 4, data: Vec::new() },
-            Msg::Rclunk { tag: 5 },
+            Msg::Rlstat { tag: 2, stat: link_stat },
+            Msg::Rlopen { tag: 3, qid: qid(), iounit: 0 },
+            Msg::Rread { tag: 4, data: b"target".to_vec() },
+            Msg::Rread { tag: 5, data: Vec::new() },
+            Msg::Rclunk { tag: 6 },
         ]);
         let (layer, mock) = scripted(&script, false);
         let mut buf = [0u8; 64];
@@ -1080,10 +1206,35 @@ mod tests {
             &sent[2..],
             &[
                 Msg::Twalk { tag: 1, fid: 0, newfid: 1, names: vec![b"l".to_vec()] },
-                Msg::Tlopen { tag: 2, fid: 1, flags: 0 },
-                Msg::Tread { tag: 3, fid: 1, offset: 0, count: 64 },
-                Msg::Tread { tag: 4, fid: 1, offset: 6, count: 58 },
-                Msg::Tclunk { tag: 5, fid: 1 },
+                Msg::Tlstat { tag: 2, fid: 1 },
+                Msg::Tlopen { tag: 3, fid: 1, flags: 0 },
+                Msg::Tread { tag: 4, fid: 1, offset: 0, count: 64 },
+                Msg::Tread { tag: 5, fid: 1, offset: 6, count: 58 },
+                Msg::Tclunk { tag: 6, fid: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn readlink_on_a_non_symlink_is_einval_so_the_walk_probe_continues() {
+        // The resolve walk probes readlink on every component; a regular file must answer
+        // EINVAL (and clunk its fid), not read file content back as a "target".
+        let mut script = handshake();
+        script.extend([
+            Msg::Rwalk { tag: 1, qids: vec![qid()] },
+            Msg::Rlstat { tag: 2, stat: file_stat(b"f", 0o100644, 3) },
+            Msg::Rclunk { tag: 3 },
+        ]);
+        let (layer, mock) = scripted(&script, false);
+        let mut buf = [0u8; 64];
+        assert_eq!(layer.readlink(b"/f", &mut buf), Err(LINUX_EINVAL));
+        let sent = sent_msgs(&mock);
+        assert_eq!(
+            &sent[2..],
+            &[
+                Msg::Twalk { tag: 1, fid: 0, newfid: 1, names: vec![b"f".to_vec()] },
+                Msg::Tlstat { tag: 2, fid: 1 },
+                Msg::Tclunk { tag: 3, fid: 1 },
             ]
         );
     }
