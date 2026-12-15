@@ -4,23 +4,20 @@
 ; %t.root and chroots the guest into that, so the shared sysroot is never
 ; written. Run from a fresh checkout with `tests/fetch-real-binaries.sh` first.
 ;
-; What this pins today (r11-b1 + r11-b2 merged):
-;  * the binaries whose .gnu.hash reaches their last .dynsym entry (wc grep sed
-;    sort tar, and ls dir vdir dircolors) load and mostly run on the native
-;    backend; wc also runs to completion on hvf.
-;  * every Debian PIE now loads: Image::dynsym_count (load.rs) takes the max of
-;    the .gnu.hash walk and the nearest dynamic table after .dynsym, so the
-;    trailing undefined imports the hash never indexes are covered too.
-;    cat echo head mv true run to completion (native and hvf); cp trips a
-;    statx gap ("replaced while being copied"), rm an EBADF on unlink, and
-;    vim.tiny a glibc assertion on the missing AT_MINSIGSTKSZ auxv — syscall
-;    layer gaps, no longer load failures.
-;  * ls runs to completion on the native backend: statx (291) is answered from
-;    the host fstatat, AT_NO_AUTOMOUNT is accepted and dropped (macOS has no
-;    automounts), and TCGETS (0x5401) is forwarded read-only, so isatty() can
-;    return true on a real terminal.
-;  * under hvf, ls dies with a guest data abort right after the second brk;
-;    the real error is masked at teardown by "hv_vm_destroy failed: HV_BUSY".
+; What this pins today (r11-b1 + r11-b2 + r11-b3 merged):
+;  * every Debian PIE loads: Image::dynsym_count (load.rs) takes the max of the
+;    .gnu.hash walk and the nearest dynamic table after .dynsym, so the trailing
+;    undefined imports the hash never indexes are covered too.
+;  * all 19 binaries run to completion on the native backend: statx (291) is
+;    answered from the host fstatat, AT_NO_AUTOMOUNT is accepted and dropped
+;    (macOS has no automounts), TCGETS (0x5401) is forwarded read-only, cp/mv/rm
+;    work (fd arguments are read as 32-bit ints, and AT_EMPTY_PATH is checked on
+;    the raw path before chroot resolution), and vim.tiny runs because the auxv
+;    carries AT_MINSIGSTKSZ and _rtld_global_ro has dl_auxv/dl_minsigstacksize.
+;  * under hvf, wc and cat run to completion; ls dies with a guest instruction
+;    abort (a jump to an unmapped link-time PLT address) right after its first
+;    TCGETS ioctl. The teardown no longer masks it with HV_BUSY: the vCPU is
+;    destroyed on the error path too, so the real error is what cold reports.
 ;
 ; REQUIRES: sysroot-debian
 
@@ -80,8 +77,7 @@
 ; LSTRACE: [svc] brk statx({{.*}}, 0x800
 ; LSTRACE-NOT: warning: statx: no Darwin equivalent, returning ENOSYS
 
-; ---- binaries that used to die at load with "dynsym index N out of range" ----
-; They all load now; what is pinned is where each gets to in the syscall layer.
+; ---- the rest of the 19, all running to completion on the native backend ----
 
 ; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb %t.root/usr/bin/cat /etc/motd 2>&1 | %FileCheck %s --check-prefix=CAT
 ; CAT: {{^}}hello cold{{$}}
@@ -95,20 +91,32 @@
 ; HEAD: {{^}}hello cold{{$}}
 ; HEAD: {{^}}line3{{$}}
 
-; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb %t.root/usr/bin/cp /etc/motd /tmp/m 2>&1 | %FileCheck %s --check-prefix=CP
-; CP: skipping file '/etc/motd', as it was replaced while being copied
+; cp really copies: the destination lands in %t.root with the source's content.
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --verbose 1 %t.root/usr/bin/cp /etc/motd /tmp/m 2>&1 | %FileCheck %s --check-prefix=CP
+; CP: guest exit code: 0
+; RUN: cat %t.root/tmp/m | %FileCheck %s --check-prefix=CPFILE
+; CPFILE: {{^}}hello cold{{$}}
+; CPFILE-NEXT: {{^}}line2{{$}}
+; CPFILE-NEXT: {{^}}line3{{$}}
+; CPFILE-NOT: {{.}}
 
 ; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --verbose 1 %t.root/usr/bin/mv /etc/motd /tmp/m 2>&1 | %FileCheck %s --check-prefix=MV
 ; MV: guest exit code: 0
 
-; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb %t.root/usr/bin/rm /tmp/m 2>&1 | %FileCheck %s --check-prefix=RM
-; RM: cannot remove '/tmp/m': Bad file descriptor
+; rm really removes: unlinkat's AT_FDCWD arrives as a 32-bit value, and the guest's
+; fd arguments are read as ints, so the unlink reaches the host.
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --verbose 1 %t.root/usr/bin/rm /tmp/m 2>&1 | %FileCheck %s --check-prefix=RM
+; RM: guest exit code: 0
+; RUN: test ! -e %t.root/tmp/m
 
 ; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --verbose 1 %t.root/usr/bin/true 2>&1 | %FileCheck %s --check-prefix=TRUE
 ; TRUE: guest exit code: 0
 
-; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb %t.root/usr/bin/vim.tiny -es -c q! 2>&1 | %FileCheck %s --check-prefix=VIM
-; VIM: sysconf_sigstksz: Assertion `minsigstacksize != 0' failed.
+; vim.tiny runs now that the auxv carries AT_MINSIGSTKSZ and cold points
+; _rtld_global_ro's dl_auxv/dl_minsigstacksize at it (glibc 2.36's sysconf_sigstksz
+; asserts on the latter).
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --verbose 1 %t.root/usr/bin/vim.tiny -es -c q! 2>&1 | %FileCheck %s --check-prefix=VIM
+; VIM: guest exit code: 0
 
 ; ---- hvf backend ----
 ; The lit driver signs %cold with the hv entitlements, so %cold runs hvf here.
@@ -125,6 +133,8 @@
 ; CATHVF: {{^}}line3{{$}}
 ; CATHVF: guest exit code: 0
 
-; ls under hvf: guest data abort after the second brk, masked at teardown.
+; ls under hvf: the guest branches to an unmapped link-time PLT address right after
+; its first TCGETS ioctl. The vCPU is destroyed on the error path now, so the real
+; instruction abort is reported instead of the HV_BUSY teardown mask.
 ; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --backend hvf --clear-env --env TERM=dumb --env PATH=/usr/bin --verbose 1 %t.root/usr/bin/ls /etc 2>&1 | %FileCheck %s --check-prefix=LSHVF
-; LSHVF: error: hv_vm_destroy failed: HV_BUSY (0xfae94002)
+; LSHVF: error: guest instruction abort at pc=0x{{[0-9a-f]+}} (syndrome 0x5a000000)

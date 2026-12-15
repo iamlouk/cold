@@ -117,13 +117,22 @@ pub(crate) mod global {
     pub const TLS_GENERATION: u64 = 0x1150;
 }
 
-/// The two `_rtld_global_ro` fields that describe the static TLS block.
+/// The `_rtld_global_ro` fields cold fills: the page size and static-TLS geometry
+/// `__libc_early_init` and `allocate_stack` read, plus `dl_auxv` and `dl_minsigstacksize`.
 ///
-/// `_dl_determine_tlsoffset` fills them in and `allocate_stack` reads them; left zero,
-/// `allocate_stack` computes `ALIGN_UP(size, 0)` and trips its own `assert (size != 0)`.
+/// The TLS fields left zero make `allocate_stack` compute `ALIGN_UP(size, 0)` and trip its
+/// own `assert (size != 0)`. `dl_auxv` left zero makes `getauxval` dereference NULL,
+/// and `dl_minsigstacksize` left zero trips `sysconf_sigstksz`'s own assert.
 pub(crate) mod tls_glibc {
     /// `GLRO(dl_pagesize)`; `__libc_early_init` reads it directly.
     pub const RTLD_GLOBAL_RO_PAGESIZE: u64 = 0x18;
+    /// `GLRO(dl_auxv)`: `getauxval` walks this as the auxv array. Measured from
+    /// `__getauxval` in the Debian arm64 libc 2.36.
+    pub const DL_AUXV: u64 = 0x68;
+    /// `GLRO(dl_minsigstacksize)`: glibc 2.36's `sysconf_sigstksz` asserts this is
+    /// non-zero; ld.so's `_dl_aux_init` fills it from `AT_MINSIGSTKSZ`. Measured from
+    /// `_dl_start` in the Debian arm64 ld.so 2.36 (stored right after `dl_pagesize`).
+    pub const DL_MINSIGSTKSZ: u64 = 0x20;
     pub const RTLD_GLOBAL_RO_TLS_STATIC_SIZE: u64 = 0x1d0;
     pub const RTLD_GLOBAL_RO_TLS_STATIC_ALIGN: u64 = 0x1d8;
     /// A floor for the block's alignment. glibc's own is `TLS_TCB_ALIGN`;
@@ -344,6 +353,7 @@ pub(crate) fn setup_rtld_global(
     images: &[Image],
     scope: &Scope,
     stack_top: u64,
+    auxv: u64,
     mem: &mut dyn Mem,
 ) -> Result<RtldGlobal, String> {
     let none = RtldGlobal { addr: 0, maps: vec![0; images.len()], slots: 0 };
@@ -425,6 +435,13 @@ pub(crate) fn setup_rtld_global(
     }
     if let Some(p) = sym_addr(images, scope, "_dl_argv") {
         mem.write_u64(p, stack_top + 8)?;
+    }
+    // `getauxval` walks `GLRO(dl_auxv)`, and `sysconf_sigstksz` reads
+    // `GLRO(dl_minsigstacksize)`; ld.so's `_dl_aux_init` normally fills both from the
+    // stack's auxv, and cold plays ld.so, so it fills them itself.
+    if let Some(ro) = rtld_global_ro(images, scope)? {
+        mem.write_u64(ro + tls_glibc::DL_AUXV, auxv)?;
+        mem.write_u64(ro + tls_glibc::DL_MINSIGSTKSZ, crate::load::ARM64_MINSIGSTKSZ)?;
     }
     if let Some(p) = sym_addr(images, scope, "__libc_enable_secure") {
         mem.write_u32(p, 0)?;

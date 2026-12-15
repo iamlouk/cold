@@ -753,6 +753,16 @@ fn the_at_flag_translation_is_per_syscall() {
     assert_eq!(0x200, LINUX_AT_REMOVEDIR);
 }
 
+/// The kernel reads fd/dirfd arguments as 32-bit ints, so a guest may pass
+/// `AT_FDCWD` either sign- or zero-extended; both spellings must match.
+#[test]
+fn at_fdcwd_matches_both_32_bit_spellings() {
+    assert!(is_at_fdcwd(-100i64 as u64));
+    assert!(is_at_fdcwd(0xffff_ff9c));
+    assert!(!is_at_fdcwd(3));
+    assert!(!is_at_fdcwd(0));
+}
+
 /// `guest_duration` rejects a `tv_nsec` past a second rather than building a
 /// `Duration` that silently carries into the seconds field.
 #[test]

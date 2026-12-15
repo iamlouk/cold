@@ -706,9 +706,12 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
                     return Ok(128 + LINUX_SIGSEGV as i32);
                 }
                 EC_INSN_ABORT_LOWER => {
+                    // For an instruction abort the exit's virtual address is 0; the
+                    // guest pc is ELR_EL1.
+                    let elr = vcpu.regs().elr();
                     return Err(format!(
-                        "guest instruction abort at {fault:#x} (syndrome {syndrome:#x})"
-                    ))
+                        "guest instruction abort at pc={elr:#x} (syndrome {syndrome:#x})"
+                    ));
                 }
                 EC_WFX => {
                     return Err(
