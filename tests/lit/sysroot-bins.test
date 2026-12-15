@@ -13,7 +13,9 @@
 ;    (macOS has no automounts), TCGETS (0x5401) is forwarded read-only, cp/mv/rm
 ;    work (fd arguments are read as 32-bit ints, and AT_EMPTY_PATH is checked on
 ;    the raw path before chroot resolution), and vim.tiny runs because the auxv
-;    carries AT_MINSIGSTKSZ and _rtld_global_ro has dl_auxv/dl_minsigstacksize.
+;    carries AT_MINSIGSTKSZ and _rtld_global_ro has dl_auxv/dl_minsigstacksize
+;    (r11-e10: its -es surface — edit+write, multi -c prints, search, --version,
+;    nonexistent/new files — is pinned below, natively and under hvf).
 ;  * under hvf, wc/cat/ls/grep/sed/sort/tar/vim.tiny run to completion: the VM runs
 ;    the ifunc resolvers (glibc's memcpy/memmove/strlen/memset JUMP_SLOTs) on the
 ;    vCPU before the entry stub, so no GOT slot keeps its link-time lazy-stub value.
@@ -117,11 +119,56 @@
 ; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --verbose 1 %t.root/usr/bin/true 2>&1 | %FileCheck %s --check-prefix=TRUE
 ; TRUE: guest exit code: 0
 
+; ---- vim.tiny: the -es (silent Ex) surface (r11-e10) ----
 ; vim.tiny runs now that the auxv carries AT_MINSIGSTKSZ and cold points
 ; _rtld_global_ro's dl_auxv/dl_minsigstacksize at it (glibc 2.36's sysconf_sigstksz
 ; asserts on the latter).
 ; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --verbose 1 %t.root/usr/bin/vim.tiny -es -c q! 2>&1 | %FileCheck %s --check-prefix=VIM
 ; VIM: guest exit code: 0
+
+; A real edit: %s over the whole buffer, then wq; the new content lands in
+; %t.root through the guest's fs view.
+; RUN: printf 'alpha\nbeta\ngamma\n' > %t.root/tmp/vim.txt
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --verbose 1 %t.root/usr/bin/vim.tiny -es -c '%%s/beta/gamma/' -c wq /tmp/vim.txt 2>&1 | %FileCheck %s --check-prefix=VIMEDIT
+; VIMEDIT: guest exit code: 0
+; RUN: cat %t.root/tmp/vim.txt | %FileCheck %s --check-prefix=VIMFILE
+; VIMFILE: {{^}}alpha{{$}}
+; VIMFILE-NEXT: {{^}}gamma{{$}}
+; VIMFILE-NEXT: {{^}}gamma{{$}}
+; VIMFILE-NOT: {{.}}
+
+; Multiple -c commands run in order: print lines 1 and 3, then quit.
+; RUN: printf 'alpha\nbeta\ngamma\n' > %t.root/tmp/vim.txt
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --verbose 1 %t.root/usr/bin/vim.tiny -es -c '1p' -c '3p' -c 'q!' /tmp/vim.txt 2>&1 | %FileCheck %s --check-prefix=VIMPRINT
+; VIMPRINT: {{^}}alpha{{$}}
+; VIMPRINT: {{^}}gamma{{$}}
+; VIMPRINT: guest exit code: 0
+
+; Search for a pattern, then print the line the cursor landed on.
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --verbose 1 %t.root/usr/bin/vim.tiny -es -c '/beta' -c p -c 'q!' /tmp/vim.txt 2>&1 | %FileCheck %s --check-prefix=VIMSEARCH
+; VIMSEARCH: {{^}}beta{{$}}
+; VIMSEARCH: guest exit code: 0
+
+; --version prints the banner and exits 0.
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --verbose 1 %t.root/usr/bin/vim.tiny --version 2>&1 | %FileCheck %s --check-prefix=VIMVER
+; VIMVER: {{^}}VIM - Vi IMproved 9.0 {{.*}}{{$}}
+; VIMVER: {{^}}Tiny version without GUI. Features included
+; VIMVER: guest exit code: 0
+
+; -es on a nonexistent file with no write command: exit 0, nothing created.
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --verbose 1 %t.root/usr/bin/vim.tiny -es -c 'q!' /tmp/vim-no-such-file 2>&1 | %FileCheck %s --check-prefix=VIMNEWQ
+; VIMNEWQ: guest exit code: 0
+; RUN: test ! -e %t.root/tmp/vim-no-such-file
+
+; A nonexistent file can still be created: :r reads another file into the
+; new buffer and wq writes it out.
+; RUN: printf 'r-line1\nr-line2\n' > %t.root/tmp/vimread.txt
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --verbose 1 %t.root/usr/bin/vim.tiny -es -c '0r /tmp/vimread.txt' -c wq /tmp/vim-new.txt 2>&1 | %FileCheck %s --check-prefix=VIMNEWFILE
+; VIMNEWFILE: guest exit code: 0
+; RUN: cat %t.root/tmp/vim-new.txt | %FileCheck %s --check-prefix=VIMNEWC
+; VIMNEWC: {{^}}r-line1{{$}}
+; VIMNEWC-NEXT: {{^}}r-line2{{$}}
+; VIMNEWC-NOT: {{.}}
 
 ; ---- binutils: the real Debian arm64 as/ld/objdump/readelf/nm (r11-d) ----
 ; One small workload end to end in the chroot. `--` keeps clap from eating the
@@ -206,3 +253,19 @@
 
 ; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --backend hvf --clear-env --env TERM=dumb --env PATH=/usr/bin --verbose 1 %t.root/usr/bin/vim.tiny -es -c q! 2>&1 | %FileCheck %s --check-prefix=VIMHVF
 ; VIMHVF: guest exit code: 0
+
+; The same -es edit under hvf (r11-e10): substitute + wq persists through the
+; VM's fs view, and multiple -c commands print in order.
+; RUN: printf 'alpha\nbeta\ngamma\n' > %t.root/tmp/vimhvf.txt
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --backend hvf --clear-env --env TERM=dumb --env PATH=/usr/bin --verbose 1 %t.root/usr/bin/vim.tiny -es -c '%%s/beta/gamma/' -c wq /tmp/vimhvf.txt 2>&1 | %FileCheck %s --check-prefix=VIMHVFEDIT
+; VIMHVFEDIT: guest exit code: 0
+; RUN: cat %t.root/tmp/vimhvf.txt | %FileCheck %s --check-prefix=VIMHVFFILE
+; VIMHVFFILE: {{^}}alpha{{$}}
+; VIMHVFFILE-NEXT: {{^}}gamma{{$}}
+; VIMHVFFILE-NEXT: {{^}}gamma{{$}}
+; VIMHVFFILE-NOT: {{.}}
+
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --backend hvf --clear-env --env TERM=dumb --env PATH=/usr/bin --verbose 1 %t.root/usr/bin/vim.tiny -es -c '1p' -c '3p' -c 'q!' /tmp/vimhvf.txt 2>&1 | %FileCheck %s --check-prefix=VIMHVFPRINT
+; VIMHVFPRINT: {{^}}alpha{{$}}
+; VIMHVFPRINT: {{^}}gamma{{$}}
+; VIMHVFPRINT: guest exit code: 0
