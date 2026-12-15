@@ -1377,9 +1377,30 @@ pub(crate) enum Outcome {
 impl BlockingOp {
     /// Do the host call. No lock is held: the caller dropped the runtime guard first.
     /// `&mut self` because `poll` writes the `revents` into the op's own array in place.
+    /// Only the unit tests call this directly; `drive` goes through [`BlockingOp::perform_io`].
+    #[cfg(test)]
     fn perform(&mut self) -> Outcome {
+        // The bounce path: the caller is not a host-mapped backend.
+        self.perform_io(false)
+    }
+
+    /// [`BlockingOp::perform`], with `host_mapped` saying whether the guest's memory is the
+    /// host's: then `read`/`pread64` target the guest's buffer directly, pinned by
+    /// [`HostMem::with_pinned_mut`] so a concurrent `munmap` cannot take the pages mid-call.
+    fn perform_io(&mut self, host_mapped: bool) -> Outcome {
         match self {
             BlockingOp::Read { host, buf, len } => {
+                if host_mapped {
+                    // Zero-copy: the bytes land in the guest's buffer, so the outcome is the
+                    // plain value and `commit` has nothing to copy back. The range was
+                    // validated in `translate`; a `munmap` in between is EFAULT, as on Linux.
+                    return match HostMem.with_pinned_mut(*buf, *len, |dst| sys::read_fd(*host, dst))
+                    {
+                        Some(Ok(n)) => Outcome::Value(n as u64),
+                        Some(Err(e)) => Outcome::Err(guest_errno(e)),
+                        None => Outcome::Err(errno(LINUX_EFAULT)),
+                    };
+                }
                 let mut data = vec![0u8; *len];
                 match sys::read_fd(*host, &mut data) {
                     Ok(n) => {
@@ -1464,6 +1485,15 @@ impl BlockingOp {
                 len,
                 off,
             } => {
+                if host_mapped {
+                    return match HostMem
+                        .with_pinned_mut(*buf, *len, |dst| sys::pread_fd(*host, dst, *off))
+                    {
+                        Some(Ok(n)) => Outcome::Value(n as u64),
+                        Some(Err(e)) => Outcome::Err(guest_errno(e)),
+                        None => Outcome::Err(errno(LINUX_EFAULT)),
+                    };
+                }
                 let mut data = vec![0u8; *len];
                 match sys::pread_fd(*host, &mut data, *off) {
                     Ok(n) => {
@@ -1863,6 +1893,51 @@ impl BlockingOp {
             }
         }
     }
+}
+
+/// `write`/`pwrite64` on a host fd, answered without copying the guest's buffer out first:
+/// the host call reads the guest memory directly, pinned by [`HostMem::with_pinned`] so a
+/// concurrent `munmap` cannot take the pages mid-call (r10 perf report #3). Only for
+/// host-mapped backends and host fds. `None` when `nr` is neither of these or the fd is not a
+/// host fd — a layer fd keeps the bounce path — and the caller falls through to `translate`.
+pub(crate) fn zero_copy_write(nr: u64, a: [u64; 6], host_mapped: bool) -> Option<Resume> {
+    if !host_mapped || !matches!(nr, LINUX_SYS_WRITE | LINUX_SYS_PWRITE64) {
+        return None;
+    }
+    let (fd, buf, count, off) = (a[0], a[1], a[2], a[3]);
+    let host = {
+        let mut rt = runtime();
+        // `translate`'s first act: once `exit_group` ran, a worker thread dies at its next
+        // trap rather than making the call. If the thread-local is borrowed, let
+        // `translate` make the call instead.
+        match try_with_thread(|thread| thread.is_main()) {
+            Some(is_main) if rt.exiting && !is_main => return Some(Resume::Exit(0)),
+            Some(_) => {}
+            None => return None,
+        }
+        match rt.fd_entry(fd) {
+            // A layer fd has no host descriptor to write to.
+            Some(Fd::Layer { .. }) => return None,
+            _ => match rt.host_fd(fd) {
+                Some(host) => host,
+                None => return Some(Resume::Continue(errno(LINUX_EBADF))),
+            },
+        }
+    };
+    // The runtime lock is dropped: the host call runs pinned against the mapping registry
+    // instead, which is what makes reading guest memory here safe.
+    let out = match nr {
+        LINUX_SYS_WRITE => HostMem.with_pinned(buf, count as usize, |src| sys::write_fd(host, src)),
+        _ => HostMem.with_pinned(buf, count as usize, |src| {
+            sys::pwrite_fd(host, src, off as i64)
+        }),
+    };
+    Some(Resume::Continue(match out {
+        Some(Ok(n)) => n as u64,
+        Some(Err(e)) => guest_errno(e),
+        // The range was validated in `translate`; a `munmap` in between is EFAULT.
+        None => errno(LINUX_EFAULT),
+    }))
 }
 
 /// The instant a futex wait sleeps until, or `None` for "until woken". A guest can name a deadline
@@ -2604,17 +2679,24 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
             with_thread(|thread| install_start_regs(thread, uc));
         }
         Some(Trap::Syscall) => {
-            // A syscall. It is translated in ordinary context, on a cold stack, so `fork` and
-            // `pthread_create` are legal there.
-            // TODO(perf): pure-`Value` syscalls could be answered inline here (like the
-            // Dlfcn/TpRead arms already are) instead of paying the trampoline round trip —
-            // measured native getpid 3.2 µs vs 1.6 µs for an inline arm (r10 perf report
-            // #1); blocking ops must stay on the trampoline.
-            if !sys::tramp_enter(uc, syscall_trampoline as extern "C" fn() -> ! as usize) {
-                sys::write_str(2, "error: syscall trampolines nested too deep\n");
-                sys::jump_out(EXIT_GUEST_TRAP);
+            // A syscall. The pure-`Value` ones are answered inline, like the Dlfcn/TpRead
+            // arms; everything else is translated in ordinary context, on a cold stack,
+            // so `fork` and `pthread_create` are legal there.
+            let mut regs = UcontextRegs::new(uc);
+            let nr = regs.nr();
+            let a = regs.args();
+            if let Some(v) = inline_value_syscall(nr, a) {
+                // Only x0 and pc in the kernel's frame change. Not even `--verbose 2` traces
+                // here: `trace_syscall` may allocate, and this handler must not.
+                regs.set_ret(v);
+                regs.set_pc(pc + 4);
+            } else {
+                if !sys::tramp_enter(uc, syscall_trampoline as extern "C" fn() -> ! as usize) {
+                    sys::write_str(2, "error: syscall trampolines nested too deep\n");
+                    sys::jump_out(EXIT_GUEST_TRAP);
+                }
+                return;
             }
-            return;
         }
         // The guest's own trap: report it as a crash, not as a syscall.
         trap => {
@@ -2634,6 +2716,50 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
     }
     // Last, because `deliver` rewrites the context the guest is about to resume from.
     deliver_or_die(uc);
+}
+
+/// The syscalls [`trap_handler`] answers inline, without the trampoline round trip (r10 perf
+/// report #1: native getpid 3.2 µs through the signal round trip vs ~1.6 µs inline).
+///
+/// Every entry must stay lock-free, allocation-free, non-blocking, and free of guest-memory
+/// writes and of any side effect another thread could observe: only x0 and pc in the kernel's
+/// trap frame change, so the answer is atomic as far as the guest is concerned. Anything else
+/// keeps the trampoline. Deliberately absent: `clock_gettime`/`gettimeofday` (they write a
+/// guest buffer a concurrent `munmap` could take), `futex` (the waiter table needs the runtime
+/// lock and wakes other threads), `umask`/`brk` (they mutate shared state).
+fn inline_value_syscall(nr: u64, a: [u64; 6]) -> Option<u64> {
+    let v = match nr {
+        // The host's identity, which is the guest's: process-wide constants, each a raw
+        // async-signal-safe host call.
+        LINUX_SYS_GETPID => sys::pid(),
+        LINUX_SYS_GETPPID => sys::ppid(),
+        LINUX_SYS_GETUID => sys::uid(),
+        LINUX_SYS_GETEUID => sys::euid(),
+        LINUX_SYS_GETGID => sys::gid(),
+        LINUX_SYS_GETEGID => sys::egid(),
+        // This thread's tid: a thread-local read (the pid for the main thread). If the
+        // thread-local is borrowed — a trap that interrupted runtime code — fall back to
+        // the trampoline rather than panic in a handler.
+        LINUX_SYS_GETTID => try_with_thread(|thread| thread.tid())?,
+        // No group database, so always the empty list, as `translate` answers; the
+        // negative-size check is Linux's and touches no memory.
+        LINUX_SYS_GETGROUPS => {
+            if (a[0] as i64) < 0 {
+                return Some(errno(LINUX_EINVAL));
+            }
+            0
+        }
+        // Query answer: guest threads are host threads in one address space, so the host's
+        // memory model already orders them; 0 is "no command needed".
+        LINUX_SYS_MEMBARRIER => 0,
+        // A scheduling hint; `sched_yield` is async-signal-safe and touches no guest state.
+        LINUX_SYS_SCHED_YIELD => {
+            std::thread::yield_now();
+            0
+        }
+        _ => return None,
+    };
+    Some(v)
 }
 
 /// Where a syscall is translated: ordinary context, on a cold stack, reached by `sigreturn`
