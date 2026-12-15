@@ -23,9 +23,10 @@ use std::path::{Path, PathBuf};
 use crate::aarch64;
 use crate::arch::{Arch, ArchKind, DynKind};
 use crate::elf::*;
+use crate::layer::{parse_layer_spec, LayerSpec, LayerStack};
 use crate::mem::{HostMem, Mem};
 use crate::rtld::{call_libc_early_init, install_rtld_hooks, install_tls_geometry};
-use crate::runtime::{self, FsMode, FsRoot, Process};
+use crate::runtime::{self, FsMode, FsRoot, FsView, Process, GUEST_PATH_MAX};
 use crate::sys;
 
 #[cfg(feature = "rv64")]
@@ -38,8 +39,6 @@ pub(crate) const STACK_SIZE: usize = 128 * 1024;
 const TCB_HEADROOM: u64 = PAGE_SIZE;
 const STACK_ALIGN: usize = 16;
 const AT_RANDOM_LEN: usize = 16;
-/// Out-buffer for resolving `PT_INTERP` to a host path: sysroot prefix + guest path.
-const INTERP_RESOLVE_BUF: usize = 4096;
 
 /// The symbol a libc defines to run its own initialisers; a guest that defines
 /// it would run `.init_array` twice if the loader did too.
@@ -602,7 +601,8 @@ impl SearchPath {
     }
 }
 
-/// What the guest sees of the filesystem, from `--fs-mode` and `--fs-root`.
+/// What the guest sees of the filesystem: the legacy `--fs-mode`/`--fs-root` pair, or a stack
+/// of `--layer` specs. The two are mutually exclusive (clap rejects the combination).
 #[derive(Clone, Debug, Default)]
 pub struct FsSpec {
     pub mode: FsMode,
@@ -610,11 +610,42 @@ pub struct FsSpec {
     pub root: Option<PathBuf>,
     /// The guest's working directory as the guest sees it; only chroot needs it.
     pub guest_cwd: Option<PathBuf>,
+    /// `--layer` specs, in stack order (first = topmost). Empty means the legacy view.
+    pub layers: Vec<String>,
 }
 
 impl FsSpec {
-    /// The view to hand the runtime, once the sysroot is known.
-    fn resolve(&self, sysroot: &Path) -> FsRoot {
+    /// The view to hand the runtime, once the sysroot is known. No `--layer` gives the
+    /// legacy view, built exactly as before; `--layer` specs build a `FsView::Stack`, and when
+    /// none of them is a `dir:`/`overlay:` base the sysroot is pushed at the bottom as a
+    /// read-only `dir:` layer.
+    fn resolve(&self, sysroot: &Path) -> Result<FsView, String> {
+        if !self.layers.is_empty() {
+            let mut specs = Vec::with_capacity(self.layers.len() + 1);
+            for s in &self.layers {
+                specs.push(parse_layer_spec(s).map_err(|e| format!("--layer {s:?}: {e}"))?);
+            }
+            let has_base = specs
+                .iter()
+                .any(|s| matches!(s, LayerSpec::Dir { .. } | LayerSpec::Overlay { .. }));
+            if !has_base {
+                specs.push(LayerSpec::Dir {
+                    path: sysroot.as_os_str().as_bytes().to_vec(),
+                    writable: false,
+                });
+            }
+            let mut stack = LayerStack::from_specs(&specs)?;
+            if let Some(cwd) = &self.guest_cwd {
+                // Normalize through the stack itself, so the tracked cwd is absolute and
+                // symlink-resolved like any other guest path.
+                let mut buf = [0u8; GUEST_PATH_MAX];
+                let n = stack
+                    .resolve(cwd.as_os_str().as_bytes(), None, true, &mut buf)
+                    .map_err(|e| format!("--guest-cwd {}: errno {e}", cwd.display()))?;
+                stack.set_guest_cwd(&buf[..n]);
+            }
+            return Ok(FsView::Stack(stack));
+        }
         let root = self.root.as_deref().unwrap_or(sysroot);
         let mut fs = FsRoot::new(self.mode, root.as_os_str().as_bytes());
         if self.mode == FsMode::Chroot {
@@ -622,7 +653,7 @@ impl FsSpec {
                 fs.set_guest_cwd(cwd.as_os_str().as_bytes());
             }
         }
-        fs
+        Ok(FsView::Legacy(fs))
     }
 }
 
@@ -691,7 +722,7 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     };
     // Owned because Process::new takes it into the 'static runtime.
     let root = search.root.clone().unwrap_or_else(|| default_sysroot(arch));
-    let fs = fs.resolve(&root);
+    let fs = fs.resolve(&root)?;
     // A natively executed guest must be position-independent: XNU rejects
     // MAP_JIT|MAP_FIXED, so the kernel has to choose the base address.
     if ehdr.e_type != ET_DYN && arch == ArchKind::AArch64 && backend == Backend::Native {
@@ -740,14 +771,11 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
             .is_some_and(|p| p.split(|&b| b == b'/').next_back().unwrap_or(p).starts_with(b"ld-musl-"));
     let interp_idx = if musl_handoff {
         let p = interp_path(file, &images[0]).expect("checked above");
-        // No NUL to append: `resolve` strips one itself and `interp_path` already cut at it.
-        let mut buf = [0u8; INTERP_RESOLVE_BUF];
-        let resolved = fs
-            .resolve(p, true, &mut buf)
+        // Read through the view: a host path in the legacy view, the stack in Stack mode.
+        let bytes = fs
+            .read_file(p)
             .map_err(|e| format!("PT_INTERP {}: errno {e}", String::from_utf8_lossy(p)))?;
-        let host = Path::new(std::ffi::OsStr::from_bytes(resolved.as_path()));
-        let ifile = read_leaked(host)?;
-        images.push(Image::load("<interp>", ifile, arch, mem)?);
+        images.push(Image::load("<interp>", leak_bytes(bytes), arch, mem)?);
         Some(images.len() - 1)
     } else {
         None
@@ -1004,7 +1032,12 @@ const SYSROOT_SUBDIRS: [&str; 3] = ["", "lib", "usr/lib"];
 /// Leaking is honest: the loader never unmaps anything either.
 pub(crate) fn read_leaked(path: &Path) -> Result<&'static [u8], String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(Box::leak(bytes.into_boxed_slice()))
+    Ok(leak_bytes(bytes))
+}
+
+/// The same for bytes already in memory (a `PT_INTERP` read through the fs view).
+pub(crate) fn leak_bytes(bytes: Vec<u8>) -> &'static [u8] {
+    Box::leak(bytes.into_boxed_slice())
 }
 
 /// The same for a name that came from guest memory, which has no lifetime to borrow. The
@@ -2513,10 +2546,68 @@ mod tests {
             mode: FsMode::Chroot,
             root: Some(dir.join("l")),
             guest_cwd: Some(PathBuf::from(cwd)),
+            ..FsSpec::default()
         };
-        assert_eq!(spec("/etc").resolve(&dir).cwd(), b"/etc");
-        assert_eq!(spec("/a/../b").resolve(&dir).cwd(), b"/b");
-        assert_eq!(spec("/../..").resolve(&dir).cwd(), b"/");
+        assert_eq!(spec("/etc").resolve(&dir).unwrap().cwd(), b"/etc");
+        assert_eq!(spec("/a/../b").resolve(&dir).unwrap().cwd(), b"/b");
+        assert_eq!(spec("/../..").resolve(&dir).unwrap().cwd(), b"/");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `--layer` specs build a `FsView::Stack` (first spec = topmost layer); no `--layer`
+    /// keeps the legacy view. A `dir:`/`overlay:` spec counts as a base, so the sysroot is
+    /// not pushed under it.
+    #[test]
+    fn fs_spec_resolves_to_legacy_or_a_layer_stack() {
+        let dir = std::env::temp_dir().join(format!("cold-fsspec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let base = dir.join("base");
+        let rw = dir.join("rw");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&rw).unwrap();
+
+        // No --layer: the legacy view, exactly as before.
+        let legacy = FsSpec { mode: FsMode::Chroot, root: Some(base.clone()), ..FsSpec::default() };
+        match legacy.resolve(&dir).unwrap() {
+            FsView::Legacy(fs) => assert_eq!(fs.mode(), FsMode::Chroot),
+            FsView::Stack(_) => panic!("no --layer must give the legacy view"),
+        }
+
+        // A dir: base is in the stack, so the sysroot is not appended: one layer only.
+        let spec = FsSpec {
+            layers: vec![format!("dir:{}:rw", rw.display())],
+            ..FsSpec::default()
+        };
+        match spec.resolve(&dir).unwrap() {
+            FsView::Stack(stack) => {
+                assert_eq!(stack.layers().len(), 1);
+                assert!(stack.layers()[0].writable());
+                assert_eq!(stack.guest_cwd(), b"/");
+            }
+            FsView::Legacy(_) => panic!("--layer must give a stack"),
+        }
+
+        // overlay: expands to the RW upper on top of the RO base, and --guest-cwd is
+        // normalized through the stack.
+        let spec = FsSpec {
+            layers: vec![format!("overlay:{}:{}", base.display(), rw.display())],
+            guest_cwd: Some(PathBuf::from("/etc/../usr")),
+            ..FsSpec::default()
+        };
+        match spec.resolve(&dir).unwrap() {
+            FsView::Stack(stack) => {
+                assert_eq!(stack.layers().len(), 2);
+                assert!(stack.layers()[0].writable());
+                assert!(!stack.layers()[1].writable());
+                assert_eq!(stack.guest_cwd(), b"/usr");
+            }
+            FsView::Legacy(_) => panic!("--layer must give a stack"),
+        }
+
+        // A bad spec is a clean error naming the flag.
+        let spec = FsSpec { layers: vec!["bogus".to_string()], ..FsSpec::default() };
+        let e = spec.resolve(&dir).err().expect("a bad spec must fail");
+        assert!(e.contains("--layer") && e.contains("unknown layer spec"), "{e}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

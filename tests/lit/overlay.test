@@ -1,0 +1,116 @@
+; One file per mechanism: the layer stack wired into the syscall layer. `--layer
+; overlay:BASE:RW` puts a writable upper on top of a read-only base: reads fall through
+; to the base, writes land in the upper, and a deletion is a tombstone in the upper's
+; `.cold.meta.json` — never a change to the base. A stack with no writable layer refuses
+; mutations with EROFS. Each block keeps its own FileCheck prefix so its RUN lines stay
+; independent.
+;
+; REQUIRES: busybox
+
+; ---- setup ----
+; RUN: rm -rf %t.base %t.rw
+; RUN: mkdir -p %t.base/etc %t.base/usr/bin %t.base/list/sub %t.rw/etc
+; RUN: printf 'base motd\n' > %t.base/etc/motd
+; RUN: printf 'note\n' > %t.base/note
+; RUN: printf 'ls\n' > %t.base/usr/bin/ls
+; RUN: touch %t.base/list/a %t.base/list/b
+; RUN: ln -s /etc/hostname %t.base/esc2
+
+; ---- overlay-ops: every fs mutation syscall routes through the stack ----
+; fsops exercises mkdirat/openat/pwrite64/pread64/lseek/ftruncate/fstat/fsync/fchmod/
+; fchown/fchownat/fchmodat/fstatfs/statfs/faccessat/symlinkat/readlinkat/linkat/
+; renameat/renameat2/utimensat/chdir/getcwd/fchdir/unlinkat against `/`.
+; RUN: %coldok run --layer overlay:%t.base:%t.rw --verbose 1 %fixtures/fsops.elf -- / 2>&1 | %FileCheck %s --check-prefix=OPS
+; OPS: {{^}}fsops{{$}}
+; OPS: guest exit code: 0
+; fsops made and removed /sub through the stack; the base was never touched, and the
+; deletions were recorded as tombstones in the upper.
+; RUN: test ! -e %t.base/sub
+; RUN: test -f %t.base/etc/motd
+; RUN: test -f %t.rw/.cold.meta.json
+
+; ---- overlay-read: base reads, fd ops and getdents64 through the stack ----
+; fileio reads /etc/motd from the base (stat by path and fstat agree on the inode), does
+; its fd dance (dup/close/reuse/fcntl) on a layer fd, and lists /list — a base-only
+; directory, so the listing falls through the upper to the base.
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --layer overlay:%t.base:%t.rw --run --verbose 1 %fixtures/fileio.elf -- /etc/motd /list 2>&1 | %FileCheck %s --check-prefix=READ
+; READ: {{^}}size=10{{$}}
+; READ: {{^}}regular=1{{$}}
+; READ: {{^}}same=1{{$}}
+; READ: read=base motd
+; READ: {{^}}reread=1{{$}}
+; READ: {{^}}dup=1{{$}}
+; READ: {{^}}closed=1{{$}}
+; READ: {{^}}reused=1{{$}}
+; READ: {{^}}getfd=0{{$}}
+; READ: {{^}}getfd after=1{{$}}
+; READ: {{^}}getfl=1{{$}}
+; READ: {{^}}getfl nonblock=1{{$}}
+; READ: {{^}}dupfd=1{{$}}
+; READ: {{^}}dupfd read=1{{$}}
+; READ: {{^}}dupfd_cloexec=1{{$}}
+; READ: {{^}}dup3=1{{$}}
+; READ: {{^}}dup3 cloexec=1{{$}}
+; READ: {{^}}unknown=1{{$}}
+; READ: {{^}}listed files=2 dirs=1{{$}}
+; READ: {{^}}rewound=1{{$}}
+; READ: {{^}}seekdir=1{{$}}
+; READ: guest exit code: 0
+
+; ---- overlay-write: a new file lands in the RW upper, not the base ----
+; RUN: %coldok load --arch aarch64 --layer overlay:%t.base:%t.rw --run --verbose 1 %examples/busybox -- cp /note /newfile 2>&1 | %FileCheck %s --check-prefix=CP
+; CP: guest exit code: 0
+; RUN: test -f %t.rw/newfile
+; RUN: test ! -e %t.base/newfile
+; RUN: grep -qx note %t.rw/newfile
+
+; ---- overlay-tombstone: deleting a base file keeps the base, hides the guest path ----
+; RUN: %coldok load --arch aarch64 --layer overlay:%t.base:%t.rw --run --verbose 1 %examples/busybox -- rm /etc/motd 2>&1 | %FileCheck %s --check-prefix=RM
+; RM: guest exit code: 0
+; RUN: test -f %t.base/etc/motd
+; RUN: test -f %t.rw/.cold.meta.json
+; RUN: %coldok load --arch aarch64 --layer overlay:%t.base:%t.rw --run %examples/busybox -- cat /etc/motd 2>&1 | %FileCheck %s --check-prefix=GONE
+; GONE: No such file or directory
+
+; ---- overlay-recreate: recreating the deleted path clears the tombstone ----
+; RUN: %coldok load --arch aarch64 --layer overlay:%t.base:%t.rw --run --verbose 1 %examples/busybox -- cp /note /etc/motd 2>&1 | %FileCheck %s --check-prefix=BACKCP
+; BACKCP: guest exit code: 0
+; RUN: %coldok load --arch aarch64 --layer overlay:%t.base:%t.rw --run %examples/busybox -- cat /etc/motd 2>&1 | %FileCheck %s --check-prefix=BACK
+; BACK: {{^}}note{{$}}
+; RUN: grep -qx 'base motd' %t.base/etc/motd
+
+; ---- overlay-dirs: getdents64 is first-hit per directory, no merging ----
+; The upper now has /etc, so `ls /etc` sees only the upper's entries (the base's esc2 is
+; shadowed); /usr/bin exists only in the base, so `ls /usr/bin` falls through to it.
+; RUN: %coldok load --arch aarch64 --layer overlay:%t.base:%t.rw --run %examples/busybox -- ls /etc 2>&1 | %FileCheck %s --check-prefix=LSETC
+; LSETC: {{^}}motd{{$}}
+; LSETC-NOT: esc2
+; RUN: %coldok load --arch aarch64 --layer overlay:%t.base:%t.rw --run %examples/busybox -- ls /usr/bin 2>&1 | %FileCheck %s --check-prefix=LSUSR
+; LSUSR: {{^}}ls{{$}}
+
+; ---- overlay-confinement: absolute symlink targets re-root at the guest root ----
+; /esc2 points at /etc/hostname, which is not in the stack (the base has no etc/hostname),
+; so the guest gets ENOENT — and `..` is clamped at the guest root, so
+; /../../usr/bin/ls still resolves inside the stack.
+; RUN: test ! -e %t.base/etc/hostname
+; RUN: %coldok load --arch aarch64 --layer overlay:%t.base:%t.rw --run %examples/busybox -- cat /esc2 2>&1 | %FileCheck %s --check-prefix=ESC
+; ESC: No such file or directory
+; RUN: %coldok load --arch aarch64 --layer overlay:%t.base:%t.rw --run %examples/busybox -- cat /../../usr/bin/ls 2>&1 | %FileCheck %s --check-prefix=DOTDOT
+; DOTDOT: {{^}}ls{{$}}
+
+; ---- overlay-ro: a stack with no writable layer refuses mutations with EROFS ----
+; RUN: %coldok run --layer dir:%t.base:ro --verbose 1 %fixtures/fsops.elf -- / 2>&1 | %FileCheck %s --check-prefix=RO
+; RO: {{^}}mkdirat{{$}}
+; RO: guest exit code: 2
+; RUN: %coldok load --arch aarch64 --layer dir:%t.base:ro --run %examples/busybox -- cp /note /blocked 2>&1 | %FileCheck %s --check-prefix=EROFS
+; EROFS: Read-only file system
+; RUN: test ! -e %t.base/blocked
+; RUN: test ! -e %t.base/sub
+
+; ---- cli: --layer conflicts with --fs-mode/--fs-root, and a bad spec is a clean error ----
+; RUN: %not %cold run --layer dir:%t.base --fs-mode chroot %fixtures/fsops.elf -- / 2>&1 | %FileCheck %s --check-prefix=CONFLICT
+; CONFLICT: cannot be used with
+; RUN: %not %cold run --layer dir:%t.base --fs-root %t.base %fixtures/fsops.elf -- / 2>&1 | %FileCheck %s --check-prefix=CONFLICT2
+; CONFLICT2: cannot be used with
+; RUN: %not %cold run --layer bogus %fixtures/fsops.elf -- / 2>&1 | %FileCheck %s --check-prefix=BADSPEC
+; BADSPEC: unknown layer spec

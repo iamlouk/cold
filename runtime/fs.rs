@@ -1,14 +1,19 @@
 //! The guest's view of the filesystem.
 //!
-//! Three modes, chosen with `--fs-mode`: `passthrough` hands paths to the host unchanged, `chroot`
-//! re-roots every path under `--fs-root`, and `deny` refuses anything outside it. Both isolated
-//! modes resolve the path themselves, one component at a time, because a symlink is where a
-//! re-rooted path would escape. `resolve` allocates nothing: it runs inside the SIGTRAP handler.
+//! Two views: the legacy one, chosen with `--fs-mode` (`passthrough` hands paths to the
+//! host unchanged, `chroot` re-roots every path under `--fs-root`, `deny` refuses anything
+//! outside it), and a [`LayerStack`] built from `--layer` specs. Both isolated views resolve
+//! the path themselves, one component at a time, because a symlink is where a re-rooted path
+//! would escape. `resolve` allocates nothing: it runs inside the SIGTRAP handler.
 
-use crate::runtime::{GUEST_PATH_MAX, LINUX_EACCES, LINUX_ELOOP, LINUX_ENAMETOOLONG};
+use crate::layer::LayerStack;
+use crate::runtime::{
+    linux_errno, GUEST_PATH_MAX, LINUX_EACCES, LINUX_ELOOP, LINUX_ENAMETOOLONG, LINUX_O_RDONLY,
+    PATH_BUF,
+};
 use crate::sys;
 
-/// How the guest's paths relate to the host's.
+/// How the guest's paths relate to the host's, in the legacy view.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum FsMode {
     /// The guest sees the host's filesystem as it is.
@@ -24,7 +29,68 @@ pub enum FsMode {
 const MAX_SYMLINKS: usize = 40;
 
 /// Linux's `NAME_MAX`: the longest single path component.
-const NAME_MAX: usize = 255;
+pub(crate) const NAME_MAX: usize = 255;
+
+/// The guest's filesystem view: the legacy mode/root/cwd triple, or a layer stack. With no
+/// `--layer` flag the runtime holds `Legacy`, built from `--fs-mode`/`--fs-root` exactly as
+/// before; `--layer` specs build `Stack`.
+pub enum FsView {
+    /// Today's passthrough/chroot/deny, untouched.
+    Legacy(FsRoot),
+    /// A layer stack; the guest's cwd is tracked inside it as a normalized guest path.
+    Stack(LayerStack),
+}
+
+impl FsView {
+    /// The view's mode. A stack is confined and tracks its own cwd, so it reports `Chroot`:
+    /// that is what the exec passthrough (`--guest-cwd`) and `fchdir` checks key on.
+    pub fn mode(&self) -> FsMode {
+        match self {
+            FsView::Legacy(fs) => fs.mode(),
+            FsView::Stack(_) => FsMode::Chroot,
+        }
+    }
+
+    /// The guest's working directory, as the guest sees it.
+    pub fn cwd(&self) -> &[u8] {
+        match self {
+            FsView::Legacy(fs) => fs.cwd(),
+            FsView::Stack(stack) => stack.guest_cwd(),
+        }
+    }
+
+    /// Read the whole file `path` names, through the view: resolved to a host path and read
+    /// from the host in `Legacy`, opened and read through the stack in `Stack`. Used where
+    /// host bytes are needed regardless of the view — the `PT_INTERP` handoff and a guest
+    /// `execve`'s image. `path` may carry a NUL terminator.
+    pub fn read_file(&self, path: &[u8]) -> Result<Vec<u8>, u64> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = strip_nul(path);
+        match self {
+            FsView::Legacy(fs) => {
+                let mut buf = [0u8; PATH_BUF];
+                let resolved = fs.resolve(path, true, &mut buf)?;
+                let host = std::path::Path::new(std::ffi::OsStr::from_bytes(resolved.as_path()));
+                std::fs::read(host).map_err(|e| linux_errno(e.raw_os_error().unwrap_or(0)))
+            }
+            FsView::Stack(stack) => {
+                let mut buf = [0u8; GUEST_PATH_MAX];
+                let n = stack.resolve(path, None, true, &mut buf)?;
+                let mut h = stack.open(&buf[..n], LINUX_O_RDONLY as u32, 0)?;
+                let mut out = Vec::new();
+                let mut chunk = [0u8; 65536];
+                loop {
+                    match h.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(m) => out.extend_from_slice(&chunk[..m]),
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+}
 
 /// The guest's filesystem view: the mode, the root, and the guest's working directory.
 pub struct FsRoot {
@@ -152,94 +218,117 @@ impl FsRoot {
         follow_last: bool,
         out: &mut [u8],
     ) -> Result<usize, u64> {
-        let start = if path.first() == Some(&b'/') { base } else { cwd };
-        if start.len() + 1 > out.len() || path.len() > GUEST_PATH_MAX {
+        walk(path, base, cwd, floor, follow_last, out, &mut |p, target| {
+            sys::readlink_at(sys::AT_FDCWD, p, target).map_err(linux_errno)
+        })
+    }
+}
+
+/// The symlink probe [`walk`] calls per component: read the target at a NUL-terminated path
+/// into the given buffer, returning its length; any error means "not a symlink".
+pub(crate) type SymlinkProbe<'a> = &'a mut dyn FnMut(&[u8], &mut [u8]) -> Result<usize, u64>;
+
+/// The component-wise path walk shared by [`FsRoot`] and [`LayerStack::resolve`]: `base` is
+/// where absolute paths start, `cwd` where relative ones do, and `floor` the length of the
+/// prefix `..` cannot climb past. `probe` reads the symlink target at a NUL-terminated path
+/// into the given buffer and returns its length. The walk allocates nothing: it runs inside
+/// the SIGTRAP handler.
+pub(crate) fn walk(
+    path: &[u8],
+    base: &[u8],
+    cwd: &[u8],
+    floor: usize,
+    follow_last: bool,
+    out: &mut [u8],
+    probe: SymlinkProbe<'_>,
+) -> Result<usize, u64> {
+    let start = if path.first() == Some(&b'/') { base } else { cwd };
+    if start.len() + 1 > out.len() || path.len() > GUEST_PATH_MAX {
+        return Err(LINUX_ENAMETOOLONG);
+    }
+    out[..start.len()].copy_from_slice(start);
+    let mut done = start.len();
+    // The components still to walk: a symlink splices its target in front, so this is a queue.
+    let mut todo = [0u8; GUEST_PATH_MAX];
+    todo[..path.len()].copy_from_slice(path);
+    let mut todo_len = path.len();
+    let mut at = 0usize;
+    let mut links = 0usize;
+    // Copied out of `todo` so the symlink splice below can rewrite it.
+    let mut name = [0u8; NAME_MAX];
+    let mut target = [0u8; GUEST_PATH_MAX];
+    while let Some(comp) = next_component(&todo[..todo_len], &mut at) {
+        if comp.len() > name.len() {
             return Err(LINUX_ENAMETOOLONG);
         }
-        out[..start.len()].copy_from_slice(start);
-        let mut done = start.len();
-        // The components still to walk: a symlink splices its target in front, so this is a queue.
-        let mut todo = [0u8; GUEST_PATH_MAX];
-        todo[..path.len()].copy_from_slice(path);
-        let mut todo_len = path.len();
-        let mut at = 0usize;
-        let mut links = 0usize;
-        // Copied out of `todo` so the symlink splice below can rewrite it.
-        let mut name = [0u8; NAME_MAX];
-        let mut target = [0u8; GUEST_PATH_MAX];
-        while let Some(comp) = next_component(&todo[..todo_len], &mut at) {
-            if comp.len() > name.len() {
-                return Err(LINUX_ENAMETOOLONG);
-            }
-            let n = comp.len();
-            name[..n].copy_from_slice(comp);
-            let comp = &name[..n];
-            if comp == b"." {
-                continue;
-            }
-            if comp == b".." {
-                // Clamped: `..` at the root stays at the root, which keeps the guest inside.
-                while done > floor && out[done - 1] != b'/' {
-                    done -= 1;
-                }
-                if done > floor {
-                    done -= 1;
-                }
-                continue;
-            }
-            if done + 1 + comp.len() + 1 > out.len() {
-                return Err(LINUX_ENAMETOOLONG);
-            }
-            if done > 0 && out[done - 1] != b'/' {
-                out[done] = b'/';
-                done += 1;
-            }
-            out[done..done + comp.len()].copy_from_slice(comp);
-            done += comp.len();
-            out[done] = 0;
-            // The last component is left alone when the syscall does not follow it.
-            let last = !follow_last && todo[at..todo_len].iter().all(|&b| b == b'/');
-            if last {
-                continue;
-            }
-            let Ok(n) = sys::readlink_at(sys::AT_FDCWD, &out[..=done], &mut target) else {
-                continue;
-            };
-            links += 1;
-            if links > MAX_SYMLINKS {
-                return Err(LINUX_ELOOP);
-            }
-            let rest = todo_len - at;
-            if n + 1 + rest > GUEST_PATH_MAX {
-                return Err(LINUX_ENAMETOOLONG);
-            }
-            // The target goes in front of what is left, so the rest moves up by `n + 1`.
-            todo.copy_within(at..todo_len, n + 1);
-            todo[..n].copy_from_slice(&target[..n]);
-            todo[n] = b'/';
-            todo_len = n + 1 + rest;
-            at = 0;
-            if target[0] == b'/' {
-                // An absolute target is re-rooted like any absolute path.
-                out[..base.len()].copy_from_slice(base);
-                done = base.len();
-            } else {
-                // A relative one replaces the component just appended and its slash, not the
-                // floor's.
-                done -= comp.len();
-                if done > floor && out[done - 1] == b'/' {
-                    done -= 1;
-                }
-            }
+        let n = comp.len();
+        name[..n].copy_from_slice(comp);
+        let comp = &name[..n];
+        if comp == b"." {
+            continue;
         }
-        if done == 0 {
-            out[0] = b'/';
-            done = 1;
+        if comp == b".." {
+            // Clamped: `..` at the root stays at the root, which keeps the guest inside.
+            while done > floor && out[done - 1] != b'/' {
+                done -= 1;
+            }
+            if done > floor {
+                done -= 1;
+            }
+            continue;
         }
-        debug_assert!(done < out.len(), "the append check reserves the terminator");
+        if done + 1 + comp.len() + 1 > out.len() {
+            return Err(LINUX_ENAMETOOLONG);
+        }
+        if done > 0 && out[done - 1] != b'/' {
+            out[done] = b'/';
+            done += 1;
+        }
+        out[done..done + comp.len()].copy_from_slice(comp);
+        done += comp.len();
         out[done] = 0;
-        Ok(done)
+        // The last component is left alone when the syscall does not follow it.
+        let last = !follow_last && todo[at..todo_len].iter().all(|&b| b == b'/');
+        if last {
+            continue;
+        }
+        let Ok(n) = probe(&out[..=done], &mut target) else {
+            continue;
+        };
+        links += 1;
+        if links > MAX_SYMLINKS {
+            return Err(LINUX_ELOOP);
+        }
+        let rest = todo_len - at;
+        if n + 1 + rest > GUEST_PATH_MAX {
+            return Err(LINUX_ENAMETOOLONG);
+        }
+        // The target goes in front of what is left, so the rest moves up by `n + 1`.
+        todo.copy_within(at..todo_len, n + 1);
+        todo[..n].copy_from_slice(&target[..n]);
+        todo[n] = b'/';
+        todo_len = n + 1 + rest;
+        at = 0;
+        if target[0] == b'/' {
+            // An absolute target is re-rooted like any absolute path.
+            out[..base.len()].copy_from_slice(base);
+            done = base.len();
+        } else {
+            // A relative one replaces the component just appended and its slash, not the
+            // floor's.
+            done -= comp.len();
+            if done > floor && out[done - 1] == b'/' {
+                done -= 1;
+            }
+        }
     }
+    if done == 0 {
+        out[0] = b'/';
+        done = 1;
+    }
+    debug_assert!(done < out.len(), "the append check reserves the terminator");
+    out[done] = 0;
+    Ok(done)
 }
 
 /// A resolved host path: the NUL-terminated bytes written into the caller's buffer, so a
@@ -262,7 +351,7 @@ impl<'a> ResolvedPath<'a> {
 }
 
 /// The next `/`-separated component of `path` from `*at`, or `None` at the end.
-fn next_component<'a>(path: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
+pub(crate) fn next_component<'a>(path: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
     while *at < path.len() && path[*at] == b'/' {
         *at += 1;
     }
@@ -279,7 +368,7 @@ fn next_component<'a>(path: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
 /// The root with every symlink resolved, or as given if it cannot be. A relative root is
 /// joined onto the host's cwd first, so the result is always absolute — the rest of the
 /// type assumes that, and a relative root that does not exist would stay relative.
-fn canonical(root: &[u8]) -> Vec<u8> {
+pub(crate) fn canonical(root: &[u8]) -> Vec<u8> {
     use std::os::unix::ffi::OsStrExt;
     let given = trim_slashes(root);
     let path = std::path::Path::new(std::ffi::OsStr::from_bytes(given));
@@ -296,7 +385,7 @@ fn canonical(root: &[u8]) -> Vec<u8> {
     }
 }
 
-fn strip_nul(path: &[u8]) -> &[u8] {
+pub(crate) fn strip_nul(path: &[u8]) -> &[u8] {
     match path.iter().position(|&b| b == 0) {
         Some(n) => &path[..n],
         None => path,

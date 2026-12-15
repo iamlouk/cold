@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use crate::aarch64;
 use crate::arch::ArchKind;
 use crate::elf::PAGE_SIZE;
+use crate::layer::{FileHandle, LayerStat, SetAttr};
 use crate::load::{
     apply_ifuncs, build_initial_stack, find_image, find_library, init_functions, leak_str,
     load_needed, patch_and_seal, read_leaked, relocate, EnvSpec, ExecSpec, Image, PendingIfunc,
@@ -44,7 +45,9 @@ mod fs;
 mod native;
 mod regs;
 
-pub use fs::{FsMode, FsRoot};
+pub use fs::{FsMode, FsRoot, FsView};
+// Shared with `layer.rs`, which implements the stack over these helpers.
+pub(crate) use fs::{canonical, next_component, strip_nul, walk, NAME_MAX};
 mod signal;
 mod syscall;
 mod sysnames;
@@ -174,6 +177,8 @@ pub(crate) const LINUX_MADV_FREE: u64 = 8;
 
 // Linux errno values. Only the ones cold names: `guest_errno` passes the rest through unchanged.
 pub(crate) const LINUX_EPERM: u64 = 1;
+pub(crate) const LINUX_ENOENT: u64 = 2;
+pub(crate) const LINUX_EIO: u64 = 5;
 pub(crate) const LINUX_E2BIG: u64 = 7;
 pub(crate) const LINUX_ENOEXEC: u64 = 8;
 pub(crate) const LINUX_EACCES: u64 = 13;
@@ -187,6 +192,7 @@ pub(crate) const LINUX_EMFILE: u64 = 24;
 pub(crate) const LINUX_EFAULT: u64 = 14;
 pub(crate) const LINUX_EINVAL: u64 = 22;
 pub(crate) const LINUX_ENOTTY: u64 = 25;
+pub(crate) const LINUX_EROFS: u64 = 30;
 pub(crate) const LINUX_ENAMETOOLONG: u64 = 36;
 pub(crate) const LINUX_ENOSYS: u64 = 38;
 pub(crate) const LINUX_ENOTEMPTY: u64 = 39;
@@ -222,6 +228,8 @@ pub(crate) const DARWIN_ENOSYS: i32 = 78;
 pub(crate) const DARWIN_EOVERFLOW: i32 = 84;
 
 // Linux `O_*` bits. Darwin's differ for every one, so `host_open_flags` translates by name.
+/// `O_RDONLY` is zero, named so a read-only open does not pass a bare 0.
+pub(crate) const LINUX_O_RDONLY: u64 = 0;
 pub(crate) const LINUX_O_ACCMODE: u64 = 0o3;
 pub(crate) const LINUX_O_WRONLY: u64 = 0o1;
 pub(crate) const LINUX_O_RDWR: u64 = 0o2;
@@ -499,7 +507,64 @@ const _: () = assert!(CLONE_ARGS_TLS + 8 <= CLONE_ARGS_MIN);
 // The runtime.
 // ---------------------------------------------------------------------------
 
-/// One guest file descriptor.
+/// An open layer file behind a guest fd: the handle is shared by `dup` (the file offset is
+/// part of the open file, so a dup shares it, as on Linux), and behind a `Mutex` because a
+/// blocking `read` on it runs with the runtime lock dropped.
+pub(crate) type LayerHandle = Arc<Mutex<Box<dyn FileHandle>>>;
+
+/// One guest file descriptor: a host descriptor (the legacy view's only kind) or an open
+/// file on a layer stack. `Host` keeps today's exact behavior, so legacy mode is
+/// bit-identical; `Layer` exists only in `FsView::Stack` mode.
+pub(crate) enum Fd {
+    Host(HostFd),
+    Layer {
+        /// The open handle, shared by `dup` (the file offset is part of the open file, so a
+        /// dup shares it, as on Linux). Behind a `Mutex` because a blocking `read` on it runs
+        /// with the runtime lock dropped, so the handle cannot stay inside the table's lock.
+        handle: LayerHandle,
+        /// A directory's listing, read once and handed out a record at a time.
+        dir: Option<DirCache>,
+        /// The normalized guest path the fd was opened as: `dirfd`-relative resolution,
+        /// `fchdir` and the fd-based `fchmod`/`fchown` need it.
+        path: Vec<u8>,
+        /// The Linux `O_*` bits the descriptor was opened with, updated by `F_SETFL`; what
+        /// `F_GETFL` answers.
+        flags: u32,
+        /// `FD_CLOEXEC`, as `F_GETFD`/`F_SETFD` see it.
+        cloexec: bool,
+    },
+}
+
+impl Fd {
+    /// A freshly opened layer fd: the handle boxed behind its mutex, an empty listing
+    /// cache, and the fcntl state the open flags imply.
+    pub(crate) fn layer(handle: Box<dyn FileHandle>, path: Vec<u8>, flags: u32) -> Fd {
+        Fd::Layer {
+            handle: Arc::new(Mutex::new(handle)),
+            dir: None,
+            path,
+            flags,
+            cloexec: flags & LINUX_O_CLOEXEC as u32 != 0,
+        }
+    }
+
+    /// A `dup` of this entry, when it is a layer fd: the handle (and so the file offset) is
+    /// shared, the listing cache and cloexec are not — as on Linux for a plain `dup`.
+    fn dup_layer(&self) -> Option<Fd> {
+        match self {
+            Fd::Layer { handle, path, flags, .. } => Some(Fd::Layer {
+                handle: Arc::clone(handle),
+                dir: None,
+                path: path.clone(),
+                flags: *flags,
+                cloexec: false,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// A host descriptor behind a guest number.
 pub(crate) struct HostFd {
     /// The host descriptor the guest's number stands for.
     fd: i32,
@@ -629,10 +694,10 @@ pub(crate) struct Process {
     error: Option<String>,
     /// Where `dlerror` copies that message. One reused buffer: the guest must not free it.
     error_buf: u64,
-    /// The guest's descriptors: the index is the guest's number, the value the host descriptor
-    /// behind it. A guest fd is not a host fd: the guest may close 1 and reopen it, and the
+    /// The guest's descriptors: the index is the guest's number, the value the entry behind
+    /// it. A guest fd is not a host fd: the guest may close 1 and reopen it, and the
     /// loader's own diagnostics must keep working.
-    fds: Vec<Option<HostFd>>,
+    fds: Vec<Option<Fd>>,
     /// The guest's `brk` region, and how far it has been bumped.
     heap_base: u64,
     heap_brk: u64,
@@ -664,8 +729,8 @@ pub(crate) struct Process {
     warned: std::collections::HashSet<u64>,
     /// The guest's `prctl(PR_SET_NAME)` string, 16 bytes NUL-padded. Only `PR_GET_NAME` reads it.
     comm: [u8; 16],
-    /// How the guest's paths map onto the host's, and the guest's cwd.
-    fs: FsRoot,
+    /// The guest's filesystem view: the legacy mode/root/cwd triple, or a layer stack.
+    fs: FsView,
     /// How to re-exec cold for a guest `execve`, or `None` when cold cannot repeat its own invocation.
     exec: Option<ExecSpec>,
     /// The descriptor table an exec'd image inherits, as guest fd -> host fd. `None` for a fresh load.
@@ -1009,6 +1074,76 @@ pub(crate) enum BlockingOp {
         buf: u64,
         count: u64,
     },
+    /// `openat` in `FsView::Stack` mode: the normalized guest path and the Linux `O_*` bits.
+    /// The handle allocates, so this leaves the handler like the host `OpenAt` does.
+    LayerOpen {
+        path: Vec<u8>,
+        flags: u32,
+        mode: u32,
+    },
+    /// `getdents64` in Stack mode with no cached listing: the directory's normalized guest path.
+    LayerReadDir {
+        guest: u64,
+        path: Vec<u8>,
+        buf: u64,
+        count: u64,
+    },
+    /// A stack mutation. The disk layer's tombstone bookkeeping allocates, so mutations leave
+    /// the handler too.
+    LayerOp(LayerOp),
+    /// `read`/`write`/`writev`/`lseek`/`fstat`/`pread64`/`pwrite64` on a layer fd: the handle
+    /// is cloned out of the table so the host call runs with the runtime lock dropped.
+    LayerRead {
+        handle: LayerHandle,
+        buf: u64,
+        len: usize,
+    },
+    LayerWrite {
+        handle: LayerHandle,
+        data: Vec<u8>,
+    },
+    LayerWritev {
+        handle: LayerHandle,
+        chunks: Vec<Vec<u8>>,
+    },
+    LayerLseek {
+        handle: LayerHandle,
+        off: i64,
+        whence: i32,
+    },
+    LayerFstat {
+        handle: LayerHandle,
+        buf: u64,
+    },
+    LayerPread {
+        handle: LayerHandle,
+        buf: u64,
+        len: usize,
+        off: i64,
+    },
+    LayerPwrite {
+        handle: LayerHandle,
+        data: Vec<u8>,
+        off: i64,
+    },
+    /// A file-backed `mmap` fill from a layer fd: read the whole range here, off the lock.
+    LayerFill {
+        handle: LayerHandle,
+        base: u64,
+        len: usize,
+        off: u64,
+        prot: u64,
+    },
+}
+
+/// One mutating operation on the layer stack, performed off the SIGTRAP handler.
+pub(crate) enum LayerOp {
+    Mkdir { path: Vec<u8>, mode: u32 },
+    Unlink { path: Vec<u8>, dir: bool },
+    Rename { old: Vec<u8>, new: Vec<u8> },
+    Symlink { target: Vec<u8>, path: Vec<u8> },
+    Link { old: Vec<u8>, new: Vec<u8> },
+    SetAttr { path: Vec<u8>, attr: SetAttr },
 }
 
 /// What a [`BlockingOp`] produced.
@@ -1046,6 +1181,21 @@ pub(crate) enum Outcome {
         buf: u64,
         count: u64,
         stream: Vec<u8>,
+    },
+    /// A layer `openat` produced a handle; `path`/`flags` are what the fd was opened as.
+    LayerFd {
+        handle: Box<dyn FileHandle>,
+        path: Vec<u8>,
+        flags: u32,
+    },
+    /// An `fstat` on a layer fd produced its stat; `buf` is the guest's `struct stat` address.
+    LayerStat { buf: u64, st: LayerStat },
+    /// The bytes a file-backed `mmap` fill read from a layer fd.
+    MmapFill {
+        base: u64,
+        len: usize,
+        prot: u64,
+        data: Vec<u8>,
     },
 }
 
@@ -1263,6 +1413,169 @@ impl BlockingOp {
                 },
                 Err(e) => Outcome::Err(guest_errno(e)),
             },
+            // ---- layer-stack ops ----
+            // `perform` runs without the runtime lock, so reaching the stack means taking it
+            // again. The point of the op is not the lock but the allocation: the disk layer's
+            // tombstone bookkeeping and the handle's `Box` must not happen in the SIGTRAP
+            // handler. The disk I/O under the lock is what the legacy inline mutations already do.
+            BlockingOp::LayerOpen { path, flags, mode } => {
+                let rt = runtime();
+                let Some(stack) = rt.stack() else {
+                    return Outcome::Err(errno(LINUX_EBADF));
+                };
+                match stack.open(path, *flags, *mode) {
+                    Ok(handle) => Outcome::LayerFd {
+                        handle,
+                        path: path.clone(),
+                        flags: *flags,
+                    },
+                    Err(e) => Outcome::Err(errno(e)),
+                }
+            }
+            BlockingOp::LayerReadDir { guest, path, buf, count } => {
+                let rt = runtime();
+                let Some(stack) = rt.stack() else {
+                    return Outcome::Err(errno(LINUX_EBADF));
+                };
+                match stack.read_dir(path) {
+                    Ok(ents) => Outcome::Dir {
+                        guest: *guest,
+                        buf: *buf,
+                        count: *count,
+                        stream: dirents_stream(&ents),
+                    },
+                    Err(e) => Outcome::Err(errno(e)),
+                }
+            }
+            BlockingOp::LayerOp(op) => {
+                let rt = runtime();
+                let Some(stack) = rt.stack() else {
+                    return Outcome::Err(errno(LINUX_EBADF));
+                };
+                let r = match op {
+                    LayerOp::Mkdir { path, mode } => stack.mkdir(path, *mode),
+                    LayerOp::Unlink { path, dir } => stack.unlink(path, *dir),
+                    LayerOp::Rename { old, new } => stack.rename(old, new),
+                    LayerOp::Symlink { target, path } => stack.symlink(target, path),
+                    LayerOp::Link { old, new } => stack.link(old, new),
+                    LayerOp::SetAttr { path, attr } => stack.set_attr(path, attr),
+                };
+                match r {
+                    Ok(()) => Outcome::Value(0),
+                    Err(e) => Outcome::Err(errno(e)),
+                }
+            }
+            BlockingOp::LayerRead { handle, buf, len } => {
+                let mut data = vec![0u8; *len];
+                let mut h = handle.lock().unwrap_or_else(|e| e.into_inner());
+                match h.read(&mut data) {
+                    Ok(n) => {
+                        data.truncate(n);
+                        Outcome::Read { buf: *buf, data }
+                    }
+                    Err(e) => Outcome::Err(errno(e)),
+                }
+            }
+            BlockingOp::LayerWrite { handle, data } => {
+                let mut h = handle.lock().unwrap_or_else(|e| e.into_inner());
+                match h.write(data) {
+                    Ok(n) => Outcome::Value(n as u64),
+                    Err(e) => Outcome::Err(errno(e)),
+                }
+            }
+            BlockingOp::LayerWritev { handle, chunks } => {
+                let mut h = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let mut total = 0u64;
+                for chunk in chunks {
+                    match h.write(chunk) {
+                        Ok(n) => {
+                            total += n as u64;
+                            // A short write means the rest of this iovec did not fit; Linux stops
+                            // there rather than skipping ahead to the next one.
+                            if n < chunk.len() {
+                                break;
+                            }
+                        }
+                        // Bytes already written are reported, as Linux does.
+                        Err(_) if total > 0 => break,
+                        Err(e) => return Outcome::Err(errno(e)),
+                    }
+                }
+                Outcome::Value(total)
+            }
+            BlockingOp::LayerLseek { handle, off, whence } => {
+                let mut h = handle.lock().unwrap_or_else(|e| e.into_inner());
+                match h.lseek(*off, *whence) {
+                    Ok(pos) => Outcome::Value(pos),
+                    Err(e) => Outcome::Err(errno(e)),
+                }
+            }
+            BlockingOp::LayerFstat { handle, buf } => {
+                let h = handle.lock().unwrap_or_else(|e| e.into_inner());
+                match h.stat() {
+                    Ok(st) => Outcome::LayerStat { buf: *buf, st },
+                    Err(e) => Outcome::Err(errno(e)),
+                }
+            }
+            BlockingOp::LayerPread { handle, buf, len, off } => {
+                let mut h = handle.lock().unwrap_or_else(|e| e.into_inner());
+                // `pread64` does not move the descriptor's offset, so save and restore it.
+                let saved = h.lseek(0, SEEK_CUR).ok();
+                let r = h.lseek(*off, SEEK_SET).and_then(|_| {
+                    let mut data = vec![0u8; *len];
+                    let n = h.read(&mut data)?;
+                    data.truncate(n);
+                    Ok(Outcome::Read { buf: *buf, data })
+                });
+                if let Some(at) = saved {
+                    let _ = h.lseek(at as i64, SEEK_SET);
+                }
+                match r {
+                    Ok(out) => out,
+                    Err(e) => Outcome::Err(errno(e)),
+                }
+            }
+            BlockingOp::LayerPwrite { handle, data, off } => {
+                let mut h = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let saved = h.lseek(0, SEEK_CUR).ok();
+                let r = h.lseek(*off, SEEK_SET).and_then(|_| h.write(data));
+                if let Some(at) = saved {
+                    let _ = h.lseek(at as i64, SEEK_SET);
+                }
+                match r {
+                    Ok(n) => Outcome::Value(n as u64),
+                    Err(e) => Outcome::Err(errno(e)),
+                }
+            }
+            BlockingOp::LayerFill { handle, base, len, off, prot } => {
+                let mut h = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let saved = h.lseek(0, SEEK_CUR).ok();
+                let r = h.lseek(*off as i64, SEEK_SET).and_then(|_| {
+                    let mut data = Vec::with_capacity(*len);
+                    let mut buf = [0u8; 65536];
+                    while data.len() < *len {
+                        let want = (*len - data.len()).min(buf.len());
+                        match h.read(&mut buf[..want]) {
+                            Ok(0) => break,
+                            Ok(n) => data.extend_from_slice(&buf[..n]),
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Ok(data)
+                });
+                if let Some(at) = saved {
+                    let _ = h.lseek(at as i64, SEEK_SET);
+                }
+                match r {
+                    Ok(data) => Outcome::MmapFill {
+                        base: *base,
+                        len: *len,
+                        prot: *prot,
+                        data,
+                    },
+                    Err(e) => Outcome::Err(errno(e)),
+                }
+            }
         }
     }
 }
@@ -1303,7 +1616,7 @@ pub(crate) fn commit(out: Outcome, mem: &mut dyn Mem) -> u64 {
         },
         Outcome::Value(v) => v,
         Outcome::Err(e) => e,
-        Outcome::Fd(host) => match runtime().insert_fd(host, true) {
+        Outcome::Fd(host) => match runtime().insert_fd(Fd::Host(HostFd::new(host, true))) {
             Some(guest) => guest,
             None => {
                 let _ = sys::close_fd(host);
@@ -1312,12 +1625,12 @@ pub(crate) fn commit(out: Outcome, mem: &mut dyn Mem) -> u64 {
         },
         Outcome::Fds { buf, read, write } => {
             let mut rt = runtime();
-            let Some(r) = rt.insert_fd(read, true) else {
+            let Some(r) = rt.insert_fd(Fd::Host(HostFd::new(read, true))) else {
                 let _ = sys::close_fd(read);
                 let _ = sys::close_fd(write);
                 return errno(LINUX_EMFILE);
             };
-            let Some(w) = rt.insert_fd(write, true) else {
+            let Some(w) = rt.insert_fd(Fd::Host(HostFd::new(write, true))) else {
                 rt.remove_fd(r);
                 let _ = sys::close_fd(read);
                 let _ = sys::close_fd(write);
@@ -1386,6 +1699,37 @@ pub(crate) fn commit(out: Outcome, mem: &mut dyn Mem) -> u64 {
                 rt.set_dir_cache(guest, stream);
             }
             dir_records_out(&mut rt, guest, mem, buf, count)
+        }
+        Outcome::LayerFd { handle, path, flags } => {
+            match runtime().insert_fd(Fd::layer(handle, path, flags)) {
+                Some(guest) => guest,
+                None => {
+                    // Dropping the handle closes the host descriptor behind it.
+                    errno(LINUX_EMFILE)
+                }
+            }
+        }
+        Outcome::LayerStat { buf, st } => {
+            match write_stat(mem, buf, &darwin_stat_from_layer(&st)) {
+                SysResult::Value(v) => v,
+                _ => errno(LINUX_EFAULT),
+            }
+        }
+        Outcome::MmapFill { base, len, prot, data } => {
+            // A short file leaves the rest of the mapping zeroed, as the kernel does.
+            let copy = data.len().min(len);
+            let filled = (|| {
+                let dst = mem.bytes_mut(base, len).map_err(|_| errno(LINUX_EFAULT))?;
+                dst[..copy].copy_from_slice(&data[..copy]);
+                mem.protect_guest(base, len, prot).map_err(|_| errno(LINUX_ENOMEM))
+            })();
+            match filled {
+                Ok(()) => base,
+                Err(e) => {
+                    let _ = mem.unmap_guest(base, len);
+                    e
+                }
+            }
         }
     }
 }
@@ -1941,7 +2285,7 @@ impl Process {
             futex: FutexTable::default(),
             warned: std::collections::HashSet::new(),
             comm: *b"cold\0\0\0\0\0\0\0\0\0\0\0\0",
-            fs: FsRoot::new(FsMode::Passthrough, b"/"),
+            fs: FsView::Legacy(FsRoot::new(FsMode::Passthrough, b"/")),
             exec: None,
             inherit_fds: None,
             forked: false,
@@ -1964,8 +2308,8 @@ impl Process {
         for fd in [0, 1, 2] {
             // A `dup` that fails leaves the guest pointing at the host's own descriptor, unowned.
             let entry = match sys::dup_fd(fd) {
-                Ok(copy) => HostFd::new(copy, true),
-                Err(_) => HostFd::new(fd, false),
+                Ok(copy) => Fd::Host(HostFd::new(copy, true)),
+                Err(_) => Fd::Host(HostFd::new(fd, false)),
             };
             rt.fds.push(Some(entry));
         }
@@ -1976,8 +2320,8 @@ impl Process {
     /// only rebuilds the guest's numbering. Each one is `dup`ed, for the same reason
     /// [`Process::seeded`] dups the standard three: a guest fd must not be a host fd. The inherited
     /// original is then closed, so the guest's `close` still reaches the last reference.
-    fn fds_from(inherit: &[(u64, i32)]) -> Vec<Option<HostFd>> {
-        let mut fds: Vec<Option<HostFd>> = Vec::new();
+    fn fds_from(inherit: &[(u64, i32)]) -> Vec<Option<Fd>> {
+        let mut fds: Vec<Option<Fd>> = Vec::new();
         for &(guest, host) in inherit {
             let Ok(idx) = usize::try_from(guest) else {
                 continue;
@@ -1996,7 +2340,7 @@ impl Process {
             while fds.len() <= idx {
                 fds.push(None);
             }
-            fds[idx] = Some(HostFd::new(copy, true));
+            fds[idx] = Some(Fd::Host(HostFd::new(copy, true)));
         }
         fds
     }
@@ -2010,7 +2354,7 @@ impl Process {
         root: PathBuf,
         tp: u64,
         native_base: u64,
-        fs: FsRoot,
+        fs: FsView,
     ) -> Process {
         Process {
             global_len: images.len(),
@@ -2025,8 +2369,8 @@ impl Process {
         }
     }
 
-    /// How the guest's paths map onto the host's.
-    pub(crate) fn fs(&self) -> &FsRoot {
+    /// The guest's filesystem view.
+    pub(crate) fn fs(&self) -> &FsView {
         &self.fs
     }
 
@@ -2040,10 +2384,15 @@ impl Process {
         self.inherit_fds = Some(fds);
     }
 
-    /// The guest's `chdir`. In passthrough the host's cwd is the guest's; when isolated cold tracks
-    /// the cwd itself and leaves the host's alone.
+    /// The guest's `chdir` on the legacy view. In passthrough the host's cwd is the guest's;
+    /// when isolated cold tracks the cwd itself and leaves the host's alone. The stack view
+    /// is handled in the syscall layer (`Process::stack_chdir`), which has the resolved
+    /// guest path.
     pub(crate) fn chdir(&mut self, path: &[u8]) -> Result<(), u64> {
-        if self.fs.mode() == FsMode::Passthrough {
+        let FsView::Legacy(fs) = &mut self.fs else {
+            return Err(LINUX_ENOSYS);
+        };
+        if fs.mode() == FsMode::Passthrough {
             return sys::chdir_path(path).map_err(guest_errno);
         }
         // Already resolved, so this only has to check it is a directory.
@@ -2055,7 +2404,7 @@ impl Process {
             Some(n) => &path[..n],
             None => path,
         };
-        self.fs.set_cwd(path);
+        fs.set_cwd(path);
         Ok(())
     }
 
@@ -2076,8 +2425,14 @@ impl Process {
             Some(inherit) => {
                 // The old image's descriptors went with it. `seeded` dup'ed 0/1/2 without
                 // `CLOEXEC`, so they survived the exec and would leak one set per `execve`.
-                for entry in carried.fds.iter().flatten().filter(|e| e.owned) {
-                    let _ = sys::close_fd(entry.fd);
+                // A layer fd has no host descriptor to close by number: dropping the entry
+                // runs the handle's `Drop`, which closes it.
+                for entry in carried.fds.iter().flatten() {
+                    if let Fd::Host(h) = entry {
+                        if h.owned {
+                            let _ = sys::close_fd(h.fd);
+                        }
+                    }
                 }
                 Process::fds_from(&inherit)
             }

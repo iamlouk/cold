@@ -52,7 +52,7 @@ fn the_runtime_is_seeded_when_it_is_built() {
 fn starting_the_runtime_keeps_the_state_the_guest_already_had() {
     let mut live = Process::seeded();
     // A descriptor the guest opened, past the standard three.
-    live.fds.push(Some(HostFd::new(7, false)));
+    live.fds.push(Some(Fd::Host(HostFd::new(7, false))));
     live.heap_base = 0x1000;
     live.heap_brk = 0x2000;
 
@@ -63,7 +63,7 @@ fn starting_the_runtime_keeps_the_state_the_guest_already_had() {
         PathBuf::new(),
         0x40,
         0,
-        FsRoot::new(FsMode::Passthrough, b"/"),
+        FsView::Legacy(FsRoot::new(FsMode::Passthrough, b"/")),
     );
     live.start(fresh);
 
