@@ -1175,7 +1175,7 @@ fn split_access_suffix(s: &str, default_writable: bool) -> (&str, bool) {
 
 // ---------------------------------------------------------------------------
 // The shared helpers (`host_open_flags`, `linux_errno`, `canonical`, `next_component`,
-// `strip_nul`, `walk`) come from `runtime` — the wave-1 local copies are gone.
+// `strip_nul`, `walk`) come from `runtime`.
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]

@@ -4,7 +4,9 @@
 //! host unchanged, `chroot` re-roots every path under `--fs-root`, `deny` refuses anything
 //! outside it), and a [`LayerStack`] built from `--layer` specs. Both isolated views resolve
 //! the path themselves, one component at a time, because a symlink is where a re-rooted path
-//! would escape. `resolve` allocates nothing: it runs inside the SIGTRAP handler.
+//! would escape. The legacy `resolve` allocates nothing and runs inside the SIGTRAP handler;
+//! a stack resolve may allocate or block on a 9p layer, so the runtime runs it from a
+//! `BlockingOp`'s `perform`, never inline in the handler (see `layer.rs`'s module doc).
 
 use crate::layer::LayerStack;
 use crate::runtime::{
@@ -234,8 +236,9 @@ pub(crate) type SymlinkProbe<'a> = &'a mut dyn FnMut(&[u8], &mut [u8]) -> Result
 /// The component-wise path walk shared by [`FsRoot`] and [`LayerStack::resolve`]: `base` is
 /// where absolute paths start, `cwd` where relative ones do, and `floor` the length of the
 /// prefix `..` cannot climb past. `probe` reads the symlink target at a NUL-terminated path
-/// into the given buffer and returns its length. The walk allocates nothing: it runs inside
-/// the SIGTRAP handler.
+/// into the given buffer and returns its length. The walk itself allocates nothing (fixed
+/// buffers); whether it may run inside the SIGTRAP handler depends on `probe` — the legacy
+/// probe may, a layer probe may not.
 pub(crate) fn walk(
     path: &[u8],
     base: &[u8],
