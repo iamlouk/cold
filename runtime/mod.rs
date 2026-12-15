@@ -2243,7 +2243,8 @@ const INTERP_CALL_SENTINEL: u64 = MEMORY_SIZE as u64;
 /// Call one guest function on the interpreter and wait for its `ret`. This is how the loader
 /// runs `DT_INIT`/`DT_INIT_ARRAY` before `e_entry`: the register file is directly reachable
 /// between `step`s, and a translation block always ends at a branch, so the callee's `ret`
-/// lands pc on the sentinel and the loop stops there.
+/// lands pc on the sentinel. The loop tests pc before every `step`, so a branch landing
+/// exactly on the sentinel is stopped on, never fetched.
 #[cfg(feature = "rv64")]
 fn call_interp_fn(
     cpu: &mut CPU,
