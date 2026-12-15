@@ -19,6 +19,8 @@
 ; RUN: printf 'a\n' > %t.tree/sub/a.txt
 ; RUN: printf 'b\n' > %t.tree/sub/b.txt
 ; RUN: printf 'base motd\n' > %t.base/etc/motd
+; RUN: printf 'second\n' > %t.base/etc/second
+; RUN: printf 'rootnote\n' > %t.base/rootnote
 
 ; ---- start the RW server over a unix socket; the ready file replaces any sleep ----
 ; RUN: sh -c 'c9p="${COLD_BIN:-../../target/debug/cold}"; c9p="${c9p%/*}/cold-9p"; "$c9p" --root %t.tree --unix %t.sock --ready-file %t.ready > %t.server1.log 2>&1 & echo $! >> %t.pids'
@@ -36,9 +38,7 @@
 ; P9READ: guest exit code: 0
 
 ; ---- p9write: mutations through the client land in the served tree (host-side checks) ----
-; mkdir, symlink, rename and touch (Twstat) all go over 9p; O_CREAT is the known Tlcreate
-; gap, so no new *file* is made here — byte-level Twrite is covered host-side by the
-; p9server unit tests.
+; mkdir, symlink, rename and touch (Twstat) all go over 9p.
 ; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock:rw --run --verbose 1 %examples/busybox -- mkdir /d 2>&1 | %FileCheck %s --check-prefix=MKD
 ; MKD: guest exit code: 0
 ; RUN: test -d %t.tree/d
@@ -53,10 +53,36 @@
 ; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock:rw --run --verbose 1 %examples/busybox -- touch /moved.txt 2>&1 | %FileCheck %s --check-prefix=TOUCH
 ; TOUCH: guest exit code: 0
 
+; ---- p9create: O_CREAT through the client is a Tlcreate on the server ----
+; `>` opens O_WRONLY|O_CREAT|O_TRUNC, which the client sends as Tlcreate in the parent
+; directory; the bytes then flow as Twrite on the new fid.
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock:rw --run --verbose 1 %examples/busybox -- sh -c 'echo made-over-9p > /created.txt' 2>&1 | %FileCheck %s --check-prefix=CREATE
+; CREATE: guest exit code: 0
+; RUN: test -f %t.tree/created.txt
+; RUN: grep -qx 'made-over-9p' %t.tree/created.txt
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock:rw --run --verbose 1 %examples/busybox -- cat /created.txt 2>&1 | %FileCheck %s --check-prefix=CREAD
+; CREAD: {{^}}made-over-9p{{$}}
+; CREAD: guest exit code: 0
+
 ; ---- p9rm: deletion through the client removes the file on the server side ----
 ; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock:rw --run --verbose 1 %examples/busybox -- rm /moved.txt 2>&1 | %FileCheck %s --check-prefix=RM
 ; RM: guest exit code: 0
 ; RUN: test ! -e %t.tree/moved.txt
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock:rw --run --verbose 1 %examples/busybox -- rm /created.txt 2>&1 | %FileCheck %s --check-prefix=RM2
+; RM2: guest exit code: 0
+; RUN: test ! -e %t.tree/created.txt
+
+; ---- p9readlink: Treadlink over 9p, and a read through the link ----
+; /link was made by the LNK block above; readlink must answer its target, and opening the
+; link follows it.
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock:rw --run --verbose 1 %examples/busybox -- readlink /link 2>&1 | %FileCheck %s --check-prefix=RL
+; RL: {{^}}keep.txt{{$}}
+; RL: guest exit code: 0
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock:rw --run --verbose 1 %examples/busybox -- cat /link 2>&1 | %FileCheck %s --check-prefix=RLCAT
+; RLCAT: {{^}}keep me{{$}}
+; RLCAT: guest exit code: 0
+; A non-symlink answers EINVAL (busybox's readlink prints nothing for it; the exit is nonzero).
+; RUN: sh -c '%cold load --arch aarch64 --layer 9p:unix:%t.sock:rw --run %examples/busybox -- readlink /keep.txt >/dev/null 2>&1; test $? -ne 0'
 
 ; ---- p9ro-client: a `:ro` spec refuses mutations client-side with EROFS ----
 ; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock:ro --run %examples/busybox -- touch /keep.txt 2>&1 | %FileCheck %s --check-prefix=ROCLI
@@ -92,9 +118,41 @@
 ; P9OV2: guest exit code: 0
 ; RUN: test -d %t.rw/up
 ; RUN: test ! -e %t.base/up
-; (Copy-up on a mutating open of a base-only file is pinned in overlay.test; over 9p it is
-; unreachable client-side because `O_CREAT` is the known Tlcreate codec gap, refused ENOSYS
-; before any server contact.)
+
+; ---- p9merge: the served overlay's directories are merged across layers over 9p ----
+; /etc merges the base's motd and second with the upper's entries; the root merges the
+; base's /rootnote with the upper's /up (the listing also carries the implicit sysroot
+; lib layer's files, so only the overlay's own names are pinned, sorted order holds).
+; Creating /etc/upper.txt goes through Tlcreate into the upper.
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock3:rw --run --verbose 1 %examples/busybox -- ls / 2>&1 | %FileCheck %s --check-prefix=MRGROOT
+; MRGROOT: {{^}}rootnote{{$}}
+; MRGROOT: {{^}}up{{$}}
+; MRGROOT: guest exit code: 0
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock3:rw --run --verbose 1 %examples/busybox -- ls /etc 2>&1 | %FileCheck %s --check-prefix=MRGETC
+; MRGETC: {{^}}motd{{$}}
+; MRGETC: {{^}}second{{$}}
+; MRGETC: guest exit code: 0
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock3:rw --run --verbose 1 %examples/busybox -- sh -c 'echo upper > /etc/upper.txt' 2>&1 | %FileCheck %s --check-prefix=MRGCR
+; MRGCR: guest exit code: 0
+; RUN: test -f %t.rw/etc/upper.txt
+; RUN: test ! -e %t.base/etc/upper.txt
+; RUN: grep -qx upper %t.rw/etc/upper.txt
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock3:rw --run --verbose 1 %examples/busybox -- ls /etc 2>&1 | %FileCheck %s --check-prefix=MRGETC2
+; MRGETC2: {{^}}motd{{$}}
+; MRGETC2: {{^}}second{{$}}
+; MRGETC2: {{^}}upper.txt{{$}}
+; MRGETC2: guest exit code: 0
+; Deleting a base-only file over 9p tombstones it in the upper and hides it from the merge;
+; the base file itself is untouched.
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock3:rw --run --verbose 1 %examples/busybox -- rm /etc/motd 2>&1 | %FileCheck %s --check-prefix=MRGRM
+; MRGRM: guest exit code: 0
+; RUN: test -f %t.base/etc/motd
+; RUN: test -f %t.rw/.cold.meta.json
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock3:rw --run --verbose 1 %examples/busybox -- ls /etc 2>&1 | %FileCheck %s --check-prefix=MRGETC3
+; MRGETC3: {{^}}second{{$}}
+; MRGETC3: {{^}}upper.txt{{$}}
+; MRGETC3-NOT: motd
+; MRGETC3: guest exit code: 0
 
 ; ---- teardown: kill the servers (their sockets live under %t, nothing leaks) ----
 ; RUN: sh -c 'for p in $(cat %t.pids); do kill "$p" 2>/dev/null; done; true'

@@ -80,15 +80,24 @@
 ; BACK: {{^}}note{{$}}
 ; RUN: grep -qx 'base motd' %t.base/etc/motd
 
-; ---- overlay-dirs: getdents64 is first-hit per directory, no merging ----
-; The upper now has /etc, so `ls /etc` sees only the upper's entries — the base's
-; zzshadowed is shadowed (it sorts after motd, so the trailing NOT catches a
-; merge); /usr/bin exists only in the base, so `ls /usr/bin` falls through to it.
+; ---- overlay-dirs: getdents64 merges entries across layers (union, upper wins per name) ----
+; The upper has /etc (holding the recreated motd), the base has /etc/motd and /etc/zzshadowed:
+; the merged listing shows motd (the upper's copy shadows the base's) and zzshadowed (only
+; in the base). /usr/bin exists only in the base, so it lists through the upper's absence.
 ; RUN: %coldok load --arch aarch64 --layer overlay:%t.base:%t.rw --run %examples/busybox -- ls /etc 2>&1 | %FileCheck %s --check-prefix=LSETC
 ; LSETC: {{^}}motd{{$}}
-; LSETC-NOT: zzshadowed
+; LSETC: {{^}}zzshadowed{{$}}
 ; RUN: %coldok load --arch aarch64 --layer overlay:%t.base:%t.rw --run %examples/busybox -- ls /usr/bin 2>&1 | %FileCheck %s --check-prefix=LSUSR
 ; LSUSR: {{^}}ls{{$}}
+; Deleting a base-only name tombstones it in the upper and hides it from the merged listing
+; (the base file survives).
+; RUN: %coldok load --arch aarch64 --layer overlay:%t.base:%t.rw --run --verbose 1 %examples/busybox -- rm /etc/zzshadowed 2>&1 | %FileCheck %s --check-prefix=LSRM
+; LSRM: guest exit code: 0
+; RUN: test -f %t.base/etc/zzshadowed
+; RUN: test -f %t.rw/.cold.meta.json
+; RUN: %coldok load --arch aarch64 --layer overlay:%t.base:%t.rw --run %examples/busybox -- ls /etc 2>&1 | %FileCheck %s --check-prefix=LSHIDE
+; LSHIDE: {{^}}motd{{$}}
+; LSHIDE-NOT: zzshadowed
 
 ; ---- overlay-copyup: appending to a base-only file copies it up, the base is untouched ----
 ; `>>` opens O_WRONLY|O_CREAT|O_APPEND — a mutating open — so the stack copies /note up into

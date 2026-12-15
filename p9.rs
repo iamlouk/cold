@@ -86,10 +86,14 @@ pub const T_LSTAT: u8 = 6;
 pub const R_LSTAT: u8 = 7;
 pub const T_LOPEN: u8 = 12;
 pub const R_LOPEN: u8 = 13;
+pub const T_LCREATE: u8 = 14;
+pub const R_LCREATE: u8 = 15;
 pub const T_SYMLINK: u8 = 16;
 pub const R_SYMLINK: u8 = 17;
 pub const T_RENAME: u8 = 20;
 pub const R_RENAME: u8 = 21;
+pub const T_READLINK: u8 = 22;
+pub const R_READLINK: u8 = 23;
 pub const T_LINK: u8 = 70;
 pub const R_LINK: u8 = 71;
 pub const T_MKDIR: u8 = 72;
@@ -195,6 +199,10 @@ pub enum Msg {
     Rlstat { tag: u16, stat: Stat },
     Tlopen { tag: u16, fid: u32, flags: u32 },
     Rlopen { tag: u16, qid: Qid, iounit: u32 },
+    /// Create `name` in the directory `fid` and turn `fid` into the new file, opened with
+    /// `flags`/`mode`. `flags` are the `Tlopen` flags; the `O_CREAT` bit itself is implicit.
+    Tlcreate { tag: u16, fid: u32, name: Vec<u8>, flags: u32, mode: u32, gid: u32 },
+    Rlcreate { tag: u16, qid: Qid, iounit: u32 },
     Tread { tag: u16, fid: u32, offset: u64, count: u32 },
     Rread { tag: u16, data: Vec<u8> },
     Twrite { tag: u16, fid: u32, offset: u64, data: Vec<u8> },
@@ -215,6 +223,8 @@ pub enum Msg {
     Rlink { tag: u16 },
     Trename { tag: u16, fid: u32, dfid: u32, name: Vec<u8> },
     Rrename { tag: u16 },
+    Treadlink { tag: u16, fid: u32 },
+    Rreadlink { tag: u16, target: Vec<u8> },
     Treaddir { tag: u16, fid: u32, offset: u64, count: u32 },
     /// The data is a sequence of dirent records (`qid` `offset` `type` `name`); the codec
     /// stores them as raw bytes, exactly as on the wire.
@@ -235,6 +245,8 @@ impl Msg {
             Msg::Rlstat { .. } => R_LSTAT,
             Msg::Tlopen { .. } => T_LOPEN,
             Msg::Rlopen { .. } => R_LOPEN,
+            Msg::Tlcreate { .. } => T_LCREATE,
+            Msg::Rlcreate { .. } => R_LCREATE,
             Msg::Tread { .. } => T_READ,
             Msg::Rread { .. } => R_READ,
             Msg::Twrite { .. } => T_WRITE,
@@ -255,6 +267,8 @@ impl Msg {
             Msg::Rlink { .. } => R_LINK,
             Msg::Trename { .. } => T_RENAME,
             Msg::Rrename { .. } => R_RENAME,
+            Msg::Treadlink { .. } => T_READLINK,
+            Msg::Rreadlink { .. } => R_READLINK,
             Msg::Treaddir { .. } => T_READDIR,
             Msg::Rreaddir { .. } => R_READDIR,
             Msg::Rerror { .. } => R_ERROR,
@@ -273,6 +287,8 @@ impl Msg {
             | Msg::Rlstat { tag, .. }
             | Msg::Tlopen { tag, .. }
             | Msg::Rlopen { tag, .. }
+            | Msg::Tlcreate { tag, .. }
+            | Msg::Rlcreate { tag, .. }
             | Msg::Tread { tag, .. }
             | Msg::Rread { tag, .. }
             | Msg::Twrite { tag, .. }
@@ -293,6 +309,8 @@ impl Msg {
             | Msg::Rlink { tag }
             | Msg::Trename { tag, .. }
             | Msg::Rrename { tag }
+            | Msg::Treadlink { tag, .. }
+            | Msg::Rreadlink { tag, .. }
             | Msg::Treaddir { tag, .. }
             | Msg::Rreaddir { tag, .. }
             | Msg::Rerror { tag, .. } => *tag,
@@ -316,6 +334,8 @@ impl Msg {
             Msg::Rlstat { stat, .. } => STAT_SIZE_LEN + stat_body_len(stat),
             Msg::Tlopen { .. } => 4 + 4,
             Msg::Rlopen { .. } => QID_LEN + 4,
+            Msg::Tlcreate { name, .. } => 4 + STR_LEN_LEN + name.len() + 4 + 4 + 4,
+            Msg::Rlcreate { .. } => QID_LEN + 4,
             Msg::Tread { .. } => 4 + 8 + 4,
             Msg::Rread { data, .. } => 4 + data.len(),
             Msg::Twrite { data, .. } => 4 + 8 + 4 + data.len(),
@@ -330,6 +350,8 @@ impl Msg {
             }
             Msg::Tlink { name, .. } => 4 + 4 + STR_LEN_LEN + name.len(),
             Msg::Trename { name, .. } => 4 + 4 + STR_LEN_LEN + name.len(),
+            Msg::Treadlink { .. } => 4,
+            Msg::Rreadlink { target, .. } => STR_LEN_LEN + target.len(),
             Msg::Treaddir { .. } => 4 + 8 + 4,
             Msg::Rreaddir { data, .. } => 4 + data.len(),
             Msg::Rerror { .. } => 4,
@@ -387,6 +409,17 @@ impl Msg {
                 w.qid(qid);
                 w.u32(*iounit);
             }
+            Msg::Tlcreate { fid, name, flags, mode, gid, .. } => {
+                w.u32(*fid);
+                w.string(name);
+                w.u32(*flags);
+                w.u32(*mode);
+                w.u32(*gid);
+            }
+            Msg::Rlcreate { qid, iounit, .. } => {
+                w.qid(qid);
+                w.u32(*iounit);
+            }
             Msg::Tread { fid, offset, count, .. } => {
                 w.u32(*fid);
                 w.u64(*offset);
@@ -433,6 +466,8 @@ impl Msg {
                 w.u32(*dfid);
                 w.string(name);
             }
+            Msg::Treadlink { fid, .. } => w.u32(*fid),
+            Msg::Rreadlink { target, .. } => w.string(target),
             Msg::Treaddir { fid, offset, count, .. } => {
                 w.u32(*fid);
                 w.u64(*offset);
@@ -509,6 +544,15 @@ impl Msg {
             R_LSTAT => Msg::Rlstat { tag, stat: r.stat()? },
             T_LOPEN => Msg::Tlopen { tag, fid: r.u32()?, flags: r.u32()? },
             R_LOPEN => Msg::Rlopen { tag, qid: r.qid()?, iounit: r.u32()? },
+            T_LCREATE => Msg::Tlcreate {
+                tag,
+                fid: r.u32()?,
+                name: r.string()?.to_vec(),
+                flags: r.u32()?,
+                mode: r.u32()?,
+                gid: r.u32()?,
+            },
+            R_LCREATE => Msg::Rlcreate { tag, qid: r.qid()?, iounit: r.u32()? },
             T_READ => Msg::Tread { tag, fid: r.u32()?, offset: r.u64()?, count: r.u32()? },
             R_READ => {
                 let count = r.u32()? as usize;
@@ -559,6 +603,8 @@ impl Msg {
                 name: r.string()?.to_vec(),
             },
             R_RENAME => Msg::Rrename { tag },
+            T_READLINK => Msg::Treadlink { tag, fid: r.u32()? },
+            R_READLINK => Msg::Rreadlink { tag, target: r.string()?.to_vec() },
             T_READDIR => {
                 Msg::Treaddir { tag, fid: r.u32()?, offset: r.u64()?, count: r.u32()? }
             }
@@ -584,10 +630,14 @@ pub fn type_name(ty: u8) -> Option<&'static str> {
         R_LSTAT => "Rlstat",
         T_LOPEN => "Tlopen",
         R_LOPEN => "Rlopen",
+        T_LCREATE => "Tlcreate",
+        R_LCREATE => "Rlcreate",
         T_SYMLINK => "Tsymlink",
         R_SYMLINK => "Rsymlink",
         T_RENAME => "Trename",
         R_RENAME => "Rrename",
+        T_READLINK => "Treadlink",
+        R_READLINK => "Rreadlink",
         T_LINK => "Tlink",
         R_LINK => "Rlink",
         T_MKDIR => "Tmkdir",
@@ -800,6 +850,17 @@ mod tests {
             Msg::Rlstat { tag: 3, stat: stat() },
             Msg::Tlopen { tag: 4, fid: 1, flags: 0 },
             Msg::Rlopen { tag: 4, qid: f, iounit: 8192 },
+            Msg::Tlcreate {
+                tag: 17,
+                fid: 0,
+                name: b"new.txt".to_vec(),
+                flags: 0o101, // O_WRONLY|O_CREAT
+                mode: 0o644,
+                gid: u32::MAX,
+            },
+            Msg::Rlcreate { tag: 17, qid: f, iounit: 8192 },
+            Msg::Treadlink { tag: 18, fid: 1 },
+            Msg::Rreadlink { tag: 18, target: b"etc/hosts".to_vec() },
             Msg::Tread { tag: 5, fid: 1, offset: 16, count: 100 },
             Msg::Rread { tag: 5, data: b"hello".to_vec() },
             Msg::Twrite { tag: 6, fid: 1, offset: 0, data: b"data".to_vec() },
@@ -855,6 +916,8 @@ mod tests {
         assert_eq!(R_ERROR, 1);
         assert_eq!((T_LSTAT, R_LSTAT), (6, 7));
         assert_eq!((T_LOPEN, R_LOPEN), (12, 13));
+        assert_eq!((T_LCREATE, R_LCREATE), (14, 15));
+        assert_eq!((T_READLINK, R_READLINK), (22, 23));
         assert_eq!((T_SYMLINK, R_SYMLINK), (16, 17));
         assert_eq!((T_RENAME, R_RENAME), (20, 21));
         assert_eq!((T_LINK, R_LINK), (70, 71));
@@ -920,6 +983,52 @@ mod tests {
             0x04, 0x00, b'r', b'o', b'o', b't',                          // uid
             0x03, 0x00, b's', b'y', b's',                                // gid
             0x04, 0x00, b'r', b'o', b'o', b't',                          // muid
+        ];
+        assert_eq!(enc, want);
+        let (dec, used) = Msg::decode(&enc).unwrap();
+        assert_eq!(used, enc.len());
+        assert_eq!(dec, msg);
+    }
+
+    #[test]
+    fn tlcreate_golden_vector() {
+        let msg = Msg::Tlcreate {
+            tag: 7,
+            fid: 3,
+            name: b"new.txt".to_vec(),
+            flags: 0o101, // O_WRONLY|O_CREAT
+            mode: 0o644,
+            gid: u32::MAX,
+        };
+        let enc = msg.encode();
+        // size = 7 header + 4 fid + 2+7 name + 4 flags + 4 mode + 4 gid = 32
+        #[rustfmt::skip]
+        let want: &[u8] = &[
+            0x20, 0x00, 0x00, 0x00,                                     // size = 32
+            0x0E,                                                       // type = T_LCREATE = 14
+            0x07, 0x00,                                                 // tag = 7
+            0x03, 0x00, 0x00, 0x00,                                     // fid = 3
+            0x07, 0x00, b'n', b'e', b'w', b'.', b't', b'x', b't',       // name
+            0x41, 0x00, 0x00, 0x00,                                     // flags = 0o101
+            0xA4, 0x01, 0x00, 0x00,                                     // mode = 0o644
+            0xFF, 0xFF, 0xFF, 0xFF,                                     // gid = -1
+        ];
+        assert_eq!(enc, want);
+        let (dec, used) = Msg::decode(&enc).unwrap();
+        assert_eq!(used, enc.len());
+        assert_eq!(dec, msg);
+    }
+
+    #[test]
+    fn rreadlink_golden_vector() {
+        let msg = Msg::Rreadlink { tag: 9, target: b"a/b".to_vec() };
+        let enc = msg.encode();
+        #[rustfmt::skip]
+        let want: &[u8] = &[
+            0x0C, 0x00, 0x00, 0x00,                         // size = 12
+            0x17,                                           // type = R_READLINK = 23
+            0x09, 0x00,                                     // tag = 9
+            0x03, 0x00, b'a', b'/', b'b',                   // target string
         ];
         assert_eq!(enc, want);
         let (dec, used) = Msg::decode(&enc).unwrap();
@@ -1006,6 +1115,11 @@ mod tests {
         let mut body = Vec::new();
         body.extend_from_slice(&100u32.to_le_bytes());
         assert_eq!(Msg::decode(&frame(R_READ, 0, &body)), Err(P9Error::Overrun));
+        // Rreadlink whose target string overruns the body.
+        let mut body = Vec::new();
+        body.extend_from_slice(&10u16.to_le_bytes());
+        body.extend_from_slice(b"ab");
+        assert_eq!(Msg::decode(&frame(R_READLINK, 0, &body)), Err(P9Error::Overrun));
         // A stat whose embedded size is smaller than its fixed part.
         let mut body = Vec::new();
         body.extend_from_slice(&2u16.to_le_bytes());
