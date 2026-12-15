@@ -97,12 +97,19 @@ struct GuestArgs {
     /// extra directory to search for libraries, before the sysroot (repeatable)
     #[arg(short = 'L', long = "library-path", value_name = "DIR")]
     library_path: Vec<PathBuf>,
-    /// how the guest's paths map onto the host's
-    #[arg(long, value_enum, default_value = "passthrough")]
-    fs_mode: FsModeArg,
-    /// the directory the guest is confined to; default: the sysroot
-    #[arg(long, value_name = "DIR")]
+    /// how the guest's paths map onto the host's (default: passthrough); cannot be combined
+    /// with --layer — the layer stack replaces the legacy view
+    #[arg(long, value_enum, conflicts_with = "layer")]
+    fs_mode: Option<FsModeArg>,
+    /// the directory the guest is confined to; default: the sysroot; cannot be combined
+    /// with --layer
+    #[arg(long, value_name = "DIR", conflicts_with = "layer")]
     fs_root: Option<PathBuf>,
+    /// a filesystem layer, repeatable, in stack order (first = topmost): `dir:PATH[:ro|:rw]`,
+    /// `overlay:BASE:RW`, `proc`, `9p:unix:SOCK[:ro|:rw]`, `9p:tcp:HOST:PORT[:ro|:rw]`; when
+    /// no dir:/overlay: base is given, the sysroot is appended at the bottom as dir:SYSROOT:ro
+    #[arg(long = "layer", value_name = "SPEC")]
+    layer: Vec<String>,
     /// drop all host environment variables before applying --env
     #[arg(long)]
     clear_env: bool,
@@ -236,9 +243,10 @@ impl<'a> LoadOpts<'a> {
     fn new(arch: Option<ArchKind>, run: bool, guest: &'a GuestArgs) -> Self {
         let search = SearchPath::new(guest.sysroot.clone(), guest.library_path.clone());
         let fs = FsSpec {
-            mode: guest.fs_mode.into(),
+            mode: guest.fs_mode.map(FsMode::from).unwrap_or_default(),
             root: guest.fs_root.clone(),
             guest_cwd: guest.guest_cwd.clone(),
+            layers: guest.layer.clone(),
         };
         Self { arch, run, guest, search, fs, backend: guest.backend.into() }
     }
@@ -315,13 +323,22 @@ fn exec_spec(opts: &LoadOpts<'_>) -> Option<ExecSpec> {
         flags.push("-L".to_string());
         flags.push(dir.display().to_string());
     }
-    flags.push("--fs-mode".to_string());
-    flags.push(g.fs_mode.name().to_string());
     flags.push("--backend".to_string());
     flags.push(g.backend.name().to_string());
-    if let Some(root) = &opts.fs.root {
-        flags.push("--fs-root".to_string());
-        flags.push(root.display().to_string());
+    if g.layer.is_empty() {
+        // The legacy view's flags; with --layer they conflict, so the stack travels instead.
+        flags.push("--fs-mode".to_string());
+        flags.push(g.fs_mode.unwrap_or_default().name().to_string());
+        if let Some(root) = &opts.fs.root {
+            flags.push("--fs-root".to_string());
+            flags.push(root.display().to_string());
+        }
+    } else {
+        // A guest execve re-execs cold with the same layer stack.
+        for spec in &g.layer {
+            flags.push("--layer".to_string());
+            flags.push(spec.clone());
+        }
     }
     if let Some(cwd) = &g.guest_cwd {
         flags.push("--guest-cwd".to_string());

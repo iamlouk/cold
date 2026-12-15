@@ -1,6 +1,7 @@
-//! The layer-based filesystem core (phase C, wave 1): the [`Layer`] trait, [`LayerStack`], the
-//! disk layer with overlay tombstones, and the `--layer SPEC` parser. No CLI or syscall wiring
-//! yet — wave 2 routes the fs arms of `runtime/syscall.rs` through a `LayerStack`.
+//! The layer-based filesystem core (phase C): the [`Layer`] trait, [`LayerStack`], the
+//! disk layer with overlay tombstones, the `--layer SPEC` parser, and the stack's
+//! guest-path resolution. The runtime holds the stack as `FsView::Stack` (see
+//! `runtime/fs.rs`) and routes the fs arms of `runtime/syscall.rs` through it.
 //!
 //! Layers speak Linux errno ([`LErr`]) natively and take absolute, already-normalized guest
 //! paths (no `.`/`..`) as byte slices that may not be UTF-8. The one non-obvious contract:
@@ -24,22 +25,14 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use crate::runtime::{
-    DARWIN_EAGAIN, DARWIN_EDQUOT, DARWIN_ELOOP, DARWIN_ENAMETOOLONG, DARWIN_ENOSYS,
-    DARWIN_ENOTEMPTY, DARWIN_ESTALE, DARWIN_EOVERFLOW, GUEST_PATH_MAX, LINUX_EAGAIN, LINUX_EDQUOT,
-    LINUX_ELOOP, LINUX_ENAMETOOLONG, LINUX_ENOSYS, LINUX_ENOTEMPTY, LINUX_EOVERFLOW, LINUX_ESTALE,
-    LINUX_O_ACCMODE, LINUX_O_APPEND, LINUX_O_CLOEXEC, LINUX_O_CREAT, LINUX_O_DIRECTORY,
-    LINUX_O_EXCL, LINUX_O_NOFOLLOW, LINUX_O_NONBLOCK, LINUX_O_RDWR, LINUX_O_TRUNC, LINUX_O_WRONLY,
+    canonical, host_open_flags, linux_errno, next_component, strip_nul, walk, GUEST_PATH_MAX,
+    LINUX_EIO, LINUX_ENAMETOOLONG, LINUX_ENOENT, LINUX_EROFS, LINUX_O_ACCMODE, LINUX_O_CREAT,
+    LINUX_O_TRUNC,
 };
 use crate::sys;
 
 /// A Linux errno, the same channel the syscall layer already uses.
 pub type LErr = u64;
-
-// Linux errno values the layer channel needs that `runtime/mod.rs` does not name yet; wave 2
-// moves them into the `LINUX_E*` table there.
-pub const LINUX_ENOENT: LErr = 2;
-pub const LINUX_EIO: LErr = 5;
-pub const LINUX_EROFS: LErr = 30;
 
 /// Linux-shaped stat: the common currency between layers and `write_stat`. Fields mirror the
 /// Linux `struct stat` subset cold fills today.
@@ -152,11 +145,18 @@ const MUTATING_OPEN_MASK: u64 = LINUX_O_ACCMODE | LINUX_O_CREAT | LINUX_O_TRUNC;
 /// and every mutation is routed to the first layer with `writable() == true`.
 pub struct LayerStack {
     layers: Vec<Box<dyn Layer>>,
+    /// The guest's working directory as a normalized absolute guest path (`/` at the root).
+    /// Only the syscall layer's view uses it — a `cold-9p` server never sets it — but the
+    /// walk needs a cwd for relative paths, so it lives here.
+    cwd: Vec<u8>,
 }
+
+/// The guest's cwd a fresh stack starts with.
+const ROOT_CWD: &[u8] = b"/";
 
 impl LayerStack {
     pub fn new(layers: Vec<Box<dyn Layer>>) -> LayerStack {
-        LayerStack { layers }
+        LayerStack { layers, cwd: ROOT_CWD.to_vec() }
     }
 
     /// Build a stack from parsed `--layer` specs, in stack order (first spec = topmost). `proc`
@@ -184,11 +184,46 @@ impl LayerStack {
                 }
             }
         }
-        Ok(LayerStack { layers })
+        Ok(LayerStack { layers, cwd: ROOT_CWD.to_vec() })
     }
 
     pub fn layers(&self) -> &[Box<dyn Layer>] {
         &self.layers
+    }
+
+    /// The guest's working directory as a normalized absolute guest path.
+    pub fn guest_cwd(&self) -> &[u8] {
+        &self.cwd
+    }
+
+    /// Record the guest's working directory; `path` is already normalized and absolute.
+    pub fn set_guest_cwd(&mut self, path: &[u8]) {
+        self.cwd = path.to_vec();
+    }
+
+    /// Normalize a raw guest path (NUL-terminated or not) into `out` as an absolute,
+    /// symlink-resolved, NUL-terminated guest path, and return the index of the NUL. `base`
+    /// is the directory relative paths resolve against (`None` = the tracked cwd); absolute
+    /// paths and absolute symlink targets start at the guest root `/`, and `..` is clamped
+    /// there. This is the same component-queue walk `FsRoot` uses (shared `walk`), with the
+    /// per-component symlink probes redirected to [`LayerStack::readlink`] — so a symlink can
+    /// never take the walk outside the stack. Allocates nothing: it runs inside the SIGTRAP
+    /// handler.
+    pub fn resolve(
+        &self,
+        path: &[u8],
+        base: Option<&[u8]>,
+        follow_last: bool,
+        out: &mut [u8],
+    ) -> Result<usize, LErr> {
+        let path = strip_nul(path);
+        let follow_last = follow_last || path.last() == Some(&b'/');
+        let cwd = base.unwrap_or(&self.cwd);
+        walk(path, b"/", cwd, 1, follow_last, out, &mut |p, target| {
+            // The walk NUL-terminates the path it probes; the layers take NUL-free paths.
+            let n = p.len() - 1;
+            self.readlink(&p[..n], target)
+        })
     }
 
     /// Top-down first hit, with a tombstone in any layer above the hit answering ENOENT first.
@@ -294,7 +329,7 @@ impl DiskLayer {
     /// Open the host directory `base` as a layer. A missing or non-directory root, or a corrupt
     /// `.cold.meta.json` on a writable layer, is a loud error.
     pub fn new(base: &[u8], writable: bool) -> Result<DiskLayer, String> {
-        let base = canonical_base(base);
+        let base = canonical(base);
         if !PathBuf::from(OsStr::from_bytes(&base)).is_dir() {
             return Err(format!(
                 "layer root {} is not a directory",
@@ -932,93 +967,14 @@ fn split_access_suffix(s: &str, default_writable: bool) -> (&str, bool) {
 }
 
 // ---------------------------------------------------------------------------
-// Shared-constant duplication, removed in wave 2: `runtime::syscall` is a private module, so its
-// `pub(crate) fn host_open_flags` / `linux_errno` and `runtime::fs`'s `canonical` /
-// `next_component` are not importable from the crate root. Wave 2 re-exports them from `runtime`
-// and these copies go away.
+// The shared helpers (`host_open_flags`, `linux_errno`, `canonical`, `next_component`,
+// `strip_nul`, `walk`) come from `runtime` — the wave-1 local copies are gone.
 // ---------------------------------------------------------------------------
-
-/// Darwin's `errno` numbers are not Linux's; only the differing ones are translated.
-fn linux_errno(host: i32) -> LErr {
-    match host {
-        DARWIN_EAGAIN => LINUX_EAGAIN,
-        DARWIN_ELOOP => LINUX_ELOOP,
-        DARWIN_ENAMETOOLONG => LINUX_ENAMETOOLONG,
-        DARWIN_ENOSYS => LINUX_ENOSYS,
-        DARWIN_ENOTEMPTY => LINUX_ENOTEMPTY,
-        DARWIN_EOVERFLOW => LINUX_EOVERFLOW,
-        DARWIN_EDQUOT => LINUX_EDQUOT,
-        DARWIN_ESTALE => LINUX_ESTALE,
-        other => other as u64,
-    }
-}
-
-/// Linux `O_*` bits to Darwin's, translated by name: the two agree on nothing but `O_RDONLY`.
-fn host_open_flags(flags: u64) -> i32 {
-    let mut out = match flags & LINUX_O_ACCMODE {
-        LINUX_O_WRONLY => sys::O_WRONLY,
-        LINUX_O_RDWR => sys::O_RDWR,
-        _ => sys::O_RDONLY,
-    };
-    for (linux, darwin) in [
-        (LINUX_O_CREAT, sys::O_CREAT),
-        (LINUX_O_EXCL, sys::O_EXCL),
-        (LINUX_O_TRUNC, sys::O_TRUNC),
-        (LINUX_O_APPEND, sys::O_APPEND),
-        (LINUX_O_NONBLOCK, sys::O_NONBLOCK),
-        (LINUX_O_DIRECTORY, sys::O_DIRECTORY),
-        (LINUX_O_NOFOLLOW, sys::O_NOFOLLOW),
-        (LINUX_O_CLOEXEC, sys::O_CLOEXEC),
-    ] {
-        if flags & linux != 0 {
-            out |= darwin;
-        }
-    }
-    out
-}
-
-/// The next `/`-separated component of `path` from `*at`, or `None` at the end.
-fn next_component<'a>(path: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
-    while *at < path.len() && path[*at] == b'/' {
-        *at += 1;
-    }
-    if *at >= path.len() {
-        return None;
-    }
-    let start = *at;
-    while *at < path.len() && path[*at] != b'/' {
-        *at += 1;
-    }
-    Some(&path[start..*at])
-}
-
-/// The base with every symlink resolved, or as given if it cannot be; a relative base is joined
-/// onto the host's cwd first, so the result is always absolute.
-fn canonical_base(base: &[u8]) -> Vec<u8> {
-    let given = trim_slashes(base);
-    let path = std::path::Path::new(OsStr::from_bytes(given));
-    let path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")).join(path)
-    };
-    match std::fs::canonicalize(&path) {
-        Ok(p) => trim_slashes(p.as_os_str().as_bytes()).to_vec(),
-        Err(_) => trim_slashes(path.as_os_str().as_bytes()).to_vec(),
-    }
-}
-
-fn trim_slashes(path: &[u8]) -> &[u8] {
-    let mut end = path.len();
-    while end > 1 && path[end - 1] == b'/' {
-        end -= 1;
-    }
-    &path[..end]
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::{LINUX_O_RDWR, LINUX_O_WRONLY};
 
     /// Linux `d_type` for a regular file.
     const DT_REG: u8 = 8;

@@ -87,8 +87,11 @@ const SA_SIGINFO: i32 = 0x0040;
 /// executes `brk` too. The crash handlers must *not* have it.
 const SA_NODEFER: i32 = 0x0010;
 const ALTSTACK_SIZE: usize = 64 * 1024;
-/// The stack one trampoline level gets: the same budget `translate` has on the alternate stack.
-const TRAMP_STACK: usize = 64 * 1024;
+/// The stack one trampoline level gets. Twice the alternate stack's budget: a `dlopen` hook
+/// dispatches inline in the handler and runs the new image's initialisers there, so a syscall
+/// they make nests a trampoline on top of that handler, and `translate`'s frame (one path buffer
+/// per arm, legacy and layer alike) has to fit in this stack, not the alternate one.
+const TRAMP_STACK: usize = 128 * 1024;
 /// How deep trampolines can nest, so a runaway one reports instead of scribbling over the level
 /// below.
 const TRAMP_DEPTH: usize = 3;

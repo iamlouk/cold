@@ -3,6 +3,11 @@
 //! match; what it calls that needs no `Process` is here.
 
 use super::*;
+use crate::layer::{DirEnt, LayerStack};
+
+/// Counts temp files handed to a re-exec'd cold for a stack-mode `execve`, so two execs in
+/// one process do not collide.
+static EXEC_TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// What an `ioctl` does with its argument, which decides how it crosses `Mem`.
 pub(crate) enum IoctlArg {
@@ -208,11 +213,13 @@ pub(crate) fn guest_string_array(mem: &dyn Mem, addr: u64) -> Result<Vec<String>
     Err(LINUX_E2BIG)
 }
 
-/// The same, then rewritten into the host path the guest's filesystem view calls for. `buf` has to
-/// hold the guest path plus the `--fs-root` prefix. `follow_last` is whether the syscall follows a
-/// symlink in the final component.
+/// The same, then rewritten into the path the guest's filesystem view calls for. `buf` has to
+/// hold the guest path plus the `--fs-root` prefix, in the legacy view. `follow_last` is whether
+/// the syscall follows a symlink in the final component. In `FsView::Stack` mode the result is
+/// the normalized absolute *guest* path (still NUL-terminated); the fs arms that need a
+/// `dirfd`-relative base call [`Process::stack_path`] instead.
 pub(crate) fn guest_path<'b>(
-    fs: &FsRoot,
+    fs: &FsView,
     mem: &dyn Mem,
     addr: u64,
     follow_last: bool,
@@ -220,7 +227,13 @@ pub(crate) fn guest_path<'b>(
 ) -> Result<&'b [u8], u64> {
     let mut raw = [0u8; GUEST_PATH_MAX];
     let raw = guest_path_raw(mem, addr, &mut raw)?;
-    Ok(fs.resolve(raw, follow_last, buf)?.as_bytes())
+    match fs {
+        FsView::Legacy(root) => Ok(root.resolve(raw, follow_last, buf)?.as_bytes()),
+        FsView::Stack(stack) => {
+            let n = stack.resolve(raw, None, follow_last, buf)?;
+            Ok(&buf[..=n])
+        }
+    }
 }
 
 /// Linux's `wait4` option bits as Darwin's, or `None` for a bit neither defines.
@@ -754,6 +767,84 @@ pub(crate) fn write_statx(mem: &mut dyn Mem, addr: u64, st: &sys::DarwinStat) ->
     }
 }
 
+/// The block size cold reports for layer files: a layer carries no filesystem geometry, so
+/// `stat`/`statx` fill a fixed block size and zero block counts.
+const LAYER_STAT_BLKSIZE: i32 = 4096;
+
+/// A layer's [`LayerStat`] as the Darwin `struct stat` `write_stat`/`write_statx` already
+/// serialize, so the two views produce byte-identical `struct stat` layouts. Fields the layer
+/// does not carry (dev, block counts, birth time) are zero.
+pub(crate) fn darwin_stat_from_layer(st: &LayerStat) -> sys::DarwinStat {
+    let ts = |sec: i64| sys::Timespec { tv_sec: sec, tv_nsec: 0 };
+    sys::DarwinStat {
+        st_dev: 0,
+        st_mode: st.mode as u16,
+        st_nlink: st.nlink as u16,
+        st_ino: st.ino,
+        st_uid: st.uid,
+        st_gid: st.gid,
+        st_rdev: st.rdev as i32,
+        st_atimespec: ts(st.atime),
+        st_mtimespec: ts(st.mtime),
+        st_ctimespec: ts(st.ctime),
+        st_birthtimespec: ts(0),
+        st_size: st.size as i64,
+        st_blocks: 0,
+        st_blksize: LAYER_STAT_BLKSIZE,
+        st_flags: 0,
+        st_gen: 0,
+        st_lspare: 0,
+        st_qspare: [0; 2],
+    }
+}
+
+/// The synthetic `statfs` a layer stack reports: the layers expose no filesystem geometry, so
+/// cold answers with a fixed block size and fixed block/file counts rather than reaching
+/// through to one layer's host fs. TODO: a per-layer `statfs` once the proc/9p layers land.
+const LAYER_STATFS_BSIZE: u64 = 4096;
+const LAYER_STATFS_BLOCKS: u64 = 1 << 30;
+const LAYER_STATFS_FILES: u64 = 1 << 20;
+
+/// The synthetic `statfs` for `statfs`/`fstatfs` in `FsView::Stack` mode.
+pub(crate) fn write_layer_statfs(mem: &mut dyn Mem, addr: u64) -> SysResult {
+    let st = sys::DarwinStatFs {
+        bsize: LAYER_STATFS_BSIZE,
+        blocks: LAYER_STATFS_BLOCKS,
+        bfree: LAYER_STATFS_BLOCKS,
+        bavail: LAYER_STATFS_BLOCKS,
+        files: LAYER_STATFS_FILES,
+        ffree: LAYER_STATFS_FILES,
+        fsid: [0; 2],
+        namelen: NAME_MAX as u64,
+    };
+    write_statfs(mem, addr, &st)
+}
+
+/// Serialize layer directory entries as the Linux `linux_dirent64` stream
+/// `dir_records_out` consumes — the same record layout `sys::read_dir` produces for host
+/// directories.
+pub(crate) fn dirents_stream(ents: &[DirEnt]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for e in ents {
+        let namlen = e.name.len();
+        if namlen == 0 || namlen > NAME_MAX {
+            continue;
+        }
+        // 19 bytes of header, the name, a NUL, then padding to 8 — as `sys::read_dir` writes.
+        let reclen = (sys::LINUX_DIRENT_HDR + namlen + 1 + 7) & !7;
+        let at = out.len();
+        out.resize(at + reclen, 0);
+        out[at..at + 8].copy_from_slice(&e.ino.to_le_bytes());
+        // `d_off` is the offset of the *next* record, as Linux puts there.
+        out[at + 8..at + 16].copy_from_slice(&((at + reclen) as i64).to_le_bytes());
+        out[at + 16..at + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
+        out[at + 18] = e.kind;
+        out[at + sys::LINUX_DIRENT_HDR..at + sys::LINUX_DIRENT_HDR + namlen]
+            .copy_from_slice(&e.name);
+    }
+    out
+}
+
 /// Linux aarch64's `struct termios` (glibc's NCCS=32 layout): 60 bytes, `tcflag_t`/`speed_t`
 /// 4-byte, `c_line` at 16, `c_cc` at 17.
 pub(crate) const LINUX_TERMIOS_SIZE: usize = 60;
@@ -1018,6 +1109,64 @@ pub(crate) fn dir_records_out(
 }
 
 impl Process {
+    /// `newfstatat`/`statx` in Stack mode. `statx` selects the 256-byte layout via `statx`.
+    /// Metadata calls are inline (they allocate nothing); the `AT_EMPTY_PATH` fd case
+    /// dispatches on the fd variant like `fstat`.
+    fn stack_stat(&mut self, mem: &mut dyn Mem, dirfd: u64, path: u64, flags: u64, buf: u64, statx: bool) -> SysResult {
+        let mut raw = [0u8; GUEST_PATH_MAX];
+        let raw = match guest_path_raw(mem, path, &mut raw) {
+            Ok(r) => r,
+            Err(e) => return SysResult::Value(errno(e)),
+        };
+        if raw.len() == 1 && flags & LINUX_AT_EMPTY_PATH != 0 {
+            return match self.fd_entry(dirfd) {
+                Some(Fd::Layer { handle, .. }) => {
+                    let handle = Arc::clone(handle);
+                    SysResult::Blocking(BlockingOp::LayerFstat { handle, buf })
+                }
+                _ => {
+                    let Some(host) = self.host_fd(dirfd) else {
+                        return SysResult::Value(errno(LINUX_EBADF));
+                    };
+                    match sys::fstat_fd(host) {
+                        Ok(st) => {
+                            if statx {
+                                write_statx(mem, buf, &st)
+                            } else {
+                                write_stat(mem, buf, &st)
+                            }
+                        }
+                        Err(e) => SysResult::Value(guest_errno(e)),
+                    }
+                }
+            };
+        }
+        // `lstat` is `fstatat` with `AT_SYMLINK_NOFOLLOW`; `AT_EMPTY_PATH` only mattered above.
+        if host_at_flag(flags & !LINUX_AT_EMPTY_PATH, LINUX_AT_SYMLINK_NOFOLLOW, 0).is_err() {
+            return SysResult::Value(errno(LINUX_EINVAL));
+        }
+        let follow_last = flags & LINUX_AT_SYMLINK_NOFOLLOW == 0;
+        let mut pbuf = [0u8; PATH_BUF];
+        let p = match self.stack_path(mem, dirfd, path, follow_last, &mut pbuf) {
+            Ok(p) => p,
+            Err(e) => return SysResult::Value(errno(e)),
+        };
+        let Some(stack) = self.stack() else {
+            return SysResult::Value(errno(LINUX_ENOSYS));
+        };
+        // Inline on purpose: the stack's `stat` probes allocate nothing (SIGTRAP rule).
+        match stack.stat(&p[..p.len() - 1], follow_last) {
+            Ok(st) => {
+                if statx {
+                    write_statx(mem, buf, &darwin_stat_from_layer(&st))
+                } else {
+                    write_stat(mem, buf, &darwin_stat_from_layer(&st))
+                }
+            }
+            Err(e) => SysResult::Value(errno(e)),
+        }
+    }
+
     /// `execve`: re-exec cold with the guest's new image. Everything the host call needs is copied
     /// out here, under the lock, so `execv` runs with nothing held.
     pub(crate) fn exec_op(&mut self, mem: &mut dyn Mem, path: u64, argv: u64, envp: u64) -> SysResult {
@@ -1036,9 +1185,8 @@ impl Process {
         // on — `sh` prints "not found" and keeps going. Cold re-execs itself instead, so without
         // this check the whole process would end with a loader error. The new cold is given the
         // *host* path, which is what `load` reads.
-        let mut pbuf = [0u8; PATH_BUF];
-        let image = match self.resolve_executable(mem, path, &mut pbuf) {
-            Ok(p) => String::from_utf8_lossy(p).into_owned(),
+        let image = match self.resolve_executable(mem, path) {
+            Ok(p) => p,
             Err(e) => return SysResult::Value(errno(e)),
         };
         let guest_argv = match guest_string_array(mem, argv) {
@@ -1101,40 +1249,139 @@ impl Process {
     }
 
     /// The host path `path` names, if `execve` could run it, or the errno Linux would give.
-    /// The path lands in `buf` and is returned without its NUL, borrowing `buf`.
-    fn resolve_executable<'b>(
-        &self,
-        mem: &dyn Mem,
-        path: u64,
-        buf: &'b mut [u8],
-    ) -> Result<&'b [u8], u64> {
-        let host = guest_path(self.fs(), mem, path, true, buf)?;
-        let st = sys::fstatat_path(sys::AT_FDCWD, host).map_err(linux_errno)?;
-        if st.st_mode & sys::S_IFMT != sys::S_IFREG {
-            return Err(LINUX_EACCES);
+    /// In the legacy view that is the resolved host path; in `FsView::Stack` mode there is no
+    /// host path, so the image is read through the stack and handed to the re-exec'd cold as a
+    /// temp file (leaked there; the new cold reads it at load).
+    fn resolve_executable(&self, mem: &dyn Mem, path: u64) -> Result<String, u64> {
+        const EXEC_MODE_MASK: u32 = 0o111;
+        match self.fs() {
+            FsView::Legacy(_) => {
+                let mut buf = [0u8; PATH_BUF];
+                let host = guest_path(self.fs(), mem, path, true, &mut buf)?;
+                let st = sys::fstatat_path(sys::AT_FDCWD, host).map_err(linux_errno)?;
+                if st.st_mode & sys::S_IFMT != sys::S_IFREG {
+                    return Err(LINUX_EACCES);
+                }
+                if st.st_mode as u32 & EXEC_MODE_MASK == 0 {
+                    return Err(LINUX_EACCES);
+                }
+                // Drop the terminator: the caller takes a path, not a C string.
+                Ok(String::from_utf8_lossy(&host[..host.len() - 1]).into_owned())
+            }
+            FsView::Stack(stack) => {
+                let mut raw = [0u8; GUEST_PATH_MAX];
+                let raw = guest_path_raw(mem, path, &mut raw)?;
+                let mut buf = [0u8; PATH_BUF];
+                let n = stack.resolve(raw, None, true, &mut buf)?;
+                let st = stack.stat(&buf[..n], true)?;
+                if st.mode & sys::S_IFMT as u32 != sys::S_IFREG as u32
+                    || st.mode & EXEC_MODE_MASK == 0
+                {
+                    return Err(LINUX_EACCES);
+                }
+                let bytes = self.fs().read_file(raw)?;
+                let tmp = std::env::temp_dir().join(format!(
+                    "cold-exec-{}-{}",
+                    sys::pid(),
+                    EXEC_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                ));
+                std::fs::write(&tmp, &bytes).map_err(|_| LINUX_EIO)?;
+                Ok(tmp.display().to_string())
+            }
         }
-        if st.st_mode & 0o111 == 0 {
-            return Err(LINUX_EACCES);
-        }
-        // Drop the terminator: the caller takes a path, not a C string.
-        Ok(&host[..host.len() - 1])
     }
 
-    /// The guest's descriptor table as guest=host pairs, for an exec'd image.
+    /// The guest's descriptor table as guest=host pairs, for an exec'd image. Only host
+    /// descriptors can cross an exec: a layer fd has no host number to hand over.
     fn exec_fds(&self) -> Vec<(u64, i32)> {
         self.fds
             .iter()
             .enumerate()
-            .filter_map(|(i, e)| e.as_ref().map(|e| (i as u64, e.fd)))
+            .filter_map(|(i, e)| match e.as_ref() {
+                Some(Fd::Host(h)) => Some((i as u64, h.fd)),
+                _ => None,
+            })
             .collect()
     }
 
-    /// The host descriptor behind a guest one, or `None` if the guest never opened it.
+    /// The fd-table entry behind a guest number, or `None` if the guest never opened it.
     /// The kernel reads fd arguments as 32-bit ints, so the upper half of the register
     /// is undefined and must be truncated, not compared.
-    pub(crate) fn host_fd(&mut self, guest: u64) -> Option<i32> {
+    pub(crate) fn fd_entry(&self, guest: u64) -> Option<&Fd> {
         let idx = usize::try_from(guest as u32).ok()?;
-        self.fds.get(idx)?.as_ref().map(|e| e.fd)
+        self.fds.get(idx)?.as_ref()
+    }
+
+    /// The fd-table entry behind a guest number, mutably.
+    fn fd_entry_mut(&mut self, guest: u64) -> Option<&mut Fd> {
+        let idx = usize::try_from(guest as u32).ok()?;
+        self.fds.get_mut(idx)?.as_mut()
+    }
+
+    /// The host descriptor behind a guest one, or `None` when the entry is a layer fd (which
+    /// has no host number) or the guest never opened it.
+    pub(crate) fn host_fd(&mut self, guest: u64) -> Option<i32> {
+        match self.fd_entry(guest) {
+            Some(Fd::Host(h)) => Some(h.fd),
+            _ => None,
+        }
+    }
+
+    /// The layer stack when the view is `FsView::Stack`; `None` means the legacy arms run.
+    pub(crate) fn stack(&self) -> Option<&LayerStack> {
+        match &self.fs {
+            FsView::Stack(stack) => Some(stack),
+            FsView::Legacy(_) => None,
+        }
+    }
+
+    /// The base a `dirfd` argument gives relative paths in Stack mode: `AT_FDCWD` means the
+    /// tracked cwd (`None`), a layer fd contributes the guest path it was opened as. A host fd
+    /// has no guest path, so it cannot be a dirfd there.
+    fn stack_dirfd(&self, dirfd: u64) -> Result<Option<&[u8]>, u64> {
+        if is_at_fdcwd(dirfd) {
+            return Ok(None);
+        }
+        match self.fd_entry(dirfd) {
+            Some(Fd::Layer { path, .. }) => Ok(Some(path)),
+            _ => Err(LINUX_EBADF),
+        }
+    }
+
+    /// Read the guest path at `addr` and normalize it against the stack: the result in `buf`
+    /// is the absolute, symlink-resolved, NUL-terminated guest path, borrowing `buf`.
+    /// `dirfd` picks the base for relative paths (see [`Process::stack_dirfd`]).
+    fn stack_path<'b>(
+        &self,
+        mem: &dyn Mem,
+        dirfd: u64,
+        addr: u64,
+        follow_last: bool,
+        buf: &'b mut [u8],
+    ) -> Result<&'b [u8], u64> {
+        let mut raw = [0u8; GUEST_PATH_MAX];
+        let raw = guest_path_raw(mem, addr, &mut raw)?;
+        let FsView::Stack(stack) = &self.fs else {
+            return Err(LINUX_ENOSYS);
+        };
+        let base = self.stack_dirfd(dirfd)?;
+        let n = stack.resolve(raw, base, follow_last, buf)?;
+        Ok(&buf[..=n])
+    }
+
+    /// The guest's `chdir` in Stack mode: the path is normalized against the stack, must be
+    /// a directory there, and becomes the tracked cwd. `p` is the NUL-terminated resolved path.
+    fn stack_chdir(&mut self, p: &[u8]) -> Result<(), u64> {
+        let FsView::Stack(stack) = &mut self.fs else {
+            return Err(LINUX_ENOSYS);
+        };
+        let path = strip_nul(p);
+        let st = stack.stat(path, true)?;
+        if st.mode & sys::S_IFMT as u32 != sys::S_IFDIR as u32 {
+            return Err(LINUX_ENOTDIR);
+        }
+        stack.set_guest_cwd(path);
+        Ok(())
     }
 
     /// The host directory descriptor behind a guest one. `AT_FDCWD` is -100 on Linux and -2 on
@@ -1166,9 +1413,11 @@ impl Process {
             };
             return Ok(StatTarget::Fd(host));
         }
-        let resolved = self
-            .fs()
-            .resolve(raw, flags & LINUX_AT_SYMLINK_NOFOLLOW == 0, pbuf)?;
+        // Legacy view only: the stack arms dispatch before reaching `stat_target`.
+        let FsView::Legacy(fs) = self.fs() else {
+            return Err(LINUX_ENOSYS);
+        };
+        let resolved = fs.resolve(raw, flags & LINUX_AT_SYMLINK_NOFOLLOW == 0, pbuf)?;
         let Some(dir) = self.host_dirfd(dirfd) else {
             return Err(LINUX_EBADF);
         };
@@ -1186,23 +1435,22 @@ impl Process {
         })
     }
 
-    /// Put `host` at the lowest free guest number, which is what `dup` does. `None` when the table
-    /// is full, which the caller reports as `EMFILE`.
-    pub(crate) fn insert_fd(&mut self, host: i32, owned: bool) -> Option<u64> {
-        let entry = Some(HostFd::new(host, owned));
+    /// Put `entry` at the lowest free guest number, which is what `dup` does. `None` when the
+    /// table is full, which the caller reports as `EMFILE`.
+    pub(crate) fn insert_fd(&mut self, entry: Fd) -> Option<u64> {
         if let Some(i) = self.fds.iter().position(|s| s.is_none()) {
-            self.fds[i] = entry;
+            self.fds[i] = Some(entry);
             return Some(i as u64);
         }
         if self.fds.len() >= MAX_GUEST_FDS {
             return None;
         }
-        self.fds.push(entry);
+        self.fds.push(Some(entry));
         Some((self.fds.len() - 1) as u64)
     }
 
-    /// Put `host` at the lowest free guest number at or above `min`, as `F_DUPFD` does.
-    pub(crate) fn insert_fd_at_least(&mut self, min: u64, host: i32, owned: bool) -> Option<u64> {
+    /// Put `entry` at the lowest free guest number at or above `min`, as `F_DUPFD` does.
+    pub(crate) fn insert_fd_at_least(&mut self, min: u64, entry: Fd) -> Option<u64> {
         let start = usize::try_from(min).ok()?;
         if start >= MAX_GUEST_FDS {
             return None;
@@ -1221,13 +1469,13 @@ impl Process {
                 self.fds.len() - 1
             }
         };
-        self.fds[idx] = Some(HostFd::new(host, owned));
+        self.fds[idx] = Some(entry);
         Some(idx as u64)
     }
 
-    /// Put `host` at exactly `guest`, closing whatever was there. False when the number is out of
-    /// range, which `dup3` reports as `EBADF`.
-    pub(crate) fn insert_fd_at(&mut self, guest: u64, host: i32, owned: bool) -> bool {
+    /// Put `entry` at exactly `guest`, closing whatever was there. False when the number is out
+    /// of range, which `dup3` reports as `EBADF`.
+    pub(crate) fn insert_fd_at(&mut self, guest: u64, entry: Fd) -> bool {
         let Ok(idx) = usize::try_from(guest) else {
             return false;
         };
@@ -1238,11 +1486,15 @@ impl Process {
             self.fds.push(None);
         }
         if let Some(old) = self.fds[idx].take() {
-            if old.owned {
-                let _ = sys::close_fd(old.fd);
+            match old {
+                Fd::Host(h) if h.owned => {
+                    let _ = sys::close_fd(h.fd);
+                }
+                // A layer fd closes through its handle's `Drop`.
+                _ => {}
             }
         }
-        self.fds[idx] = Some(HostFd::new(host, owned));
+        self.fds[idx] = Some(entry);
         true
     }
 
@@ -1260,7 +1512,10 @@ impl Process {
     /// The directory listing cached for `guest`, if it has one.
     pub(crate) fn dir_cache(&mut self, guest: u64) -> Option<&mut DirCache> {
         let idx = usize::try_from(guest).ok()?;
-        self.fds.get_mut(idx)?.as_mut()?.dir.as_mut()
+        match self.fds.get_mut(idx)?.as_mut()? {
+            Fd::Host(h) => h.dir.as_mut(),
+            Fd::Layer { dir, .. } => dir.as_mut(),
+        }
     }
 
     /// Cache `stream` as `guest`'s directory listing, rewound to the start.
@@ -1269,11 +1524,14 @@ impl Process {
             return;
         };
         if let Some(entry) = self.fds.get_mut(idx).and_then(|e| e.as_mut()) {
-            entry.dir = Some(DirCache { stream, pos: 0 });
+            match entry {
+                Fd::Host(h) => h.dir = Some(DirCache { stream, pos: 0 }),
+                Fd::Layer { dir, .. } => *dir = Some(DirCache { stream, pos: 0 }),
+            }
         }
     }
 
-    pub(crate) fn remove_fd(&mut self, guest: u64) -> Option<HostFd> {
+    pub(crate) fn remove_fd(&mut self, guest: u64) -> Option<Fd> {
         let idx = usize::try_from(guest).ok()?;
         self.fds.get_mut(idx)?.take()
     }
@@ -1323,6 +1581,11 @@ impl Process {
     /// stay refused: a translated *write* could silently change the host's terminal, and a
     /// half-translated one is worse than none. `ENOTTY` is the fallback, as on Linux.
     pub(crate) fn ioctl(&mut self, fd: u64, request: u64, arg: u64, mem: &mut dyn Mem) -> SysResult {
+        // A layer fd is an open file, not a host descriptor; nothing it could ask means
+        // anything, so it gets the same ENOTTY fallback as an unsupported request.
+        if matches!(self.fd_entry(fd), Some(Fd::Layer { .. })) {
+            return SysResult::Value(errno(LINUX_ENOTTY));
+        }
         let Some(host) = self.host_fd(fd) else {
             return SysResult::Value(errno(LINUX_EBADF));
         };
@@ -1374,6 +1637,54 @@ impl Process {
         match mem.copy_to(arg, &linux_termios_bytes(&tio)) {
             Ok(()) => SysResult::Value(0),
             Err(_) => SysResult::Value(errno(LINUX_EFAULT)),
+        }
+    }
+
+    /// `fcntl` on a layer fd. There is no host descriptor to forward to, so the commands that
+    /// only touch cold's own per-fd state are answered from the entry, and `F_DUPFD*` dup the
+    /// handle (a dup shares the open file, as on Linux).
+    fn fcntl_layer(&mut self, guest: u64, cmd: u64, arg: u64) -> SysResult {
+        match cmd {
+            LINUX_F_DUPFD | LINUX_F_DUPFD_CLOEXEC => {
+                let Some(mut entry) = self.fd_entry(guest).and_then(|e| e.dup_layer()) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
+                if let Fd::Layer { cloexec, .. } = &mut entry {
+                    *cloexec = cmd == LINUX_F_DUPFD_CLOEXEC;
+                }
+                match self.insert_fd_at_least(arg, entry) {
+                    Some(n) => SysResult::Value(n),
+                    None => SysResult::Value(errno(LINUX_EMFILE)),
+                }
+            }
+            LINUX_F_GETFD => match self.fd_entry(guest) {
+                Some(Fd::Layer { cloexec, .. }) => SysResult::Value(*cloexec as u64),
+                _ => SysResult::Value(errno(LINUX_EBADF)),
+            },
+            LINUX_F_SETFD => {
+                let Some(Fd::Layer { cloexec, .. }) = self.fd_entry_mut(guest) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
+                *cloexec = arg & sys::FD_CLOEXEC as u64 != 0;
+                SysResult::Value(0)
+            }
+            LINUX_F_GETFL => match self.fd_entry(guest) {
+                Some(Fd::Layer { flags, .. }) => SysResult::Value(u64::from(*flags)),
+                _ => SysResult::Value(errno(LINUX_EBADF)),
+            },
+            LINUX_F_SETFL => {
+                // As on Linux, the access mode cannot be changed by `F_SETFL`.
+                let Some(Fd::Layer { flags, .. }) = self.fd_entry_mut(guest) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
+                *flags = (*flags & LINUX_O_ACCMODE as u32) | (arg as u32 & !(LINUX_O_ACCMODE as u32));
+                SysResult::Value(0)
+            }
+            // No process to own the descriptor but this one.
+            LINUX_F_GETOWN => SysResult::Value(0),
+            LINUX_F_SETOWN => SysResult::Value(0),
+            // Record locks and the rest: a refusal, not a wrong answer.
+            _ => SysResult::Value(errno(LINUX_EINVAL)),
         }
     }
 
@@ -1544,6 +1855,14 @@ impl Process {
         match nr {
             LINUX_SYS_WRITE => {
                 let (fd, buf, count) = (a[0], a[1], a[2]);
+                if let Some(Fd::Layer { handle, .. }) = self.fd_entry(fd) {
+                    let data = match mem.bytes(buf, count as usize) {
+                        Ok(src) => src.to_vec(),
+                        Err(_) => return SysResult::Value(errno(LINUX_EFAULT)),
+                    };
+                    let handle = Arc::clone(handle);
+                    return SysResult::Blocking(BlockingOp::LayerWrite { handle, data });
+                }
                 let Some(host) = self.host_fd(fd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
@@ -1557,9 +1876,6 @@ impl Process {
             }
             LINUX_SYS_WRITEV => {
                 let (fd, iov, count) = (a[0], a[1], a[2]);
-                let Some(host) = self.host_fd(fd) else {
-                    return SysResult::Value(errno(LINUX_EBADF));
-                };
                 if count > MAX_IOV_COUNT {
                     return SysResult::Value(errno(LINUX_EINVAL));
                 }
@@ -1583,26 +1899,65 @@ impl Process {
                     };
                     chunks.push(src.to_vec());
                 }
-                SysResult::Blocking(BlockingOp::Writev { host, chunks })
+                match self.fd_entry(fd) {
+                    Some(Fd::Layer { handle, .. }) => {
+                        let handle = Arc::clone(handle);
+                        SysResult::Blocking(BlockingOp::LayerWritev { handle, chunks })
+                    }
+                    _ => {
+                        let Some(host) = self.host_fd(fd) else {
+                            return SysResult::Value(errno(LINUX_EBADF));
+                        };
+                        SysResult::Blocking(BlockingOp::Writev { host, chunks })
+                    }
+                }
             }
             LINUX_SYS_READ => {
                 let (fd, buf, count) = (a[0], a[1], a[2]);
-                let Some(host) = self.host_fd(fd) else {
-                    return SysResult::Value(errno(LINUX_EBADF));
-                };
                 // Validated now, so a bad pointer is `EFAULT` *before* the host call: consuming
                 // bytes and then failing to deliver them would lose them.
                 if mem.bytes(buf, count as usize).is_err() {
                     return SysResult::Value(errno(LINUX_EFAULT));
                 }
-                SysResult::Blocking(BlockingOp::Read {
-                    host,
-                    buf,
-                    len: count as usize,
-                })
+                match self.fd_entry(fd) {
+                    Some(Fd::Layer { handle, .. }) => {
+                        let handle = Arc::clone(handle);
+                        SysResult::Blocking(BlockingOp::LayerRead {
+                            handle,
+                            buf,
+                            len: count as usize,
+                        })
+                    }
+                    _ => {
+                        let Some(host) = self.host_fd(fd) else {
+                            return SysResult::Value(errno(LINUX_EBADF));
+                        };
+                        SysResult::Blocking(BlockingOp::Read {
+                            host,
+                            buf,
+                            len: count as usize,
+                        })
+                    }
+                }
             }
             LINUX_SYS_OPENAT => {
                 let (dirfd, path, flags, mode) = (a[0], a[1], a[2], a[3]);
+                if self.stack().is_some() {
+                    // Stack mode: normalize against the stack, then open through it. Owned:
+                    // the op is performed after the guard drops, so the path cannot borrow
+                    // this stack buffer.
+                    let mut buf = [0u8; PATH_BUF];
+                    let p = match self.stack_path(mem, dirfd, path, flags & LINUX_O_NOFOLLOW == 0, &mut buf) {
+                        Ok(p) => p,
+                        Err(e) => return SysResult::Value(errno(e)),
+                    };
+                    // The stack takes NUL-free paths; drop the terminator the resolve appended.
+                    return SysResult::Blocking(BlockingOp::LayerOpen {
+                        path: p[..p.len() - 1].to_vec(),
+                        flags: flags as u32,
+                        mode: mode as u32,
+                    });
+                }
                 let Some(host_dir) = self.host_dirfd(dirfd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
@@ -1624,17 +1979,20 @@ impl Process {
                 let Some(entry) = self.remove_fd(a[0]) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
-                // A borrowed descriptor is the host's own: closing it takes the loader's stdout.
-                if !entry.owned {
-                    return SysResult::Value(0);
+                match entry {
+                    // A layer fd closes through its handle's `Drop`; nothing to call.
+                    Fd::Layer { .. } => SysResult::Value(0),
+                    Fd::Host(h) => {
+                        // A borrowed descriptor is the host's own: closing it takes the loader's stdout.
+                        if !h.owned {
+                            return SysResult::Value(0);
+                        }
+                        // Taken out of the table already, so no other thread can reach it mid-call.
+                        SysResult::Blocking(BlockingOp::Close { host: h.fd })
+                    }
                 }
-                // Taken out of the table already, so no other thread can reach it mid-call.
-                SysResult::Blocking(BlockingOp::Close { host: entry.fd })
             }
             LINUX_SYS_LSEEK => {
-                let Some(host) = self.host_fd(a[0]) else {
-                    return SysResult::Value(errno(LINUX_EBADF));
-                };
                 // A cached listing is served from the stream, so `lseek` moves its cursor the
                 // way the kernel moves a directory's: `SEEK_SET` names a `d_off` cookie
                 // `read_dir` wrote (the byte offset of a record boundary — what `seekdir`
@@ -1657,6 +2015,17 @@ impl Process {
                     d.pos = new.min(len) as usize;
                     return SysResult::Value(d.pos as u64);
                 }
+                if let Some(Fd::Layer { handle, .. }) = self.fd_entry(a[0]) {
+                    let handle = Arc::clone(handle);
+                    return SysResult::Blocking(BlockingOp::LayerLseek {
+                        handle,
+                        off: a[1] as i64,
+                        whence: a[2] as i32,
+                    });
+                }
+                let Some(host) = self.host_fd(a[0]) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
                 match sys::lseek_fd(host, a[1] as i64, a[2] as i32) {
                     Ok(off) => SysResult::Value(off as u64),
                     Err(e) => SysResult::Value(guest_errno(e)),
@@ -1664,30 +2033,51 @@ impl Process {
             }
             LINUX_SYS_GETDENTS64 => {
                 let (guest, buf, count) = (a[0], a[1], a[2]);
-                let Some(host) = self.host_fd(guest) else {
-                    return SysResult::Value(errno(LINUX_EBADF));
-                };
                 // The listing is read once, on the first call. `fdopendir`/`readdir` do host I/O
                 // and allocate, so that read leaves the runtime lock as a `BlockingOp`; `commit`
                 // caches the stream, then packs the records like any other call.
                 if self.dir_cache(guest).is_none() {
-                    return SysResult::Blocking(BlockingOp::ReadDir { guest, host, buf, count });
+                    match self.fd_entry(guest) {
+                        Some(Fd::Layer { path, .. }) => {
+                            return SysResult::Blocking(BlockingOp::LayerReadDir {
+                                guest,
+                                path: path.clone(),
+                                buf,
+                                count,
+                            });
+                        }
+                        _ => {
+                            let Some(host) = self.host_fd(guest) else {
+                                return SysResult::Value(errno(LINUX_EBADF));
+                            };
+                            return SysResult::Blocking(BlockingOp::ReadDir { guest, host, buf, count });
+                        }
+                    }
                 }
                 SysResult::Value(dir_records_out(self, guest, mem, buf, count))
             }
             LINUX_SYS_DUP => {
-                let Some(host) = self.host_fd(a[0]) else {
-                    return SysResult::Value(errno(LINUX_EBADF));
-                };
-                match sys::dup_fd(host) {
-                    Ok(copy) => match self.insert_fd(copy, true) {
+                match self.fd_entry(a[0]).and_then(|e| e.dup_layer()) {
+                    // A dup shares the open file, so it shares the handle (and its offset).
+                    Some(entry) => match self.insert_fd(entry) {
                         Some(guest) => SysResult::Value(guest),
-                        None => {
-                            let _ = sys::close_fd(copy);
-                            SysResult::Value(errno(LINUX_EMFILE))
-                        }
+                        None => SysResult::Value(errno(LINUX_EMFILE)),
                     },
-                    Err(e) => SysResult::Value(guest_errno(e)),
+                    None => {
+                        let Some(host) = self.host_fd(a[0]) else {
+                            return SysResult::Value(errno(LINUX_EBADF));
+                        };
+                        match sys::dup_fd(host) {
+                            Ok(copy) => match self.insert_fd(Fd::Host(HostFd::new(copy, true))) {
+                                Some(guest) => SysResult::Value(guest),
+                                None => {
+                                    let _ = sys::close_fd(copy);
+                                    SysResult::Value(errno(LINUX_EMFILE))
+                                }
+                            },
+                            Err(e) => SysResult::Value(guest_errno(e)),
+                        }
+                    }
                 }
             }
             LINUX_SYS_DUP3 => {
@@ -1695,6 +2085,15 @@ impl Process {
                 // `dup3` is `dup2` with a flags word, and the only flag is `O_CLOEXEC`.
                 if old == new || flags & !LINUX_O_CLOEXEC != 0 {
                     return SysResult::Value(errno(LINUX_EINVAL));
+                }
+                if let Some(mut entry) = self.fd_entry(old).and_then(|e| e.dup_layer()) {
+                    if let Fd::Layer { cloexec, .. } = &mut entry {
+                        *cloexec = flags & LINUX_O_CLOEXEC != 0;
+                    }
+                    if !self.insert_fd_at(new, entry) {
+                        return SysResult::Value(errno(LINUX_EBADF));
+                    }
+                    return SysResult::Value(new);
                 }
                 let Some(host) = self.host_fd(old) else {
                     return SysResult::Value(errno(LINUX_EBADF));
@@ -1707,7 +2106,7 @@ impl Process {
                 if flags & LINUX_O_CLOEXEC != 0 {
                     let _ = sys::fcntl_fd(copy, sys::F_SETFD, sys::FD_CLOEXEC);
                 }
-                if !self.insert_fd_at(new, copy, true) {
+                if !self.insert_fd_at(new, Fd::Host(HostFd::new(copy, true))) {
                     let _ = sys::close_fd(copy);
                     return SysResult::Value(errno(LINUX_EBADF));
                 }
@@ -1715,6 +2114,11 @@ impl Process {
             }
             LINUX_SYS_FCNTL => {
                 let (guest, cmd, arg) = (a[0], a[1], a[2]);
+                // A layer fd has no host descriptor to fcntl; its fcntl-visible state (flags,
+                // cloexec) is the entry's, and dup shares the handle.
+                if let Some(Fd::Layer { .. }) = self.fd_entry(guest) {
+                    return self.fcntl_layer(guest, cmd, arg);
+                }
                 let Some(host) = self.host_fd(guest) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
@@ -1730,7 +2134,7 @@ impl Process {
                             // On the copy, not on `host`: `call` closes over the original.
                             let _ = sys::fcntl_fd(copy, sys::F_SETFD, sys::FD_CLOEXEC);
                         }
-                        match self.insert_fd_at_least(arg, copy, true) {
+                        match self.insert_fd_at_least(arg, Fd::Host(HostFd::new(copy, true))) {
                             Some(n) => SysResult::Value(n),
                             None => {
                                 let _ = sys::close_fd(copy);
@@ -1767,6 +2171,10 @@ impl Process {
                 }
             }
             LINUX_SYS_FSTAT => {
+                if let Some(Fd::Layer { handle, .. }) = self.fd_entry(a[0]) {
+                    let handle = Arc::clone(handle);
+                    return SysResult::Blocking(BlockingOp::LayerFstat { handle, buf: a[1] });
+                }
                 let Some(host) = self.host_fd(a[0]) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
@@ -1777,6 +2185,9 @@ impl Process {
             }
             LINUX_SYS_NEWFSTATAT => {
                 let (dirfd, path, buf, flags) = (a[0], a[1], a[2], a[3]);
+                if self.stack().is_some() {
+                    return self.stack_stat(mem, dirfd, path, flags, buf, false);
+                }
                 let mut pbuf = [0u8; PATH_BUF];
                 let target = match self.stat_target(mem, dirfd, path, flags, &mut pbuf) {
                     Ok(t) => t,
@@ -1799,6 +2210,9 @@ impl Process {
             // layout. `AT_NO_AUTOMOUNT` is accepted and dropped by `host_at_flag`.
             LINUX_SYS_STATX => {
                 let (dirfd, path, flags, buf) = (a[0], a[1], a[2], a[4]);
+                if self.stack().is_some() {
+                    return self.stack_stat(mem, dirfd, path, flags, buf, true);
+                }
                 let mut pbuf = [0u8; PATH_BUF];
                 let target = match self.stat_target(mem, dirfd, path, flags, &mut pbuf) {
                     Ok(t) => t,
@@ -1823,6 +2237,17 @@ impl Process {
             // ---- file metadata and mutation ----
             LINUX_SYS_MKDIRAT => {
                 let (dirfd, path, mode) = (a[0], a[1], a[2]);
+                if self.stack().is_some() {
+                    let mut buf = [0u8; PATH_BUF];
+                    let p = match self.stack_path(mem, dirfd, path, false, &mut buf) {
+                        Ok(p) => p,
+                        Err(e) => return SysResult::Value(errno(e)),
+                    };
+                    return SysResult::Blocking(BlockingOp::LayerOp(LayerOp::Mkdir {
+                        path: p[..p.len() - 1].to_vec(),
+                        mode: mode as u32,
+                    }));
+                }
                 let Some(dir) = self.host_dirfd(dirfd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
@@ -1838,6 +2263,29 @@ impl Process {
             }
             LINUX_SYS_UNLINKAT => {
                 let (dirfd, path, flags) = (a[0], a[1], a[2]);
+                if self.stack().is_some() {
+                    if host_at_flag(flags, LINUX_AT_REMOVEDIR, 0).is_err() {
+                        return SysResult::Value(errno(LINUX_EINVAL));
+                    }
+                    let mut buf = [0u8; PATH_BUF];
+                    let p = match self.stack_path(mem, dirfd, path, false, &mut buf) {
+                        Ok(p) => p,
+                        Err(e) => return SysResult::Value(errno(e)),
+                    };
+                    let guest = &p[..p.len() - 1];
+                    // Linux answers ENOENT for a path that exists nowhere; the stack's
+                    // unlink turns a lower-layer-only hit into a tombstone, so check first.
+                    let Some(stack) = self.stack() else {
+                        return SysResult::Value(errno(LINUX_ENOSYS));
+                    };
+                    if let Err(e) = stack.stat(guest, false) {
+                        return SysResult::Value(errno(e));
+                    }
+                    return SysResult::Blocking(BlockingOp::LayerOp(LayerOp::Unlink {
+                        path: guest.to_vec(),
+                        dir: flags & LINUX_AT_REMOVEDIR != 0,
+                    }));
+                }
                 let Some(dir) = self.host_dirfd(dirfd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
@@ -1857,6 +2305,23 @@ impl Process {
             }
             LINUX_SYS_SYMLINKAT => {
                 let (target, dirfd, path) = (a[0], a[1], a[2]);
+                if self.stack().is_some() {
+                    // The target is stored verbatim: it is a guest path, resolved when followed.
+                    let mut tbuf = [0u8; GUEST_PATH_MAX];
+                    let target = match guest_path_raw(mem, target, &mut tbuf) {
+                        Ok(p) => p,
+                        Err(e) => return SysResult::Value(errno(e)),
+                    };
+                    let mut pbuf = [0u8; PATH_BUF];
+                    let p = match self.stack_path(mem, dirfd, path, false, &mut pbuf) {
+                        Ok(p) => p,
+                        Err(e) => return SysResult::Value(errno(e)),
+                    };
+                    return SysResult::Blocking(BlockingOp::LayerOp(LayerOp::Symlink {
+                        target: target[..target.len() - 1].to_vec(),
+                        path: p[..p.len() - 1].to_vec(),
+                    }));
+                }
                 let Some(dir) = self.host_dirfd(dirfd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
@@ -1879,6 +2344,26 @@ impl Process {
             LINUX_SYS_LINKAT => {
                 let (olddirfd, oldpath, newdirfd, newpath, flags) =
                     (a[0], a[1], a[2], a[3], a[4]);
+                if self.stack().is_some() {
+                    if host_at_flag(flags, LINUX_AT_SYMLINK_FOLLOW, 0).is_err() {
+                        return SysResult::Value(errno(LINUX_EINVAL));
+                    }
+                    let follow = flags & LINUX_AT_SYMLINK_FOLLOW != 0;
+                    let mut obuf = [0u8; PATH_BUF];
+                    let old = match self.stack_path(mem, olddirfd, oldpath, follow, &mut obuf) {
+                        Ok(p) => p,
+                        Err(e) => return SysResult::Value(errno(e)),
+                    };
+                    let mut nbuf = [0u8; PATH_BUF];
+                    let new = match self.stack_path(mem, newdirfd, newpath, false, &mut nbuf) {
+                        Ok(p) => p,
+                        Err(e) => return SysResult::Value(errno(e)),
+                    };
+                    return SysResult::Blocking(BlockingOp::LayerOp(LayerOp::Link {
+                        old: old[..old.len() - 1].to_vec(),
+                        new: new[..new.len() - 1].to_vec(),
+                    }));
+                }
                 let (Some(olddir), Some(newdir)) =
                     (self.host_dirfd(olddirfd), self.host_dirfd(newdirfd))
                 else {
@@ -1913,6 +2398,31 @@ impl Process {
                     self.warn_once(nr, "renameat2: RENAME_EXCHANGE is not implemented");
                     return SysResult::Value(errno(LINUX_ENOSYS));
                 }
+                if self.stack().is_some() {
+                    let mut obuf = [0u8; PATH_BUF];
+                    let old = match self.stack_path(mem, olddirfd, oldpath, false, &mut obuf) {
+                        Ok(p) => p,
+                        Err(e) => return SysResult::Value(errno(e)),
+                    };
+                    let mut nbuf = [0u8; PATH_BUF];
+                    let new = match self.stack_path(mem, newdirfd, newpath, false, &mut nbuf) {
+                        Ok(p) => p,
+                        Err(e) => return SysResult::Value(errno(e)),
+                    };
+                    // `RENAME_NOREPLACE` is a check followed by a plain rename: the window between
+                    // them is not atomic, but nothing else in cold is either.
+                    if flags & LINUX_RENAME_NOREPLACE != 0 {
+                        if let Some(stack) = self.stack() {
+                            if stack.stat(&new[..new.len() - 1], false).is_ok() {
+                                return SysResult::Value(errno(LINUX_EEXIST));
+                            }
+                        }
+                    }
+                    return SysResult::Blocking(BlockingOp::LayerOp(LayerOp::Rename {
+                        old: old[..old.len() - 1].to_vec(),
+                        new: new[..new.len() - 1].to_vec(),
+                    }));
+                }
                 let (Some(olddir), Some(newdir)) =
                     (self.host_dirfd(olddirfd), self.host_dirfd(newdirfd))
                 else {
@@ -1942,12 +2452,35 @@ impl Process {
             }
             LINUX_SYS_FACCESSAT => {
                 let (dirfd, path, mode) = (a[0], a[1], a[2]);
-                let Some(dir) = self.host_dirfd(dirfd) else {
-                    return SysResult::Value(errno(LINUX_EBADF));
-                };
                 if mode & !(LINUX_R_OK | LINUX_W_OK | LINUX_X_OK) != 0 {
                     return SysResult::Value(errno(LINUX_EINVAL));
                 }
+                if self.stack().is_some() {
+                    let mut buf = [0u8; PATH_BUF];
+                    let p = match self.stack_path(mem, dirfd, path, true, &mut buf) {
+                        Ok(p) => p,
+                        Err(e) => return SysResult::Value(errno(e)),
+                    };
+                    let Some(stack) = self.stack() else {
+                        return SysResult::Value(errno(LINUX_ENOSYS));
+                    };
+                    return match stack.stat(&p[..p.len() - 1], true) {
+                        Ok(st) => {
+                            // The layers carry the host's ids, and cold reports the host's own
+                            // identity, so the owner's permission bits decide; X_OK is the only
+                            // mode bit cold checks.
+                            if mode & LINUX_X_OK != 0 && st.mode & 0o111u32 == 0 {
+                                SysResult::Value(errno(LINUX_EACCES))
+                            } else {
+                                SysResult::Value(0)
+                            }
+                        }
+                        Err(e) => SysResult::Value(errno(e)),
+                    };
+                }
+                let Some(dir) = self.host_dirfd(dirfd) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
                 let mut buf = [0u8; PATH_BUF];
                 let path = match guest_path(self.fs(), mem, path, true, &mut buf) {
                     Ok(p) => p,
@@ -1959,6 +2492,18 @@ impl Process {
                 }
             }
             LINUX_SYS_CHDIR => {
+                if self.stack().is_some() {
+                    // `chdir` takes one argument: the path, resolved against the cwd.
+                    let mut buf = [0u8; PATH_BUF];
+                    let p = match self.stack_path(mem, AT_FDCWD as u64, a[0], true, &mut buf) {
+                        Ok(p) => p,
+                        Err(e) => return SysResult::Value(errno(e)),
+                    };
+                    return match self.stack_chdir(p) {
+                        Ok(()) => SysResult::Value(0),
+                        Err(e) => SysResult::Value(errno(e)),
+                    };
+                }
                 let mut buf = [0u8; PATH_BUF];
                 let path = match guest_path(self.fs(), mem, a[0], true, &mut buf) {
                     Ok(p) => p,
@@ -1970,6 +2515,21 @@ impl Process {
                 }
             }
             LINUX_SYS_FCHDIR => {
+                if self.stack().is_some() {
+                    // A layer fd knows the guest path it was opened as, so fchdir can follow it;
+                    // a host fd in a stack view does not, so it is refused as in the other
+                    // isolated modes.
+                    return match self.fd_entry(a[0]) {
+                        Some(Fd::Layer { path, .. }) => {
+                            let path = path.clone();
+                            match self.stack_chdir(&path) {
+                                Ok(()) => SysResult::Value(0),
+                                Err(e) => SysResult::Value(errno(e)),
+                            }
+                        }
+                        _ => SysResult::Value(errno(LINUX_ENOSYS)),
+                    };
+                }
                 let Some(host) = self.host_fd(a[0]) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
@@ -1984,6 +2544,13 @@ impl Process {
                 }
             }
             LINUX_SYS_FCHMOD => {
+                if let Some(Fd::Layer { path, .. }) = self.fd_entry(a[0]) {
+                    let path = path.clone();
+                    return SysResult::Blocking(BlockingOp::LayerOp(LayerOp::SetAttr {
+                        path,
+                        attr: SetAttr { mode: Some(a[1] as u32), ..SetAttr::default() },
+                    }));
+                }
                 let Some(host) = self.host_fd(a[0]) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
@@ -1994,6 +2561,17 @@ impl Process {
             }
             LINUX_SYS_FCHMODAT => {
                 let (dirfd, path, mode) = (a[0], a[1], a[2]);
+                if self.stack().is_some() {
+                    let mut buf = [0u8; PATH_BUF];
+                    let p = match self.stack_path(mem, dirfd, path, true, &mut buf) {
+                        Ok(p) => p,
+                        Err(e) => return SysResult::Value(errno(e)),
+                    };
+                    return SysResult::Blocking(BlockingOp::LayerOp(LayerOp::SetAttr {
+                        path: p[..p.len() - 1].to_vec(),
+                        attr: SetAttr { mode: Some(mode as u32), ..SetAttr::default() },
+                    }));
+                }
                 let Some(dir) = self.host_dirfd(dirfd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
@@ -2008,6 +2586,18 @@ impl Process {
                 }
             }
             LINUX_SYS_FCHOWN => {
+                if let Some(Fd::Layer { path, .. }) = self.fd_entry(a[0]) {
+                    let path = path.clone();
+                    // `-1` means "leave this one alone", which is a `None` in the attr.
+                    return SysResult::Blocking(BlockingOp::LayerOp(LayerOp::SetAttr {
+                        path,
+                        attr: SetAttr {
+                            uid: (a[1] as i64 != -1).then_some(a[1] as u32),
+                            gid: (a[2] as i64 != -1).then_some(a[2] as u32),
+                            ..SetAttr::default()
+                        },
+                    }));
+                }
                 let Some(host) = self.host_fd(a[0]) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
@@ -2018,6 +2608,24 @@ impl Process {
             }
             LINUX_SYS_FCHOWNAT => {
                 let (dirfd, path, uid, gid, flags) = (a[0], a[1], a[2], a[3], a[4]);
+                if self.stack().is_some() {
+                    if host_at_flag(flags, LINUX_AT_SYMLINK_NOFOLLOW, 0).is_err() {
+                        return SysResult::Value(errno(LINUX_EINVAL));
+                    }
+                    let mut buf = [0u8; PATH_BUF];
+                    let p = match self.stack_path(mem, dirfd, path, flags & LINUX_AT_SYMLINK_NOFOLLOW == 0, &mut buf) {
+                        Ok(p) => p,
+                        Err(e) => return SysResult::Value(errno(e)),
+                    };
+                    return SysResult::Blocking(BlockingOp::LayerOp(LayerOp::SetAttr {
+                        path: p[..p.len() - 1].to_vec(),
+                        attr: SetAttr {
+                            uid: (uid as i64 != -1).then_some(uid as u32),
+                            gid: (gid as i64 != -1).then_some(gid as u32),
+                            ..SetAttr::default()
+                        },
+                    }));
+                }
                 let Some(dir) = self.host_dirfd(dirfd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
@@ -2037,6 +2645,47 @@ impl Process {
             }
             LINUX_SYS_UTIMENSAT => {
                 let (dirfd, path, times, flags) = (a[0], a[1], a[2], a[3]);
+                if self.stack().is_some() {
+                    if host_at_flag(flags, LINUX_AT_SYMLINK_NOFOLLOW, 0).is_err() {
+                        return SysResult::Value(errno(LINUX_EINVAL));
+                    }
+                    let mut buf = [0u8; PATH_BUF];
+                    let p = match self.stack_path(mem, dirfd, path, flags & LINUX_AT_SYMLINK_NOFOLLOW == 0, &mut buf) {
+                        Ok(p) => p,
+                        Err(e) => return SysResult::Value(errno(e)),
+                    };
+                    // A null `times` means "both to now"; the sentinels are Linux's
+                    // `UTIME_NOW`/`UTIME_OMIT`, and `None` in the attr means "leave unchanged".
+                    let now = match host_clock(HOST_REALTIME) {
+                        Ok(ts) => ts.tv_sec,
+                        Err(e) => return SysResult::Value(e),
+                    };
+                    let mut attr = SetAttr::default();
+                    if times == 0 {
+                        attr.atime = Some(now);
+                        attr.mtime = Some(now);
+                    } else {
+                        for (i, slot) in [&mut attr.atime, &mut attr.mtime].into_iter().enumerate() {
+                            // Checked: `times` is the guest's, and a pair near the top would wrap.
+                            let Some(at) = times.checked_add((i as u64) * TIMESPEC_SIZE as u64) else {
+                                return SysResult::Value(errno(LINUX_EFAULT));
+                            };
+                            let ts = match guest_timespec(mem, at) {
+                                Ok(ts) => ts,
+                                Err(e) => return SysResult::Value(e),
+                            };
+                            *slot = match ts.tv_nsec {
+                                LINUX_UTIME_NOW => Some(now),
+                                LINUX_UTIME_OMIT => None,
+                                _ => Some(ts.tv_sec),
+                            };
+                        }
+                    }
+                    return SysResult::Blocking(BlockingOp::LayerOp(LayerOp::SetAttr {
+                        path: p[..p.len() - 1].to_vec(),
+                        attr,
+                    }));
+                }
                 let Some(dir) = self.host_dirfd(dirfd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
@@ -2097,6 +2746,15 @@ impl Process {
             }
             LINUX_SYS_STATFS => {
                 let (path, buf) = (a[0], a[1]);
+                if self.stack().is_some() {
+                    // The stack has no host path; the layers expose no fs geometry, so the
+                    // answer is the synthetic one (see `write_layer_statfs`).
+                    let mut pbuf = [0u8; PATH_BUF];
+                    if let Err(e) = self.stack_path(mem, AT_FDCWD as u64, path, true, &mut pbuf) {
+                        return SysResult::Value(errno(e));
+                    }
+                    return write_layer_statfs(mem, buf);
+                }
                 let mut pbuf = [0u8; PATH_BUF];
                 let path = match guest_path(self.fs(), mem, path, true, &mut pbuf) {
                     Ok(p) => p,
@@ -2109,6 +2767,9 @@ impl Process {
             }
             LINUX_SYS_FSTATFS => {
                 let (fd, buf) = (a[0], a[1]);
+                if matches!(self.fd_entry(fd), Some(Fd::Layer { .. })) {
+                    return write_layer_statfs(mem, buf);
+                }
                 let Some(host) = self.host_fd(fd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
@@ -2120,18 +2781,30 @@ impl Process {
             LINUX_SYS_UMASK => SysResult::Value(sys::umask_host(a[0] as u16) as u64),
             LINUX_SYS_FTRUNCATE => {
                 let (fd, len) = (a[0], a[1]);
-                let Some(host) = self.host_fd(fd) else {
-                    return SysResult::Value(errno(LINUX_EBADF));
-                };
                 if (len as i64) < 0 {
                     return SysResult::Value(errno(LINUX_EINVAL));
                 }
+                if let Some(Fd::Layer { path, .. }) = self.fd_entry(fd) {
+                    let path = path.clone();
+                    return SysResult::Blocking(BlockingOp::LayerOp(LayerOp::SetAttr {
+                        path,
+                        attr: SetAttr { size: Some(len), ..SetAttr::default() },
+                    }));
+                }
+                let Some(host) = self.host_fd(fd) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
                 SysResult::Blocking(BlockingOp::Ftruncate {
                     host,
                     len: len as i64,
                 })
             }
             LINUX_SYS_FSYNC | LINUX_SYS_FDATASYNC => {
+                // The `FileHandle` trait has no flush; a disk-layer handle's data is already
+                // in the host's hands, so there is nothing to do.
+                if matches!(self.fd_entry(a[0]), Some(Fd::Layer { .. })) {
+                    return SysResult::Value(0);
+                }
                 let Some(host) = self.host_fd(a[0]) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
@@ -2139,15 +2812,24 @@ impl Process {
             }
             LINUX_SYS_PREAD64 => {
                 let (fd, buf, count, off) = (a[0], a[1], a[2], a[3]);
-                let Some(host) = self.host_fd(fd) else {
-                    return SysResult::Value(errno(LINUX_EBADF));
-                };
                 if (off as i64) < 0 {
                     return SysResult::Value(errno(LINUX_EINVAL));
                 }
                 if mem.bytes(buf, count as usize).is_err() {
                     return SysResult::Value(errno(LINUX_EFAULT));
                 }
+                if let Some(Fd::Layer { handle, .. }) = self.fd_entry(fd) {
+                    let handle = Arc::clone(handle);
+                    return SysResult::Blocking(BlockingOp::LayerPread {
+                        handle,
+                        buf,
+                        len: count as usize,
+                        off: off as i64,
+                    });
+                }
+                let Some(host) = self.host_fd(fd) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
                 SysResult::Blocking(BlockingOp::Pread {
                     host,
                     buf,
@@ -2157,9 +2839,6 @@ impl Process {
             }
             LINUX_SYS_PWRITE64 => {
                 let (fd, buf, count, off) = (a[0], a[1], a[2], a[3]);
-                let Some(host) = self.host_fd(fd) else {
-                    return SysResult::Value(errno(LINUX_EBADF));
-                };
                 if (off as i64) < 0 {
                     return SysResult::Value(errno(LINUX_EINVAL));
                 }
@@ -2168,6 +2847,17 @@ impl Process {
                 let data = match mem.bytes(buf, count as usize) {
                     Ok(src) => src.to_vec(),
                     Err(_) => return SysResult::Value(errno(LINUX_EFAULT)),
+                };
+                if let Some(Fd::Layer { handle, .. }) = self.fd_entry(fd) {
+                    let handle = Arc::clone(handle);
+                    return SysResult::Blocking(BlockingOp::LayerPwrite {
+                        handle,
+                        data,
+                        off: off as i64,
+                    });
+                }
+                let Some(host) = self.host_fd(fd) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
                 };
                 SysResult::Blocking(BlockingOp::Pwrite {
                     host,
@@ -2616,6 +3306,19 @@ impl Process {
                     Err(_) => return SysResult::Value(errno(LINUX_ENOMEM)),
                 };
                 if file_backed {
+                    // A layer fd has no host descriptor to map, so its fill reads through the
+                    // handle — off the runtime lock, like the other blocking ops; `commit`
+                    // copies the bytes in and sets the real protection.
+                    if let Some(Fd::Layer { handle, .. }) = self.fd_entry(fd) {
+                        let handle = Arc::clone(handle);
+                        return SysResult::Blocking(BlockingOp::LayerFill {
+                            handle,
+                            base,
+                            len,
+                            off,
+                            prot,
+                        });
+                    }
                     let filled = self.fill_from_file(mem, base, len, fd, off).and_then(|()| {
                         mem.protect_guest(base, len, prot)
                             .map_err(|_| errno(LINUX_ENOMEM))
@@ -2793,6 +3496,33 @@ impl Process {
             }
             LINUX_SYS_READLINKAT => {
                 let (dirfd, path, buf, len) = (a[0], a[1], a[2], a[3]);
+                if len == 0 {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                }
+                if self.stack().is_some() {
+                    let mut pbuf = [0u8; PATH_BUF];
+                    // Borrowed, not copied out: `readlinkat` runs here under the lock, and the
+                    // stack's `readlink` probe allocates nothing (SIGTRAP rule).
+                    let p = match self.stack_path(mem, dirfd, path, false, &mut pbuf) {
+                        Ok(p) => p,
+                        Err(e) => return SysResult::Value(errno(e)),
+                    };
+                    let Some(stack) = self.stack() else {
+                        return SysResult::Value(errno(LINUX_ENOSYS));
+                    };
+                    let mut out = [0u8; GUEST_PATH_MAX];
+                    let cap = (len as usize).min(GUEST_PATH_MAX);
+                    return match stack.readlink(&p[..p.len() - 1], &mut out[..cap]) {
+                        Ok(n) => {
+                            if mem.copy_to(buf, &out[..n]).is_err() {
+                                SysResult::Value(errno(LINUX_EFAULT))
+                            } else {
+                                SysResult::Value(n as u64)
+                            }
+                        }
+                        Err(e) => SysResult::Value(errno(e)),
+                    };
+                }
                 let Some(host_dir) = self.host_dirfd(dirfd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
