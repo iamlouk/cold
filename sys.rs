@@ -656,7 +656,7 @@ extern "C" fn segv_handler(sig: i32, _info: *mut c_void, uc: *mut c_void) {
                 }
                 put_hex(buf, &mut n, rd(UC_X0 + 8 * i));
             }
-            for i in [16usize, 17, 18, 29] {
+            for i in [16usize, 17, 18, 19, 20, 29] {
                 put_str(buf, &mut n, " x");
                 put_dec(buf, &mut n, i as u64);
                 put_str(buf, &mut n, "=");
@@ -1606,17 +1606,23 @@ extern "C" {
     fn __error() -> *mut i32;
 }
 
-/// Flip JIT memory from writable to executable (W^X on arm64). XNU re-arms the thread's
-/// write-protect after each flip.
-pub fn mprotect_exec(addr: usize, len: usize) -> Result<(), String> {
+/// `mprotect` on JIT memory with any protection. XNU only lets a JIT page gain write or exec
+/// while the thread's write-protect is off, and re-arms the write-protect after each flip, so
+/// every flip goes through here.
+pub fn mprotect_jit(addr: usize, len: usize, prot: i32) -> Result<(), String> {
     unsafe { pthread_jit_write_protect_np(0) };
-    if unsafe { mprotect(addr as *mut c_void, len, PROT_READ | PROT_EXEC) } != 0 {
+    if unsafe { mprotect(addr as *mut c_void, len, prot) } != 0 {
         return Err(format!(
-            "mprotect(RX) on JIT memory failed: errno {} addr {addr:#x} len {len:#x}",
+            "mprotect({prot:#x}) on JIT memory failed: errno {} addr {addr:#x} len {len:#x}",
             last_errno()
         ));
     }
     Ok(())
+}
+
+/// Flip JIT memory from writable to executable (W^X on arm64).
+pub fn mprotect_exec(addr: usize, len: usize) -> Result<(), String> {
+    mprotect_jit(addr, len, PROT_READ | PROT_EXEC)
 }
 
 #[cfg(all(test, target_os = "macos"))]
