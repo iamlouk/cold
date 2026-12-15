@@ -12,6 +12,10 @@ path = "lib.rs"
 name = "cold"
 path = "cli.rs"
 
+[[bin]]
+name = "cold-9p"
+path = "cold-9p.rs"
+
 [features]
 default = ["rv64"]
 # The rv64 execution engine. Off, cold still links and inspects rv64 ELFs; it

@@ -666,6 +666,11 @@ rtld.rs       glibc's internal layout: _rtld_global(_ro), link_map, slotinfo,
 layer.rs      the layer-based filesystem: the Layer trait, LayerStack, disk
               layers, .cold.meta.json tombstones, the --layer spec parser
 p9.rs         the pure 9P2000.L wire codec (encode/decode, no I/O)
+p9client.rs   the 9P2000.L client as a Layer (unix socket / TCP), wired to the
+              `9p:unix:`/`9p:tcp:` --layer specs
+p9server.rs   the sync 9P2000.L server core, generic over Layer (a LayerStack
+              can be served), unix + TCP accept loops
+cold-9p.rs    the `cold-9p` binary: serve a layer stack over 9P2000.L
 hvf/          the Hypervisor.framework backend: VM, vCPU, guest memory, regs
 runtime/      what runs after: the trap handler and the two halves of the state
               (mod.rs), the syscall table (syscall.rs), signal delivery
