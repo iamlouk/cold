@@ -15,6 +15,7 @@ pub mod layer;
 pub mod link;
 pub mod load;
 pub mod mem;
+pub mod p9;
 pub mod rtld;
 pub mod runtime;
 pub mod sys;
