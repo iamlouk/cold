@@ -11,6 +11,7 @@ pub mod elf;
 /// elsewhere, and `build.rs` emits an empty bindings file there.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod hvf;
+pub mod layer;
 pub mod link;
 pub mod load;
 pub mod mem;

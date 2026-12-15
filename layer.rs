@@ -1,0 +1,1353 @@
+//! The layer-based filesystem core (phase C, wave 1): the [`Layer`] trait, [`LayerStack`], the
+//! disk layer with overlay tombstones, and the `--layer SPEC` parser. No CLI or syscall wiring
+//! yet — wave 2 routes the fs arms of `runtime/syscall.rs` through a `LayerStack`.
+//!
+//! Layers speak Linux errno ([`LErr`]) natively and take absolute, already-normalized guest
+//! paths (no `.`/`..`) as byte slices that may not be UTF-8. The one non-obvious contract:
+//! `stat`/`readlink` run inside the SIGTRAP handler under the runtime lock and must not
+//! allocate; `read_dir`/`open` are only called from `BlockingOp` commits and may allocate. The
+//! disk layer wraps the `sys.rs` host wrappers, re-rooting each guest path under its base
+//! directory component-wise with `..` clamped at the base — the same confinement discipline
+//! `FsRoot::walk` uses today.
+//!
+//! Tombstones (user decision 2026-12-14, superseding the design doc's `.cold-meta/tomb/` tree):
+//! a deletion on an RW disk layer never touches lower layers; it is recorded in a single JSON
+//! file `.cold.meta.json` at that layer's root — `{"version":1,"tombstones":["/a/b",...]}`,
+//! written atomically (temp file + rename) on every mutation that changes the set. The
+//! in-memory sorted set is the source of truth: a missing file is an empty set, a corrupt file
+//! fails layer open loudly.
+
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use crate::runtime::{
+    DARWIN_EAGAIN, DARWIN_EDQUOT, DARWIN_ELOOP, DARWIN_ENAMETOOLONG, DARWIN_ENOSYS,
+    DARWIN_ENOTEMPTY, DARWIN_ESTALE, DARWIN_EOVERFLOW, GUEST_PATH_MAX, LINUX_EAGAIN, LINUX_EDQUOT,
+    LINUX_ELOOP, LINUX_ENAMETOOLONG, LINUX_ENOSYS, LINUX_ENOTEMPTY, LINUX_EOVERFLOW, LINUX_ESTALE,
+    LINUX_O_ACCMODE, LINUX_O_APPEND, LINUX_O_CLOEXEC, LINUX_O_CREAT, LINUX_O_DIRECTORY,
+    LINUX_O_EXCL, LINUX_O_NOFOLLOW, LINUX_O_NONBLOCK, LINUX_O_RDWR, LINUX_O_TRUNC, LINUX_O_WRONLY,
+};
+use crate::sys;
+
+/// A Linux errno, the same channel the syscall layer already uses.
+pub type LErr = u64;
+
+// Linux errno values the layer channel needs that `runtime/mod.rs` does not name yet; wave 2
+// moves them into the `LINUX_E*` table there.
+pub const LINUX_ENOENT: LErr = 2;
+pub const LINUX_EIO: LErr = 5;
+pub const LINUX_EROFS: LErr = 30;
+
+/// Linux-shaped stat: the common currency between layers and `write_stat`. Fields mirror the
+/// Linux `struct stat` subset cold fills today.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerStat {
+    /// Includes the S_IFMT bits (S_IFDIR etc.).
+    pub mode: u32,
+    pub size: u64,
+    pub ino: u64,
+    pub nlink: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub atime: i64,
+    pub mtime: i64,
+    pub ctime: i64,
+    pub rdev: u64,
+}
+
+/// One directory entry: a single component, no NUL, no '/'.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirEnt {
+    pub name: Vec<u8>,
+    /// Linux `d_type` (DT_DIR / DT_REG / DT_LNK …).
+    pub kind: u8,
+    pub ino: u64,
+}
+
+/// Which attributes `set_attr` may change; mirrors 9P2000.L setattr `valid` bits.
+#[derive(Clone, Debug, Default)]
+pub struct SetAttr {
+    pub mode: Option<u32>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub size: Option<u64>,
+    pub mtime: Option<i64>,
+    pub atime: Option<i64>,
+}
+
+/// An open file on some layer. `Box`ed because a layer may be remote (9p) or synthetic (proc)
+/// and needs its own state.
+pub trait FileHandle: Send + Sync {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, LErr>;
+    fn write(&mut self, buf: &[u8]) -> Result<usize, LErr>;
+    fn lseek(&mut self, off: i64, whence: i32) -> Result<u64, LErr>;
+    fn stat(&self) -> Result<LayerStat, LErr>;
+    // close = drop
+}
+
+/// One filesystem layer. Paths are absolute, guest-style, '/'-separated, NUL-free byte slices,
+/// already normalized by the stack (no `.`/`..`); each layer resolves them against its own root
+/// and must keep them confined (the disk layer re-roots under its base dir exactly like
+/// `FsRoot::walk` does today). All methods are sync. Methods marked **[inline]** run in the
+/// SIGTRAP handler and must not allocate; the rest are only called from `BlockingOp` commits.
+pub trait Layer: Send + Sync {
+    fn name(&self) -> &'static str;
+    /// Whether this layer accepts mutations at all (per-layer RO/RW config).
+    fn writable(&self) -> bool;
+
+    // ---- metadata (inline, allocation-free) ----
+    fn stat(&self, path: &[u8], follow_last: bool) -> Result<LayerStat, LErr>;
+    fn readlink(&self, path: &[u8], out: &mut [u8]) -> Result<usize, LErr>;
+
+    // ---- directory listing (allocates; BlockingOp only) ----
+    fn read_dir(&self, path: &[u8]) -> Result<Vec<DirEnt>, LErr>;
+
+    // ---- open/create (allocates; BlockingOp only) ----
+    /// `flags` are Linux `O_*` bits (the disk layer maps them via the shared `host_open_flags`).
+    fn open(&self, path: &[u8], flags: u32, mode: u32) -> Result<Box<dyn FileHandle>, LErr>;
+
+    /// Whether `path` is deleted in this layer (an overlay tombstone). The stack answers ENOENT
+    /// for a tombstoned path before any lower layer can hit. Layers without tombstones (proc,
+    /// a plain RO disk layer) take the default.
+    fn tombstoned(&self, path: &[u8]) -> bool {
+        let _ = path;
+        false
+    }
+
+    // ---- mutations: default impl returns EROFS, so a RO layer needs no code ----
+    fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), LErr> {
+        let _ = (path, mode);
+        Err(LINUX_EROFS)
+    }
+    fn unlink(&self, path: &[u8], dir: bool) -> Result<(), LErr> {
+        let _ = (path, dir);
+        Err(LINUX_EROFS)
+    }
+    fn rename(&self, old: &[u8], new: &[u8]) -> Result<(), LErr> {
+        let _ = (old, new);
+        Err(LINUX_EROFS)
+    }
+    fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), LErr> {
+        let _ = (target, path);
+        Err(LINUX_EROFS)
+    }
+    fn link(&self, old: &[u8], new: &[u8]) -> Result<(), LErr> {
+        let _ = (old, new);
+        Err(LINUX_EROFS)
+    }
+    fn set_attr(&self, path: &[u8], attr: &SetAttr) -> Result<(), LErr> {
+        let _ = (path, attr);
+        Err(LINUX_EROFS)
+    }
+}
+
+/// `flags` bits that make an `open` a mutation: a non-`O_RDONLY` access mode (O_RDONLY is 0)
+/// plus `O_CREAT`/`O_TRUNC`.
+const MUTATING_OPEN_MASK: u64 = LINUX_O_ACCMODE | LINUX_O_CREAT | LINUX_O_TRUNC;
+
+/// A stack of layers, index 0 = top: the first layer whose `stat` succeeds provides the entry,
+/// and every mutation is routed to the first layer with `writable() == true`.
+pub struct LayerStack {
+    layers: Vec<Box<dyn Layer>>,
+}
+
+impl LayerStack {
+    pub fn new(layers: Vec<Box<dyn Layer>>) -> LayerStack {
+        LayerStack { layers }
+    }
+
+    /// Build a stack from parsed `--layer` specs, in stack order (first spec = topmost). `proc`
+    /// and `9p:*` parse but their layer impls land in waves 3/5, so constructing them fails with
+    /// a "not wired yet" error for now.
+    pub fn from_specs(specs: &[LayerSpec]) -> Result<LayerStack, String> {
+        let mut layers: Vec<Box<dyn Layer>> = Vec::with_capacity(specs.len());
+        for spec in specs {
+            match spec {
+                LayerSpec::Proc => {
+                    return Err("the proc layer lands in wave 3 (procfs.rs); not wired yet".into())
+                }
+                LayerSpec::NinePUnix { .. } | LayerSpec::NinePTcp { .. } => {
+                    return Err(
+                        "the 9p client layer lands in wave 5 (p9client.rs); not wired yet".into()
+                    )
+                }
+                LayerSpec::Dir { path, writable } => {
+                    layers.push(Box::new(DiskLayer::new(path, *writable)?));
+                }
+                LayerSpec::Overlay { base, rw } => {
+                    // The RW upper goes on top of the read-only base.
+                    layers.push(Box::new(DiskLayer::new(rw, true)?));
+                    layers.push(Box::new(DiskLayer::new(base, false)?));
+                }
+            }
+        }
+        Ok(LayerStack { layers })
+    }
+
+    pub fn layers(&self) -> &[Box<dyn Layer>] {
+        &self.layers
+    }
+
+    /// Top-down first hit, with a tombstone in any layer above the hit answering ENOENT first.
+    pub fn stat(&self, path: &[u8], follow_last: bool) -> Result<LayerStat, LErr> {
+        for layer in &self.layers {
+            if layer.tombstoned(path) {
+                return Err(LINUX_ENOENT);
+            }
+            if let Ok(st) = layer.stat(path, follow_last) {
+                return Ok(st);
+            }
+        }
+        Err(LINUX_ENOENT)
+    }
+
+    /// Same first-hit rule as [`LayerStack::stat`].
+    pub fn readlink(&self, path: &[u8], out: &mut [u8]) -> Result<usize, LErr> {
+        for layer in &self.layers {
+            if layer.tombstoned(path) {
+                return Err(LINUX_ENOENT);
+            }
+            if let Ok(n) = layer.readlink(path, out) {
+                return Ok(n);
+            }
+        }
+        Err(LINUX_ENOENT)
+    }
+
+    /// Same first-hit rule; directories are not merged across layers (first hit shadows lower
+    /// ones, overlayfs-without-merge semantics).
+    pub fn read_dir(&self, path: &[u8]) -> Result<Vec<DirEnt>, LErr> {
+        for layer in &self.layers {
+            if layer.tombstoned(path) {
+                return Err(LINUX_ENOENT);
+            }
+            if let Ok(ents) = layer.read_dir(path) {
+                return Ok(ents);
+            }
+        }
+        Err(LINUX_ENOENT)
+    }
+
+    /// A read-only open follows the first-hit rule; a mutating open (write access, `O_CREAT`,
+    /// `O_TRUNC`) goes to the first writable layer, never to a lower one.
+    pub fn open(&self, path: &[u8], flags: u32, mode: u32) -> Result<Box<dyn FileHandle>, LErr> {
+        if u64::from(flags) & MUTATING_OPEN_MASK != 0 {
+            return self.first_writable().ok_or(LINUX_EROFS)?.open(path, flags, mode);
+        }
+        for layer in &self.layers {
+            if layer.tombstoned(path) {
+                return Err(LINUX_ENOENT);
+            }
+            if let Ok(h) = layer.open(path, flags, mode) {
+                return Ok(h);
+            }
+        }
+        Err(LINUX_ENOENT)
+    }
+
+    // ---- mutations: all routed to the first writable layer ----
+    pub fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), LErr> {
+        self.first_writable().ok_or(LINUX_EROFS)?.mkdir(path, mode)
+    }
+    pub fn unlink(&self, path: &[u8], dir: bool) -> Result<(), LErr> {
+        self.first_writable().ok_or(LINUX_EROFS)?.unlink(path, dir)
+    }
+    pub fn rename(&self, old: &[u8], new: &[u8]) -> Result<(), LErr> {
+        self.first_writable().ok_or(LINUX_EROFS)?.rename(old, new)
+    }
+    pub fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), LErr> {
+        self.first_writable().ok_or(LINUX_EROFS)?.symlink(target, path)
+    }
+    pub fn link(&self, old: &[u8], new: &[u8]) -> Result<(), LErr> {
+        self.first_writable().ok_or(LINUX_EROFS)?.link(old, new)
+    }
+    pub fn set_attr(&self, path: &[u8], attr: &SetAttr) -> Result<(), LErr> {
+        self.first_writable().ok_or(LINUX_EROFS)?.set_attr(path, attr)
+    }
+
+    fn first_writable(&self) -> Option<&dyn Layer> {
+        self.layers.iter().find(|l| l.writable()).map(|l| &**l)
+    }
+}
+
+/// A host directory served as a layer, re-rooted under `base`. When `writable`, it is an
+/// overlay upper: mutations land here and deletions become tombstones in `.cold.meta.json`.
+pub struct DiskLayer {
+    /// Canonical host base, no trailing slash (except `/` itself).
+    base: Vec<u8>,
+    writable: bool,
+    /// Tombstoned guest paths, sorted; the source of truth, persisted on every change.
+    tombstones: Mutex<BTreeSet<Vec<u8>>>,
+}
+
+/// Buffer for a re-rooted host path: the canonical base plus a guest path (at most
+/// `GUEST_PATH_MAX`), plus a slash and the NUL.
+const HOST_PATH_BUF: usize = 2 * GUEST_PATH_MAX + 2;
+
+/// uid/gid value that leaves that id unchanged in `fchownat` (POSIX `-1`).
+const ID_UNCHANGED: u32 = u32::MAX;
+
+impl DiskLayer {
+    /// Open the host directory `base` as a layer. A missing or non-directory root, or a corrupt
+    /// `.cold.meta.json` on a writable layer, is a loud error.
+    pub fn new(base: &[u8], writable: bool) -> Result<DiskLayer, String> {
+        let base = canonical_base(base);
+        if !PathBuf::from(OsStr::from_bytes(&base)).is_dir() {
+            return Err(format!(
+                "layer root {} is not a directory",
+                String::from_utf8_lossy(&base)
+            ));
+        }
+        let tombstones = if writable { load_tombstones(&base)? } else { BTreeSet::new() };
+        Ok(DiskLayer { base, writable, tombstones: Mutex::new(tombstones) })
+    }
+
+    fn require_writable(&self) -> Result<(), LErr> {
+        if self.writable {
+            Ok(())
+        } else {
+            Err(LINUX_EROFS)
+        }
+    }
+
+    /// Re-root a normalized guest path under the base, one component at a time, with `..`
+    /// clamped at the base — the same confinement `FsRoot::walk` applies. Writes the
+    /// NUL-terminated host path into `out` and returns the index of the NUL.
+    fn host_path(&self, guest: &[u8], out: &mut [u8]) -> Result<usize, LErr> {
+        let base_len = self.base.len();
+        if base_len + 1 > out.len() {
+            return Err(LINUX_ENAMETOOLONG);
+        }
+        out[..base_len].copy_from_slice(&self.base);
+        let mut done = base_len;
+        out[done] = 0;
+        let mut at = 0usize;
+        while let Some(comp) = next_component(guest, &mut at) {
+            if comp == b"." {
+                continue;
+            }
+            if comp == b".." {
+                while done > base_len && out[done - 1] != b'/' {
+                    done -= 1;
+                }
+                if done > base_len {
+                    done -= 1;
+                }
+                continue;
+            }
+            if done + 1 + comp.len() + 1 > out.len() {
+                return Err(LINUX_ENAMETOOLONG);
+            }
+            if done > 0 && out[done - 1] != b'/' {
+                out[done] = b'/';
+                done += 1;
+            }
+            out[done..done + comp.len()].copy_from_slice(comp);
+            done += comp.len();
+            out[done] = 0;
+        }
+        Ok(done)
+    }
+
+    fn add_tombstone(&self, path: &[u8]) -> Result<(), LErr> {
+        let mut set = self.tombstones.lock().unwrap_or_else(|e| e.into_inner());
+        if set.insert(path.to_vec()) {
+            save_tombstones(&self.base, &set).map_err(|_| LINUX_EIO)?;
+        }
+        Ok(())
+    }
+
+    fn clear_tombstone(&self, path: &[u8]) -> Result<(), LErr> {
+        let mut set = self.tombstones.lock().unwrap_or_else(|e| e.into_inner());
+        if set.remove(path) {
+            save_tombstones(&self.base, &set).map_err(|_| LINUX_EIO)?;
+        }
+        Ok(())
+    }
+}
+
+impl Layer for DiskLayer {
+    fn name(&self) -> &'static str {
+        "dir"
+    }
+
+    fn writable(&self) -> bool {
+        self.writable
+    }
+
+    fn stat(&self, path: &[u8], follow_last: bool) -> Result<LayerStat, LErr> {
+        let mut buf = [0u8; HOST_PATH_BUF];
+        let n = self.host_path(path, &mut buf)?;
+        let flags = if follow_last { 0 } else { sys::AT_SYMLINK_NOFOLLOW };
+        let st = sys::fstatat_path_flags(sys::AT_FDCWD, &buf[..=n], flags).map_err(linux_errno)?;
+        Ok(layer_stat(&st))
+    }
+
+    fn readlink(&self, path: &[u8], out: &mut [u8]) -> Result<usize, LErr> {
+        let mut buf = [0u8; HOST_PATH_BUF];
+        let n = self.host_path(path, &mut buf)?;
+        sys::readlink_at(sys::AT_FDCWD, &buf[..=n], out).map_err(linux_errno)
+    }
+
+    fn read_dir(&self, path: &[u8]) -> Result<Vec<DirEnt>, LErr> {
+        let mut buf = [0u8; HOST_PATH_BUF];
+        let n = self.host_path(path, &mut buf)?;
+        let fd = sys::open_at(sys::AT_FDCWD, &buf[..=n], sys::O_RDONLY | sys::O_DIRECTORY, 0)
+            .map_err(linux_errno)?;
+        let recs = sys::read_dir(fd).map_err(linux_errno);
+        let _ = sys::close_fd(fd);
+        let recs = recs?;
+        // `sys::read_dir` serializes Linux `linux_dirent64` records; unpack them back.
+        let mut out = Vec::new();
+        let mut at = 0usize;
+        while at + sys::LINUX_DIRENT_HDR <= recs.len() {
+            let reclen = u16::from_le_bytes([recs[at + 16], recs[at + 17]]) as usize;
+            if reclen < sys::LINUX_DIRENT_HDR + 1 || at + reclen > recs.len() {
+                return Err(LINUX_EIO);
+            }
+            let ino = u64::from_le_bytes(recs[at..at + 8].try_into().unwrap());
+            let kind = recs[at + 18];
+            let name_start = at + sys::LINUX_DIRENT_HDR;
+            let name_end = recs[name_start..at + reclen]
+                .iter()
+                .position(|&b| b == 0)
+                .map(|p| name_start + p)
+                .unwrap_or(at + reclen);
+            let name = recs[name_start..name_end].to_vec();
+            // The layer's own metadata file is not part of the guest's view.
+            if !(self.writable && name == META_FILE) {
+                out.push(DirEnt { name, kind, ino });
+            }
+            at += reclen;
+        }
+        Ok(out)
+    }
+
+    fn open(&self, path: &[u8], flags: u32, mode: u32) -> Result<Box<dyn FileHandle>, LErr> {
+        if u64::from(flags) & MUTATING_OPEN_MASK != 0 {
+            self.require_writable()?;
+        }
+        let mut buf = [0u8; HOST_PATH_BUF];
+        let n = self.host_path(path, &mut buf)?;
+        let fd = sys::open_at(sys::AT_FDCWD, &buf[..=n], host_open_flags(u64::from(flags)), mode as i32)
+            .map_err(linux_errno)?;
+        if flags & LINUX_O_CREAT as u32 != 0 {
+            // Recreating a path removes its tombstone.
+            self.clear_tombstone(path)?;
+        }
+        Ok(Box::new(DiskHandle { fd }))
+    }
+
+    fn tombstoned(&self, path: &[u8]) -> bool {
+        if !self.writable {
+            return false;
+        }
+        self.tombstones.lock().unwrap_or_else(|e| e.into_inner()).contains(path)
+    }
+
+    fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), LErr> {
+        self.require_writable()?;
+        let mut buf = [0u8; HOST_PATH_BUF];
+        let n = self.host_path(path, &mut buf)?;
+        sys::mkdir_at(sys::AT_FDCWD, &buf[..=n], mode as u16).map_err(linux_errno)?;
+        self.clear_tombstone(path)
+    }
+
+    fn unlink(&self, path: &[u8], dir: bool) -> Result<(), LErr> {
+        self.require_writable()?;
+        let mut buf = [0u8; HOST_PATH_BUF];
+        let n = self.host_path(path, &mut buf)?;
+        let flag = if dir { sys::AT_REMOVEDIR } else { 0 };
+        match sys::unlink_at(sys::AT_FDCWD, &buf[..=n], flag) {
+            Ok(()) => {}
+            // ENOENT means the entry lives only in a lower layer: the tombstone is the deletion.
+            Err(e) if linux_errno(e) == LINUX_ENOENT => {}
+            Err(e) => return Err(linux_errno(e)),
+        }
+        self.add_tombstone(path)
+    }
+
+    fn rename(&self, old: &[u8], new: &[u8]) -> Result<(), LErr> {
+        self.require_writable()?;
+        let mut buf = [0u8; HOST_PATH_BUF];
+        let n_old = self.host_path(old, &mut buf)?;
+        let old_host = buf[..=n_old].to_vec();
+        let n_new = self.host_path(new, &mut buf)?;
+        sys::rename_at(sys::AT_FDCWD, &old_host, sys::AT_FDCWD, &buf[..=n_new])
+            .map_err(linux_errno)?;
+        self.add_tombstone(old)?;
+        self.clear_tombstone(new)
+    }
+
+    fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), LErr> {
+        self.require_writable()?;
+        if target.len() > GUEST_PATH_MAX {
+            return Err(LINUX_ENAMETOOLONG);
+        }
+        let mut tbuf = [0u8; GUEST_PATH_MAX + 1];
+        tbuf[..target.len()].copy_from_slice(target);
+        let mut buf = [0u8; HOST_PATH_BUF];
+        let n = self.host_path(path, &mut buf)?;
+        sys::symlink_at(&tbuf[..=target.len()], sys::AT_FDCWD, &buf[..=n]).map_err(linux_errno)?;
+        self.clear_tombstone(path)
+    }
+
+    fn link(&self, old: &[u8], new: &[u8]) -> Result<(), LErr> {
+        self.require_writable()?;
+        let mut buf = [0u8; HOST_PATH_BUF];
+        let n_old = self.host_path(old, &mut buf)?;
+        let old_host = buf[..=n_old].to_vec();
+        let n_new = self.host_path(new, &mut buf)?;
+        sys::link_at(sys::AT_FDCWD, &old_host, sys::AT_FDCWD, &buf[..=n_new], 0)
+            .map_err(linux_errno)?;
+        self.clear_tombstone(new)
+    }
+
+    fn set_attr(&self, path: &[u8], attr: &SetAttr) -> Result<(), LErr> {
+        self.require_writable()?;
+        let mut buf = [0u8; HOST_PATH_BUF];
+        let n = self.host_path(path, &mut buf)?;
+        let host = &buf[..=n];
+        if let Some(mode) = attr.mode {
+            sys::fchmodat_path(sys::AT_FDCWD, host, mode as u16, 0).map_err(linux_errno)?;
+        }
+        if attr.uid.is_some() || attr.gid.is_some() {
+            let uid = attr.uid.unwrap_or(ID_UNCHANGED);
+            let gid = attr.gid.unwrap_or(ID_UNCHANGED);
+            sys::fchownat_path(sys::AT_FDCWD, host, uid, gid, 0).map_err(linux_errno)?;
+        }
+        if let Some(size) = attr.size {
+            let fd = sys::open_at(sys::AT_FDCWD, host, sys::O_WRONLY, 0).map_err(linux_errno)?;
+            let r = sys::ftruncate_fd(fd, size as i64).map_err(linux_errno);
+            let _ = sys::close_fd(fd);
+            r?;
+        }
+        if attr.atime.is_some() || attr.mtime.is_some() {
+            let cur = sys::fstatat_path(sys::AT_FDCWD, host).map_err(linux_errno)?;
+            let times = [
+                sys::Timespec { tv_sec: attr.atime.unwrap_or(cur.st_atimespec.tv_sec), tv_nsec: 0 },
+                sys::Timespec { tv_sec: attr.mtime.unwrap_or(cur.st_mtimespec.tv_sec), tv_nsec: 0 },
+            ];
+            sys::utimensat_path(sys::AT_FDCWD, host, &times, 0).map_err(linux_errno)?;
+        }
+        Ok(())
+    }
+}
+
+/// An open file on a disk layer: a host fd behind the [`FileHandle`] trait.
+struct DiskHandle {
+    fd: i32,
+}
+
+impl FileHandle for DiskHandle {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, LErr> {
+        sys::read_fd(self.fd, buf).map_err(linux_errno)
+    }
+    fn write(&mut self, buf: &[u8]) -> Result<usize, LErr> {
+        sys::write_fd(self.fd, buf).map_err(linux_errno)
+    }
+    fn lseek(&mut self, off: i64, whence: i32) -> Result<u64, LErr> {
+        // Linux and Darwin number SEEK_SET/CUR/END the same (0/1/2).
+        sys::lseek_fd(self.fd, off, whence).map(|p| p as u64).map_err(linux_errno)
+    }
+    fn stat(&self) -> Result<LayerStat, LErr> {
+        sys::fstat_fd(self.fd).map(|st| layer_stat(&st)).map_err(linux_errno)
+    }
+}
+
+impl Drop for DiskHandle {
+    fn drop(&mut self) {
+        let _ = sys::close_fd(self.fd);
+    }
+}
+
+/// Darwin's `struct stat` to the layer's Linux-shaped one. The S_IFMT/S_IF* values are the same
+/// on both systems, so `st_mode` passes through with its type bits.
+fn layer_stat(st: &sys::DarwinStat) -> LayerStat {
+    LayerStat {
+        mode: u32::from(st.st_mode),
+        size: st.st_size.max(0) as u64,
+        ino: st.st_ino,
+        nlink: u32::from(st.st_nlink),
+        uid: st.st_uid,
+        gid: st.st_gid,
+        atime: st.st_atimespec.tv_sec,
+        mtime: st.st_mtimespec.tv_sec,
+        ctime: st.st_ctimespec.tv_sec,
+        rdev: st.st_rdev as u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Overlay tombstones: `.cold.meta.json` at the RW layer's root.
+// ---------------------------------------------------------------------------
+
+/// The tombstone file at an RW layer's root, and its atomic-write temp name.
+const META_FILE: &[u8] = b".cold.meta.json";
+const META_TMP_FILE: &[u8] = b".cold.meta.json.tmp";
+/// The JSON object's keys and the only format version this parser accepts. Future formats add
+/// fields under a new `version`; refusing them loudly is what makes the field meaningful.
+const META_KEY_VERSION: &[u8] = b"version";
+const META_KEY_TOMBSTONES: &[u8] = b"tombstones";
+const META_VERSION: u64 = 1;
+
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+fn meta_path(base: &[u8], name: &[u8]) -> PathBuf {
+    PathBuf::from(OsStr::from_bytes(base)).join(OsStr::from_bytes(name))
+}
+
+/// Load the tombstone set of the RW layer rooted at `base`. Missing file = empty set; a corrupt
+/// file is a loud error, never silently ignored.
+fn load_tombstones(base: &[u8]) -> Result<BTreeSet<Vec<u8>>, String> {
+    let path = meta_path(base, META_FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    meta_from_json(&bytes).map_err(|e| format!("corrupt {}: {e}", path.display()))
+}
+
+/// Persist the set atomically: write the temp file, then rename over the real one.
+fn save_tombstones(base: &[u8], set: &BTreeSet<Vec<u8>>) -> Result<(), String> {
+    let tmp = meta_path(base, META_TMP_FILE);
+    let dst = meta_path(base, META_FILE);
+    std::fs::write(&tmp, meta_to_json(set)).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &dst).map_err(|e| format!("cannot rename {} to {}: {e}", tmp.display(), dst.display()))?;
+    Ok(())
+}
+
+/// Serialize the set as `{"version":1,"tombstones":["/a/b",...]}`, sorted (the set's order).
+fn meta_to_json(set: &BTreeSet<Vec<u8>>) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"{\"");
+    out.extend_from_slice(META_KEY_VERSION);
+    out.extend_from_slice(b"\":");
+    out.extend_from_slice(META_VERSION.to_string().as_bytes());
+    out.extend_from_slice(b",\"");
+    out.extend_from_slice(META_KEY_TOMBSTONES);
+    out.extend_from_slice(b"\":[");
+    let mut first = true;
+    for path in set {
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        json_escape(&mut out, path);
+    }
+    out.extend_from_slice(b"]}");
+    out
+}
+
+/// Append `s` as a JSON string. Bytes >= 0x20 pass through raw (UTF-8 is valid in JSON strings);
+/// `"`, `\` and the C0 controls are escaped.
+fn json_escape(out: &mut Vec<u8>, s: &[u8]) {
+    out.push(b'"');
+    for &b in s {
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            b if b < 0x20 => {
+                out.extend_from_slice(b"\\u00");
+                out.push(HEX_DIGITS[(b >> 4) as usize]);
+                out.push(HEX_DIGITS[(b & 0xf) as usize]);
+            }
+            _ => out.push(b),
+        }
+    }
+    out.push(b'"');
+}
+
+/// Parse exactly the shape `meta_to_json` writes. Anything else — wrong version, unknown field,
+/// trailing bytes, bad escape — is an error.
+fn meta_from_json(bytes: &[u8]) -> Result<BTreeSet<Vec<u8>>, String> {
+    let mut r = JsonReader::new(bytes);
+    r.skip_ws();
+    r.expect(b'{')?;
+    let mut version = None;
+    let mut tombstones = None;
+    r.skip_ws();
+    if r.peek() == Some(b'}') {
+        r.at += 1;
+    } else {
+        loop {
+            r.skip_ws();
+            let key = r.parse_string()?;
+            r.skip_ws();
+            r.expect(b':')?;
+            r.skip_ws();
+            if key == META_KEY_VERSION {
+                version = Some(r.parse_u64()?);
+            } else if key == META_KEY_TOMBSTONES {
+                tombstones = Some(r.parse_string_array()?);
+            } else {
+                return Err(format!("unsupported field \"{}\"", String::from_utf8_lossy(&key)));
+            }
+            r.skip_ws();
+            match r.next() {
+                Some(b',') => continue,
+                Some(b'}') => break,
+                _ => return Err(format!("expected ',' or '}}' at byte {}", r.at)),
+            }
+        }
+    }
+    r.skip_ws();
+    if r.at != bytes.len() {
+        return Err(format!("trailing bytes at byte {}", r.at));
+    }
+    match (version, tombstones) {
+        (Some(META_VERSION), Some(paths)) => Ok(paths.into_iter().collect()),
+        (Some(v), _) => Err(format!("unsupported tombstone file version {v}")),
+        (None, _) => Err("missing \"version\" field".into()),
+    }
+}
+
+/// A minimal cursor over the JSON bytes: just enough for the tombstone file's shape.
+struct JsonReader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> JsonReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        JsonReader { bytes, at: 0 }
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.bytes.get(self.at), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.at += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.at).copied()
+    }
+
+    fn next(&mut self) -> Option<u8> {
+        let b = self.peek();
+        if b.is_some() {
+            self.at += 1;
+        }
+        b
+    }
+
+    fn expect(&mut self, b: u8) -> Result<(), String> {
+        match self.next() {
+            Some(c) if c == b => Ok(()),
+            _ => Err(format!("expected {:?} at byte {}", b as char, self.at)),
+        }
+    }
+
+    fn parse_u64(&mut self) -> Result<u64, String> {
+        let start = self.at;
+        let mut v: u64 = 0;
+        while let Some(d) = self.peek().filter(|b| b.is_ascii_digit()) {
+            v = v
+                .checked_mul(10)
+                .and_then(|v| v.checked_add(u64::from(d - b'0')))
+                .ok_or_else(|| format!("number overflow at byte {}", self.at))?;
+            self.at += 1;
+        }
+        if self.at == start {
+            Err(format!("expected a number at byte {}", self.at))
+        } else {
+            Ok(v)
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, String> {
+        let mut v: u16 = 0;
+        for _ in 0..4 {
+            let d = self.next().ok_or_else(|| format!("truncated \\u at byte {}", self.at))?;
+            let d = (d as char).to_digit(16).ok_or_else(|| format!("bad hex digit at byte {}", self.at))?;
+            v = v * 16 + d as u16;
+        }
+        Ok(v)
+    }
+
+    fn parse_string(&mut self) -> Result<Vec<u8>, String> {
+        self.expect(b'"')?;
+        let mut out = Vec::new();
+        loop {
+            match self.next() {
+                None => return Err(format!("unterminated string at byte {}", self.at)),
+                Some(b'"') => return Ok(out),
+                Some(b'\\') => match self.next() {
+                    Some(b'"') => out.push(b'"'),
+                    Some(b'\\') => out.push(b'\\'),
+                    Some(b'/') => out.push(b'/'),
+                    Some(b'b') => out.push(0x08),
+                    Some(b'f') => out.push(0x0c),
+                    Some(b'n') => out.push(b'\n'),
+                    Some(b'r') => out.push(b'\r'),
+                    Some(b't') => out.push(b'\t'),
+                    Some(b'u') => {
+                        let hi = self.parse_hex4()?;
+                        let cp = if (0xd800..0xdc00).contains(&hi) {
+                            self.expect(b'\\')?;
+                            self.expect(b'u')?;
+                            let lo = self.parse_hex4()?;
+                            if !(0xdc00..0xe000).contains(&lo) {
+                                return Err(format!("bad surrogate pair at byte {}", self.at));
+                            }
+                            0x1_0000 + ((u32::from(hi) - 0xd800) << 10) + (u32::from(lo) - 0xdc00)
+                        } else if (0xdc00..0xe000).contains(&hi) {
+                            return Err(format!("lone surrogate at byte {}", self.at));
+                        } else {
+                            u32::from(hi)
+                        };
+                        let c = char::from_u32(cp)
+                            .ok_or_else(|| format!("bad code point at byte {}", self.at))?;
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                    }
+                    _ => return Err(format!("bad escape at byte {}", self.at)),
+                },
+                Some(b) if b < 0x20 => {
+                    return Err(format!("raw control byte {b:#x} at byte {}", self.at))
+                }
+                Some(b) => out.push(b),
+            }
+        }
+    }
+
+    fn parse_string_array(&mut self) -> Result<Vec<Vec<u8>>, String> {
+        self.expect(b'[')?;
+        let mut out = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.at += 1;
+            return Ok(out);
+        }
+        loop {
+            self.skip_ws();
+            out.push(self.parse_string()?);
+            self.skip_ws();
+            match self.next() {
+                Some(b',') => continue,
+                Some(b']') => return Ok(out),
+                _ => return Err(format!("expected ',' or ']' at byte {}", self.at)),
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The `--layer SPEC` parser.
+// ---------------------------------------------------------------------------
+
+/// One `--layer SPEC`, parsed by [`parse_layer_spec`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LayerSpec {
+    /// `proc`: the synthetic /proc layer (wave 3).
+    Proc,
+    /// `dir:PATH[:ro|:rw]` (default ro): a host directory layer.
+    Dir { path: Vec<u8>, writable: bool },
+    /// `overlay:BASE:RW`: a read-only base with an RW upper carrying the tombstones.
+    Overlay { base: Vec<u8>, rw: Vec<u8> },
+    /// `9p:unix:SOCK[:ro|:rw]` (default rw): a 9P2000.L client layer over a unix socket (wave 5).
+    NinePUnix { socket: Vec<u8>, writable: bool },
+    /// `9p:tcp:HOST:PORT[:ro|:rw]` (default rw): the same over TCP (wave 5).
+    NinePTcp { host: Vec<u8>, port: u16, writable: bool },
+}
+
+const SCHEME_PROC: &str = "proc";
+const SCHEME_DIR: &str = "dir:";
+const SCHEME_OVERLAY: &str = "overlay:";
+const SCHEME_9P_UNIX: &str = "9p:unix:";
+const SCHEME_9P_TCP: &str = "9p:tcp:";
+const SUFFIX_RO: &str = ":ro";
+const SUFFIX_RW: &str = ":rw";
+const SPEC_USAGE: &str = "expected `proc` | `dir:PATH[:ro|:rw]` | `overlay:BASE:RW` | \
+    `9p:unix:SOCK[:ro|:rw]` | `9p:tcp:HOST:PORT[:ro|:rw]`";
+
+/// Parse one `--layer` spec. A path may contain `:`; only a *trailing* `:ro`/`:rw` is an access
+/// suffix.
+pub fn parse_layer_spec(spec: &str) -> Result<LayerSpec, String> {
+    if spec == SCHEME_PROC {
+        return Ok(LayerSpec::Proc);
+    }
+    if let Some(rest) = spec.strip_prefix(SCHEME_DIR) {
+        let (path, writable) = split_access_suffix(rest, false);
+        if path.is_empty() {
+            return Err(format!("dir layer needs a path: {spec:?} ({SPEC_USAGE})"));
+        }
+        return Ok(LayerSpec::Dir { path: path.as_bytes().to_vec(), writable });
+    }
+    if let Some(rest) = spec.strip_prefix(SCHEME_OVERLAY) {
+        // The first ':' separates BASE from RW, so BASE may not contain one; RW may.
+        let mut parts = rest.splitn(2, ':');
+        let (Some(base), Some(rw)) = (parts.next(), parts.next()) else {
+            return Err(format!("overlay needs BASE:RW: {spec:?} ({SPEC_USAGE})"));
+        };
+        if base.is_empty() || rw.is_empty() {
+            return Err(format!("overlay needs non-empty BASE and RW: {spec:?} ({SPEC_USAGE})"));
+        }
+        return Ok(LayerSpec::Overlay {
+            base: base.as_bytes().to_vec(),
+            rw: rw.as_bytes().to_vec(),
+        });
+    }
+    if let Some(rest) = spec.strip_prefix(SCHEME_9P_UNIX) {
+        let (socket, writable) = split_access_suffix(rest, true);
+        if socket.is_empty() {
+            return Err(format!("9p:unix needs a socket path: {spec:?} ({SPEC_USAGE})"));
+        }
+        return Ok(LayerSpec::NinePUnix { socket: socket.as_bytes().to_vec(), writable });
+    }
+    if let Some(rest) = spec.strip_prefix(SCHEME_9P_TCP) {
+        let (host_port, writable) = split_access_suffix(rest, true);
+        let mut parts = host_port.rsplitn(2, ':');
+        let (Some(port), Some(host)) = (parts.next(), parts.next()) else {
+            return Err(format!("9p:tcp needs HOST:PORT: {spec:?} ({SPEC_USAGE})"));
+        };
+        let port: u16 =
+            port.parse().map_err(|_| format!("9p:tcp port is not a u16: {spec:?}"))?;
+        if host.is_empty() {
+            return Err(format!("9p:tcp needs a host: {spec:?} ({SPEC_USAGE})"));
+        }
+        return Ok(LayerSpec::NinePTcp { host: host.as_bytes().to_vec(), port, writable });
+    }
+    Err(format!("unknown layer spec {spec:?} ({SPEC_USAGE})"))
+}
+
+/// Split a trailing `:ro`/`:rw` off `s`; `default_writable` applies when there is none.
+fn split_access_suffix(s: &str, default_writable: bool) -> (&str, bool) {
+    if let Some(p) = s.strip_suffix(SUFFIX_RO) {
+        (p, false)
+    } else if let Some(p) = s.strip_suffix(SUFFIX_RW) {
+        (p, true)
+    } else {
+        (s, default_writable)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared-constant duplication, removed in wave 2: `runtime::syscall` is a private module, so its
+// `pub(crate) fn host_open_flags` / `linux_errno` and `runtime::fs`'s `canonical` /
+// `next_component` are not importable from the crate root. Wave 2 re-exports them from `runtime`
+// and these copies go away.
+// ---------------------------------------------------------------------------
+
+/// Darwin's `errno` numbers are not Linux's; only the differing ones are translated.
+fn linux_errno(host: i32) -> LErr {
+    match host {
+        DARWIN_EAGAIN => LINUX_EAGAIN,
+        DARWIN_ELOOP => LINUX_ELOOP,
+        DARWIN_ENAMETOOLONG => LINUX_ENAMETOOLONG,
+        DARWIN_ENOSYS => LINUX_ENOSYS,
+        DARWIN_ENOTEMPTY => LINUX_ENOTEMPTY,
+        DARWIN_EOVERFLOW => LINUX_EOVERFLOW,
+        DARWIN_EDQUOT => LINUX_EDQUOT,
+        DARWIN_ESTALE => LINUX_ESTALE,
+        other => other as u64,
+    }
+}
+
+/// Linux `O_*` bits to Darwin's, translated by name: the two agree on nothing but `O_RDONLY`.
+fn host_open_flags(flags: u64) -> i32 {
+    let mut out = match flags & LINUX_O_ACCMODE {
+        LINUX_O_WRONLY => sys::O_WRONLY,
+        LINUX_O_RDWR => sys::O_RDWR,
+        _ => sys::O_RDONLY,
+    };
+    for (linux, darwin) in [
+        (LINUX_O_CREAT, sys::O_CREAT),
+        (LINUX_O_EXCL, sys::O_EXCL),
+        (LINUX_O_TRUNC, sys::O_TRUNC),
+        (LINUX_O_APPEND, sys::O_APPEND),
+        (LINUX_O_NONBLOCK, sys::O_NONBLOCK),
+        (LINUX_O_DIRECTORY, sys::O_DIRECTORY),
+        (LINUX_O_NOFOLLOW, sys::O_NOFOLLOW),
+        (LINUX_O_CLOEXEC, sys::O_CLOEXEC),
+    ] {
+        if flags & linux != 0 {
+            out |= darwin;
+        }
+    }
+    out
+}
+
+/// The next `/`-separated component of `path` from `*at`, or `None` at the end.
+fn next_component<'a>(path: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
+    while *at < path.len() && path[*at] == b'/' {
+        *at += 1;
+    }
+    if *at >= path.len() {
+        return None;
+    }
+    let start = *at;
+    while *at < path.len() && path[*at] != b'/' {
+        *at += 1;
+    }
+    Some(&path[start..*at])
+}
+
+/// The base with every symlink resolved, or as given if it cannot be; a relative base is joined
+/// onto the host's cwd first, so the result is always absolute.
+fn canonical_base(base: &[u8]) -> Vec<u8> {
+    let given = trim_slashes(base);
+    let path = std::path::Path::new(OsStr::from_bytes(given));
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")).join(path)
+    };
+    match std::fs::canonicalize(&path) {
+        Ok(p) => trim_slashes(p.as_os_str().as_bytes()).to_vec(),
+        Err(_) => trim_slashes(path.as_os_str().as_bytes()).to_vec(),
+    }
+}
+
+fn trim_slashes(path: &[u8]) -> &[u8] {
+    let mut end = path.len();
+    while end > 1 && path[end - 1] == b'/' {
+        end -= 1;
+    }
+    &path[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Linux `d_type` for a regular file.
+    const DT_REG: u8 = 8;
+
+    /// A unique temp dir per test: pid + tag, removed first so reruns are deterministic.
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cold-layer-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn spec(s: &str) -> LayerSpec {
+        parse_layer_spec(s).expect("spec parses")
+    }
+
+    /// An overlay stack over fresh temp dirs, with `base/etc/motd` in the RO base.
+    struct Overlay {
+        root: PathBuf,
+        base: PathBuf,
+        rw: PathBuf,
+        stack: LayerStack,
+    }
+
+    impl Overlay {
+        fn new(tag: &str) -> Overlay {
+            let root = temp_root(tag);
+            let base = root.join("base");
+            let rw = root.join("rw");
+            std::fs::create_dir_all(base.join("etc")).expect("base/etc");
+            // The RW upper needs the same parent dirs: O_CREAT/mkdir do not create them.
+            std::fs::create_dir_all(rw.join("etc")).expect("rw/etc");
+            std::fs::write(base.join("etc/motd"), b"base\n").expect("motd");
+            let s = format!("overlay:{}:{}", base.display(), rw.display());
+            let stack = LayerStack::from_specs(&[spec(&s)]).expect("overlay stack");
+            Overlay { root, base, rw, stack }
+        }
+    }
+
+    impl Drop for Overlay {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    // ---- tombstone JSON ----
+
+    #[test]
+    fn tombstone_json_pins_the_documented_shape() {
+        let mut set = BTreeSet::new();
+        set.insert(b"/a/b".to_vec());
+        assert_eq!(meta_to_json(&set), br#"{"version":1,"tombstones":["/a/b"]}"#.to_vec());
+        assert_eq!(meta_from_json(br#"{"version":1,"tombstones":["/a/b"]}"#).unwrap(), set);
+        assert!(meta_from_json(br#"{"version":1,"tombstones":[]}"#).unwrap().is_empty());
+    }
+
+    #[test]
+    fn tombstone_json_round_trips_weird_paths() {
+        let paths: Vec<Vec<u8>> = vec![
+            b"/a b".to_vec(),
+            b"/quo\"te".to_vec(),
+            b"/back\\slash".to_vec(),
+            b"/slash/inside".to_vec(),
+            "/üñí/😀".as_bytes().to_vec(),
+            b"/ctrl\x01\x1f\x7f".to_vec(),
+            b"/".to_vec(),
+            b"/deep/nested/path".to_vec(),
+        ];
+        let set: BTreeSet<Vec<u8>> = paths.into_iter().collect();
+        let json = meta_to_json(&set);
+        let text = String::from_utf8_lossy(&json);
+        assert!(text.contains("\\\""), "{text}");
+        assert!(text.contains("\\\\"), "{text}");
+        assert!(text.contains("\\u0001"), "{text}");
+        assert_eq!(meta_from_json(&json).unwrap(), set);
+    }
+
+    #[test]
+    fn tombstone_json_fails_loudly_on_garbage() {
+        let bads: [&[u8]; 13] = [
+            b"",
+            b"{",
+            b"{\"version\":2,\"tombstones\":[]}",
+            b"{\"tombstones\":[]}",
+            b"{\"version\":1}",
+            b"{\"version\":1,\"tombstones\":[]}x",
+            b"{\"version\":1,\"tombstones\":[\"/a\"],\"extra\":1}",
+            b"{\"version\":1,\"tombstones\":[\"\\q\"]}",
+            b"{\"version\":1,\"tombstones\":[\"/a]",
+            b"{\"version\":1,\"tombstones\":[\"\\ud800\"]}",
+            b"{\"version\":1,\"tombstones\":[1]}",
+            b"{\"version\":\"1\",\"tombstones\":[]}",
+            b"{\"version\":1,\"tombstones\":[\"raw\x01\"]}",
+        ];
+        for bad in bads {
+            assert!(meta_from_json(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    // ---- the spec parser ----
+
+    #[test]
+    fn spec_parser_accepts_every_scheme() {
+        assert_eq!(spec("proc"), LayerSpec::Proc);
+        assert_eq!(spec("dir:/x"), LayerSpec::Dir { path: b"/x".to_vec(), writable: false });
+        assert_eq!(spec("dir:/x:ro"), LayerSpec::Dir { path: b"/x".to_vec(), writable: false });
+        assert_eq!(spec("dir:/x:rw"), LayerSpec::Dir { path: b"/x".to_vec(), writable: true });
+        // A ':' inside the path is not a suffix; only a trailing :ro/:rw is.
+        assert_eq!(spec("dir:/a:b:rw"), LayerSpec::Dir { path: b"/a:b".to_vec(), writable: true });
+        assert_eq!(spec("dir:/a:b"), LayerSpec::Dir { path: b"/a:b".to_vec(), writable: false });
+        assert_eq!(
+            spec("overlay:/base:/rw"),
+            LayerSpec::Overlay { base: b"/base".to_vec(), rw: b"/rw".to_vec() }
+        );
+        assert_eq!(
+            spec("9p:unix:/sock"),
+            LayerSpec::NinePUnix { socket: b"/sock".to_vec(), writable: true }
+        );
+        assert_eq!(
+            spec("9p:unix:/sock:ro"),
+            LayerSpec::NinePUnix { socket: b"/sock".to_vec(), writable: false }
+        );
+        assert_eq!(
+            spec("9p:tcp:example.com:564"),
+            LayerSpec::NinePTcp { host: b"example.com".to_vec(), port: 564, writable: true }
+        );
+        assert_eq!(
+            spec("9p:tcp:example.com:564:rw"),
+            LayerSpec::NinePTcp { host: b"example.com".to_vec(), port: 564, writable: true }
+        );
+    }
+
+    #[test]
+    fn spec_parser_rejects_garbage() {
+        for bad in [
+            "",
+            "foo",
+            "proc:x",
+            "dir:",
+            "overlay:",
+            "overlay:/a",
+            "overlay::/rw",
+            "9p:unix:",
+            "9p:tcp:",
+            "9p:tcp:h",
+            "9p:tcp:h:zz",
+            "9p:foo:/x",
+        ] {
+            assert!(parse_layer_spec(bad).is_err(), "{bad:?}");
+        }
+        assert!(parse_layer_spec("foo").unwrap_err().contains("proc"));
+    }
+
+    #[test]
+    fn from_specs_builds_disk_stacks_and_defers_proc_and_9p() {
+        let root = temp_root("from-specs");
+        let d = root.join("d");
+        std::fs::create_dir_all(&d).expect("d");
+        let stack = LayerStack::from_specs(&[spec(&format!("dir:{}:rw", d.display()))])
+            .expect("dir stack");
+        assert_eq!(stack.layers().len(), 1);
+        assert!(stack.layers()[0].writable());
+
+        let base = root.join("b");
+        let rw = root.join("r");
+        std::fs::create_dir_all(&base).expect("b");
+        std::fs::create_dir_all(&rw).expect("r");
+        let stack =
+            LayerStack::from_specs(&[spec(&format!("overlay:{}:{}", base.display(), rw.display()))])
+                .expect("overlay stack");
+        assert_eq!(stack.layers().len(), 2);
+        assert!(stack.layers()[0].writable(), "the RW upper is on top");
+        assert!(!stack.layers()[1].writable());
+
+        let e = LayerStack::from_specs(&[LayerSpec::Proc]).err().expect("proc must fail");
+        assert!(e.contains("wave 3"), "{e}");
+        let e = LayerStack::from_specs(&[spec("9p:unix:/nope")]).err().expect("9p must fail");
+        assert!(e.contains("wave 5"), "{e}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---- overlay behavior ----
+
+    #[test]
+    fn overlay_base_hit_write_routing_and_tombstones() {
+        let ov = Overlay::new("lookup");
+        // A base hit comes through the stack.
+        let st = ov.stack.stat(b"/etc/motd", true).expect("base hit");
+        assert_eq!(st.size, 5);
+        assert_eq!(st.mode & u32::from(sys::S_IFMT), u32::from(sys::S_IFREG));
+
+        // A mutating open lands in the RW layer only.
+        {
+            let mut h =
+                ov.stack.open(b"/etc/new", (LINUX_O_CREAT | LINUX_O_WRONLY) as u32, 0o644).unwrap();
+            h.write(b"hello").expect("write");
+        }
+        assert!(ov.rw.join("etc/new").exists());
+        assert!(!ov.base.join("etc/new").exists());
+        assert_eq!(ov.stack.stat(b"/etc/new", true).unwrap().size, 5);
+
+        // Unlinking a base-only file records a tombstone and never touches the base.
+        ov.stack.unlink(b"/etc/motd", false).expect("unlink");
+        assert_eq!(ov.stack.stat(b"/etc/motd", true), Err(LINUX_ENOENT));
+        assert!(ov.base.join("etc/motd").exists(), "the base file survives");
+        let meta = std::fs::read(ov.rw.join(OsStr::from_bytes(META_FILE))).expect("meta file");
+        assert!(meta_from_json(&meta).expect("meta parses").contains(&b"/etc/motd"[..]));
+
+        // The tombstone survives a reopen and hides the path from readlink too.
+        let reopened = DiskLayer::new(ov.rw.as_os_str().as_bytes(), true).expect("reopen");
+        assert!(reopened.tombstoned(b"/etc/motd"));
+        let mut buf = [0u8; 256];
+        assert_eq!(ov.stack.readlink(b"/etc/motd", &mut buf), Err(LINUX_ENOENT));
+
+        // Recreating the path removes the tombstone.
+        {
+            let mut h =
+                ov.stack.open(b"/etc/motd", (LINUX_O_CREAT | LINUX_O_WRONLY) as u32, 0o644).unwrap();
+            h.write(b"new\n").unwrap();
+        }
+        assert_eq!(ov.stack.stat(b"/etc/motd", true).unwrap().size, 4);
+        let meta = std::fs::read(ov.rw.join(OsStr::from_bytes(META_FILE))).unwrap();
+        assert!(meta_from_json(&meta).unwrap().is_empty());
+
+        // Rename tombstones the source and moves within the RW layer.
+        ov.stack.rename(b"/etc/new", b"/etc/renamed").expect("rename");
+        assert!(ov.rw.join("etc/renamed").exists());
+        assert!(!ov.rw.join("etc/new").exists());
+        assert_eq!(ov.stack.stat(b"/etc/new", true), Err(LINUX_ENOENT));
+        assert_eq!(ov.stack.stat(b"/etc/renamed", true).unwrap().size, 5);
+    }
+
+    #[test]
+    fn overlay_mutations_route_to_the_rw_layer() {
+        let ov = Overlay::new("route");
+        ov.stack.mkdir(b"/var", 0o755).expect("mkdir /var");
+        ov.stack.mkdir(b"/var/log", 0o755).expect("mkdir /var/log");
+        assert!(ov.rw.join("var/log").is_dir());
+        assert!(!ov.base.join("var/log").exists());
+
+        let mut h =
+            ov.stack.open(b"/var/log/x", (LINUX_O_CREAT | LINUX_O_RDWR) as u32, 0o644).unwrap();
+        h.write(b"xy").unwrap();
+        h.lseek(0, 0).unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(h.read(&mut buf).unwrap(), 2);
+        assert_eq!(&buf[..2], b"xy");
+        assert_eq!(h.stat().unwrap().size, 2);
+    }
+
+    #[test]
+    fn ro_layers_refuse_mutations_with_erofs() {
+        let ov = Overlay::new("ro");
+        let ro = DiskLayer::new(ov.base.as_os_str().as_bytes(), false).unwrap();
+        assert!(!ro.writable());
+        assert!(!ro.tombstoned(b"/anything"));
+        assert_eq!(ro.mkdir(b"/x", 0o755), Err(LINUX_EROFS));
+        assert_eq!(ro.unlink(b"/etc/motd", false), Err(LINUX_EROFS));
+        assert_eq!(ro.rename(b"/a", b"/b"), Err(LINUX_EROFS));
+        assert_eq!(ro.symlink(b"/t", b"/l"), Err(LINUX_EROFS));
+        assert_eq!(ro.link(b"/a", b"/b"), Err(LINUX_EROFS));
+        assert_eq!(ro.set_attr(b"/etc/motd", &SetAttr::default()), Err(LINUX_EROFS));
+        assert_eq!(
+            ro.open(b"/etc/new", (LINUX_O_CREAT | LINUX_O_WRONLY) as u32, 0o644).err(),
+            Some(LINUX_EROFS)
+        );
+
+        // A stack with no writable layer refuses mutations too, but reads still work.
+        let stack = LayerStack::new(vec![Box::new(
+            DiskLayer::new(ov.base.as_os_str().as_bytes(), false).unwrap(),
+        )]);
+        assert_eq!(stack.mkdir(b"/x", 0o755), Err(LINUX_EROFS));
+        assert_eq!(stack.unlink(b"/etc/motd", false), Err(LINUX_EROFS));
+        assert_eq!(
+            stack.open(b"/n", (LINUX_O_CREAT | LINUX_O_WRONLY) as u32, 0o644).err(),
+            Some(LINUX_EROFS)
+        );
+        assert!(stack.stat(b"/etc/motd", true).is_ok());
+    }
+
+    #[test]
+    fn read_dir_filters_the_meta_file_and_readlink_follows_the_stack() {
+        let ov = Overlay::new("dir");
+        std::os::unix::fs::symlink("etc/motd", ov.base.join("link")).expect("symlink");
+        let st = ov.stack.stat(b"/link", false).unwrap();
+        assert_eq!(st.mode & u32::from(sys::S_IFMT), u32::from(sys::S_IFLNK));
+        let mut buf = [0u8; 256];
+        let n = ov.stack.readlink(b"/link", &mut buf).expect("readlink");
+        assert_eq!(&buf[..n], b"etc/motd");
+
+        // read_dir of /etc hits the RW upper first — directories are not merged, so the base's
+        // motd is shadowed — and falls through to the base for a base-only directory.
+        let ents = ov.stack.read_dir(b"/etc").unwrap();
+        assert!(!ents.iter().any(|e| e.name == b"motd"), "{ents:?}");
+        std::fs::create_dir_all(ov.base.join("usr/bin")).expect("base/usr/bin");
+        std::fs::write(ov.base.join("usr/bin/ls"), b"").expect("ls");
+        let ents = ov.stack.read_dir(b"/usr/bin").unwrap();
+        let ls = ents.iter().find(|e| e.name == b"ls").expect("ls listed");
+        assert_eq!(ls.kind, DT_REG);
+
+        // After a deletion the RW root holds only .cold.meta.json, filtered from the listing.
+        ov.stack.unlink(b"/etc/motd", false).unwrap();
+        assert!(ov.rw.join(OsStr::from_bytes(META_FILE)).exists());
+        let ents = ov.stack.read_dir(b"/").unwrap();
+        assert!(!ents.iter().any(|e| e.name == META_FILE), "meta filtered: {ents:?}");
+
+        // A tombstoned directory is ENOENT even though the base has it.
+        ov.stack.unlink(b"/etc", true).unwrap();
+        assert_eq!(ov.stack.read_dir(b"/etc"), Err(LINUX_ENOENT));
+        assert_eq!(ov.stack.stat(b"/etc", true), Err(LINUX_ENOENT));
+    }
+
+    #[test]
+    fn a_corrupt_meta_file_fails_layer_open_loudly() {
+        let root = temp_root("corrupt");
+        let rw = root.join("rw");
+        std::fs::create_dir_all(&rw).expect("rw");
+        std::fs::write(rw.join(OsStr::from_bytes(META_FILE)), b"not json").expect("write garbage");
+        let e = DiskLayer::new(rw.as_os_str().as_bytes(), true).err().expect("corrupt must fail");
+        assert!(e.contains(".cold.meta.json"), "{e}");
+
+        // A missing meta file is an empty set, and a missing root is an error.
+        let rw2 = root.join("rw2");
+        std::fs::create_dir_all(&rw2).expect("rw2");
+        let layer = DiskLayer::new(rw2.as_os_str().as_bytes(), true).unwrap();
+        assert!(!layer.tombstoned(b"/anything"));
+        let e =
+            DiskLayer::new(b"/definitely/not/here-cold", true).err().expect("missing root fails");
+        assert!(e.contains("not a directory"), "{e}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
