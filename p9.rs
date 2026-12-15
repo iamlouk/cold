@@ -1,5 +1,5 @@
 //! The pure 9P2000.L wire codec: message encode/decode only, no I/O and no client or
-//! server logic (those are `p9client.rs`/`p9server.rs` in later waves).
+//! server logic (those live in `p9client.rs`/`p9server.rs`).
 //!
 //! Every message is `[size:4][type:1][tag:2][payload]`, little-endian, and `size` counts
 //! the whole message including its own four bytes — so [`Msg::decode`] returns the consumed
@@ -137,7 +137,8 @@ pub enum P9Error {
     TooManyElems,
 }
 
-/// The size-field guard shared by [`Msg::decode`] and, in later waves, the transport framing.
+/// The size-field guard shared by [`Msg::decode`] and the transport framing in
+/// `p9client.rs`/`p9server.rs`.
 pub fn check_msg_size(size: u32) -> Result<(), P9Error> {
     if size < HEADER_LEN as u32 || size > MAX_MSG {
         Err(P9Error::BadSize)

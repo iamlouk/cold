@@ -132,9 +132,10 @@ a guest with neither — a freestanding image, like the ones cold's own linker
 produces — depends on the loader. Running them for anyone else would run them
 twice, so the rest are counted and left alone.
 
-The rv64 interpreter runs none of them: it has no way to hand the guest a pc
-before `e_entry` and get control back, so the report says "not run on the flat
-path" rather than pretending otherwise.
+The rv64 interpreter runs them too: between `step()`s its register file is fully
+reachable, so `call_interp_fn` points pc at the initialiser with a sentinel return
+address (one past the flat memory, never fetched) and steps until the callee's
+`ret` lands on it. The report says `initialisers: N` on both paths.
 
 **Thread-local storage** (`setup_tls_region`): every module's `PT_TLS` segment
 is copied into one region, and the main thread's pointer is set to its base. The
@@ -236,7 +237,8 @@ its own handler runs, and a jump that left it blocked would stop the guest's nex
 `siglongjmp`'s argument cannot be 0 and 0 is the most common guest exit code.
 
 **File descriptors**: a guest fd is not a host fd. The runtime's fd table maps
-the guest's numbers onto host ones, and 0/1/2 start as `dup`s of the host's own —
+the guest's numbers onto host descriptors or, in a `--layer` stack, open layer
+handles, and 0/1/2 start as `dup`s of the host's own —
 so a guest that closes 1 and reopens it as a file cannot take the loader's
 diagnostics with it, and `close(1)` is harmless. The table is seeded once, by
 `Process::seeded`, which is the only constructor the global ever uses — so there
@@ -648,6 +650,18 @@ cold run sum.elf                                # aarch64, from the header
 `--arch` still exists on `load` and is still checked: an explicit arch that
 disagrees with the header is an error rather than a silent override.
 
+The guest's filesystem is either the legacy view — `--fs-mode
+passthrough|chroot|deny` with `--fs-root DIR` (default passthrough) — or a
+`--layer` stack (repeatable, first = topmost; the two conflict). `cold-9p`
+serves a stack over 9P2000.L:
+
+```sh
+cold run --fs-mode chroot --fs-root /path/to/root examples/hello_musl.elf
+cold run --layer overlay:/path/to/sysroot:/tmp/rw sum.elf   # writes land in /tmp/rw
+cold run --layer proc --layer 9p:unix:/tmp/sock:rw sum.elf
+cold-9p --unix /tmp/sock --layer dir:/srv:ro                # serve /srv read-only
+```
+
 ## Files
 
 ```
@@ -674,10 +688,13 @@ p9server.rs   the sync 9P2000.L server core, generic over Layer (a LayerStack
 cold-9p.rs    the `cold-9p` binary: serve a layer stack over 9P2000.L
 hvf/          the Hypervisor.framework backend: VM, vCPU, guest memory, regs
 runtime/      what runs after: the trap handler and the two halves of the state
-              (mod.rs), the syscall table (syscall.rs), signal delivery
+              (mod.rs), the syscall table (syscall.rs) and its engine seam
+              (engine.rs), the guest's register file (regs.rs), signal delivery
               (signal.rs), clone and the thread handover (thread.rs), dlopen
-              (dlopen.rs), cold's own guest-callable symbols (native.rs), and
-              their unit tests (tests.rs)
+              (dlopen.rs), cold's own guest-callable symbols (native.rs), the
+              fs view (fs.rs: FsView = legacy --fs-mode/--fs-root or a --layer
+              stack), the syscall name table (sysnames.rs), and the unit tests
+              (tests.rs)
 mem.rs        the Mem trait: the process's address space vs the interpreter's
 sys.rs        Darwin FFI: mmap/MAP_JIT/mprotect/signals/sigsetjmp/fd I/O
 tests/lit/    lit + FileCheck suite (run via `cargo test`)
@@ -688,8 +705,8 @@ examples/guest/ freestanding C guest programs (sum, args, brk, badsys, badptr,
               clonerefuse, clonenested, clonesettls, clonedetached, wx, sigfatal,
               init, dtinit, main, lib, weak, weaklib, libfoo, initlib, initmain,
               dynmain, nativemain, libnative, futexwait, futexeagain,
-              futextimeout, futexjoin, futexrequeue, futexbitset, syscalls) plus
-              guest.h, the syscall/constant header they share
+              futextimeout, futexjoin, futexrequeue, futexbitset, poll, statx,
+              fsops, syscalls) plus guest.h, the syscall/constant header they share
 examples/guest/shims_aarch64.s
               the two things C cannot express: `_start` (a C prologue moves sp
               before argc/argv can be read) and `clone` (the child resumes in
@@ -773,8 +790,10 @@ its own FileCheck prefix, so its RUN lines stay independent.
 | `args` | the initial stack: `argc`/`argv`/`envp`/auxv, a huge environment refused, and the host's pid and ids reported to the guest |
 | `syscalls` | `rseq` and `madvise` (what glibc's startup needs), the `mprotect` widening, the clock ids, `poll`, `ioctl` (forwarded requests, `ENOTTY` for the rest), an unknown number, a bad pointer, and a guest `brk` reported as a trap |
 | `fs` | the descriptor table on real files: `openat`/`read`/`write`/`lseek`/`fstat`/`dup`/`close`, the path syscalls, `statx`/`AT_NO_AUTOMOUNT`, and read-only `TCGETS` off a tty and under a pty |
-| `overlay` | the `--layer` stack: `overlay:BASE:RW` mutations routed to the upper, tombstones in `.cold.meta.json`, first-hit `getdents64`, confinement, EROFS on a read-only stack, the CLI conflicts |
-| `sysroot-bins` | the real Debian arm64 binaries chrooted into a copy of the sysroot: the PIEs load past the dynsym gap, the coreutils run to completion natively, the statx/TCGETS trace, and hvf's wc/cat plus the ls instruction abort |
+| `overlay` | the `--layer` stack: `overlay:BASE:RW` mutations routed to the upper (copy-up of base-only files), tombstones in `.cold.meta.json`, cross-layer rename, first-hit `getdents64`, confinement, EROFS on a read-only stack, the CLI conflicts |
+| `proc` | `--layer proc`: the synthetic /proc layer over a disk layer — generated `/proc/version`/`uptime`/`self/cmdline`, table-driven `stat`/`getdents64`, EROFS on a read-only stack, no `/proc` at all without the layer |
+| `p9` | 9P2000.L end to end: `cold-9p` serving a tree (or an overlay) over unix and TCP, guest reads/writes/mutations through the `9p:unix:`/`9p:tcp:` layers, RO refused on both the client and the server side |
+| `sysroot-bins` | the real Debian arm64 binaries chrooted into a copy of the sysroot: the PIEs load past the dynsym gap, the coreutils run to completion natively (statx/TCGETS trace), the binutils as→nm→ld→objdump/readelf pipeline, and wc/cat/ls/grep/sed/sort/tar/vim.tiny under hvf too |
 | `mmap` | `mmap`/`mprotect`/`MAP_FIXED`/`munmap`, and `PROT_EXEC` refused with `EPERM` and a warning |
 | `signals` | a handler runs and the guest carries on; `oldact`; `kill(getpid())`; `SA_RESETHAND`; the action's own `sa_mask`; `SA_SIGINFO`; `SIG_IGN`/`SIG_DFL`; block and unblock; the signals cold refuses; a signal from outside the process, both in guest code and mid-syscall; `sigaltstack`; a signal with no handler taking its default action (`128 + the Darwin number`); a faulting guest |
 | `threads` | `clone` and `clone3`, the child's `x0 == 0` and inherited registers, `CLONE_CHILD_CLEARTID`, `CLONE_CHILD_SETTID`, `CLONE_DETACHED`, `CLONE_SETTLS`, `set_tid_address`, `tgkill`, a thread cloning a thread, every shape cold refuses, and a fault on a worker killing the process |
@@ -787,7 +806,8 @@ its own FileCheck prefix, so its RUN lines stay independent.
 | `dlopen` | load, `dlsym`, call, `dlerror`, `dlclose`, a missing library, a library with its own `DT_NEEDED`, the `RTLD_LOCAL` scope, a handle for a library already loaded, and every mode cold refuses |
 | `fork-exec` | `fork`/`vfork`/`clone3`-as-process, `execve` re-execing cold, a pipe across the exec, and a failed exec |
 | `rv64-link` | the same linker cases on the interpreter's ISA, plus `link-load-rv64` |
-| `rv64-run` | the interpreter: `.bss`, dynamic linking, errno, a guest trap, ifunc, TLS, the thread pointer, an unknown syscall, and the two libc hello worlds |
+| `rv64-run` | the interpreter: `.bss`, dynamic linking with its initialisers run, errno, a guest trap, ifunc, TLS, the thread pointer, an unknown syscall, and the two libc hello worlds |
+| `hvf-ifunc` | ifunc resolvers under `--backend hvf`: IRELATIVE in the executable and an STT_GNU_IFUNC reached through JUMP_SLOT/GLOB_DAT in a library |
 | `busybox-fs` | busybox under `--fs-mode chroot` and `deny`: `cat`, `ls`, `pwd`, symlinks, `..` escapes, `find`, `cd` |
 | `busybox-tools` | the applets over the syscall layer: `cp`, `mv`, `ln -s`, `find`, `tar`, `gzip`, `chmod`, `touch` |
 | `busybox-sh` | `sh` itself: the grammar, expansion, redirection, the exit status, and running another program through `fork` + `execve` |

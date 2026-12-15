@@ -341,8 +341,8 @@ impl Layer for P9ClientLayer {
     }
 
     fn stat(&self, path: &[u8], _follow_last: bool) -> Result<LayerStat, LErr> {
-        // The wire walk follows the last component server-side; a true nofollow lstat is a
-        // wave-4 server-side decision (the client cannot express it).
+        // The wire walk follows the last component server-side; a true nofollow lstat is not
+        // expressible in this codec (there is no Treadlink/lstat-nofollow message in use).
         let mut c = self.lock();
         let fid = walk_path(&mut c, path)?;
         let tag = c.tag();
@@ -448,7 +448,7 @@ impl Layer for P9ClientLayer {
 
     fn open(&self, path: &[u8], flags: u32, _mode: u32) -> Result<Box<dyn FileHandle>, LErr> {
         if flags & LINUX_O_CREAT as u32 != 0 {
-            // p9.rs has no Tlcreate — wave-4 gap.
+            // p9.rs has no Tlcreate — O_CREAT stays ENOSYS.
             return Err(LINUX_ENOSYS);
         }
         let mut c = self.lock();
