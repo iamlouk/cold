@@ -10,10 +10,12 @@
 
 use std::io::{Cursor, Read};
 
-use crate::layer::{DirEnt, FileHandle, Layer, LayerStat, LErr, MUTATING_OPEN_MASK};
+use crate::layer::{
+    DirEnt, FileHandle, Layer, LayerStat, LErr, PathHandle, LINUX_O_PATH, MUTATING_OPEN_MASK,
+};
 use crate::runtime::{
     LINUX_EINVAL, LINUX_EIO, LINUX_EISDIR, LINUX_ENAMETOOLONG, LINUX_ENOENT, LINUX_ENOTDIR,
-    LINUX_EROFS, SEEK_CUR, SEEK_END, SEEK_SET,
+    LINUX_EROFS, LINUX_O_DIRECTORY, LINUX_O_NOFOLLOW, SEEK_CUR, SEEK_END, SEEK_SET,
 };
 use crate::sys;
 
@@ -285,6 +287,16 @@ impl Layer for ProcLayer {
     }
 
     fn open(&self, path: &[u8], flags: u32, _mode: u32) -> Result<Box<dyn FileHandle>, LErr> {
+        if flags & LINUX_O_PATH != 0 {
+            // A path-only descriptor: the entry's stat, no content behind it.
+            let st = self.stat(path, flags & LINUX_O_NOFOLLOW as u32 == 0)?;
+            if flags & LINUX_O_DIRECTORY as u32 != 0
+                && st.mode & u32::from(sys::S_IFMT) != u32::from(sys::S_IFDIR)
+            {
+                return Err(LINUX_ENOTDIR);
+            }
+            return Ok(Box::new(PathHandle::new(st)));
+        }
         if u64::from(flags) & MUTATING_OPEN_MASK != 0 {
             return Err(LINUX_EROFS);
         }
@@ -351,7 +363,7 @@ impl FileHandle for ProcHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::{GUEST_PATH_MAX, LINUX_O_CREAT, LINUX_O_WRONLY};
+    use crate::runtime::{GUEST_PATH_MAX, LINUX_EBADF, LINUX_O_CREAT, LINUX_O_WRONLY};
 
     fn layer() -> ProcLayer {
         ProcLayer::with_identity(b"guest\0arg1\0".to_vec(), b"/guest.elf".to_vec())
@@ -476,6 +488,27 @@ mod tests {
         assert_eq!(&out[..n], &argv0[..]);
         let mut tiny = [0u8; 8];
         assert_eq!(l.readlink(b"/proc/self/exe", &mut tiny), Err(LINUX_ENAMETOOLONG));
+    }
+
+    #[test]
+    fn o_path_opens_a_path_only_handle() {
+        let l = layer();
+        let mut h = l.open(b"/proc/version", LINUX_O_PATH, 0).expect("O_PATH open");
+        assert_eq!(h.stat().unwrap().mode, PROC_FILE_MODE);
+        assert_eq!(h.lseek(0, SEEK_END), Ok(0), "procfs files report size 0");
+        let mut buf = [0u8; 8];
+        assert_eq!(h.read(&mut buf), Err(LINUX_EBADF));
+        assert_eq!(h.write(b"x"), Err(LINUX_EBADF));
+        // O_PATH|O_DIRECTORY on a file is ENOTDIR; on a directory it works.
+        assert_eq!(
+            l.open(b"/proc/version", LINUX_O_PATH | LINUX_O_DIRECTORY as u32, 0).err(),
+            Some(LINUX_ENOTDIR)
+        );
+        l.open(b"/proc", LINUX_O_PATH | LINUX_O_DIRECTORY as u32, 0).unwrap();
+        assert_eq!(l.open(b"/proc/nope", LINUX_O_PATH, 0).err(), Some(LINUX_ENOENT));
+        // Without O_NOFOLLOW the /proc/self/exe link follows out of the table: ENOENT.
+        assert_eq!(l.open(b"/proc/self/exe", LINUX_O_PATH, 0).err(), Some(LINUX_ENOENT));
+        l.open(b"/proc/self/exe", LINUX_O_PATH | LINUX_O_NOFOLLOW as u32, 0).unwrap();
     }
 
     #[test]

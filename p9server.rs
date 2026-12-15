@@ -15,10 +15,14 @@
 //! already return.
 //!
 //! RO enforcement at the protocol boundary (design §3): every mutating message (`Twrite`,
-//! `Tremove`, `Twstat`, `Tmkdir`, `Tsymlink`, `Tlink`, `Trename`, and `Tlopen` with a mutating
-//! access mode) is answered `Rerror(EROFS)` when the served layer is not writable, before any
-//! layer call. Symlink targets are served the c-design §5.2 way: `Tlopen` on a symlink fid
-//! succeeds and `Tread` on it returns the target bytes (what [`crate::p9client`] reads).
+//! `Tremove`, `Twstat`, `Tmkdir`, `Tsymlink`, `Tlink`, `Trename`, `Tlcreate`, and `Tlopen`
+//! with a mutating access mode) is answered `Rerror(EROFS)` when the served layer is not
+//! writable, before any layer call. `Tlcreate` creates through the layer (a served stack
+//! copies up), and `Treadlink` reads the link via the layer's `readlink`, so a served
+//! [`crate::layer::LayerStack`] answers both with its merged/tombstoned view. An `O_PATH`
+//! `Tlopen` is a path-only open: the layer's handle answers EBADF on read/write. Symlink
+//! targets are additionally served the c-design §5.2 way: `Tlopen` on a symlink fid succeeds
+//! and `Tread` on it returns the target bytes.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -27,11 +31,11 @@ use std::os::unix::net::UnixListener;
 use std::sync::Arc;
 use std::thread;
 
-use crate::layer::{FileHandle, Layer, LayerStat, LErr, SetAttr, MODE_PERMS};
+use crate::layer::{FileHandle, Layer, LayerStat, LErr, SetAttr, LINUX_O_PATH, MODE_PERMS};
 use crate::p9::{self, Msg, Qid, Stat};
 use crate::runtime::{
     GUEST_PATH_MAX, LINUX_EBADF, LINUX_EINVAL, LINUX_EPERM, LINUX_EPROTO, LINUX_EROFS,
-    LINUX_ENOSYS, LINUX_O_ACCMODE, LINUX_O_CREAT, LINUX_O_TRUNC,
+    LINUX_ENOSYS, LINUX_O_ACCMODE, LINUX_O_CREAT, LINUX_O_NOFOLLOW, LINUX_O_TRUNC,
 };
 use crate::sys;
 
@@ -274,6 +278,20 @@ impl<L: Layer + 'static> P9Server<L> {
                 }
             }
             Msg::Tlopen { tag, fid, flags } => self.lopen(s, tag, fid, flags),
+            Msg::Tlcreate { tag, fid, name, flags, mode, .. } => {
+                self.tlcreate(s, tag, fid, name, flags, mode)
+            }
+            Msg::Treadlink { tag, fid } => {
+                let path = match s.fid(fid) {
+                    Ok(f) => f.path.clone(),
+                    Err(e) => return rerr(tag, e),
+                };
+                let mut buf = vec![0u8; GUEST_PATH_MAX];
+                match self.layer.readlink(&path, &mut buf) {
+                    Ok(n) => Msg::Rreadlink { tag, target: buf[..n].to_vec() },
+                    Err(e) => rerr(tag, e),
+                }
+            }
             Msg::Tread { tag, fid, offset, count } => self.tread(s, tag, fid, offset, count),
             Msg::Twrite { tag, fid, offset, data } => {
                 if let Err(e) = self.require_rw() {
@@ -473,9 +491,68 @@ impl<L: Layer + 'static> P9Server<L> {
         Msg::Rwalk { tag, qids }
     }
 
+    /// `Tlcreate`: create `name` in the directory `fid` and turn `fid` into the new file,
+    /// opened with `flags`. `O_CREAT` is implicit here, so the open is mutating; on a served
+    /// stack that routes through the stack's copy-up. `O_CREAT` in a plain `Tlopen` is a
+    /// protocol error (EINVAL) — creation is this message's job.
+    fn tlcreate(
+        &self,
+        s: &mut Session,
+        tag: u16,
+        fid: u32,
+        name: Vec<u8>,
+        flags: u32,
+        mode: u32,
+    ) -> Msg {
+        if let Err(e) = self.require_rw() {
+            return rerr(tag, e);
+        }
+        if !valid_name(&name) {
+            return rerr(tag, LINUX_EINVAL);
+        }
+        let dir = match s.fid(fid) {
+            Ok(f) => f.path.clone(),
+            Err(e) => return rerr(tag, e),
+        };
+        let path = join_path(&dir, &name);
+        match self.layer.open(&path, flags | LINUX_O_CREAT as u32, mode & MODE_PERMS) {
+            Ok(handle) => {
+                let st = match self.layer.stat(&path, false) {
+                    Ok(st) => st,
+                    Err(e) => return rerr(tag, e),
+                };
+                s.fids.insert(fid, Fid { path, handle: Some(handle), symlink: false });
+                Msg::Rlcreate { tag, qid: qid_of(&st), iounit: IOUNIT }
+            }
+            Err(e) => rerr(tag, e),
+        }
+    }
+
     fn lopen(&self, s: &mut Session, tag: u16, fid: u32, flags: u32) -> Msg {
+        // O_PATH is a path-only open: not a mutation, and the layer returns a handle whose
+        // read/write answer EBADF (Linux semantics for a path-only descriptor).
+        if flags & LINUX_O_PATH != 0 {
+            let path = match s.fid(fid) {
+                Ok(f) => f.path.clone(),
+                Err(e) => return rerr(tag, e),
+            };
+            return match self.layer.open(&path, flags, 0) {
+                Ok(handle) => {
+                    let st = match self.layer.stat(&path, flags & LINUX_O_NOFOLLOW as u32 == 0) {
+                        Ok(st) => st,
+                        Err(e) => return rerr(tag, e),
+                    };
+                    if let Ok(e) = s.fid_mut(fid) {
+                        e.handle = Some(handle);
+                        e.symlink = false;
+                    }
+                    Msg::Rlopen { tag, qid: qid_of(&st), iounit: IOUNIT }
+                }
+                Err(e) => rerr(tag, e),
+            };
+        }
         // A mutating open (write access, O_CREAT/O_TRUNC) against a RO layer is EROFS at the
-        // boundary; O_CREAT itself is the Tlcreate gap, refused with ENOSYS.
+        // boundary; O_CREAT itself belongs to Tlcreate, so here it is EINVAL.
         let mutating = flags & LINUX_O_ACCMODE as u32 != 0
             || flags & (LINUX_O_CREAT | LINUX_O_TRUNC) as u32 != 0;
         if mutating {
@@ -484,7 +561,7 @@ impl<L: Layer + 'static> P9Server<L> {
             }
         }
         if flags & LINUX_O_CREAT as u32 != 0 {
-            return rerr(tag, LINUX_ENOSYS);
+            return rerr(tag, LINUX_EINVAL);
         }
         let path = match s.fid(fid) {
             Ok(f) => f.path.clone(),
@@ -611,7 +688,7 @@ mod tests {
     use super::*;
     use crate::layer::{DiskLayer, LayerStack};
     use crate::p9::{QTDIR, QTFILE};
-    use crate::runtime::{LINUX_O_RDONLY, LINUX_O_RDWR, LINUX_O_WRONLY};
+    use crate::runtime::{LINUX_EEXIST, LINUX_O_EXCL, LINUX_O_RDONLY, LINUX_O_RDWR, LINUX_O_WRONLY};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
@@ -811,6 +888,93 @@ mod tests {
     }
 
     #[test]
+    fn tlcreate_creates_through_the_layer_and_the_fid_becomes_the_file() {
+        let (_srv, mut c, root) = loopback("lcreate", true);
+        handshake(&mut c);
+        // Clone the root fid first: Tlcreate below consumes fid 0.
+        rpc(&mut c, Msg::Twalk { tag: 1, fid: 0, newfid: 1, names: vec![] });
+        // Tlcreate "new.txt" in the root fid (0): the fid becomes the new file.
+        let r = rpc(&mut c, Msg::Tlcreate {
+            tag: 2,
+            fid: 0,
+            name: b"new.txt".to_vec(),
+            flags: LINUX_O_RDWR as u32,
+            mode: 0o644,
+            gid: u32::MAX,
+        });
+        let Msg::Rlcreate { qid, iounit, .. } = r else { panic!("want Rlcreate, got {r:?}") };
+        assert_eq!(qid.ty, QTFILE);
+        assert_eq!(iounit, IOUNIT);
+        assert!(root.join("new.txt").is_file(), "the file landed in the served tree");
+        // The same fid now writes the new file.
+        let r = rpc(&mut c, Msg::Twrite { tag: 3, fid: 0, offset: 0, data: b"made over 9p".to_vec() });
+        assert_eq!(r, Msg::Rwrite { tag: 3, count: 12 });
+        assert_eq!(std::fs::read(root.join("new.txt")).unwrap(), b"made over 9p");
+        // Tlcreate with O_EXCL on the existing name is EEXIST (dfid 1 is the cloned root).
+        let r = rpc(&mut c, Msg::Tlcreate {
+            tag: 5,
+            fid: 1,
+            name: b"new.txt".to_vec(),
+            flags: (LINUX_O_WRONLY | LINUX_O_CREAT | LINUX_O_EXCL) as u32,
+            mode: 0o644,
+            gid: u32::MAX,
+        });
+        assert!(
+            matches!(r, Msg::Rerror { ecode, .. } if ecode == LINUX_EEXIST as u32),
+            "O_EXCL on an existing name: {r:?}"
+        );
+        // A bad name is EINVAL.
+        let r = rpc(&mut c, Msg::Tlcreate {
+            tag: 6, fid: 1, name: b"..".to_vec(), flags: 0, mode: 0o644, gid: u32::MAX,
+        });
+        assert!(matches!(r, Msg::Rerror { ecode, .. } if ecode == LINUX_EINVAL as u32));
+        // O_CREAT in a plain Tlopen is now EINVAL (creation is Tlcreate's job).
+        rpc(&mut c, Msg::Twalk { tag: 7, fid: 1, newfid: 2, names: vec![] });
+        let r = rpc(&mut c, Msg::Tlopen { tag: 8, fid: 2, flags: LINUX_O_CREAT as u32 });
+        assert!(matches!(r, Msg::Rerror { ecode, .. } if ecode == LINUX_EINVAL as u32));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn treadlink_answers_the_target_and_einval_for_a_non_link() {
+        let (_srv, mut c, root) = loopback("readlink", true);
+        std::os::unix::fs::symlink("target.txt", root.join("lnk")).expect("symlink");
+        std::fs::write(root.join("target.txt"), b"t").unwrap();
+        std::fs::write(root.join("plain"), b"p").unwrap();
+        handshake(&mut c);
+        rpc(&mut c, Msg::Twalk { tag: 2, fid: 0, newfid: 1, names: vec![b"lnk".to_vec()] });
+        let r = rpc(&mut c, Msg::Treadlink { tag: 3, fid: 1 });
+        assert_eq!(r, Msg::Rreadlink { tag: 3, target: b"target.txt".to_vec() });
+        rpc(&mut c, Msg::Twalk { tag: 4, fid: 0, newfid: 2, names: vec![b"plain".to_vec()] });
+        let r = rpc(&mut c, Msg::Treadlink { tag: 5, fid: 2 });
+        assert!(matches!(r, Msg::Rerror { ecode, .. } if ecode == LINUX_EINVAL as u32));
+        let r = rpc(&mut c, Msg::Treadlink { tag: 6, fid: 99 });
+        assert!(matches!(r, Msg::Rerror { ecode, .. } if ecode == LINUX_EBADF as u32));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn o_path_lopen_stats_but_reads_are_ebadf() {
+        let (_srv, mut c, root) = loopback("opath", true);
+        std::fs::write(root.join("f"), b"data").unwrap();
+        handshake(&mut c);
+        rpc(&mut c, Msg::Twalk { tag: 2, fid: 0, newfid: 1, names: vec![b"f".to_vec()] });
+        let r = rpc(&mut c, Msg::Tlopen { tag: 3, fid: 1, flags: LINUX_O_PATH });
+        assert!(matches!(r, Msg::Rlopen { .. }), "{r:?}");
+        // stat through the path-only fid works.
+        let r = rpc(&mut c, Msg::Tlstat { tag: 4, fid: 1 });
+        let Msg::Rlstat { stat, .. } = r else { panic!("want Rlstat") };
+        assert_eq!(stat.length, 4);
+        // read and write are EBADF, as on Linux for a path-only descriptor.
+        let r = rpc(&mut c, Msg::Tread { tag: 5, fid: 1, offset: 0, count: 4 });
+        assert!(matches!(r, Msg::Rerror { ecode, .. } if ecode == LINUX_EBADF as u32));
+        let r = rpc(&mut c, Msg::Twrite { tag: 6, fid: 1, offset: 0, data: b"x".to_vec() });
+        assert!(matches!(r, Msg::Rerror { ecode, .. } if ecode == LINUX_EBADF as u32));
+        assert_eq!(std::fs::read(root.join("f")).unwrap(), b"data", "untouched");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn ro_layer_refuses_mutations_at_the_protocol_boundary() {
         let (_srv, mut c, root) = loopback("ro", false);
         std::fs::write(root.join("f"), b"x").unwrap();
@@ -855,9 +1019,22 @@ mod tests {
                 "tag {tag} must be EROFS"
             );
         }
-        // A mutating Tlopen is EROFS too; O_CREAT is the Tlcreate gap (ENOSYS).
+        // A mutating Tlopen is EROFS too (O_CREAT included — creation is Tlcreate, and on a
+        // RO layer Tlcreate is EROFS before any layer call).
         assert!(matches!(
             rpc(&mut c, Msg::Tlopen { tag: 11, fid: 1, flags: LINUX_O_WRONLY as u32 }),
+            Msg::Rerror { ecode, .. } if ecode == LINUX_EROFS as u32
+        ));
+        assert!(matches!(
+            rpc(&mut c, Msg::Tlopen {
+                tag: 12, fid: 1, flags: (LINUX_O_WRONLY | LINUX_O_CREAT) as u32,
+            }),
+            Msg::Rerror { ecode, .. } if ecode == LINUX_EROFS as u32
+        ));
+        assert!(matches!(
+            rpc(&mut c, Msg::Tlcreate {
+                tag: 13, fid: 0, name: b"x".to_vec(), flags: 0, mode: 0o644, gid: 0,
+            }),
             Msg::Rerror { ecode, .. } if ecode == LINUX_EROFS as u32
         ));
         let _ = std::fs::remove_dir_all(&root);

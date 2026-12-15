@@ -19,7 +19,7 @@
 //! in-memory sorted set is the source of truth: a missing file is an empty set, a corrupt file
 //! fails layer open loudly.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -29,9 +29,10 @@ use crate::p9client::P9ClientLayer;
 use crate::procfs::ProcLayer;
 use crate::runtime::{
     canonical, host_open_flags, linux_errno, next_component, strip_nul, walk, GUEST_PATH_MAX,
-    LINUX_EEXIST, LINUX_EIO, LINUX_EISDIR, LINUX_ELOOP, LINUX_ENAMETOOLONG, LINUX_ENOENT,
-    LINUX_EROFS, LINUX_EXDEV, LINUX_O_ACCMODE, LINUX_O_CREAT, LINUX_O_RDONLY, LINUX_O_TRUNC,
-    LINUX_O_WRONLY, READ_CHUNK,
+    LINUX_EBADF, LINUX_EEXIST, LINUX_EINVAL, LINUX_EIO, LINUX_EISDIR, LINUX_ELOOP,
+    LINUX_ENAMETOOLONG, LINUX_ENOENT, LINUX_ENOTDIR, LINUX_EROFS, LINUX_EXDEV, LINUX_O_ACCMODE,
+    LINUX_O_CREAT, LINUX_O_DIRECTORY, LINUX_O_NOFOLLOW, LINUX_O_RDONLY, LINUX_O_TRUNC,
+    LINUX_O_WRONLY, READ_CHUNK, SEEK_CUR, SEEK_END, SEEK_SET,
 };
 use crate::sys;
 
@@ -145,6 +146,60 @@ pub trait Layer: Send + Sync {
 /// `flags` bits that make an `open` a mutation: a non-`O_RDONLY` access mode (O_RDONLY is 0)
 /// plus `O_CREAT`/`O_TRUNC`. Shared with the non-disk layers (proc), which refuse them.
 pub(crate) const MUTATING_OPEN_MASK: u64 = LINUX_O_ACCMODE | LINUX_O_CREAT | LINUX_O_TRUNC;
+
+/// Linux `O_PATH` (aarch64 `0o10000000`): a path-only descriptor. It lives here rather than
+/// with the other `O_*` constants in `runtime` because only the layer stack interprets it —
+/// the legacy view passes flags to the host, which has no `O_PATH`.
+pub(crate) const LINUX_O_PATH: u32 = 0o1000_0000;
+
+/// The handle an `O_PATH` open returns: the entry's stat and a cursor, nothing else. Linux
+/// answers EBADF for read/write on a path-only descriptor, and no file is opened behind it.
+pub(crate) struct PathHandle {
+    st: LayerStat,
+    pos: u64,
+}
+
+impl PathHandle {
+    pub(crate) fn new(st: LayerStat) -> PathHandle {
+        PathHandle { st, pos: 0 }
+    }
+}
+
+impl FileHandle for PathHandle {
+    fn read(&mut self, _buf: &mut [u8]) -> Result<usize, LErr> {
+        Err(LINUX_EBADF)
+    }
+    fn write(&mut self, _buf: &[u8]) -> Result<usize, LErr> {
+        Err(LINUX_EBADF)
+    }
+    fn lseek(&mut self, off: i64, whence: i32) -> Result<u64, LErr> {
+        let len = self.st.size as i64;
+        let new = match whence {
+            SEEK_SET => off,
+            SEEK_CUR => self.pos as i64 + off,
+            SEEK_END => len + off,
+            _ => return Err(LINUX_EINVAL),
+        };
+        if new < 0 {
+            return Err(LINUX_EINVAL);
+        }
+        self.pos = new as u64;
+        Ok(self.pos)
+    }
+    fn stat(&self) -> Result<LayerStat, LErr> {
+        Ok(self.st.clone())
+    }
+}
+
+/// `dir` + "/" + `name`, with the root collapsing to a single slash.
+fn child_path(dir: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut p = dir.to_vec();
+    if p != b"/" {
+        p.push(b'/');
+    }
+    p.extend_from_slice(name);
+    p
+}
 
 /// A stack of layers, index 0 = top: the first layer whose `stat` succeeds provides the entry,
 /// and every mutation is routed to the first layer with `writable() == true`.
@@ -265,24 +320,62 @@ impl LayerStack {
         Err(LINUX_ENOENT)
     }
 
-    /// Same first-hit rule; directories are not merged across layers (first hit shadows lower
-    /// ones, overlayfs-without-merge semantics).
+    /// The merged view of a directory: the union of every layer's entries, a tombstoned name
+    /// hidden, and the topmost layer winning per name (overlay semantics). The directory
+    /// itself must exist in some layer and not be tombstoned above the first layer that has
+    /// it; a layer that has a non-directory at `path` shadows lower ones (ENOTDIR). The
+    /// result is sorted by name, so listings are deterministic. Used by both getdents64 and the
+    /// 9p server's `Treaddir`.
     pub fn read_dir(&self, path: &[u8]) -> Result<Vec<DirEnt>, LErr> {
-        for layer in &self.layers {
+        let mut merged = BTreeMap::new();
+        let mut found = false;
+        for (i, layer) in self.layers.iter().enumerate() {
             if layer.tombstoned(path) {
-                return Err(LINUX_ENOENT);
+                // A tombstone deletes the directory from every layer below it; above the
+                // first layer that has it, it is inert (the hit shadows it).
+                if !found {
+                    return Err(LINUX_ENOENT);
+                }
+                break;
             }
-            if let Ok(ents) = layer.read_dir(path) {
-                return Ok(ents);
+            match layer.read_dir(path) {
+                Ok(ents) => {
+                    found = true;
+                    for e in ents {
+                        // Hidden when a layer above the provider tombstoned the child.
+                        if self.layers[..i].iter().any(|l| l.tombstoned(&child_path(path, &e.name))) {
+                            continue;
+                        }
+                        merged.entry(e.name.clone()).or_insert(e); // topmost layer wins
+                    }
+                }
+                Err(LINUX_ENOENT) => continue,
+                Err(e) => return Err(e),
             }
         }
-        Err(LINUX_ENOENT)
+        if !found {
+            return Err(LINUX_ENOENT);
+        }
+        Ok(merged.into_values().collect())
     }
 
+    /// An `O_PATH` open is a path-only descriptor: the stack stats the resolved path
+    /// (first-hit, tombstone-aware) and returns a handle with no file behind it. Linux
+    /// ignores every other flag when `O_PATH` is set — `O_CREAT` included — so this branch
+    /// comes before the mutating-open routing, and no copy-up can happen.
     /// A read-only open follows the first-hit rule; a mutating open (write access, `O_CREAT`,
     /// `O_TRUNC`) goes to the first writable layer, never to a lower one — with copy-up when
     /// the entry exists only below (see [`LayerStack::open_mutating`]).
     pub fn open(&self, path: &[u8], flags: u32, mode: u32) -> Result<Box<dyn FileHandle>, LErr> {
+        if flags & LINUX_O_PATH != 0 {
+            let st = self.stat(path, flags & LINUX_O_NOFOLLOW as u32 == 0)?;
+            if flags & LINUX_O_DIRECTORY as u32 != 0
+                && st.mode & sys::S_IFMT as u32 != sys::S_IFDIR as u32
+            {
+                return Err(LINUX_ENOTDIR);
+            }
+            return Ok(Box::new(PathHandle::new(st)));
+        }
         if u64::from(flags) & MUTATING_OPEN_MASK != 0 {
             let w = self.first_writable().ok_or(LINUX_EROFS)?;
             return self.open_mutating(path, flags, mode, w);
@@ -669,6 +762,16 @@ impl Layer for DiskLayer {
     }
 
     fn open(&self, path: &[u8], flags: u32, mode: u32) -> Result<Box<dyn FileHandle>, LErr> {
+        if flags & LINUX_O_PATH != 0 {
+            // A bare-served disk layer (the 9p server's tests) sees O_PATH directly.
+            let st = self.stat(path, flags & LINUX_O_NOFOLLOW as u32 == 0)?;
+            if flags & LINUX_O_DIRECTORY as u32 != 0
+                && st.mode & sys::S_IFMT as u32 != sys::S_IFDIR as u32
+            {
+                return Err(LINUX_ENOTDIR);
+            }
+            return Ok(Box::new(PathHandle::new(st)));
+        }
         if u64::from(flags) & MUTATING_OPEN_MASK != 0 {
             self.require_writable()?;
         }
@@ -1557,10 +1660,17 @@ mod tests {
         let n = ov.stack.readlink(b"/link", &mut buf).expect("readlink");
         assert_eq!(&buf[..n], b"etc/motd");
 
-        // read_dir of /etc hits the RW upper first — directories are not merged, so the base's
-        // motd is shadowed — and falls through to the base for a base-only directory.
+        // read_dir of /etc is the merged view: the upper's entries plus the base's, sorted
+        // by name, the upper winning per name. The base's motd shows through the empty upper.
+        std::fs::write(ov.base.join("etc/zzbase"), b"").expect("zzbase");
         let ents = ov.stack.read_dir(b"/etc").unwrap();
-        assert!(!ents.iter().any(|e| e.name == b"motd"), "{ents:?}");
+        let names: Vec<&[u8]> = ents.iter().map(|e| &e.name[..]).collect();
+        assert_eq!(
+            names,
+            [&b"."[..], &b".."[..], &b"motd"[..], &b"zzbase"[..]],
+            "merged, sorted (the host's . and .. included, as in getdents64): {ents:?}"
+        );
+        // A base-only directory still lists through the upper's absence.
         std::fs::create_dir_all(ov.base.join("usr/bin")).expect("base/usr/bin");
         std::fs::write(ov.base.join("usr/bin/ls"), b"").expect("ls");
         let ents = ov.stack.read_dir(b"/usr/bin").unwrap();
@@ -1572,11 +1682,83 @@ mod tests {
         assert!(ov.rw.join(OsStr::from_bytes(META_FILE)).exists());
         let ents = ov.stack.read_dir(b"/").unwrap();
         assert!(!ents.iter().any(|e| e.name == META_FILE), "meta filtered: {ents:?}");
+        // The tombstoned name is hidden from the merged view, the rest still lists.
+        let ents = ov.stack.read_dir(b"/etc").unwrap();
+        assert!(!ents.iter().any(|e| e.name == b"motd"), "tombstone hides: {ents:?}");
+        assert!(ents.iter().any(|e| e.name == b"zzbase"), "{ents:?}");
 
         // A tombstoned directory is ENOENT even though the base has it.
         ov.stack.unlink(b"/etc", true).unwrap();
         assert_eq!(ov.stack.read_dir(b"/etc"), Err(LINUX_ENOENT));
         assert_eq!(ov.stack.stat(b"/etc", true), Err(LINUX_ENOENT));
+    }
+
+    #[test]
+    fn read_dir_merges_layers_with_the_upper_shadowing_per_name() {
+        let ov = Overlay::new("merge");
+        // Both layers have /etc/motd with different content: the upper's stat wins.
+        std::fs::write(ov.rw.join("etc/motd"), b"upper\n").expect("upper motd");
+        std::fs::write(ov.base.join("etc/onlybase"), b"").expect("onlybase");
+        std::fs::write(ov.rw.join("etc/onlyupper"), b"").expect("onlyupper");
+        let ents = ov.stack.read_dir(b"/etc").unwrap();
+        let names: Vec<&[u8]> = ents.iter().map(|e| &e.name[..]).collect();
+        assert_eq!(
+            names,
+            [&b"."[..], &b".."[..], &b"motd"[..], &b"onlybase"[..], &b"onlyupper"[..]]
+        );
+        let st = ov.stack.stat(b"/etc/motd", true).unwrap();
+        assert_eq!(st.size, 6, "the upper's motd shadows the base's");
+        // A directory that exists only in the base merges nothing from a layer that
+        // lacks it — and one that exists nowhere is ENOENT.
+        std::fs::create_dir_all(ov.base.join("baseonly")).unwrap();
+        let ents = ov.stack.read_dir(b"/baseonly").unwrap();
+        assert!(ents.iter().all(|e| e.name == b"." || e.name == b".."), "{ents:?}");
+        assert_eq!(ov.stack.read_dir(b"/nope"), Err(LINUX_ENOENT));
+        // A file where a directory would be shadows lower layers with ENOTDIR.
+        std::fs::write(ov.base.join("adir_file"), b"").unwrap();
+        std::fs::create_dir_all(ov.base.join("adir_dir")).unwrap();
+        std::fs::write(ov.rw.join("adir_file"), b"").unwrap(); // upper file shadows base dir
+        std::fs::create_dir_all(ov.rw.join("adir_dir")).unwrap();
+        assert_eq!(ov.stack.read_dir(b"/adir_file"), Err(LINUX_ENOTDIR));
+        assert!(ov.stack.read_dir(b"/adir_dir").is_ok());
+    }
+
+    #[test]
+    fn o_path_opens_a_path_only_descriptor() {
+        let ov = Overlay::new("opath");
+        // stat/lseek work, read/write are EBADF, and no copy-up happens: the base file is
+        // untouched and nothing lands in the upper.
+        let mut h = ov.stack.open(b"/etc/motd", LINUX_O_PATH, 0).expect("O_PATH open");
+        let st = h.stat().unwrap();
+        assert_eq!(st.size, 5);
+        assert_eq!(h.lseek(0, SEEK_END), Ok(5));
+        assert_eq!(h.lseek(-1, SEEK_CUR), Ok(4));
+        let mut buf = [0u8; 8];
+        assert_eq!(h.read(&mut buf), Err(LINUX_EBADF));
+        assert_eq!(h.write(b"x"), Err(LINUX_EBADF));
+        drop(h);
+        assert!(!ov.rw.join("etc/motd").exists(), "no copy-up on O_PATH");
+        assert_eq!(std::fs::read(ov.base.join("etc/motd")).unwrap(), b"base\n");
+
+        // O_CREAT is ignored under O_PATH: nothing is created.
+        let h = ov.stack.open(b"/etc/brandnew", LINUX_O_PATH | LINUX_O_CREAT as u32, 0o644);
+        assert_eq!(h.err().map(|_| ()), Some(()), "O_PATH on a missing path is ENOENT");
+        let h = ov
+            .stack
+            .open(b"/etc/motd", LINUX_O_PATH | LINUX_O_CREAT as u32 | LINUX_O_TRUNC as u32, 0o644)
+            .expect("O_CREAT|O_TRUNC ignored under O_PATH");
+        assert_eq!(h.stat().unwrap().size, 5);
+        assert!(!ov.rw.join("etc/motd").exists());
+
+        // O_DIRECTORY on a non-directory is ENOTDIR; a tombstoned path is ENOENT.
+        assert_eq!(
+            ov.stack.open(b"/etc/motd", LINUX_O_PATH | LINUX_O_DIRECTORY as u32, 0).err(),
+            Some(LINUX_ENOTDIR)
+        );
+        ov.stack.unlink(b"/etc/motd", false).unwrap();
+        assert_eq!(ov.stack.open(b"/etc/motd", LINUX_O_PATH, 0).err(), Some(LINUX_ENOENT));
+        // O_PATH|O_DIRECTORY on a real directory works.
+        ov.stack.open(b"/etc", LINUX_O_PATH | LINUX_O_DIRECTORY as u32, 0).unwrap();
     }
 
     #[test]
