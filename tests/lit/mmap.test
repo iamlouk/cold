@@ -45,6 +45,15 @@
 ; GUEST_MMAP: {{^}}offset=0{{$}}
 ; GUEST_MMAP: guest exit code: 0
 
+; A file-backed MAP_SHARED mapping is a real map of the file, so a write through
+; it reaches the file: a fresh `pread` sees the guest's bytes. On the native
+; backend this is a host `mmap(MAP_SHARED)`; on hvf it is the host file's pages
+; published into the VM (hvf-mapshared.test).
+; RUN: printf 'hello from a file' > %t.d/input.txt
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/guestmmap.elf -- %t.d/input.txt | %FileCheck %s --check-prefix=GUEST_MMAP_SHARED
+; GUEST_MMAP_SHARED: {{^}}shared_wrote=1 shared_read=SHARED!{{$}}
+; GUEST_MMAP_SHARED: guest exit code: 0
+
 ; Without a path the guest stops after the anonymous half, which is the part
 ; that runs on both engines.
 ; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/guestmmap.elf 2>&1 | %FileCheck %s --check-prefix=GUEST_MMAP_NOFILE

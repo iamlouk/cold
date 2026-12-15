@@ -199,6 +199,46 @@ extern "C" {
     fn chdir(path: *const u8) -> i32;
     fn fchdir(fd: i32) -> i32;
     fn mkdirat(dirfd: i32, path: *const u8, mode: u16) -> i32;
+    // macOS 13+. `dev` is Darwin's 32-bit `dev_t`.
+    fn mknodat(dirfd: i32, path: *const u8, mode: u16, dev: i32) -> i32;
+    // The xattr family. Darwin adds a `position` (always 0 from Linux) and an
+    // `options` word; see the XATTR_* constants.
+    fn getxattr(
+        path: *const u8,
+        name: *const u8,
+        value: *mut u8,
+        size: usize,
+        position: u32,
+        options: i32,
+    ) -> isize;
+    fn fgetxattr(
+        fd: i32,
+        name: *const u8,
+        value: *mut u8,
+        size: usize,
+        position: u32,
+        options: i32,
+    ) -> isize;
+    fn setxattr(
+        path: *const u8,
+        name: *const u8,
+        value: *const u8,
+        size: usize,
+        position: u32,
+        options: i32,
+    ) -> i32;
+    fn fsetxattr(
+        fd: i32,
+        name: *const u8,
+        value: *const u8,
+        size: usize,
+        position: u32,
+        options: i32,
+    ) -> i32;
+    fn removexattr(path: *const u8, name: *const u8, options: i32) -> i32;
+    fn fremovexattr(fd: i32, name: *const u8, options: i32) -> i32;
+    fn listxattr(path: *const u8, list: *mut u8, size: usize, options: i32) -> isize;
+    fn flistxattr(fd: i32, list: *mut u8, size: usize, options: i32) -> isize;
     fn unlinkat(dirfd: i32, path: *const u8, flag: i32) -> i32;
     fn renameat(fromfd: i32, from: *const u8, tofd: i32, to: *const u8) -> i32;
     fn symlinkat(target: *const u8, dirfd: i32, path: *const u8) -> i32;
@@ -1071,6 +1111,7 @@ macro_rules! path_op {
 }
 
 path_op!(mkdir_at, mkdirat, (mode: u16));
+path_op!(mknod_at, mknodat, (mode: u16, dev: i32));
 path_op!(unlink_at, unlinkat, (flag: i32));
 path_op!(fchmodat_path, fchmodat, (mode: u16, flag: i32));
 path_op!(fchownat_path, fchownat, (uid: u32, gid: u32, flag: i32));
@@ -1418,6 +1459,10 @@ pub fn setsid_host() -> Result<u64, i32> {
 /// Darwin's request numbers for the `ioctl`s cold forwards. Measured, not guessed: Linux and Darwin
 /// share no value here, and neither side `_IOC`-encodes these requests.
 pub const TIOCGETA: u64 = 0x40487413;
+/// The three `TCSETS` spellings: set now, drain output first, drain and flush input.
+pub const TIOCSETA: u64 = 0x80487414;
+pub const TIOCSETAW: u64 = 0x80487415;
+pub const TIOCSETAF: u64 = 0x80487416;
 pub const TIOCGWINSZ: u64 = 0x40087468;
 pub const FIONREAD: u64 = 0x4004667f;
 pub const FIONBIO: u64 = 0x8004667e;
@@ -1447,6 +1492,127 @@ pub fn tcgeta_fd(fd: i32) -> Result<DarwinTermios, i32> {
         return Err(last_errno());
     }
     Ok(t)
+}
+
+/// `ioctl(fd, TIOCSETA/TIOCSETAW/TIOCSETAF, ...)`: set the host's terminal attributes.
+pub fn tcseta_fd(fd: i32, request: u64, t: &DarwinTermios) -> Result<(), i32> {
+    if unsafe { ioctl(fd, request, t as *const DarwinTermios as *mut c_void) } != 0 {
+        return Err(last_errno());
+    }
+    Ok(())
+}
+
+/// Darwin's xattr `options` bits. Linux's `XATTR_CREATE`/`XATTR_REPLACE` are 1/2; the `l*`
+/// syscalls become `XATTR_NOFOLLOW` instead of taking a flag.
+pub const XATTR_NOFOLLOW: i32 = 0x1;
+pub const XATTR_CREATE: i32 = 0x2;
+pub const XATTR_REPLACE: i32 = 0x4;
+/// Linux has no `position` argument; Darwin's must be 0.
+pub const XATTR_POSITION: u32 = 0;
+
+/// The xattr calls, each with the Linux-side `nofollow` already folded into `options`.
+/// `path`/`name` are NUL-terminated; `value`/`list` are raw buffers of `size` bytes.
+pub fn getxattr_path(
+    path: &[u8],
+    name: &[u8],
+    value: &mut [u8],
+    options: i32,
+) -> Result<usize, i32> {
+    let r = unsafe {
+        getxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_mut_ptr(),
+            value.len(),
+            XATTR_POSITION,
+            options,
+        )
+    };
+    if r < 0 {
+        return Err(last_errno());
+    }
+    Ok(r as usize)
+}
+
+pub fn fgetxattr_fd(fd: i32, name: &[u8], value: &mut [u8], options: i32) -> Result<usize, i32> {
+    let r = unsafe {
+        fgetxattr(
+            fd,
+            name.as_ptr(),
+            value.as_mut_ptr(),
+            value.len(),
+            XATTR_POSITION,
+            options,
+        )
+    };
+    if r < 0 {
+        return Err(last_errno());
+    }
+    Ok(r as usize)
+}
+
+pub fn setxattr_path(path: &[u8], name: &[u8], value: &[u8], options: i32) -> Result<(), i32> {
+    if unsafe {
+        setxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_ptr(),
+            value.len(),
+            XATTR_POSITION,
+            options,
+        )
+    } != 0
+    {
+        return Err(last_errno());
+    }
+    Ok(())
+}
+
+pub fn fsetxattr_fd(fd: i32, name: &[u8], value: &[u8], options: i32) -> Result<(), i32> {
+    if unsafe {
+        fsetxattr(
+            fd,
+            name.as_ptr(),
+            value.as_ptr(),
+            value.len(),
+            XATTR_POSITION,
+            options,
+        )
+    } != 0
+    {
+        return Err(last_errno());
+    }
+    Ok(())
+}
+
+pub fn removexattr_path(path: &[u8], name: &[u8], options: i32) -> Result<(), i32> {
+    if unsafe { removexattr(path.as_ptr(), name.as_ptr(), options) } != 0 {
+        return Err(last_errno());
+    }
+    Ok(())
+}
+
+pub fn fremovexattr_fd(fd: i32, name: &[u8], options: i32) -> Result<(), i32> {
+    if unsafe { fremovexattr(fd, name.as_ptr(), options) } != 0 {
+        return Err(last_errno());
+    }
+    Ok(())
+}
+
+pub fn listxattr_path(path: &[u8], list: &mut [u8], options: i32) -> Result<usize, i32> {
+    let r = unsafe { listxattr(path.as_ptr(), list.as_mut_ptr(), list.len(), options) };
+    if r < 0 {
+        return Err(last_errno());
+    }
+    Ok(r as usize)
+}
+
+pub fn flistxattr_fd(fd: i32, list: &mut [u8], options: i32) -> Result<usize, i32> {
+    let r = unsafe { flistxattr(fd, list.as_mut_ptr(), list.len(), options) };
+    if r < 0 {
+        return Err(last_errno());
+    }
+    Ok(r as usize)
 }
 
 /// `ioctl` with an argument buffer, or `None` for a request that takes none. The buffer *is* the

@@ -228,3 +228,63 @@
 ; 7. Any other errno, a positive return, or a SIGSEGV inside the handler would
 ; show up as a different exit code.
 ; BAD_POINTER_AARCH64: guest exit code: 7
+
+; ---- xattr.test ----
+; The xattr family: setxattr/getxattr/listxattr/removexattr plus the l*/f*
+; variants. Darwin has the same calls with extra `position`/`options`
+; arguments, so cold translates by name; the errno numbers differ too —
+; Darwin's ENOATTR is Linux's ENODATA — which the missing-attribute cases pin.
+;
+; RUN: rm -rf %t.d && mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/xattr.elf -- %t.d | %FileCheck %s --check-prefix=XATTR
+; XATTR: {{^}}set=1{{$}}
+; XATTR: {{^}}create_eexist=1{{$}}
+; XATTR: {{^}}get=1{{$}}
+; XATTR: {{^}}fget=1{{$}}
+; XATTR: {{^}}get_missing_enodata=1{{$}}
+; XATTR: {{^}}lget_missing_enodata=1{{$}}
+; XATTR: {{^}}list=1{{$}}
+; XATTR: {{^}}flist=1{{$}}
+; XATTR: {{^}}remove=1{{$}}
+; XATTR: {{^}}get_after_remove=1{{$}}
+; XATTR: {{^}}set_again=1{{$}}
+; XATTR: {{^}}fremove=1{{$}}
+; XATTR: {{^}}fget_after_fremove=1{{$}}
+; XATTR: {{^}}get_enoent=1{{$}}
+; XATTR: guest exit code: 0
+
+; ---- mknod.test ----
+; `mknodat`: Linux allows S_IFREG (create a file); Darwin's mknod refuses it
+; with EPERM, so cold routes that type through openat(O_CREAT|O_EXCL), which has
+; the same EEXIST semantics. FIFOs go to the host's mknodat (macOS 13+); the
+; `dev_t` encodings differ, so `dev` is translated by name.
+;
+; RUN: rm -rf %t.d && mkdir -p %t.d
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/mknod.elf -- %t.d | %FileCheck %s --check-prefix=MKNOD
+; MKNOD: {{^}}reg=1{{$}}
+; MKNOD: {{^}}fifo=1{{$}}
+; MKNOD: {{^}}eexist=1{{$}}
+; MKNOD: {{^}}ebadf=1{{$}}
+; MKNOD: guest exit code: 0
+
+; ---- termios-write.test ----
+; `TCSETS`/`TCSETSW`/`TCSETSF` (and the `*2` spellings): cold translates the
+; guest's 36-byte kernel termios into Darwin's 72-byte one — the reverse of the
+; TCGETS translation — and applies it with the matching TIOCSETA* request. On a
+; regular file the host itself answers ENOTTY, which is passed through; under
+; `script`'s pty the write succeeds and a following TCGETS shows ICANON|ECHO
+; gone, which pins that the round trip did not corrupt the struct.
+;
+; RUN: rm -rf %t.d && mkdir -p %t.d
+; RUN: printf 'x' > %t.d/f
+; RUN: script -q /dev/null %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/termios.elf -- %t.d/f 2>&1 | tr -d '\\r' | %FileCheck %s --check-prefix=TERMIOS
+; TERMIOS: {{^}}file_tcgets=-1 enotty=1
+; TERMIOS: {{^}}file_tcsets=-1 enotty=1
+; TERMIOS: {{^}}pty_tcgets=1
+; TERMIOS: {{^}}pty_tcsets=1
+; TERMIOS: {{^}}pty_echo_iconon_clea
+; TERMIOS: {{^}}pty_tcsetsw=1
+; TERMIOS: {{^}}pty_tcsetsf=1
+; TERMIOS: {{^}}pty_tcgets2=1
+; TERMIOS: {{^}}pty_tcsets2=1
+; TERMIOS: guest exit code: 0

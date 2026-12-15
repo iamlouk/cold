@@ -251,6 +251,10 @@ pub(crate) fn linux_errno(host: i32) -> u64 {
         DARWIN_EOVERFLOW => LINUX_EOVERFLOW,
         DARWIN_EDQUOT => LINUX_EDQUOT,
         DARWIN_ESTALE => LINUX_ESTALE,
+        // xattr-specific: Darwin's "attribute not found" is Linux's ENODATA, and both of
+        // Darwin's "not supported" spellings are Linux's EOPNOTSUPP/ENOTSUP (95).
+        DARWIN_ENOATTR => LINUX_ENODATA,
+        DARWIN_ENOTSUP | DARWIN_EOPNOTSUPP => LINUX_ENOTSUP,
         other => other as u64,
     }
 }
@@ -491,18 +495,7 @@ pub(crate) const UNSUPPORTED_SYSCALLS: &[u64] = &[
     2,
     3,
     4,
-    5,
-    6,
     // nr 7 is `fsetxattr` in asm-generic, but cold answers it as `poll` — see LINUX_SYS_POLL.
-    8,
-    9,
-    10,
-    11,
-    12,
-    13,
-    14,
-    15,
-    16,
     18,
     LINUX_SYS_EVENTFD2,
     LINUX_SYS_EPOLL_CREATE1,
@@ -514,7 +507,6 @@ pub(crate) const UNSUPPORTED_SYSCALLS: &[u64] = &[
     30,
     31,
     32,
-    LINUX_SYS_MKNODAT,
     39,
     40,
     41,
@@ -1154,6 +1146,121 @@ pub(crate) fn linux_termios2_bytes(t: &sys::DarwinTermios) -> [u8; LINUX_TERMIOS
     out[TERMIOS2_OFF_OSPEED..TERMIOS2_OFF_OSPEED + 4]
         .copy_from_slice(&(t.c_ospeed as u32).to_le_bytes());
     out
+}
+
+// Linux `TCSETS`/`TCSETSW`/`TCSETSF` (`_IOW('T', 2..=4, struct termios)`) and the `*2`
+// spellings, which carry `struct termios2` instead. The direction/size/type bits are part of
+// the request, same as `TCGETS2`.
+pub(crate) const LINUX_TCSETS: u64 = 0x5402;
+pub(crate) const LINUX_TCSETSW: u64 = 0x5403;
+pub(crate) const LINUX_TCSETSF: u64 = 0x5404;
+pub(crate) const LINUX_TCSETS2: u64 = 0x402C_542B;
+pub(crate) const LINUX_TCSETSW2: u64 = 0x402C_542C;
+pub(crate) const LINUX_TCSETSF2: u64 = 0x402C_542D;
+/// Linux's `CBAUD` field of `c_cflag`: the baud *index* the `B*` constants number.
+pub(crate) const LINUX_CBAUD_MASK: u32 = 0x100f;
+
+/// Translate the guest's kernel-layout `struct termios` (what `TCSETS` passes) into Darwin's
+/// 72-byte one. The reverse of [`linux_termios_bytes`]: same maps, other direction, and the baud
+/// index becomes the rate Darwin stores in `c_ispeed`/`c_ospeed` (Darwin has no `CBAUD`
+/// field, so `c_cflag` carries none).
+pub(crate) fn darwin_termios_from_linux(raw: &[u8; LINUX_TERMIOS_SIZE]) -> sys::DarwinTermios {
+    fn map_flags(map: &[(u32, u64)], linux: u32) -> u64 {
+        let mut out = 0;
+        for (linux_bit, darwin_bit) in map {
+            if linux & linux_bit != 0 {
+                out |= darwin_bit;
+            }
+        }
+        out
+    }
+    let get = |off: usize| u32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+    let iflag = map_flags(TERMIOS_IFLAG_MAP, get(TERMIOS_OFF_IFLAG));
+    let oflag = map_flags(TERMIOS_OFLAG_MAP, get(TERMIOS_OFF_OFLAG));
+    let lflag = map_flags(TERMIOS_LFLAG_MAP, get(TERMIOS_OFF_LFLAG));
+    let linux_cflag = get(TERMIOS_OFF_CFLAG);
+    let csize = match linux_cflag & (LINUX_CS6 | LINUX_CS7 | LINUX_CS8) {
+        LINUX_CS6 => DARWIN_CS6,
+        LINUX_CS7 => DARWIN_CS7,
+        LINUX_CS8 => DARWIN_CS8,
+        _ => 0,
+    };
+    let baud = linux_cflag & LINUX_CBAUD_MASK;
+    let rate = TERMIOS_BAUD_MAP
+        .iter()
+        .find(|(b, _)| *b == baud)
+        .map(|(_, r)| *r)
+        .unwrap_or(0);
+    let cflag = csize | map_flags(TERMIOS_CFLAG_MAP, linux_cflag);
+    let mut c_cc = [0u8; sys::DARWIN_NCCS];
+    for (linux, darwin) in TERMIOS_CC_MAP {
+        c_cc[*darwin] = raw[TERMIOS_OFF_CC + linux];
+    }
+    sys::DarwinTermios {
+        c_iflag: iflag,
+        c_oflag: oflag,
+        c_cflag: cflag,
+        c_lflag: lflag,
+        c_cc,
+        c_ispeed: rate as u64,
+        c_ospeed: rate as u64,
+    }
+}
+
+/// `darwin_termios_from_linux` with the two explicit rates `struct termios2` carries.
+pub(crate) fn darwin_termios2_from_linux(raw: &[u8; LINUX_TERMIOS2_SIZE]) -> sys::DarwinTermios {
+    let mut t = darwin_termios_from_linux(raw[..LINUX_TERMIOS_SIZE].try_into().unwrap());
+    t.c_ispeed = u32::from_le_bytes(
+        raw[TERMIOS2_OFF_ISPEED..TERMIOS2_OFF_ISPEED + 4]
+            .try_into()
+            .unwrap(),
+    ) as u64;
+    t.c_ospeed = u32::from_le_bytes(
+        raw[TERMIOS2_OFF_OSPEED..TERMIOS2_OFF_OSPEED + 4]
+            .try_into()
+            .unwrap(),
+    ) as u64;
+    t
+}
+
+// Linux asm-generic's xattr syscalls (the `fsetxattr` slot, 7, is `poll` here — see
+// `LINUX_SYS_POLL`). `l*` variants add `XATTR_NOFOLLOW`, which Linux spells by name.
+pub(crate) const LINUX_SYS_SETXATTR: u64 = 5;
+pub(crate) const LINUX_SYS_LSETXATTR: u64 = 6;
+pub(crate) const LINUX_SYS_GETXATTR: u64 = 8;
+pub(crate) const LINUX_SYS_LGETXATTR: u64 = 9;
+pub(crate) const LINUX_SYS_FGETXATTR: u64 = 10;
+pub(crate) const LINUX_SYS_LISTXATTR: u64 = 11;
+pub(crate) const LINUX_SYS_LLISTXATTR: u64 = 12;
+pub(crate) const LINUX_SYS_FLISTXATTR: u64 = 13;
+pub(crate) const LINUX_SYS_REMOVEXATTR: u64 = 14;
+pub(crate) const LINUX_SYS_LREMOVEXATTR: u64 = 15;
+pub(crate) const LINUX_SYS_FREMOVEXATTR: u64 = 16;
+/// `setxattr`'s flags: create-only and replace-only.
+pub(crate) const LINUX_XATTR_CREATE: u64 = 1;
+pub(crate) const LINUX_XATTR_REPLACE: u64 = 2;
+/// An xattr name is at most 127 bytes plus the NUL.
+pub(crate) const XATTR_NAME_MAX: usize = 128;
+/// `XATTR_SIZE_MAX`: the largest value `getxattr` reports.
+pub(crate) const XATTR_SIZE_MAX: usize = 65536;
+
+// Darwin errnos the xattr calls can return, which Linux numbers differently.
+pub(crate) const DARWIN_ENOATTR: i32 = 93;
+pub(crate) const DARWIN_ENOTSUP: i32 = 45;
+pub(crate) const DARWIN_EOPNOTSUPP: i32 = 102;
+pub(crate) const LINUX_ENODATA: u64 = 61;
+/// Linux's `ENOTSUP` is `EOPNOTSUPP`, 95.
+pub(crate) const LINUX_ENOTSUP: u64 = 95;
+
+// Darwin's `dev_t` encoding (BSD): major in bits 24..32, minor in bits 0..24.
+pub(crate) const DARWIN_DEV_MAJOR_SHIFT: u64 = 24;
+pub(crate) const DARWIN_DEV_MAJOR_MASK: u64 = 0xff;
+pub(crate) const DARWIN_DEV_MINOR_MASK: u64 = 0xffffff;
+
+/// A Linux `dev_t` re-encoded as Darwin's, from the parts [`gnu_dev_major`]/[`gnu_dev_minor`] extract.
+pub(crate) fn darwin_dev(major: u32, minor: u32) -> i32 {
+    (((major as u64 & DARWIN_DEV_MAJOR_MASK) << DARWIN_DEV_MAJOR_SHIFT)
+        | (minor as u64 & DARWIN_DEV_MINOR_MASK)) as i32
 }
 
 /// What an exec target is, from its first bytes.
@@ -1949,11 +2056,11 @@ impl Process {
     /// short`s on both), or nothing at all, so only the request number has to be translated.
     ///
     /// `TCGETS`/`TCGETS2` are forwarded read-only, with the host's `struct termios` translated
-    /// into the guest's kernel-layout one (see `linux_termios_bytes`); on a non-terminal the
-    /// host itself refuses with `ENOTTY`, which is passed through. `TCSETS`/`TCSETSW`/`TCSETSF`
-    /// (0x5402..=0x5404) stay refused: a translated *write* could silently change the host
-    /// terminal, and a half-translated one is worse than none. `ENOTTY` is the fallback, as
-    /// on Linux.
+    /// into the guest's kernel-layout one (see `linux_termios_bytes`); `TCSETS`/`TCSETSW`/
+    /// `TCSETSF` (and the `*2` spellings) are translated back (see `darwin_termios_from_linux`)
+    /// and applied with the matching `TIOCSETA*`. On a non-terminal the host itself refuses
+    /// with `ENOTTY`, which is passed through. `ENOTTY` is the fallback for the rest, as on
+    /// Linux.
     pub(crate) fn ioctl(
         &mut self,
         fd: u64,
@@ -1971,6 +2078,17 @@ impl Process {
         };
         if request == LINUX_TCGETS || request == LINUX_TCGETS2 {
             return self.tcgets(host, request, arg, mem);
+        }
+        if matches!(
+            request,
+            LINUX_TCSETS
+                | LINUX_TCSETSW
+                | LINUX_TCSETSF
+                | LINUX_TCSETS2
+                | LINUX_TCSETSW2
+                | LINUX_TCSETSF2
+        ) {
+            return self.tcsets(host, request, arg, mem);
         }
         let (host_request, kind) = match request {
             LINUX_TIOCGWINSZ => (sys::TIOCGWINSZ, IoctlArg::Out(WINSIZE_SIZE)),
@@ -2007,6 +2125,39 @@ impl Process {
         }
     }
 
+    /// `TCSETS`/`TCSETSW`/`TCSETSF` (and the `*2` spellings): translate the guest's kernel-layout
+    /// termios into Darwin's and apply it with the matching `TIOCSETA*` request. The flag, c_cc
+    /// and CSIZE maps are the same tables `TCGETS` uses, in reverse, so a read-write round
+    /// trip is pinned by a unit test; the baud index becomes the rate in `c_ospeed`/`c_ispeed`.
+    /// On a non-terminal the host refuses with `ENOTTY`, passed through.
+    fn tcsets(&mut self, host: i32, request: u64, arg: u64, mem: &mut dyn Mem) -> SysResult {
+        let host_request = match request {
+            LINUX_TCSETS | LINUX_TCSETS2 => sys::TIOCSETA,
+            LINUX_TCSETSW | LINUX_TCSETSW2 => sys::TIOCSETAW,
+            _ => sys::TIOCSETAF,
+        };
+        let darwin =
+            if request == LINUX_TCSETS2 || request == LINUX_TCSETSW2 || request == LINUX_TCSETSF2 {
+                let mut raw = [0u8; LINUX_TERMIOS2_SIZE];
+                let Ok(src) = mem.bytes(arg, LINUX_TERMIOS2_SIZE) else {
+                    return SysResult::Value(errno(LINUX_EFAULT));
+                };
+                raw.copy_from_slice(src);
+                darwin_termios2_from_linux(&raw)
+            } else {
+                let mut raw = [0u8; LINUX_TERMIOS_SIZE];
+                let Ok(src) = mem.bytes(arg, LINUX_TERMIOS_SIZE) else {
+                    return SysResult::Value(errno(LINUX_EFAULT));
+                };
+                raw.copy_from_slice(src);
+                darwin_termios_from_linux(&raw)
+            };
+        match sys::tcseta_fd(host, host_request, &darwin) {
+            Ok(()) => SysResult::Value(0),
+            Err(e) => SysResult::Value(guest_errno(e)),
+        }
+    }
+
     /// `TCGETS`/`TCGETS2`: the host's terminal attributes, translated into the guest's
     /// `struct termios`. Read-only, so this is what makes `isatty()` able to return true.
     /// The buffer is the kernel's struct (36 bytes, `TCGETS`) or `struct termios2`
@@ -2024,6 +2175,181 @@ impl Process {
         match result {
             Ok(()) => SysResult::Value(0),
             Err(_) => SysResult::Value(errno(LINUX_EFAULT)),
+        }
+    }
+
+    /// The xattr family (Linux nrs 5..=16 except 7, which is `poll`). The `l*` variants mean
+    /// `XATTR_NOFOLLOW` on Darwin; `setxattr`'s `flags` translate by name. Layer fds and the
+    /// layer stack have no xattr support, so they get `ENOTSUP` — the answer Linux gives on a
+    /// filesystem without xattrs, not a made-up one. `fsetxattr` (nr 7) is not here: cold
+    /// answers 7 as `poll`.
+    fn xattr(&mut self, nr: u64, a: [u64; 6], mem: &mut dyn Mem) -> SysResult {
+        let nofollow = matches!(
+            nr,
+            LINUX_SYS_LGETXATTR
+                | LINUX_SYS_LSETXATTR
+                | LINUX_SYS_LLISTXATTR
+                | LINUX_SYS_LREMOVEXATTR
+        );
+        let mut options = if nofollow { sys::XATTR_NOFOLLOW } else { 0 };
+        if nr == LINUX_SYS_SETXATTR || nr == LINUX_SYS_LSETXATTR {
+            let flags = a[4];
+            if flags & !(LINUX_XATTR_CREATE | LINUX_XATTR_REPLACE) != 0 {
+                return SysResult::Value(errno(LINUX_EINVAL));
+            }
+            if flags & LINUX_XATTR_CREATE != 0 {
+                options |= sys::XATTR_CREATE;
+            }
+            if flags & LINUX_XATTR_REPLACE != 0 {
+                options |= sys::XATTR_REPLACE;
+            }
+        }
+        // The `list*` variants take no name; every other one does, at `a[1]`. Copied out of the
+        // borrow: the guest buffer cannot outlive this call.
+        let named = !matches!(
+            nr,
+            LINUX_SYS_LISTXATTR | LINUX_SYS_LLISTXATTR | LINUX_SYS_FLISTXATTR
+        );
+        let mut nbuf = [0u8; XATTR_NAME_MAX];
+        let name: &[u8] = if named {
+            match guest_path_raw(mem, a[1], &mut nbuf) {
+                Ok(n) => n,
+                Err(e) => return SysResult::Value(errno(e)),
+            }
+        } else {
+            &[]
+        };
+        // The fd-based variants: `a[0]` is the descriptor.
+        let fd_based = matches!(
+            nr,
+            LINUX_SYS_FGETXATTR | LINUX_SYS_FLISTXATTR | LINUX_SYS_FREMOVEXATTR
+        );
+        if fd_based {
+            if matches!(self.fd_entry(a[0]), Some(Fd::Layer { .. })) {
+                return SysResult::Value(errno(LINUX_ENOTSUP));
+            }
+            let Some(host) = self.host_fd(a[0]) else {
+                return SysResult::Value(errno(LINUX_EBADF));
+            };
+            return self.xattr_fd(nr, host, name, a, mem);
+        }
+        if self.stack().is_some() {
+            self.warn_once(
+                nr,
+                "xattr: not supported on a layer stack, returning ENOTSUP",
+            );
+            return SysResult::Value(errno(LINUX_ENOTSUP));
+        }
+        let mut pbuf = [0u8; PATH_BUF];
+        // `l*` does not follow a symlink in the final component.
+        let path = match guest_path(self.fs(), mem, a[0], !nofollow, &mut pbuf) {
+            Ok(p) => p,
+            Err(e) => return SysResult::Value(errno(e)),
+        };
+        self.xattr_path(nr, path, name, options, a, mem)
+    }
+
+    /// The path-based xattr calls on a resolved host path.
+    fn xattr_path(
+        &mut self,
+        nr: u64,
+        path: &[u8],
+        name: &[u8],
+        options: i32,
+        a: [u64; 6],
+        mem: &mut dyn Mem,
+    ) -> SysResult {
+        match nr {
+            LINUX_SYS_GETXATTR | LINUX_SYS_LGETXATTR => {
+                let (value, size) = (a[2], a[3] as usize);
+                let mut buf = vec![0u8; size.min(XATTR_SIZE_MAX)];
+                match sys::getxattr_path(path, name, &mut buf, options) {
+                    Ok(n) => {
+                        if mem.copy_to(value, &buf[..n]).is_err() {
+                            return SysResult::Value(errno(LINUX_EFAULT));
+                        }
+                        SysResult::Value(n as u64)
+                    }
+                    Err(e) => SysResult::Value(guest_errno(e)),
+                }
+            }
+            LINUX_SYS_SETXATTR | LINUX_SYS_LSETXATTR => {
+                let (value, size) = (a[2], a[3] as usize);
+                if size > XATTR_SIZE_MAX {
+                    return SysResult::Value(errno(LINUX_E2BIG));
+                }
+                let Ok(src) = mem.bytes(value, size) else {
+                    return SysResult::Value(errno(LINUX_EFAULT));
+                };
+                match sys::setxattr_path(path, name, src, options) {
+                    Ok(()) => SysResult::Value(0),
+                    Err(e) => SysResult::Value(guest_errno(e)),
+                }
+            }
+            LINUX_SYS_LISTXATTR | LINUX_SYS_LLISTXATTR => {
+                let (list, size) = (a[1], a[2] as usize);
+                let mut buf = vec![0u8; size.min(XATTR_SIZE_MAX)];
+                match sys::listxattr_path(path, &mut buf, options) {
+                    Ok(n) => {
+                        if mem.copy_to(list, &buf[..n]).is_err() {
+                            return SysResult::Value(errno(LINUX_EFAULT));
+                        }
+                        SysResult::Value(n as u64)
+                    }
+                    Err(e) => SysResult::Value(guest_errno(e)),
+                }
+            }
+            LINUX_SYS_REMOVEXATTR | LINUX_SYS_LREMOVEXATTR => {
+                match sys::removexattr_path(path, name, options) {
+                    Ok(()) => SysResult::Value(0),
+                    Err(e) => SysResult::Value(guest_errno(e)),
+                }
+            }
+            _ => SysResult::Value(errno(LINUX_ENOSYS)),
+        }
+    }
+
+    /// The fd-based xattr calls on a host descriptor.
+    fn xattr_fd(
+        &mut self,
+        nr: u64,
+        host: i32,
+        name: &[u8],
+        a: [u64; 6],
+        mem: &mut dyn Mem,
+    ) -> SysResult {
+        match nr {
+            LINUX_SYS_FGETXATTR => {
+                let (value, size) = (a[2], a[3] as usize);
+                let mut buf = vec![0u8; size.min(XATTR_SIZE_MAX)];
+                match sys::fgetxattr_fd(host, name, &mut buf, 0) {
+                    Ok(n) => {
+                        if mem.copy_to(value, &buf[..n]).is_err() {
+                            return SysResult::Value(errno(LINUX_EFAULT));
+                        }
+                        SysResult::Value(n as u64)
+                    }
+                    Err(e) => SysResult::Value(guest_errno(e)),
+                }
+            }
+            LINUX_SYS_FLISTXATTR => {
+                let (list, size) = (a[1], a[2] as usize);
+                let mut buf = vec![0u8; size.min(XATTR_SIZE_MAX)];
+                match sys::flistxattr_fd(host, &mut buf, 0) {
+                    Ok(n) => {
+                        if mem.copy_to(list, &buf[..n]).is_err() {
+                            return SysResult::Value(errno(LINUX_EFAULT));
+                        }
+                        SysResult::Value(n as u64)
+                    }
+                    Err(e) => SysResult::Value(guest_errno(e)),
+                }
+            }
+            LINUX_SYS_FREMOVEXATTR => match sys::fremovexattr_fd(host, name, 0) {
+                Ok(()) => SysResult::Value(0),
+                Err(e) => SysResult::Value(guest_errno(e)),
+            },
+            _ => SysResult::Value(errno(LINUX_ENOSYS)),
         }
     }
 
@@ -2734,6 +3060,66 @@ impl Process {
                     Err(e) => SysResult::Value(guest_errno(e)),
                 }
             }
+            LINUX_SYS_MKNODAT => {
+                let (dirfd, path, mode, dev) = (a[0], a[1], a[2], a[3]);
+                if self.stack().is_some() {
+                    // The layer stack has no mknod op yet; a clean refusal, not a wrong node.
+                    self.warn_once(
+                        LINUX_SYS_MKNODAT,
+                        "mknodat: not supported on a layer stack, returning ENOSYS",
+                    );
+                    return SysResult::Value(errno(LINUX_ENOSYS));
+                }
+                let Some(dir) = self.host_dirfd(dirfd) else {
+                    return SysResult::Value(errno(LINUX_EBADF));
+                };
+                let mut buf = [0u8; PATH_BUF];
+                let path = match guest_path(self.fs(), mem, path, false, &mut buf) {
+                    Ok(p) => p,
+                    Err(e) => return SysResult::Value(errno(e)),
+                };
+                // Linux allows `mknod(S_IFREG)` as "create a file"; Darwin's mknod
+                // refuses it (EPERM), so that type goes through `openat(O_CREAT|
+                // O_EXCL)`, which has the same EEXIST semantics. The other types
+                // (FIFO, char/block devices) go to the host's `mknodat`; the `S_IF*`
+                // bits and 0o777 agree on both systems, only `dev_t` is re-encoded.
+                const LINUX_S_IFMT: u64 = 0xf000;
+                const LINUX_S_IFREG: u64 = 0x8000;
+                const LINUX_S_IFIFO: u64 = 0x1000;
+                const LINUX_S_IFCHR: u64 = 0x2000;
+                const LINUX_S_IFBLK: u64 = 0x6000;
+                match mode & LINUX_S_IFMT {
+                    LINUX_S_IFREG => {
+                        let flags = sys::O_WRONLY | sys::O_CREAT | sys::O_EXCL;
+                        match sys::open_at(dir, path, flags, (mode & 0o777) as i32) {
+                            Ok(host_fd) => {
+                                let _ = sys::close_fd(host_fd);
+                                SysResult::Value(0)
+                            }
+                            Err(e) => SysResult::Value(guest_errno(e)),
+                        }
+                    }
+                    LINUX_S_IFIFO | LINUX_S_IFCHR | LINUX_S_IFBLK => {
+                        let dev = darwin_dev(gnu_dev_major(dev), gnu_dev_minor(dev));
+                        match sys::mknod_at(dir, path, mode as u16, dev) {
+                            Ok(()) => SysResult::Value(0),
+                            Err(e) => SysResult::Value(guest_errno(e)),
+                        }
+                    }
+                    _ => SysResult::Value(errno(LINUX_EINVAL)),
+                }
+            }
+            LINUX_SYS_SETXATTR
+            | LINUX_SYS_LSETXATTR
+            | LINUX_SYS_GETXATTR
+            | LINUX_SYS_LGETXATTR
+            | LINUX_SYS_FGETXATTR
+            | LINUX_SYS_LISTXATTR
+            | LINUX_SYS_LLISTXATTR
+            | LINUX_SYS_FLISTXATTR
+            | LINUX_SYS_REMOVEXATTR
+            | LINUX_SYS_LREMOVEXATTR
+            | LINUX_SYS_FREMOVEXATTR => self.xattr(nr, a, mem),
             LINUX_SYS_UNLINKAT => {
                 let (dirfd, path, flags) = (a[0], a[1], a[2]);
                 if self.stack().is_some() {
@@ -4185,6 +4571,93 @@ impl Process {
                 sys::write_str(2, "\n");
                 SysResult::Exit(EXIT_UNSUPPORTED_SYSCALL)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The TCSETS translation must be the exact inverse of the TCGETS one for every
+    /// mapped field: a write that loses a flag bit would silently change the host
+    /// terminal, so the round trip is pinned field by field.
+    #[test]
+    fn termios_linux_darwin_round_trip() {
+        let darwin = sys::DarwinTermios {
+            c_iflag: 0x500,                     // ICRNL|IXOFF — both mapped
+            c_oflag: 0x3,                       // OPOST|ONLCR
+            c_cflag: DARWIN_CS8 | 0x800 | 9600, // CS8, CREAD, B9600 as a rate
+            c_lflag: 0x8 | 0x100 | 0x2,         // ECHO|ICANON|ECHOE
+            c_cc: {
+                let mut cc = [0u8; sys::DARWIN_NCCS];
+                cc[8] = 3; // VINTR
+                cc[0] = 4; // VEOF
+                cc[16] = 1; // VMIN
+                cc[17] = 5; // VTIME
+                cc
+            },
+            c_ispeed: 9600,
+            c_ospeed: 9600,
+        };
+        let linux = linux_termios_bytes(&darwin);
+        let back = darwin_termios_from_linux(&linux);
+        assert_eq!(back.c_iflag, darwin.c_iflag & mapped_iflag_mask());
+        assert_eq!(back.c_oflag, darwin.c_oflag & mapped_oflag_mask());
+        assert_eq!(back.c_lflag, darwin.c_lflag & mapped_lflag_mask());
+        assert_eq!(back.c_cflag & DARWIN_CS_SIZE, DARWIN_CS8);
+        assert_eq!(back.c_cflag & 0x800, 0x800); // CREAD survives
+        assert_eq!(back.c_ospeed, 9600);
+        assert_eq!(back.c_ispeed, 9600);
+        assert_eq!(back.c_cc[8], 3);
+        assert_eq!(back.c_cc[0], 4);
+        assert_eq!(back.c_cc[16], 1);
+        assert_eq!(back.c_cc[17], 5);
+        // And the baud index round-trips through the CBAUD field.
+        let linux_cflag = u32::from_le_bytes(
+            linux[TERMIOS_OFF_CFLAG..TERMIOS_OFF_CFLAG + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(linux_cflag & LINUX_CBAUD_MASK, 0xd); // B9600's index
+    }
+
+    fn mapped_iflag_mask() -> u64 {
+        TERMIOS_IFLAG_MAP
+            .iter()
+            .map(|&(_, d)| d)
+            .fold(0, |a, b| a | b)
+    }
+    fn mapped_oflag_mask() -> u64 {
+        TERMIOS_OFLAG_MAP
+            .iter()
+            .map(|&(_, d)| d)
+            .fold(0, |a, b| a | b)
+    }
+    fn mapped_lflag_mask() -> u64 {
+        TERMIOS_LFLAG_MAP
+            .iter()
+            .map(|&(_, d)| d)
+            .fold(0, |a, b| a | b)
+    }
+
+    /// `dev_t`: the Linux (gnu) and Darwin (BSD) encodings must round-trip through
+    /// the named shifts/masks.
+    #[test]
+    fn dev_t_encodings_round_trip() {
+        for (major, minor) in [(1u32, 3u32), (5, 0), (8, 17), (250, 1020)] {
+            let linux_dev = (minor as u64 & 0xff)
+                | ((major as u64 & 0xfff) << 8)
+                | ((minor as u64 & !0xff) << 12)
+                | (((major >> 12) as u64) << 32);
+            assert_eq!(gnu_dev_major(linux_dev), major);
+            assert_eq!(gnu_dev_minor(linux_dev), minor);
+            let darwin = darwin_dev(major, minor) as u64;
+            assert_eq!(
+                (darwin >> DARWIN_DEV_MAJOR_SHIFT) & DARWIN_DEV_MAJOR_MASK,
+                major as u64
+            );
+            assert_eq!(darwin & DARWIN_DEV_MINOR_MASK, minor as u64);
         }
     }
 }

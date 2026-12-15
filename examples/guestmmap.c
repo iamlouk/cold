@@ -95,5 +95,25 @@ int main(int argc, char **argv) {
     printf("offset=%lld\n", (long long)lseek(fd, 0, SEEK_CUR));
     munmap(file, size);
     close(fd);
+
+    // MAP_SHARED is the write-through path: a write through the mapping has to
+    // reach the file, so a fresh read sees it. cold maps the file itself on the
+    // native backend, and maps the host file's pages into the VM on hvf.
+    int wfd = open(argv[1], O_RDWR);
+    if (wfd < 0) {
+        printf("shared open failed\n");
+        return 1;
+    }
+    char *shared = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, wfd, 0);
+    if (shared == MAP_FAILED) {
+        printf("shared mmap failed\n");
+        return 1;
+    }
+    memcpy(shared, "SHARED!", 8);
+    munmap(shared, size);
+    char buf[16] = {0};
+    ssize_t n = pread(wfd, buf, 8, 0);
+    printf("shared_wrote=%d shared_read=%.*s\n", n == 8, n > 0 ? n : 0, buf);
+    close(wfd);
     return 0;
 }

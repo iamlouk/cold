@@ -142,6 +142,22 @@
 ; DLOPEN_REFUSE: {{^}}dladdr = 0, dlerror = (null){{$}}
 ; A handle cold never handed out is rejected rather than dereferenced.
 ; DLOPEN_REFUSE: {{^}}dlclose(bogus) = -1, dlerror = 0x1234 is not a handle cold handed out{{$}}
-; A `PT_TLS` library is refused at load time, before anything is mapped.
-; DLOPEN_REFUSE: {{^}}tls = refused, dlerror = libdlopenplugtls.so: thread-local storage in a dlopen'd library is not supported{{$}}
+; A general-dynamic `PT_TLS` library (the default model for a `-shared` build)
+; is refused at load time: its TLS accesses go through `__tls_get_addr` and a
+; DTV cold does not build. An initial-exec build of one is loadable — see
+; dlopen-ietls below.
+; DLOPEN_REFUSE: {{^}}tls = refused, dlerror = libdlopenplugtls.so: general-dynamic TLS in a dlopen'd library needs a DTV, which cold does not build{{$}}
 ; DLOPEN_REFUSE: {{^}}guest exit code: 0{{$}}
+
+; ---- dlopen-ietls.test ----
+; A `dlopen`ed library with a `PT_TLS` segment built for the initial-exec model:
+; cold places its block in the surplus reserved above the initial modules
+; (`setup_tls_region`) and resolves its `TPREL64` relocations itself, so the
+; library loads and its thread-local variable reads and writes the placed block.
+;
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fPIC -fuse-ld=lld -shared -nostdlib -ftls-model=initial-exec -o %t.d/libdlopenplugietls.so %examples/dlopenplugietls.c
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 -L %t.d %fixtures/dlopenietlsmain.elf | %FileCheck %s --check-prefix=DLOPEN_IE_TLS
+; DLOPEN_IE_TLS: {{^}}plug_tls_answer() = 5{{$}}
+; DLOPEN_IE_TLS: {{^}}plug_tls_set(42) = 42{{$}}
+; DLOPEN_IE_TLS: {{^}}plug_tls_answer() = 42{{$}}
+; DLOPEN_IE_TLS: guest exit code: 0

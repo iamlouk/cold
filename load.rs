@@ -37,6 +37,11 @@ pub(crate) const STACK_SIZE: usize = 128 * 1024;
 /// Room below the thread pointer for the TCB parts at negative offsets: glibc
 /// reads `struct pthread` at `TP - 0x648`. A page, since `adrp` works at 4 KiB.
 const TCB_HEADROOM: u64 = PAGE_SIZE;
+/// Static TLS surplus above the last initial module's block, reserved for `dlopen`ed
+/// libraries: their blocks must sit at `TP + offset` like the initial ones (cold
+/// resolves `TPREL64` itself), so the space has to exist before the first `dlopen`.
+/// glibc reserves a similar surplus for the same reason.
+pub(crate) const TLS_SURPLUS: u64 = 1 << 20;
 const STACK_ALIGN: usize = 16;
 const AT_RANDOM_LEN: usize = 16;
 
@@ -1362,6 +1367,35 @@ pub(crate) fn relocate(
     Ok((applied, ifuncs))
 }
 
+/// Whether `img` has a general-dynamic TLS relocation (`DTPMOD64`/`DTPREL64`), which feeds
+/// `__tls_get_addr` and so needs a DTV cold does not build. Used to refuse such libraries
+/// at `dlopen` time rather than resolving them against a DTV that does not exist.
+pub(crate) fn image_has_general_dynamic_tls(img: &Image, a: &dyn Arch) -> Result<bool, String> {
+    let Some(d) = &img.dyninfo else {
+        return Ok(false);
+    };
+    for (off, size) in [(d.rela, d.relasz), (d.jmprel, d.pltrelsz)] {
+        if off == 0 || size == 0 {
+            continue;
+        }
+        let mut r = Reader::at(img.file, off as usize);
+        while (r.pos() as u64) < off + size {
+            let _offset = r.u64()?;
+            let info = r.u64()?;
+            let _addend = r.i64()?;
+            let rtype = (info & 0xffff_ffff) as u32;
+            let kind = a.dyn_kind(rtype);
+            // `TLSDESC` is the general-dynamic spelling of the same thing.
+            if matches!(kind, DynKind::TlsDtpmod | DynKind::TlsDtprel)
+                || rtype == crate::aarch64::R_AARCH64_TLS_TLSDESC
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Call one ifunc resolver and return the address it picked.
 ///
 /// A resolver is guest code, so the trap handler has to be live first. glibc's
@@ -1599,7 +1633,8 @@ fn setup_tls_region(images: &mut [Image], a: &dyn Arch, mem: &mut dyn Mem) -> Re
     }
     // `TCB_HEADROOM` is the space below TP for `errno` and the pthread struct; the
     // page above TP is always mapped so a guest with no `PT_TLS` still has a TP.
-    let above = align_up(tls_region_end(images, a), PAGE_SIZE).max(PAGE_SIZE);
+    // `TLS_SURPLUS` rides on top for `dlopen`ed modules' blocks.
+    let above = align_up(tls_region_end(images, a), PAGE_SIZE).max(PAGE_SIZE) + TLS_SURPLUS;
     let base = mem.alloc((TCB_HEADROOM + above) as usize)? + TCB_HEADROOM;
     for img in images.iter() {
         let Some(tls) = &img.tls else { continue };
@@ -1623,7 +1658,7 @@ fn setup_tls_region(images: &mut [Image], a: &dyn Arch, mem: &mut dyn Mem) -> Re
 
 /// The first offset at or after `cursor` that is congruent to `gap` modulo
 /// `align`: the whole freedom a shared library's block has.
-fn pack_tls_offset(cursor: u64, gap: u64, align: u64) -> u64 {
+pub(crate) fn pack_tls_offset(cursor: u64, gap: u64, align: u64) -> u64 {
     debug_assert!(
         align.is_power_of_two(),
         "PT_TLS align is checked in describe_tls"

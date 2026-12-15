@@ -1,0 +1,17 @@
+; File-backed MAP_SHARED under the hvf backend: cold host-mmaps the file
+; MAP_SHARED and publishes those host pages into the VM with hv_vm_map (which
+; accepts file-backed pages, probed), so a guest write through the mapping
+; reaches the file. Before this, hvf answered the syscall with the anonymous
+; copy-in path and the write was lost.
+;
+; REQUIRES: macos-aarch64
+
+; RUN: mkdir -p %t.d
+; RUN: printf 'hello from a file' > %t.d/input.txt
+; RUN: cp %cold %t.d/cold-hvf
+; RUN: codesign -s - -f --entitlements %S/../hv.entitlements %t.d/cold-hvf
+; RUN: %t.d/cold-hvf run --backend hvf --verbose 1 --sysroot %examples/sysroot %fixtures/guestmmap.elf %t.d/input.txt | %FileCheck %s --check-prefix=HVF_SHARED
+
+; The guest wrote SHARED! through the MAP_SHARED mapping and read it back.
+; HVF_SHARED: {{^}}shared_wrote=1 shared_read=SHARED!{{$}}
+; HVF_SHARED: guest exit code: 0
