@@ -420,6 +420,70 @@ impl<L: Layer + 'static> P9Server<L> {
                     Err(e) => rerr(tag, e),
                 }
             }
+            Msg::Tsetattr {
+                tag,
+                fid,
+                valid,
+                mode,
+                uid,
+                gid,
+                size,
+                atime_sec,
+                atime_nsec: _,
+                mtime_sec,
+                mtime_nsec: _,
+            } => {
+                if let Err(e) = self.require_rw() {
+                    return rerr(tag, e);
+                }
+                let path = match fid_path(s, fid) {
+                    Ok(p) => p,
+                    Err(e) => return rerr(tag, e),
+                };
+                // The layer's times are whole seconds, so the nsec fields are dropped.
+                let secs = |t: u64| i64::try_from(t).unwrap_or(i64::MAX);
+                let now_secs = || {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+                        .unwrap_or(0)
+                };
+                // A truncate opens the path O_WRONLY, which a directory refuses — the same
+                // guard the Twstat handler has.
+                let is_dir = self
+                    .layer
+                    .stat(&path, false)
+                    .map(|st| st.mode & u32::from(sys::S_IFMT) == u32::from(sys::S_IFDIR))
+                    .unwrap_or(false);
+                let attr = SetAttr {
+                    mode: (valid & p9::ATTR_MODE != 0).then_some(mode & MODE_PERMS),
+                    uid: (valid & p9::ATTR_UID != 0).then_some(uid),
+                    gid: (valid & p9::ATTR_GID != 0).then_some(gid),
+                    size: if valid & p9::ATTR_SIZE != 0 && !is_dir {
+                        Some(size)
+                    } else {
+                        None
+                    },
+                    atime: if valid & p9::ATTR_ATIME != 0 {
+                        Some(secs(atime_sec))
+                    } else if valid & p9::ATTR_ATIME_SET != 0 {
+                        Some(now_secs())
+                    } else {
+                        None
+                    },
+                    mtime: if valid & p9::ATTR_MTIME != 0 {
+                        Some(secs(mtime_sec))
+                    } else if valid & p9::ATTR_MTIME_SET != 0 {
+                        Some(now_secs())
+                    } else {
+                        None
+                    },
+                };
+                match self.layer.set_attr(&path, &attr) {
+                    Ok(()) => Msg::Rsetattr { tag },
+                    Err(e) => rerr(tag, e),
+                }
+            }
             Msg::Tmkdir {
                 tag,
                 dfid,
@@ -551,9 +615,12 @@ impl<L: Layer + 'static> P9Server<L> {
         };
         let mut path = src;
         let mut qids = Vec::with_capacity(names.len());
-        for name in &names {
+        for (i, name) in names.iter().enumerate() {
             let next = join_path(&path, name);
-            match self.layer.stat(&next, true) {
+            // 9P2000.L: the walk follows intermediate components but leaves a final symlink
+            // unfollowed (its qid carries QTSYMLINK) — that is what makes Tlstat/Treadlink on
+            // a link fid, and a dangling link, reachable at all.
+            match self.layer.stat(&next, i + 1 < names.len()) {
                 Ok(st) => {
                     qids.push(qid_of(&st));
                     path = next;
@@ -1342,6 +1409,163 @@ mod tests {
     }
 
     #[test]
+    fn walk_leaves_a_final_symlink_unfollowed_and_a_dangling_link_is_reachable() {
+        let (_srv, mut c, root) = loopback("walknofl", true);
+        std::fs::write(root.join("target.txt"), b"t").unwrap();
+        std::os::unix::fs::symlink("target.txt", root.join("lnk")).expect("symlink");
+        std::os::unix::fs::symlink("/nope", root.join("dang")).expect("symlink");
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/f"), b"f").unwrap();
+        std::os::unix::fs::symlink("sub", root.join("dlink")).expect("symlink");
+        handshake(&mut c);
+        // Walk [lnk]: a full walk whose last qid is the link itself (QTSYMLINK).
+        let r = rpc(
+            &mut c,
+            Msg::Twalk {
+                tag: 2,
+                fid: 0,
+                newfid: 1,
+                names: vec![b"lnk".to_vec()],
+            },
+        );
+        let Msg::Rwalk { qids, .. } = r else {
+            panic!("want Rwalk, got {r:?}")
+        };
+        assert_eq!(qids.len(), 1);
+        assert_eq!(qids[0].ty, p9::QTSYMLINK);
+        // Tlstat on that fid is the link's own stat; Treadlink answers the target.
+        let Msg::Rlstat { stat, .. } = rpc(&mut c, Msg::Tlstat { tag: 3, fid: 1 }) else {
+            panic!("want Rlstat")
+        };
+        assert_eq!(stat.mode & u32::from(sys::S_IFMT), u32::from(sys::S_IFLNK));
+        assert_eq!(
+            rpc(&mut c, Msg::Treadlink { tag: 4, fid: 1 }),
+            Msg::Rreadlink {
+                tag: 4,
+                target: b"target.txt".to_vec()
+            }
+        );
+        // A dangling final link is not followed, so the walk succeeds and readlink answers.
+        let r = rpc(
+            &mut c,
+            Msg::Twalk {
+                tag: 5,
+                fid: 0,
+                newfid: 2,
+                names: vec![b"dang".to_vec()],
+            },
+        );
+        let Msg::Rwalk { qids, .. } = r else {
+            panic!("want Rwalk, got {r:?}")
+        };
+        assert_eq!(qids.len(), 1);
+        assert_eq!(qids[0].ty, p9::QTSYMLINK);
+        assert_eq!(
+            rpc(&mut c, Msg::Treadlink { tag: 6, fid: 2 }),
+            Msg::Rreadlink {
+                tag: 6,
+                target: b"/nope".to_vec()
+            }
+        );
+        // Tremove on the dangling link's fid removes the link itself.
+        assert!(matches!(
+            rpc(&mut c, Msg::Tremove { tag: 7, fid: 2 }),
+            Msg::Rremove { .. }
+        ));
+        assert!(root.join("dang").symlink_metadata().is_err());
+        // An intermediate symlink IS followed: walk [dlink, f] resolves through dlink -> sub.
+        let r = rpc(
+            &mut c,
+            Msg::Twalk {
+                tag: 8,
+                fid: 0,
+                newfid: 3,
+                names: vec![b"dlink".to_vec(), b"f".to_vec()],
+            },
+        );
+        let Msg::Rwalk { qids, .. } = r else {
+            panic!("want Rwalk, got {r:?}")
+        };
+        assert_eq!(qids.len(), 2);
+        assert_eq!(qids[0].ty, p9::QTDIR, "the intermediate link was followed");
+        assert_eq!(qids[1].ty, QTFILE);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tsetattr_changes_only_the_valid_fields() {
+        let (_srv, mut c, root) = loopback("setattr", true);
+        std::fs::write(root.join("f"), b"hello").unwrap();
+        handshake(&mut c);
+        rpc(
+            &mut c,
+            Msg::Twalk {
+                tag: 2,
+                fid: 0,
+                newfid: 1,
+                names: vec![b"f".to_vec()],
+            },
+        );
+        // chmod 0o600 + truncate to 3 + mtime 0x0102030405; atime is not in `valid`.
+        let r = rpc(
+            &mut c,
+            Msg::Tsetattr {
+                tag: 3,
+                fid: 1,
+                valid: p9::ATTR_MODE | p9::ATTR_SIZE | p9::ATTR_MTIME,
+                mode: 0o100600,
+                uid: 0,
+                gid: 0,
+                size: 3,
+                atime_sec: 0,
+                atime_nsec: 0,
+                mtime_sec: 0x0102_0304,
+                mtime_nsec: 0,
+            },
+        );
+        assert!(matches!(r, Msg::Rsetattr { tag: 3 }), "{r:?}");
+        use std::os::unix::fs::PermissionsExt;
+        let md = std::fs::metadata(root.join("f")).unwrap();
+        assert_eq!(md.permissions().mode() & 0o7777, 0o600);
+        assert_eq!(md.len(), 3);
+        assert_eq!(
+            md.modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            0x0102_0304
+        );
+        // Tlstat reports the new mode and length.
+        let Msg::Rlstat { stat, .. } = rpc(&mut c, Msg::Tlstat { tag: 4, fid: 1 }) else {
+            panic!("want Rlstat")
+        };
+        assert_eq!(stat.mode & 0o7777, 0o600);
+        assert_eq!(stat.length, 3);
+        // An unknown fid is EBADF.
+        assert!(matches!(
+            rpc(
+                &mut c,
+                Msg::Tsetattr {
+                    tag: 5,
+                    fid: 99,
+                    valid: 0,
+                    mode: 0,
+                    uid: 0,
+                    gid: 0,
+                    size: 0,
+                    atime_sec: 0,
+                    atime_nsec: 0,
+                    mtime_sec: 0,
+                    mtime_nsec: 0,
+                }
+            ),
+            Msg::Rerror { ecode, .. } if ecode == LINUX_EBADF as u32
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn o_path_lopen_stats_but_reads_are_ebadf() {
         let (_srv, mut c, root) = loopback("opath", true);
         std::fs::write(root.join("f"), b"data").unwrap();
@@ -1494,6 +1718,22 @@ mod tests {
                         gid: b"0".to_vec(),
                         muid: WIRE_MUID.to_vec(),
                     },
+                },
+            ),
+            (
+                14,
+                Msg::Tsetattr {
+                    tag: 14,
+                    fid: 1,
+                    valid: p9::ATTR_MODE,
+                    mode: 0o600,
+                    uid: 0,
+                    gid: 0,
+                    size: 0,
+                    atime_sec: 0,
+                    atime_nsec: 0,
+                    mtime_sec: 0,
+                    mtime_nsec: 0,
                 },
             ),
         ] {

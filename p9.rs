@@ -83,6 +83,19 @@ pub const T_RENAME: u8 = 20;
 pub const R_RENAME: u8 = 21;
 pub const T_READLINK: u8 = 22;
 pub const R_READLINK: u8 = 23;
+pub const T_SETATTR: u8 = 26;
+pub const R_SETATTR: u8 = 27;
+
+// ---- Tsetattr `valid` bits: which of the always-present fields the request changes ----
+pub const ATTR_MODE: u32 = 1 << 0;
+pub const ATTR_UID: u32 = 1 << 1;
+pub const ATTR_GID: u32 = 1 << 2;
+pub const ATTR_SIZE: u32 = 1 << 3;
+pub const ATTR_ATIME: u32 = 1 << 4;
+pub const ATTR_MTIME: u32 = 1 << 5;
+/// With ATTR_ATIME/ATTR_MTIME: set the time to the server's current time, not the field.
+pub const ATTR_ATIME_SET: u32 = 1 << 6;
+pub const ATTR_MTIME_SET: u32 = 1 << 7;
 pub const T_LINK: u8 = 70;
 pub const R_LINK: u8 = 71;
 pub const T_MKDIR: u8 = 72;
@@ -105,8 +118,9 @@ pub const T_CLUNK: u8 = 120;
 pub const R_CLUNK: u8 = 121;
 pub const T_REMOVE: u8 = 122;
 pub const R_REMOVE: u8 = 123;
-// 9P2000.L has no Twstat (Tsetattr replaced it); these are the classic numbers, kept so
-// the name table covers them and a peer that still speaks them is recognisable.
+// 9P2000.L replaced Twstat with Tsetattr (26/27); the classic numbers are kept so the name
+// table covers them and a peer that still speaks them is recognisable (the server answers
+// both, the client sends Tsetattr).
 pub const T_WSTAT: u8 = 126;
 pub const R_WSTAT: u8 = 127;
 
@@ -291,6 +305,24 @@ pub enum Msg {
     Rwstat {
         tag: u16,
     },
+    /// 9P2000.L `Tsetattr`: change only the fields whose `valid` bit is set. All fields are
+    /// on the wire regardless; `valid` says which are meaningful.
+    Tsetattr {
+        tag: u16,
+        fid: u32,
+        valid: u32,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        size: u64,
+        atime_sec: u64,
+        atime_nsec: u64,
+        mtime_sec: u64,
+        mtime_nsec: u64,
+    },
+    Rsetattr {
+        tag: u16,
+    },
     Tmkdir {
         tag: u16,
         dfid: u32,
@@ -384,6 +416,8 @@ impl Msg {
             Msg::Rremove { .. } => R_REMOVE,
             Msg::Twstat { .. } => T_WSTAT,
             Msg::Rwstat { .. } => R_WSTAT,
+            Msg::Tsetattr { .. } => T_SETATTR,
+            Msg::Rsetattr { .. } => R_SETATTR,
             Msg::Tmkdir { .. } => T_MKDIR,
             Msg::Rmkdir { .. } => R_MKDIR,
             Msg::Tsymlink { .. } => T_SYMLINK,
@@ -426,6 +460,8 @@ impl Msg {
             | Msg::Rremove { tag }
             | Msg::Twstat { tag, .. }
             | Msg::Rwstat { tag }
+            | Msg::Tsetattr { tag, .. }
+            | Msg::Rsetattr { tag }
             | Msg::Tmkdir { tag, .. }
             | Msg::Rmkdir { tag, .. }
             | Msg::Tsymlink { tag, .. }
@@ -469,8 +505,11 @@ impl Msg {
             | Msg::Rflush { .. }
             | Msg::Rremove { .. }
             | Msg::Rwstat { .. }
+            | Msg::Rsetattr { .. }
             | Msg::Rlink { .. }
             | Msg::Rrename { .. } => 0,
+            // fid + valid + mode/uid/gid + size + 2*(atime sec/nsec) + 2*(mtime sec/nsec).
+            Msg::Tsetattr { .. } => 4 + 4 + 3 * 4 + 5 * 8,
             Msg::Tflush { .. } => 2,
             Msg::Twstat { stat, .. } => 4 + STAT_SIZE_LEN + stat_body_len(stat),
             Msg::Tmkdir { name, .. } => 4 + STR_LEN_LEN + name.len() + 4 + 4,
@@ -588,12 +627,37 @@ impl Msg {
             | Msg::Rflush { .. }
             | Msg::Rremove { .. }
             | Msg::Rwstat { .. }
+            | Msg::Rsetattr { .. }
             | Msg::Rlink { .. }
             | Msg::Rrename { .. } => {}
             Msg::Tflush { oldtag, .. } => w.u16(*oldtag),
             Msg::Twstat { fid, stat, .. } => {
                 w.u32(*fid);
                 w.stat(stat);
+            }
+            Msg::Tsetattr {
+                fid,
+                valid,
+                mode,
+                uid,
+                gid,
+                size,
+                atime_sec,
+                atime_nsec,
+                mtime_sec,
+                mtime_nsec,
+                ..
+            } => {
+                w.u32(*fid);
+                w.u32(*valid);
+                w.u32(*mode);
+                w.u32(*uid);
+                w.u32(*gid);
+                w.u64(*size);
+                w.u64(*atime_sec);
+                w.u64(*atime_nsec);
+                w.u64(*mtime_sec);
+                w.u64(*mtime_nsec);
             }
             Msg::Tmkdir {
                 dfid,
@@ -786,6 +850,20 @@ impl Msg {
                 stat: r.stat()?,
             },
             R_WSTAT => Msg::Rwstat { tag },
+            T_SETATTR => Msg::Tsetattr {
+                tag,
+                fid: r.u32()?,
+                valid: r.u32()?,
+                mode: r.u32()?,
+                uid: r.u32()?,
+                gid: r.u32()?,
+                size: r.u64()?,
+                atime_sec: r.u64()?,
+                atime_nsec: r.u64()?,
+                mtime_sec: r.u64()?,
+                mtime_nsec: r.u64()?,
+            },
+            R_SETATTR => Msg::Rsetattr { tag },
             T_MKDIR => Msg::Tmkdir {
                 tag,
                 dfid: r.u32()?,
@@ -885,6 +963,8 @@ pub fn type_name(ty: u8) -> Option<&'static str> {
         R_REMOVE => "Rremove",
         T_WSTAT => "Twstat",
         R_WSTAT => "Rwstat",
+        T_SETATTR => "Tsetattr",
+        R_SETATTR => "Rsetattr",
         T_READDIR => "Treaddir",
         R_READDIR => "Rreaddir",
         _ => return None,
@@ -1169,6 +1249,20 @@ mod tests {
                 stat: stat(),
             },
             Msg::Rwstat { tag: 10 },
+            Msg::Tsetattr {
+                tag: 19,
+                fid: 1,
+                valid: ATTR_MODE | ATTR_SIZE | ATTR_MTIME,
+                mode: 0o100600,
+                uid: 1000,
+                gid: 1001,
+                size: 4096,
+                atime_sec: 0,
+                atime_nsec: 0,
+                mtime_sec: 0x0102_0304,
+                mtime_nsec: 0,
+            },
+            Msg::Rsetattr { tag: 19 },
             Msg::Tmkdir {
                 tag: 11,
                 dfid: 0,
@@ -1253,6 +1347,7 @@ mod tests {
         assert_eq!((T_LOPEN, R_LOPEN), (12, 13));
         assert_eq!((T_LCREATE, R_LCREATE), (14, 15));
         assert_eq!((T_READLINK, R_READLINK), (22, 23));
+        assert_eq!((T_SETATTR, R_SETATTR), (26, 27));
         assert_eq!((T_SYMLINK, R_SYMLINK), (16, 17));
         assert_eq!((T_RENAME, R_RENAME), (20, 21));
         assert_eq!((T_LINK, R_LINK), (70, 71));
@@ -1350,6 +1445,45 @@ mod tests {
             0x41, 0x00, 0x00, 0x00,                                     // flags = 0o101
             0xA4, 0x01, 0x00, 0x00,                                     // mode = 0o644
             0xFF, 0xFF, 0xFF, 0xFF,                                     // gid = -1
+        ];
+        assert_eq!(enc, want);
+        let (dec, used) = Msg::decode(&enc).unwrap();
+        assert_eq!(used, enc.len());
+        assert_eq!(dec, msg);
+    }
+
+    #[test]
+    fn tsetattr_golden_vector() {
+        let msg = Msg::Tsetattr {
+            tag: 5,
+            fid: 1,
+            valid: ATTR_MODE | ATTR_SIZE | ATTR_MTIME, // 0x29
+            mode: 0o100600,
+            uid: 1000,
+            gid: 1001,
+            size: 4096,
+            atime_sec: 0,
+            atime_nsec: 0,
+            mtime_sec: 0x0102_0304,
+            mtime_nsec: 0,
+        };
+        let enc = msg.encode();
+        // size = 7 header + 60 body (fid+valid+mode+uid+gid = 20, size+4 times = 40)
+        #[rustfmt::skip]
+        let want: &[u8] = &[
+            0x43, 0x00, 0x00, 0x00,                                     // size = 67
+            0x1A,                                                       // type = T_SETATTR = 26
+            0x05, 0x00,                                                 // tag = 5
+            0x01, 0x00, 0x00, 0x00,                                     // fid = 1
+            0x29, 0x00, 0x00, 0x00,                                     // valid = 0x29
+            0x80, 0x81, 0x00, 0x00,                                     // mode = 0o100600
+            0xE8, 0x03, 0x00, 0x00,                                     // uid = 1000
+            0xE9, 0x03, 0x00, 0x00,                                     // gid = 1001
+            0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,             // size = 4096
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,             // atime_sec = 0
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,             // atime_nsec = 0
+            0x04, 0x03, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00,             // mtime_sec
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,             // mtime_nsec = 0
         ];
         assert_eq!(enc, want);
         let (dec, used) = Msg::decode(&enc).unwrap();
@@ -1481,6 +1615,11 @@ mod tests {
         body.extend_from_slice(b"ab");
         assert_eq!(
             Msg::decode(&frame(R_READLINK, 0, &body)),
+            Err(P9Error::Overrun)
+        );
+        // Tsetattr truncated inside its fixed fields.
+        assert_eq!(
+            Msg::decode(&frame(T_SETATTR, 0, &[0xAA; 10])),
             Err(P9Error::Overrun)
         );
         // A stat whose embedded size is smaller than its fixed part.
