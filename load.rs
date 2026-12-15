@@ -813,7 +813,7 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     // applies its `DT_RELR`/`DT_RELA`, so doing it here too adds the bias twice.
     // A musl handoff relocates nothing either: the guest's ld.so does it all.
     let ctx = RelocCtx { images: &images, scope: &scope, a: &*a, native_base, tp };
-    let (mut relocs_applied, pending_ifunc) = if !musl_handoff && loader_runs_initialisers(&images[0])? {
+    let (mut relocs_applied, mut pending_ifunc) = if !musl_handoff && loader_runs_initialisers(&images[0])? {
         relocate(&ctx, all.start..all.end, mem, &mut relocs_skipped)?
     } else {
         (0, Vec::new())
@@ -857,9 +857,10 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
         relocs_applied += n;
         n
     } else if arch == ArchKind::AArch64 && backend == Backend::Hvf {
-        // cold cannot run guest code on the host, so the GOT slot keeps the
-        // resolver's own address and the VM executes the resolver on every call
-        // through it — slower, but semantically the same.
+        // cold cannot run guest code on the host, so the VM runs the resolvers on
+        // the vCPU before the entry stub; run_vcpu seeds its pending queue from the
+        // list handed over here, and each result is stored into its GOT slot.
+        hand_pending_ifuncs_to_hvf(&mut pending_ifunc);
         0
     } else if pending_ifunc.is_empty() {
         0
@@ -1302,6 +1303,18 @@ pub(crate) fn apply_ifuncs(pending: &[PendingIfunc], mem: &mut dyn Mem) -> Resul
     }
     Ok(pending.len())
 }
+
+/// Hand the deferred ifuncs to the hvf backend, which runs the resolvers on the vCPU
+/// before the entry stub (see [`crate::hvf::PENDING_IFUNCS`]). Only reachable on
+/// macOS/aarch64 — elsewhere the hvf backend is rejected before relocation.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn hand_pending_ifuncs_to_hvf(pending: &mut Vec<PendingIfunc>) {
+    *crate::hvf::PENDING_IFUNCS.lock().unwrap_or_else(|e| e.into_inner()) =
+        std::mem::take(pending);
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn hand_pending_ifuncs_to_hvf(_pending: &mut Vec<PendingIfunc>) {}
 
 fn apply_rela_table(
     ctx: &RelocCtx,

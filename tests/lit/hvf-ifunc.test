@@ -1,0 +1,27 @@
+; Ifunc resolvers under the Hypervisor.framework backend. cold cannot run guest
+; code on the host, so `load` hands the deferred resolvers to the hvf backend and
+; the vCPU runs them (PendingStep::Resolve) before the entry stub; each result is
+; stored into its GOT slot. A slot left at its link-time value would make the
+; first call jump to an unmapped address — sysroot-bins.test pins that case with
+; the real glibc JUMP_SLOTs (memcpy/strlen/...); these two pin the loader's own
+; fixtures: IRELATIVE in the executable, and an STT_GNU_IFUNC symbol in another
+; image reached through a JUMP_SLOT and a GLOB_DAT.
+;
+; REQUIRES: macos-aarch64
+
+; RUN: mkdir -p %t.d
+; RUN: cp %cold %t.d/cold-hvf
+; RUN: codesign -s - -f --entitlements %S/../hv.entitlements %t.d/cold-hvf
+
+; R_AARCH64_IRELATIVE in the executable itself: the resolver runs on the vCPU and
+; the call reaches the implementation it picked, which writes "ifunc".
+; RUN: %clang --target=aarch64-linux-gnu -O1 -fuse-ld=lld -nostdlib -pie -o %t.d/ifunc %examples/ifunc.c %examples/ifuncuser.c
+; RUN: %t.d/cold-hvf load --arch aarch64 --backend hvf --run --verbose 1 %t.d/ifunc 2>&1 | %FileCheck %s --check-prefix=HVF_IREL
+; HVF_IREL: {{^}}ifunc{{$}}
+; HVF_IREL: guest exit code: 0
+
+; An ifunc exported by a shared library, called through the PLT and through a data
+; pointer: both return 7 only if the slots hold the resolved implementation, not
+; the resolver's own address — the guest exits 1 otherwise.
+; RUN: %t.d/cold-hvf load --arch aarch64 --backend hvf --run --verbose 1 -L %fixtures %fixtures/ifuncmain.elf 2>&1 | %FileCheck %s --check-prefix=HVF_JUMPSLOT
+; HVF_JUMPSLOT: guest exit code: 0

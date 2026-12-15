@@ -41,6 +41,11 @@ pub static HVF_START: OnceLock<HvfStart> = OnceLock::new();
 pub static HVF_VCPUS: Mutex<Vec<hv_vcpu_t>> = Mutex::new(Vec::new());
 /// Whether the HVF backend is running, so `child_entry` knows which engine a new thread uses.
 pub static HVF_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The loader's deferred ifunc resolvers, handed over by `load.rs` for the hvf backend.
+/// `run_vcpu` drains this into its pending-step queue before the entry stub, so each
+/// resolver runs on the vCPU and its result lands in the GOT slot — a slot left at
+/// its link-time lazy-stub value would jump to an unmapped address on the first call.
+pub(crate) static PENDING_IFUNCS: Mutex<Vec<crate::load::PendingIfunc>> = Mutex::new(Vec::new());
 
 /// Lock the global guest memory.
 pub fn lock_mem() -> HvfMemGuard<'static> {
@@ -513,6 +518,37 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
     );
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let mut done_stub = 0u64;
+    // The loader's deferred ifunc resolvers run before the entry stub: each Resolve
+    // step calls the resolver on the vCPU and stores its result into the target slot,
+    // and the saved frame below resumes at the entry stub once the queue drains. Only
+    // the main vCPU sees them — this static is drained by whoever runs first, and no
+    // child vCPU can exist before the main one is running the guest.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        use crate::runtime::PendingStep;
+        let steps: Vec<PendingStep> = PENDING_IFUNCS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .map(|p| PendingStep::Resolve {
+                target: p.target,
+                resolver: p.resolver,
+                addend: p.addend,
+            })
+            .collect();
+        if !steps.is_empty() {
+            if done_stub == 0 {
+                done_stub = emit_done_stub(&mut *lock_mem())?;
+            }
+            frames.push(SavedFrame { pc: start.entry, spsr: 0, ret: 0, lr: vcpu.regs().x(30) });
+            for step in steps.into_iter().rev() {
+                queue.push_front(step);
+            }
+            let step = queue.pop_front().expect("just pushed");
+            current.push(step);
+            start_pending_step(vcpu, start, step, done_stub, 0);
+        }
+    }
     loop {
         vcpu.regs().set_sp_el1(scratch_top);
         let (reason, syndrome, fault) = {
