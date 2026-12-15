@@ -943,12 +943,34 @@ fn the_unsupported_table_is_disjoint_from_the_implemented_ones() {
         LINUX_SYS_STATFS,
         LINUX_SYS_STATX,
         LINUX_SYS_UTIMENSAT,
+        LINUX_SYS_FUTEX,
+        LINUX_SYS_SET_ROBUST_LIST,
+        LINUX_SYS_GET_ROBUST_LIST,
+        LINUX_SYS_GETGROUPS,
     ] {
         assert!(
             !seen.contains(&nr),
             "syscall {nr} is implemented and also listed as having no equivalent"
         );
     }
+}
+
+/// The PI futex op numbers, the robust-list syscalls and the head size are the
+/// kernel's, and a wrong one is silent: the guest's op would land in the futex
+/// catch-all or the robust-list length check would reject a real head.
+#[test]
+fn the_pi_futex_ops_and_the_robust_list_size_are_the_kernels() {
+    assert_eq!(FUTEX_LOCK_PI, 6);
+    assert_eq!(FUTEX_UNLOCK_PI, 7);
+    assert_eq!(FUTEX_TRYLOCK_PI, 8);
+    assert_eq!(FUTEX_WAIT_REQUEUE_PI, 11);
+    assert_eq!(FUTEX_CMP_REQUEUE_PI, 12);
+    assert_eq!(FUTEX_LOCK_PI2, 13);
+    assert_eq!(LINUX_SYS_SET_ROBUST_LIST, 99);
+    assert_eq!(LINUX_SYS_GET_ROBUST_LIST, 100);
+    assert_eq!(LINUX_SYS_GETGROUPS, 158);
+    // `struct robust_list_head` is three words: list, futex_offset, list_op_pending.
+    assert_eq!(ROBUST_LIST_HEAD_SIZE, 24);
 }
 
 /// The name table is what `--verbose 2` prints, and a binary search over an

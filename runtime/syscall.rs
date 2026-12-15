@@ -478,7 +478,6 @@ pub(crate) const UNSUPPORTED_SYSCALLS: &[(u64, &str)] = &[
     (92, "personality"),
     (95, "waitid"),
     (97, "unshare"),
-    (100, "get_robust_list"),
     (102, "getitimer"),
     (103, "setitimer"),
     (104, "kexec_load"),
@@ -519,7 +518,6 @@ pub(crate) const UNSUPPORTED_SYSCALLS: &[(u64, &str)] = &[
     (150, "getresgid"),
     (151, "setfsuid"),
     (152, "setfsgid"),
-    (158, "getgroups"),
     (159, "setgroups"),
     (161, "sethostname"),
     (162, "setdomainname"),
@@ -1809,7 +1807,13 @@ impl Process {
     /// lock across it would stall every thread.
     ///
     /// `FUTEX_PRIVATE_FLAG` is accepted and ignored: cold has one address space.
-    pub(crate) fn futex(&mut self, a: [u64; 6], mem: &mut dyn Mem) -> SysResult {
+    ///
+    /// The PI ops run as their non-PI equivalents with a `warn_once` per op: cold has no kernel-side
+    /// lock, so there is no priority inheritance to do. `LOCK_PI` acquires a free word (glibc's own
+    /// fast path CASes before the syscall, so this is the case that matters) and answers ENOSYS on
+    /// contention — what a kernel without PI support returns — never a lock the caller does not
+    /// hold.
+    pub(crate) fn futex(&mut self, thread: &Thread, a: [u64; 6], mem: &mut dyn Mem) -> SysResult {
         let (uaddr, op, val, timeout_ptr, uaddr2, val3) = (a[0], a[1], a[2], a[3], a[4], a[5]);
         let cmd = (op & FUTEX_CMD_MASK) as u32;
         let realtime = op & FUTEX_CLOCK_REALTIME != 0;
@@ -1907,6 +1911,61 @@ impl Process {
                     0
                 };
                 SysResult::Value((woken + woken2) as u64)
+            }
+            FUTEX_LOCK_PI | FUTEX_LOCK_PI2 => {
+                let key = (LINUX_SYS_FUTEX << 32) | cmd as u64;
+                self.warn_once(
+                    key,
+                    "futex FUTEX_LOCK_PI: no priority inheritance in-process; a free word is locked, a contended one returns ENOSYS",
+                );
+                match word(mem) {
+                    // Acquired: the word now holds the caller's tid, as the kernel would set it.
+                    Ok(0) => match mem.write_u32(uaddr, thread.tid() as u32) {
+                        Ok(()) => SysResult::Value(0),
+                        Err(_) => SysResult::Value(errno(LINUX_EFAULT)),
+                    },
+                    // Contended: ENOSYS rather than 0 — claiming the lock without holding it
+                    // would corrupt the guest, and ENOSYS is the non-PI kernel's answer.
+                    Ok(_) => SysResult::Value(errno(LINUX_ENOSYS)),
+                    Err(e) => SysResult::Value(e),
+                }
+            }
+            FUTEX_TRYLOCK_PI => {
+                let key = (LINUX_SYS_FUTEX << 32) | cmd as u64;
+                self.warn_once(
+                    key,
+                    "futex FUTEX_TRYLOCK_PI: treated as a non-PI trylock (0 on acquire, EAGAIN when held)",
+                );
+                match word(mem) {
+                    Ok(0) => match mem.write_u32(uaddr, thread.tid() as u32) {
+                        Ok(()) => SysResult::Value(0),
+                        Err(_) => SysResult::Value(errno(LINUX_EFAULT)),
+                    },
+                    Ok(_) => SysResult::Value(errno(LINUX_EAGAIN)),
+                    Err(e) => SysResult::Value(e),
+                }
+            }
+            FUTEX_UNLOCK_PI => {
+                let key = (LINUX_SYS_FUTEX << 32) | cmd as u64;
+                self.warn_once(
+                    key,
+                    "futex FUTEX_UNLOCK_PI: treated as a non-PI unlock (clear the word, wake one)",
+                );
+                if mem.write_u32(uaddr, 0).is_err() {
+                    return SysResult::Value(errno(LINUX_EFAULT));
+                }
+                // Linux's UNLOCK_PI returns 0, not the wake count.
+                self.futex.wake(uaddr, 1, FUTEX_BITSET_MATCH_ANY);
+                SysResult::Value(0)
+            }
+            FUTEX_WAIT_REQUEUE_PI | FUTEX_CMP_REQUEUE_PI => {
+                // The non-PI WAIT_REQUEUE is not implemented either; both get ENOSYS.
+                let key = (LINUX_SYS_FUTEX << 32) | cmd as u64;
+                self.warn_once(
+                    key,
+                    "futex FUTEX_WAIT_REQUEUE_PI/FUTEX_CMP_REQUEUE_PI: not implemented, returning ENOSYS",
+                );
+                SysResult::Value(errno(LINUX_ENOSYS))
             }
             _ => SysResult::Value(errno(LINUX_ENOSYS)),
         }
@@ -3255,10 +3314,32 @@ impl Process {
                 SysResult::Value(thread.tid())
             }
             LINUX_SYS_SET_ROBUST_LIST => {
+                // The length check is Linux's: `struct robust_list_head` is the only size it accepts.
+                if a[1] != ROBUST_LIST_HEAD_SIZE {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                }
+                // The head is recorded so `get_robust_list` round-trips, but the list is never
+                // walked at thread exit — with PI futexes only approximated, a robust mutex's
+                // waiters would not be woken either, so say so once.
+                thread.set_robust_list(a[0]);
                 self.warn_once(
                     LINUX_SYS_SET_ROBUST_LIST,
-                    "set_robust_list: accepted but not honoured; a thread that dies holding a robust mutex will not wake its waiters",
+                    "set_robust_list: head recorded but never walked at exit; a thread that dies holding a robust mutex will not wake its waiters",
                 );
+                SysResult::Value(0)
+            }
+            LINUX_SYS_GET_ROBUST_LIST => {
+                let (pid, head_ptr, len_ptr) = (a[0], a[1], a[2]);
+                // Linux answers for any thread of the process, but the head is per-thread state
+                // here, so only the calling thread's (pid 0 or its own tid) is reachable.
+                if pid != 0 && pid != thread.tid() {
+                    return SysResult::Value(errno(LINUX_ESRCH));
+                }
+                if mem.write_u64(head_ptr, thread.robust_list()).is_err()
+                    || mem.write_u64(len_ptr, ROBUST_LIST_HEAD_SIZE).is_err()
+                {
+                    return SysResult::Value(errno(LINUX_EFAULT));
+                }
                 SysResult::Value(0)
             }
             // Restartable sequences. The kernel's half is writing `cpu_id` on every context switch,
@@ -3301,6 +3382,17 @@ impl Process {
             LINUX_SYS_GETEUID => SysResult::Value(sys::euid()),
             LINUX_SYS_GETGID => SysResult::Value(sys::gid()),
             LINUX_SYS_GETEGID => SysResult::Value(sys::egid()),
+            // cold has no group database, so the supplementary list is empty — the same answer
+            // Linux gives a process with zero supplementary groups. The size-0 form is the
+            // count query and just returns 0; with zero groups nothing is ever written, so a
+            // bad `grouplist` is not EFAULT (the kernel does not touch it either). `getegid`
+            // above still reports the host's; the syscall's list never contains it.
+            LINUX_SYS_GETGROUPS => {
+                if (a[0] as i64) < 0 {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                }
+                SysResult::Value(0)
+            }
             // The guest's own tid. For the main thread that is the host pid; `clone` numbers the
             // rest.
             LINUX_SYS_GETTID => SysResult::Value(thread.tid()),
@@ -3488,7 +3580,7 @@ impl Process {
                     Err(_) => SysResult::Value(errno(LINUX_ENOMEM)),
                 }
             }
-            LINUX_SYS_FUTEX => self.futex(a, mem),
+            LINUX_SYS_FUTEX => self.futex(thread, a, mem),
             LINUX_SYS_RT_SIGACTION => {
                 let (sig, act, oldact, setsize) = (a[0], a[1], a[2], a[3]);
                 self.sigaction(sig, act, oldact, setsize, mem)

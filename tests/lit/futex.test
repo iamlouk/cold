@@ -71,3 +71,24 @@
 
 ; FUTEX_WAKEOP: {{^}}futexwakeop{{$}}
 ; FUTEX_WAKEOP: guest exit code: 0
+
+; ---- futex-pi.test ----
+; The PI futex ops run as their non-PI equivalents, each warning once per op:
+; TRYLOCK_PI is a plain trylock (0 when the word is free — the word then holds
+; the caller's tid — and EAGAIN when held), UNLOCK_PI clears the word and
+; returns 0, LOCK_PI acquires only a free word and answers ENOSYS on a
+; contended one (what a kernel without PI support returns — never 0 for a lock
+; the caller does not hold), and the PI requeue forms are ENOSYS like their
+; non-PI counterparts. The CHECK-NOTs pin the once-only warning: TRYLOCK_PI is
+; called twice and LOCK_PI twice, and each warns exactly once.
+;
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/futexpi.elf 2>&1 | %FileCheck %s --check-prefix=FUTEX_PI
+
+; FUTEX_PI: warning: futex FUTEX_TRYLOCK_PI: treated as a non-PI trylock (0 on acquire, EAGAIN when held)
+; FUTEX_PI-NOT: warning: futex FUTEX_TRYLOCK_PI
+; FUTEX_PI: warning: futex FUTEX_LOCK_PI: no priority inheritance in-process; a free word is locked, a contended one returns ENOSYS
+; FUTEX_PI-NOT: warning: futex FUTEX_LOCK_PI
+; FUTEX_PI: warning: futex FUTEX_UNLOCK_PI: treated as a non-PI unlock (clear the word, wake one)
+; FUTEX_PI: warning: futex FUTEX_WAIT_REQUEUE_PI/FUTEX_CMP_REQUEUE_PI: not implemented, returning ENOSYS
+; FUTEX_PI: {{^}}futexpi{{$}}
+; FUTEX_PI: guest exit code: 0

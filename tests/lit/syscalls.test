@@ -197,6 +197,27 @@
 ; NOSYS: {{^}}nosys{{$}}
 ; NOSYS: guest exit code: 0
 
+; ---- robust-list.test ----
+; `getgroups` and the robust-list pair.
+;
+; cold has no group database, so `getgroups` answers with an empty
+; supplementary list — the same answer Linux gives a process with zero
+; supplementary groups: the size-0 count query returns 0, a negative size is
+; EINVAL, and a sized call writes nothing (so a bad pointer is not EFAULT, the
+; kernel does not touch it either when it has no groups). `getegid` elsewhere
+; still reports the host's; the syscall's list never contains it.
+;
+; `set_robust_list` insists on the kernel's `struct robust_list_head` size (24)
+; and records the head, which `get_robust_list(0, …)` round-trips; a pid that
+; is not the calling thread is ESRCH. The list is never walked at thread exit,
+; which the warning says once.
+;
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/robustlist.elf 2>&1 | %FileCheck %s --check-prefix=ROBUST_LIST
+
+; ROBUST_LIST: warning: set_robust_list: head recorded but never walked at exit; a thread that dies holding a robust mutex will not wake its waiters
+; ROBUST_LIST: {{^}}robustlist{{$}}
+; ROBUST_LIST: guest exit code: 0
+
 ; ---- bad-pointer-aarch64.test ----
 ; A syscall with a pointer outside every guest mapping must return -EFAULT, not
 ; fault inside the loader's SIGTRAP handler.

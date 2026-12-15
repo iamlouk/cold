@@ -65,7 +65,7 @@ FREE_EXE := sum args brk badsys badptr bss align tp \
             clonerefuse clonenested clonesettls clonedetached clonesettid \
             crashthread wx sigfatal init dtinit partialfix \
             futexwait futexeagain futextimeout futexjoin futexrequeue \
-            futexbitset futexwakeop syscalls clocks sysinfo \
+            futexbitset futexwakeop futexpi syscalls clocks sysinfo robustlist \
             fsops timesys poll nosys statx fork exec execchild execwriter execpipe execfail
 # Freestanding C fixtures that are only ever linked into something else, so they
 # are built as objects and the test does the linking.
