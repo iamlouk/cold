@@ -1170,3 +1170,37 @@ fn interp_call_surfaces_a_trap_in_the_callee() {
         "a trap inside the initialiser is the trap error: {err:?}"
     );
 }
+
+/// The stop-at-sentinel contract in `call_interp_fn` rests on the sentinel being
+/// unfetchable: cold builds the flat array with exactly `MEMORY_SIZE`, so the sentinel one
+/// past its end can never be mapped, and an instruction fetch there is a `MemoryFault`.
+/// Pin both halves at the real size: the word before the sentinel is readable, a fetch at
+/// the sentinel faults, and a `step` parked on the sentinel returns that fault rather than
+/// executing anything.
+#[cfg(feature = "rv64")]
+#[test]
+fn interp_call_sentinel_is_unmapped_so_a_fetch_there_faults() {
+    let mem = Memory::with_size(MEMORY_SIZE);
+    assert!(
+        mem.read_u32(INTERP_CALL_SENTINEL - 4).is_ok(),
+        "the last word of the flat array is mapped"
+    );
+    let err = mem
+        .read_u32(INTERP_CALL_SENTINEL)
+        .expect_err("the sentinel is one past the end of the flat array");
+    assert!(
+        matches!(err, InterpError::MemoryFault { addr, len } if addr == INTERP_CALL_SENTINEL && len == 4),
+        "an instruction fetch at the sentinel faults: {err:?}"
+    );
+
+    let mut cpu = CPU::with_memory(Memory::with_size(MEMORY_SIZE));
+    cpu.set_pc(INTERP_CALL_SENTINEL);
+    let mut host = InterpHost;
+    let err = cpu
+        .step(&mut host)
+        .expect_err("stepping at the sentinel cannot execute anything");
+    assert!(
+        matches!(err, InterpError::MemoryFault { addr, len } if addr == INTERP_CALL_SENTINEL && len == 4),
+        "a step at the sentinel is the fetch fault, not execution: {err:?}"
+    );
+}
