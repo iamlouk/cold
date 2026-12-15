@@ -80,7 +80,7 @@ FREE_ASM := cloneregs tramprefs weakabs
 FREE_SO := libnative libfoo libinit libifunc
 # libc fixtures.
 LIBC_C := hello_glibc identity fileio guestmmap signal signal-external \
-          sigaltstack ioctl crash dlopenmain dlopenlibc dlopenrefuse pthreads
+          sigaltstack ioctl termios xattr mknod crash dlopenmain dlopenlibc dlopenrefuse dlopenietlsmain pthreads
 
 OBJ := $(addprefix $(BUILD)/,$(addsuffix .o,$(FREE_EXE) $(FREE_OBJ) $(LIB_EXE) $(BENCH)))
 ELF := $(addprefix $(BUILD)/,$(addsuffix .elf,$(FREE_EXE) $(FREE_ASM)))

@@ -23,6 +23,9 @@ struct Region {
     host: *mut u8,
     len: u64,
     prot: u64,
+    /// True when `host` is a host `mmap` of a file (MAP_SHARED), not `hv_vm_allocate`
+    /// memory: freeing it is `munmap`, not `hv_vm_deallocate`.
+    file_backed: bool,
 }
 
 /// Guest memory backed by `hv_vm_allocate` pages, published at guest IPAs.
@@ -136,6 +139,7 @@ impl HvfMem {
             host,
             len,
             prot,
+            file_backed: false,
         });
         self.regions.sort_unstable_by_key(|r| r.ipa);
         // A fixed-address carve (brk heap, loaded image) must not be handed out again
@@ -145,6 +149,44 @@ impl HvfMem {
         }
         if self.live {
             self.publish(ipa, len, prot)?;
+        }
+        Ok(())
+    }
+
+    /// Record a file-backed host range at `ipa` and publish it. The range is a host
+    /// `mmap(MAP_SHARED)` of the file, so guest writes reach the file — which is what
+    /// `MAP_SHARED` means. `hv_vm_map` accepts such pages (probed), not just
+    /// `hv_vm_allocate` memory.
+    fn carve_file(&mut self, ipa: u64, host: *mut u8, len: u64, prot: u64) -> Result<(), String> {
+        let Some(end) = ipa.checked_add(len) else {
+            return Err(format!("file region {ipa:#x}+{len:#x} wraps"));
+        };
+        if let Some(r) = self
+            .regions
+            .iter()
+            .find(|r| r.ipa < end && r.ipa + r.len > ipa)
+        {
+            return Err(format!(
+                "region {ipa:#x}..{end:#x} overlaps {:#x}..{:#x}",
+                r.ipa,
+                r.ipa + r.len
+            ));
+        }
+        self.regions.push(Region {
+            ipa,
+            host,
+            len,
+            prot,
+            file_backed: true,
+        });
+        self.regions.sort_unstable_by_key(|r| r.ipa);
+        if end > self.next_ipa {
+            self.next_ipa = end;
+        }
+        if self.live {
+            // SAFETY: `host` is this range's own host mmap.
+            unsafe { vm_map(host, ipa, len as usize, memory_flags(prot)) }
+                .map_err(|e| format!("hv_vm_map({ipa:#x}, {len:#x}) failed: {e}"))?;
         }
         Ok(())
     }
@@ -226,10 +268,15 @@ impl HvfMem {
             let drop_start = r.ipa.max(start);
             let drop_end = (r.ipa + r.len).min(end);
             if drop_start < drop_end {
-                // SAFETY: the dropped span is inside this region's `hv_vm_allocate`
-                // allocation and host-page-aligned, so it can be freed on its own.
+                // SAFETY: the dropped span is inside this region's allocation and
+                // host-page-aligned, so it can be freed on its own — `munmap` for a
+                // file-backed region, `hv_vm_deallocate` for an allocated one.
                 let host = unsafe { r.host.add((drop_start - r.ipa) as usize) };
-                let _ = vm_deallocate(host, (drop_end - drop_start) as usize);
+                if r.file_backed {
+                    let _ = sys::munmap_range(host as u64, (drop_end - drop_start) as usize);
+                } else {
+                    let _ = vm_deallocate(host, (drop_end - drop_start) as usize);
+                }
             }
             if r.ipa < start {
                 kept.push(Region {
@@ -237,6 +284,7 @@ impl HvfMem {
                     host: r.host,
                     len: start - r.ipa,
                     prot: r.prot,
+                    file_backed: r.file_backed,
                 });
             }
             if r.ipa + r.len > end {
@@ -246,6 +294,7 @@ impl HvfMem {
                     host: unsafe { r.host.add((end - r.ipa) as usize) },
                     len: r.ipa + r.len - end,
                     prot: r.prot,
+                    file_backed: r.file_backed,
                 });
             }
         }
@@ -437,6 +486,57 @@ impl MemMap for HvfMem {
         Ok(())
     }
 
+    fn map_guest_shared_file(
+        &mut self,
+        addr: u64,
+        len: usize,
+        prot: u64,
+        flags: u64,
+        fd: i32,
+        off: u64,
+    ) -> Result<u64, String> {
+        // A real host MAP_SHARED of the file, published into the VM at the guest's IPA.
+        // The host mmap picks the address; the guest's `addr` only matters when it is
+        // MAP_FIXED, and then the IPA is the requested one.
+        let raw_len = len as u64;
+        let len = round_up(raw_len, self.page());
+        let mut host_prot_bits = 0;
+        if prot & PROT_READ != 0 {
+            host_prot_bits |= sys::PROT_READ;
+        }
+        if prot & PROT_WRITE != 0 {
+            host_prot_bits |= sys::PROT_WRITE;
+        }
+        if prot & PROT_EXEC != 0 {
+            host_prot_bits |= sys::PROT_EXEC;
+        }
+        let host = sys::mmap_file_at(0, len as usize, host_prot_bits, sys::MAP_SHARED, fd, off)
+            .map_err(|e| format!("file mmap({len:#x}, fd {fd}, off {off:#x}) failed: errno {e}"))?;
+        let ipa = if flags & MAP_FIXED != 0 || addr != 0 {
+            if !addr.is_multiple_of(self.page()) {
+                let _ = sys::munmap_range(host, len as usize);
+                return Err(format!(
+                    "MAP_FIXED file mmap at {addr:#x} is not host-page-aligned"
+                ));
+            }
+            if self.live {
+                let _ = vm_unmap(addr, len as usize);
+            }
+            self.punch(addr, addr + len);
+            addr
+        } else {
+            self.bump(len)?
+        };
+        // SAFETY: the host range is a whole number of host pages, mmap'd above.
+        let host_ptr = host as *mut u8;
+        if let Err(e) = self.carve_file(ipa, host_ptr, len, prot) {
+            let _ = sys::munmap_range(host, len as usize);
+            return Err(e);
+        }
+        self.register_guest_range(ipa, ipa + raw_len);
+        Ok(ipa)
+    }
+
     fn protect_guest(&mut self, addr: u64, len: usize, prot: u64) -> Result<(), String> {
         let (start, end) = self.page_range(addr, len as u64);
         if self.live {
@@ -461,6 +561,7 @@ impl MemMap for HvfMem {
                     host: r.host,
                     len: mid_start - r.ipa,
                     prot: r.prot,
+                    file_backed: r.file_backed,
                 });
             }
             kept.push(Region {
@@ -469,6 +570,7 @@ impl MemMap for HvfMem {
                 host: unsafe { r.host.add((mid_start - r.ipa) as usize) },
                 len: mid_end - mid_start,
                 prot,
+                file_backed: r.file_backed,
             });
             if r.ipa + r.len > mid_end {
                 kept.push(Region {
@@ -477,6 +579,7 @@ impl MemMap for HvfMem {
                     host: unsafe { r.host.add((mid_end - r.ipa) as usize) },
                     len: r.ipa + r.len - mid_end,
                     prot: r.prot,
+                    file_backed: r.file_backed,
                 });
             }
         }
@@ -562,6 +665,17 @@ impl MemMap for HvfMemGuard<'_> {
     }
     fn map_guest(&mut self, addr: u64, len: usize, prot: u64, flags: u64) -> Result<u64, String> {
         (**self).map_guest(addr, len, prot, flags)
+    }
+    fn map_guest_shared_file(
+        &mut self,
+        addr: u64,
+        len: usize,
+        prot: u64,
+        flags: u64,
+        fd: i32,
+        off: u64,
+    ) -> Result<u64, String> {
+        (**self).map_guest_shared_file(addr, len, prot, flags, fd, off)
     }
     fn unmap_guest(&mut self, addr: u64, len: usize) -> Result<(), String> {
         (**self).unmap_guest(addr, len)

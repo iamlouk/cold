@@ -4,8 +4,9 @@
 use std::ops::Range;
 
 use super::*;
-use crate::elf::STT_GNU_IFUNC;
-use crate::load::call_ifunc_resolver;
+use crate::arch::Arch;
+use crate::elf::{align_up, PAGE_SIZE, STT_GNU_IFUNC};
+use crate::load::{call_ifunc_resolver, pack_tls_offset, tls_region_end, TLS_SURPLUS};
 use crate::rtld::{dlfcn, rtld_global_ro};
 
 /// One entry of `struct dlfcn_hook`, in libc's order. The stub for entry `i` is `brk #(BRK_LOADER +
@@ -525,18 +526,39 @@ impl Process {
         let end = self.images.len();
         let group = start..end;
         let a = arch.make();
-        // `Image::load` leaves `tls` empty; only `describe_tls` fills it. Without this the refusal
-        // below never fires, and a `TPREL64` resolves against 0.
+        // `Image::load` leaves `tls` empty; only `describe_tls` fills it. Without this the placement
+        // below never runs, and a `TPREL64` resolves against 0.
         for img in &mut self.images[start..end] {
             img.describe_tls(&*a)?;
         }
-        // A thread-local block would have to be placed relative to a thread pointer that is already
-        // fixed, and a library built for the general-dynamic model reaches it through a DTV cold
-        // does not build.
+        // Place the group's TLS blocks in the surplus reserved above the initial modules
+        // (`setup_tls_region`): cold resolves `TPREL64` itself, so a block at `TP + offset`
+        // works for every thread, whose layout is the same. The general-dynamic model still
+        // cannot work — it reaches the block through `__tls_get_addr` and a DTV cold does not
+        // build — so a library whose relocs contain `DTPMOD64`/`DTPREL64` is refused cleanly.
         if self.images[start..end].iter().any(|i| i.tls.is_some()) {
-            return Err(format!(
-                "{name}: thread-local storage in a dlopen'd library is not supported"
-            ));
+            if self.group_has_general_dynamic_tls(start..end, &*a)? {
+                return Err(format!(
+                    "{name}: general-dynamic TLS in a dlopen'd library needs a DTV, which cold does not build"
+                ));
+            }
+            let mut cursor = tls_region_end(&self.images, &*a);
+            let bound = align_up(
+                tls_region_end(&self.images[..self.global_len], &*a),
+                PAGE_SIZE,
+            ) + TLS_SURPLUS;
+            for img in &mut self.images[start..end] {
+                let Some(tls) = &mut img.tls else { continue };
+                tls.tp_offset = pack_tls_offset(cursor, tls.gap, tls.align);
+                cursor = tls.tp_offset + tls.memsz;
+                if cursor > bound {
+                    return Err(format!(
+                        "{name}: dlopen'd TLS block does not fit in the reserved surplus",
+                    ));
+                }
+                let src = &img.file[tls.offset as usize..(tls.offset + tls.filesz) as usize];
+                mem.copy_to(self.tp + tls.tp_offset, src)?;
+            }
         }
         let scope = self.group_scope(start);
         let mut skipped = Vec::new();
@@ -583,6 +605,21 @@ impl Process {
     ///
     /// `RTLD_LOCAL` is what makes this a *new* scope: the library's symbols are visible to itself
     /// and its dependencies, and to nobody else.
+    /// Whether any image in `group` uses general-dynamic TLS (see
+    /// [`crate::load::image_has_general_dynamic_tls`]).
+    fn group_has_general_dynamic_tls(
+        &self,
+        group: Range<usize>,
+        a: &dyn Arch,
+    ) -> Result<bool, String> {
+        for idx in group {
+            if crate::load::image_has_general_dynamic_tls(&self.images[idx], a)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn group_scope(&self, start: usize) -> Scope {
         let group = dependency_closure(&self.images, start);
         Scope::build_over(&self.images, group.into_iter().chain(0..self.global_len))

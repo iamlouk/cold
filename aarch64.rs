@@ -24,6 +24,7 @@ pub const R_AARCH64_RELATIVE: u32 = 1027;
 pub const R_AARCH64_TLS_DTPMOD64: u32 = 1028;
 pub const R_AARCH64_TLS_DTPREL64: u32 = 1029;
 pub const R_AARCH64_TLS_TPREL64: u32 = 1030;
+pub const R_AARCH64_TLS_TLSDESC: u32 = 1031;
 pub const R_AARCH64_IRELATIVE: u32 = 1032;
 
 // Instruction encodings the loader patches (see load.rs).
