@@ -901,13 +901,37 @@ fn the_termios_translation_maps_flags_cc_and_baud() {
     assert_eq!(out[16], 0, "c_line: Darwin has none, so it stays zero");
     assert_eq!(out[TERMIOS_OFF_CC], 3, "VINTR");
     assert_eq!(out[TERMIOS_OFF_CC + 6], 1, "VMIN");
-    assert_eq!(u32at(TERMIOS_OFF_ISPEED), 9600);
-    assert_eq!(u32at(TERMIOS_OFF_OSPEED), 9600);
     // A rate neither side names reports as B0 rather than a made-up index.
     t.c_ospeed = 12345;
     let out = linux_termios_bytes(&t);
     let u32at = |o: usize| u32::from_le_bytes(out[o..o + 4].try_into().unwrap());
     assert_eq!(u32at(TERMIOS_OFF_CFLAG) & 0x100f, LINUX_B0);
+}
+
+/// `TCGETS` fills the kernel's `struct termios`, which is 36 bytes — glibc's own 60-byte
+/// userspace struct is its translation of this one. Writing more than 36 bytes overran the
+/// caller's stack buffer and clobbered its saved registers (the pty SIGSEGV), so the size
+/// is pinned, and `TCGETS2`'s `termios2` adds exactly the two speed fields.
+#[test]
+fn the_termios_write_is_exactly_the_kernel_struct() {
+    let t = sys::DarwinTermios {
+        c_iflag: 0,
+        c_oflag: 0,
+        c_cflag: 0,
+        c_lflag: 0,
+        c_cc: [0; sys::DARWIN_NCCS],
+        c_ispeed: 9600,
+        c_ospeed: 9600,
+    };
+    assert_eq!(LINUX_TERMIOS_SIZE, 36, "asm-generic: 4 flags + c_line + NCCS=19");
+    let out = linux_termios_bytes(&t);
+    assert_eq!(out.len(), LINUX_TERMIOS_SIZE);
+    let out2 = linux_termios2_bytes(&t);
+    assert_eq!(out2.len(), LINUX_TERMIOS2_SIZE);
+    assert_eq!(&out2[..LINUX_TERMIOS_SIZE], &linux_termios_bytes(&t)[..]);
+    let u32at = |o: usize| u32::from_le_bytes(out2[o..o + 4].try_into().unwrap());
+    assert_eq!(u32at(TERMIOS2_OFF_ISPEED), 9600);
+    assert_eq!(u32at(TERMIOS2_OFF_OSPEED), 9600);
 }
 
 /// Every number in the unsupported table has to be a real Linux syscall

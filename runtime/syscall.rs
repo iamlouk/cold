@@ -877,16 +877,19 @@ pub(crate) fn dirents_stream(ents: &[DirEnt]) -> Vec<u8> {
     out
 }
 
-/// Linux aarch64's `struct termios` (glibc's NCCS=32 layout): 60 bytes, `tcflag_t`/`speed_t`
-/// 4-byte, `c_line` at 16, `c_cc` at 17.
-pub(crate) const LINUX_TERMIOS_SIZE: usize = 60;
+/// The kernel's `struct termios` (asm-generic, NCCS=19): 36 bytes, `c_line` at 16, `c_cc` at
+/// 17. This is what the `TCGETS` ioctl fills — not glibc's 60-byte userspace struct, which
+/// libc translates from this one itself; writing 60 bytes would overrun the caller's buffer.
+pub(crate) const LINUX_TERMIOS_SIZE: usize = 36;
 pub(crate) const TERMIOS_OFF_IFLAG: usize = 0;
 pub(crate) const TERMIOS_OFF_OFLAG: usize = 4;
 pub(crate) const TERMIOS_OFF_CFLAG: usize = 8;
 pub(crate) const TERMIOS_OFF_LFLAG: usize = 12;
 pub(crate) const TERMIOS_OFF_CC: usize = 17;
-pub(crate) const TERMIOS_OFF_ISPEED: usize = 52;
-pub(crate) const TERMIOS_OFF_OSPEED: usize = 56;
+/// `struct termios2` (`TCGETS2`): the 36-byte termios plus two 4-byte speed fields.
+pub(crate) const LINUX_TERMIOS2_SIZE: usize = 44;
+pub(crate) const TERMIOS2_OFF_ISPEED: usize = 36;
+pub(crate) const TERMIOS2_OFF_OSPEED: usize = 40;
 
 /// One flag bit on each side, as `(linux, darwin)` pairs, from the two systems' `termbits.h`.
 /// Bits with no counterpart on the other side are dropped: this is a read-only report, so a
@@ -1009,7 +1012,8 @@ pub(crate) const LINUX_CS8: u32 = 0x30;
 /// `B0`, the index an unknown rate reports as.
 pub(crate) const LINUX_B0: u32 = 0;
 
-/// Translate a Darwin `termios` into the guest's 60-byte Linux one, for read-only `TCGETS`.
+/// Translate a Darwin `termios` into the kernel's 36-byte Linux one, for read-only `TCGETS`.
+/// The kernel layout has no speed fields: the baud is the `CBAUD` index in `c_cflag`.
 pub(crate) fn linux_termios_bytes(t: &sys::DarwinTermios) -> [u8; LINUX_TERMIOS_SIZE] {
     fn map_flags(map: &[(u32, u64)], darwin: u64) -> u32 {
         let mut out = 0;
@@ -1041,13 +1045,21 @@ pub(crate) fn linux_termios_bytes(t: &sys::DarwinTermios) -> [u8; LINUX_TERMIOS_
         &(csize | map_flags(TERMIOS_CFLAG_MAP, t.c_cflag) | baud).to_le_bytes(),
     );
     put(TERMIOS_OFF_LFLAG, &map_flags(TERMIOS_LFLAG_MAP, t.c_lflag).to_le_bytes());
-    // Linux's speed fields hold the rate, like Darwin's.
-    put(TERMIOS_OFF_ISPEED, &(t.c_ispeed as u32).to_le_bytes());
-    put(TERMIOS_OFF_OSPEED, &(t.c_ospeed as u32).to_le_bytes());
     // Darwin has no `c_line`, so it stays zero.
     for (linux, darwin) in TERMIOS_CC_MAP {
         out[TERMIOS_OFF_CC + linux] = t.c_cc[*darwin];
     }
+    out
+}
+
+/// The 44-byte `struct termios2` `TCGETS2` fills: the termios above plus the two rates.
+pub(crate) fn linux_termios2_bytes(t: &sys::DarwinTermios) -> [u8; LINUX_TERMIOS2_SIZE] {
+    let mut out = [0u8; LINUX_TERMIOS2_SIZE];
+    out[..LINUX_TERMIOS_SIZE].copy_from_slice(&linux_termios_bytes(t));
+    out[TERMIOS2_OFF_ISPEED..TERMIOS2_OFF_ISPEED + 4]
+        .copy_from_slice(&(t.c_ispeed as u32).to_le_bytes());
+    out[TERMIOS2_OFF_OSPEED..TERMIOS2_OFF_OSPEED + 4]
+        .copy_from_slice(&(t.c_ospeed as u32).to_le_bytes());
     out
 }
 
@@ -1688,10 +1700,11 @@ impl Process {
     /// short`s on both), or nothing at all, so only the request number has to be translated.
     ///
     /// `TCGETS`/`TCGETS2` are forwarded read-only, with the host's `struct termios` translated
-    /// into the guest's (see `linux_termios_bytes`); on a non-terminal the host itself refuses
-    /// with `ENOTTY`, which is passed through. `TCSETS`/`TCSETSW`/`TCSETSF` (0x5402..=0x5404)
-    /// stay refused: a translated *write* could silently change the host's terminal, and a
-    /// half-translated one is worse than none. `ENOTTY` is the fallback, as on Linux.
+    /// into the guest's kernel-layout one (see `linux_termios_bytes`); on a non-terminal the
+    /// host itself refuses with `ENOTTY`, which is passed through. `TCSETS`/`TCSETSW`/`TCSETSF`
+    /// (0x5402..=0x5404) stay refused: a translated *write* could silently change the host
+    /// terminal, and a half-translated one is worse than none. `ENOTTY` is the fallback, as
+    /// on Linux.
     pub(crate) fn ioctl(&mut self, fd: u64, request: u64, arg: u64, mem: &mut dyn Mem) -> SysResult {
         // A layer fd is an open file, not a host descriptor; nothing it could ask means
         // anything, so it gets the same ENOTTY fallback as an unsupported request.
@@ -1702,7 +1715,7 @@ impl Process {
             return SysResult::Value(errno(LINUX_EBADF));
         };
         if request == LINUX_TCGETS || request == LINUX_TCGETS2 {
-            return self.tcgets(host, arg, mem);
+            return self.tcgets(host, request, arg, mem);
         }
         let (host_request, kind) = match request {
             LINUX_TIOCGWINSZ => (sys::TIOCGWINSZ, IoctlArg::Out(WINSIZE_SIZE)),
@@ -1741,12 +1754,19 @@ impl Process {
 
     /// `TCGETS`/`TCGETS2`: the host's terminal attributes, translated into the guest's
     /// `struct termios`. Read-only, so this is what makes `isatty()` able to return true.
-    fn tcgets(&mut self, host: i32, arg: u64, mem: &mut dyn Mem) -> SysResult {
+    /// The buffer is the kernel's struct (36 bytes, `TCGETS`) or `struct termios2`
+    /// (44 bytes, `TCGETS2`) — not glibc's 60-byte userspace one.
+    fn tcgets(&mut self, host: i32, request: u64, arg: u64, mem: &mut dyn Mem) -> SysResult {
         let tio = match sys::tcgeta_fd(host) {
             Ok(t) => t,
             Err(e) => return SysResult::Value(guest_errno(e)),
         };
-        match mem.copy_to(arg, &linux_termios_bytes(&tio)) {
+        let result = if request == LINUX_TCGETS2 {
+            mem.copy_to(arg, &linux_termios2_bytes(&tio))
+        } else {
+            mem.copy_to(arg, &linux_termios_bytes(&tio))
+        };
+        match result {
             Ok(()) => SysResult::Value(0),
             Err(_) => SysResult::Value(errno(LINUX_EFAULT)),
         }
