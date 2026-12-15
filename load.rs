@@ -915,14 +915,9 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
         verify.push(format!("rtld hooks: {rtld_hooks} pointer(s)"));
     }
     if !inits.run.is_empty() {
-        // The flat path never runs them: a static guest's own libc runs its
-        // DT_INIT_ARRAY, and the loader cannot call guest code there.
-        verify.push(match arch {
-            ArchKind::AArch64 => format!("initialisers: {}", inits.run.len()),
-            ArchKind::Riscv64 => {
-                format!("initialisers: {} (not run on the flat path)", inits.run.len())
-            }
-        });
+        // Both engines run them before `e_entry`: the native entry stub calls them, and the
+        // interpreter's register file lets the loader call each one directly.
+        verify.push(format!("initialisers: {}", inits.run.len()));
     }
     if inits.deferred > 0 {
         // Not a gap: the guest's own libc runs these from `__libc_start_main`.
@@ -995,6 +990,7 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
                 &images,
                 &scope,
                 entry,
+                &inits.run,
                 tp,
                 guest_args,
                 env,

@@ -33,10 +33,11 @@ use crate::sys::HostThread;
 use simrv64i::cpu::{EcallOutcome, SyscallHandler, CPU};
 #[cfg(feature = "rv64")]
 use simrv64i::insts::{
-    Error as InterpError, REG_A0, REG_A1, REG_A2, REG_A3, REG_A4, REG_A5, REG_A7, REG_SP, REG_TP,
+    Error as InterpError, REG_A0, REG_A1, REG_A2, REG_A3, REG_A4, REG_A5, REG_A7, REG_RA, REG_SP,
+    REG_TP,
 };
 #[cfg(feature = "rv64")]
-use simrv64i::Memory;
+use simrv64i::{Memory, MEMORY_SIZE};
 
 // Split by what owns the state. These reach back through `super::*`.
 mod dlopen;
@@ -2233,19 +2234,65 @@ impl SyscallHandler for InterpHost {
     }
 }
 
+/// One past the end of the interpreter's flat array: an address no mapping can contain,
+/// used as the `ra` a loader-called guest function returns to. The call loop stops when pc
+/// lands on it, before fetching anything there.
+#[cfg(feature = "rv64")]
+const INTERP_CALL_SENTINEL: u64 = MEMORY_SIZE as u64;
+
+/// Call one guest function on the interpreter and wait for its `ret`. This is how the loader
+/// runs `DT_INIT`/`DT_INIT_ARRAY` before `e_entry`: the register file is directly reachable
+/// between `step`s, and a translation block always ends at a branch, so the callee's `ret`
+/// lands pc on the sentinel and the loop stops there.
+#[cfg(feature = "rv64")]
+fn call_interp_fn(
+    cpu: &mut CPU,
+    host: &mut impl SyscallHandler,
+    f: u64,
+    sp: u64,
+    args: [u64; 3],
+) -> Result<(), InterpError> {
+    cpu.set_pc(f);
+    cpu.set_reg(REG_RA, INTERP_CALL_SENTINEL);
+    cpu.set_reg(REG_SP, sp);
+    cpu.set_reg(REG_A0, args[0]);
+    cpu.set_reg(REG_A1, args[1]);
+    cpu.set_reg(REG_A2, args[2]);
+    while cpu.pc() != INTERP_CALL_SENTINEL {
+        cpu.step(host)?;
+    }
+    Ok(())
+}
+
+/// The shared tail of an interpreter run: the outcome becomes the guest's exit code.
+#[cfg(feature = "rv64")]
+fn interp_code(cpu: &CPU, r: Result<i32, InterpError>) -> Result<i32, String> {
+    match r {
+        Ok(code) => Ok(code),
+        // The same diagnostic and exit code the SIGTRAP handler produces: a trap is the guest's fault.
+        Err(InterpError::Trap { pc }) => {
+            eprintln!("error: guest trapped at {pc:#x} (ebreak)");
+            Ok(EXIT_GUEST_TRAP)
+        }
+        // The pc is where the interpreter stopped, the only way to find the offending instruction.
+        Err(e) => Err(format!("{e:?} at pc={:#x}", cpu.pc())),
+    }
+}
+
 /// Run the guest on the rv64 interpreter instead of the CPU.
 ///
-/// The initialisers are *not* run here, unlike the native path: a static guest's own libc runs its
-/// `DT_INIT_ARRAY` during `__libc_start_main`, so running them again would be a bug.
-///
-/// TODO(dynamic-rv64): a dynamically linked rv64 guest already loads and relocates, so this path
-/// *is* its ld.so and its initialisers are silently skipped.
+/// The loader's initialisers run here before `e_entry`, as the native path's entry stub runs
+/// them: a dynamic rv64 guest has a `PT_INTERP`, so this path *is* its ld.so and nothing else
+/// would run its `DT_INIT`/`DT_INIT_ARRAY`. For a static guest `inits` is empty — its own libc
+/// runs them from `__libc_start_main`, which is the distinction `init_functions` already made.
 #[cfg(feature = "rv64")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_guest_interp(
     mut flat: Memory,
     images: &[Image],
     scope: &Scope,
     entry: u64,
+    inits: &[u64],
     tp: u64,
     guest_args: &[String],
     env: &EnvSpec,
@@ -2265,30 +2312,46 @@ pub(crate) fn run_guest_interp(
     let rtld = setup_rtld_global(images, scope, stack_top, auxv, &mut flat)?;
 
     let mut cpu = CPU::with_memory(flat);
+    let mut host = InterpHost;
+    // Not a general-purpose register, so not part of `RegFile`. Set before any guest code:
+    // an initialiser may reach errno through the thread pointer.
+    cpu.set_reg(REG_TP, tp);
+    {
+        let mut regs = CpuRegs::new(&mut cpu);
+        regs.set_sp(stack_top);
+    }
+    if !inits.is_empty() {
+        // argc/argv/envp sit at the bottom of the initial stack; initialisers take them in
+        // a0/a1/a2, the same arguments the native entry stub passes in x0/x1/x2.
+        let argc = cpu
+            .memory
+            .read_u64(stack_top)
+            .map_err(|e| format!("initial stack: {e:?}"))?;
+        let argv = stack_top + 8;
+        let envp = argv + (argc + 1) * 8;
+        for &init in inits {
+            if let Err(e) = call_interp_fn(&mut cpu, &mut host, init, stack_top, [argc, argv, envp]) {
+                return interp_code(&cpu, Err(e)).map(|code| (code, rtld.slots));
+            }
+        }
+    }
+    // a0 is `rtld_fini` at entry, and glibc's `_start` hands it straight to
+    // `__cxa_atexit`, so it must not be an initialiser's leftover (the native
+    // entry stub does `mov x0, 0` here for the same reason).
+    cpu.set_reg(REG_A0, 0);
     {
         let mut regs = CpuRegs::new(&mut cpu);
         regs.set_pc(entry);
-        regs.set_sp(stack_top);
     }
-    // Not a general-purpose register, so not part of `RegFile`.
-    cpu.set_reg(REG_TP, tp);
     if sys::debug_enabled() {
         eprintln!(
-            "[dbg] interp bias={:#x} entry={entry:#x} sp={stack_top:#x} tp={tp:#x}",
-            main.bias
+            "[dbg] interp bias={:#x} entry={entry:#x} sp={stack_top:#x} tp={tp:#x} inits={}",
+            main.bias,
+            inits.len()
         );
     }
-    let mut host = InterpHost;
-    let code = match cpu.run(&mut host) {
-        Ok(code) => code,
-        // The same diagnostic and exit code the SIGTRAP handler produces: a trap is the guest's fault.
-        Err(InterpError::Trap { pc }) => {
-            eprintln!("error: guest trapped at {pc:#x} (ebreak)");
-            EXIT_GUEST_TRAP
-        }
-        // The pc is where the interpreter stopped, the only way to find the offending instruction.
-        Err(e) => return Err(format!("{e:?} at pc={:#x}", cpu.pc())),
-    };
+    let r = cpu.run(&mut host);
+    let code = interp_code(&cpu, r)?;
     Ok((code, rtld.slots))
 }
 
