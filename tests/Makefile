@@ -63,10 +63,14 @@ endif
 FREE_EXE := sum args brk badsys badptr bss align tp \
             threads threads3 threadsig tgkill settid \
             clonerefuse clonenested clonesettls clonedetached clonesettid \
-            crashthread wx sigfatal init dtinit partialfix \
+            crashthread wx sigfatal init dtinit partialfix pageshare exitrace \
             futexwait futexeagain futextimeout futexjoin futexrequeue \
             futexbitset futexwakeop futexpi syscalls clocks sysinfo robustlist \
             fsops timesys poll nosys statx fork exec execchild execwriter execpipe execfail
+# `exmap` maps its own .elf file; cold's loader needs a full host page (16 KiB)
+# between the RX and RW segments, so link it with that max-page-size (the
+# default 64 KiB puts segments past the file's end).
+PAGE4K_EXE := exmap
 # Freestanding C fixtures that are only ever linked into something else, so they
 # are built as objects and the test does the linking.
 FREE_OBJ := main lib weak weaklib
@@ -82,8 +86,8 @@ FREE_SO := libnative libfoo libinit libifunc
 LIBC_C := hello_glibc identity fileio guestmmap signal signal-external \
           sigaltstack ioctl termios xattr mknod crash dlopenmain dlopenlibc dlopenrefuse dlopenietlsmain pthreads
 
-OBJ := $(addprefix $(BUILD)/,$(addsuffix .o,$(FREE_EXE) $(FREE_OBJ) $(LIB_EXE) $(BENCH)))
-ELF := $(addprefix $(BUILD)/,$(addsuffix .elf,$(FREE_EXE) $(FREE_ASM)))
+OBJ := $(addprefix $(BUILD)/,$(addsuffix .o,$(FREE_EXE) $(PAGE4K_EXE) $(FREE_OBJ) $(LIB_EXE) $(BENCH)))
+ELF := $(addprefix $(BUILD)/,$(addsuffix .elf,$(FREE_EXE) $(FREE_ASM) $(PAGE4K_EXE)))
 ELF += $(addprefix $(BUILD)/,$(addsuffix .elf,$(LIB_EXE)))
 ELF += $(addprefix $(BUILD)/,$(addsuffix .elf,$(LIBC_C)))
 ELF += $(addprefix $(BUILD)/,$(addsuffix .elf,$(MUSL_C)))
@@ -106,6 +110,9 @@ $(OBJ): $(BUILD)/%.o: $(GUEST)/%.c $(GUEST)/guest.h
 
 $(addprefix $(BUILD)/,$(addsuffix .elf,$(FREE_EXE))): $(BUILD)/%.elf: $(BUILD)/%.o $(BUILD)/shims.o
 	$(LINK) -nostdlib -pie -o $@ $^
+
+$(addprefix $(BUILD)/,$(addsuffix .elf,$(PAGE4K_EXE))): $(BUILD)/%.elf: $(BUILD)/%.o $(BUILD)/shims.o
+	$(LINK) -nostdlib -pie -Wl,-z,max-page-size=0x4000 -o $@ $^
 
 # --- freestanding assembly --------------------------------------------------
 $(addprefix $(BUILD)/,$(addsuffix .elf,$(FREE_ASM))): $(BUILD)/%.elf: $(ASM)/%_aarch64.s

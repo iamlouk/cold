@@ -1,16 +1,6 @@
-//! cold-9p — serve a cold layer stack over 9P2000.L, on a unix socket and/or TCP.
-//!
-//!   cold-9p --root DIR [--unix PATH] [--tcp HOST:PORT] [--ready-file PATH]
-//!   cold-9p --layer SPEC... [--unix PATH] [--tcp HOST:PORT] [--ready-file PATH]
-//!
-//! The served tree is the [`LayerStack`] built from the same `--layer` specs the guest side
-//! uses, so an overlay can itself be served; `--root DIR` is shorthand for
-//! `--layer dir:DIR:rw`. With neither flag the current directory is served read-write (a
-//! standalone server is useful for exactly that; say `--layer dir:DIR:ro` to serve it RO).
-//! One line per bound socket goes to stdout (`unix PATH` / `tcp HOST:PORT`); `--tcp` port 0
-//! picks a free port. `--ready-file` is written once every socket is bound — the line
-//! `ready`, plus one `tcp PORT` line per TCP listener — so a test waits on the file instead
-//! of a fixed port or a sleep.
+//! cold-9p — serve a cold layer stack over 9P2000.L, on a unix socket and/or TCP:
+//! `cold-9p --root DIR|--layer SPEC... [--unix PATH] [--tcp HOST:PORT] [--ready-file PATH]`.
+//! One line per bound socket on stdout; `--ready-file` is written once all are bound.
 
 use std::io::{self, Write};
 use std::net::{TcpListener, ToSocketAddrs};

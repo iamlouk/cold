@@ -1,6 +1,5 @@
-// rv64 interpreter throughput bench. The loop body is exactly five
-// instructions, so N iterations execute exactly 5*N instructions and the bench
-// needs no counter inside the interpreter:
+// rv64 interpreter throughput bench: the loop body is five instructions, so N iterations
+// execute exactly 5*N (no counter needed inside the interpreter):
 //
 //   rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O \
 //         fib_riscv64.rs -o fib.o && cold link --arch riscv64 -o fib.elf fib.o

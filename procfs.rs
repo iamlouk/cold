@@ -1,12 +1,6 @@
-//! The synthetic /proc layer (design §3): the first non-disk [`Layer`]. A static table of
-//! entries under `/proc` is served entirely from memory — `stat`/`readlink`/`read_dir`
-//! answer from the table, `open` returns a [`Cursor`] over bytes generated at open time
-//! (so `/proc/uptime` and `/proc/self/cmdline` are current), and every mutation is
-//! `EROFS` (`writable() = false`, the trait's default impls). No tombstones, no disk.
-//!
-//! Content is host-derived where a `sys.rs` wrapper makes it cheap (`uptime`, `meminfo`,
-//! the pid in `status`) and plausible static text otherwise, each marked synthetic. Like
-//! real procfs, files report `size = 0`.
+//! The synthetic /proc [`Layer`]: a static in-memory table under `/proc`; `open` returns a
+//! [`Cursor`] over bytes generated at open time, every mutation is `EROFS`, files report
+//! `size = 0` like real procfs.
 
 use std::io::{Cursor, Read};
 

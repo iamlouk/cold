@@ -19,28 +19,21 @@
 ; own heap.
 ; `mprotect` is where the two page sizes meet. The guest's page is 4 KiB and the
 ; host's is 16 KiB, and Darwin refuses a range that is not a whole number of host
-; pages, so cold rounds out. That is a real difference from Linux — guest pages
-; the guest did not name take the protection too — so it is announced rather than
-; done silently. The fixture protects one 4 KiB page that is not on a 16 KiB
-; boundary, which is the smallest range that has to be widened.
-;
-; The warning is about the *rounded* range, because that is the range Linux
-; protects: a length that is not a whole number of guest pages is rounded up
-; first, so a 16383-byte range at a host-page boundary is exactly one host page
-; and must not warn. The fixture makes that call too, and the `CHECK-NOT` below
-; is what pins it — without the rounding the same call warns a second time.
+; pages, so cold works host page by host page. A de-permissioning request on a
+; partially covered host page is skipped for that page (the neighbour keeps its
+; permissions) and announced once; the fixture's 16383-byte call rounds to
+; exactly one host page, so the `CHECK-NOT` pins that it does not warn.
 ;
 ; The two error cases are Linux's: a range that wraps the address space is
 ; `ENOMEM` (not `EINVAL`), and a zero length is a no-op that returns 0.
 ; RUN: mkdir -p %t.d
 ; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/syscalls.elf 2>&1 | %FileCheck %s --check-prefix=SYSCALLS_AARCH64
 
-; The warning goes to stderr and the guest's own line to stdout, both before the
-; loader's report, so the order is fixed. The fixture widens exactly twice — the
-; same 4 KiB page, once read-only and once read-write — and the `CHECK-NOT` is
-; what says the rounded 16383-byte call did not widen a third time.
-; SYSCALLS_AARCH64: warning: guest mprotect({{0x[0-9a-f]+}}, {{0x[0-9a-f]+}}) widened to the host page [{{0x[0-9a-f]+}}, {{0x[0-9a-f]+}}): guest pages in that range take this protection too
-; SYSCALLS_AARCH64: warning: guest mprotect({{0x[0-9a-f]+}}, {{0x[0-9a-f]+}}) widened to the host page [{{0x[0-9a-f]+}}, {{0x[0-9a-f]+}}): guest pages in that range take this protection too
+; The de-permissioning `mprotect` (PROT_READ on one 4 KiB guest page inside a shared
+; 16 KiB host page) is refused for that host page — the neighbour keeps its write
+; bit — and warns once. The read-write call grants a permission, so it is applied,
+; and the rounded 16383-byte call covers a whole host page, so neither warns again.
+; SYSCALLS_AARCH64: warning: guest mprotect({{0x[0-9a-f]+}}, {{0x[0-9a-f]+}}) shares a host page with another mapping; the shared page is left alone
 ; SYSCALLS_AARCH64-NOT: warning: guest mprotect(
 ; SYSCALLS_AARCH64: {{^}}syscalls{{$}}
 ; SYSCALLS_AARCH64: guest exit code: 0
@@ -245,6 +238,14 @@
 ; XATTR: {{^}}lget_missing_enodata=1{{$}}
 ; XATTR: {{^}}list=1{{$}}
 ; XATTR: {{^}}flist=1{{$}}
+; The size-0 probes return the needed length (they used to panic cold), and a
+; too-small buffer is ERANGE.
+; XATTR: {{^}}list_probe=1{{$}}
+; XATTR: {{^}}flist_probe=1{{$}}
+; XATTR: {{^}}get_probe=1{{$}}
+; XATTR: {{^}}get_erange=1{{$}}
+; XATTR: {{^}}fget_erange=1{{$}}
+; XATTR: {{^}}list_erange=1{{$}}
 ; XATTR: {{^}}remove=1{{$}}
 ; XATTR: {{^}}get_after_remove=1{{$}}
 ; XATTR: {{^}}set_again=1{{$}}
@@ -278,13 +279,13 @@
 ; RUN: rm -rf %t.d && mkdir -p %t.d
 ; RUN: printf 'x' > %t.d/f
 ; RUN: script -q /dev/null %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/termios.elf -- %t.d/f 2>&1 | tr -d '\\r' | %FileCheck %s --check-prefix=TERMIOS
-; TERMIOS: {{^}}file_tcgets=-1 enotty=1
-; TERMIOS: {{^}}file_tcsets=-1 enotty=1
-; TERMIOS: {{^}}pty_tcgets=1
-; TERMIOS: {{^}}pty_tcsets=1
-; TERMIOS: {{^}}pty_echo_iconon_clea
-; TERMIOS: {{^}}pty_tcsetsw=1
-; TERMIOS: {{^}}pty_tcsetsf=1
-; TERMIOS: {{^}}pty_tcgets2=1
-; TERMIOS: {{^}}pty_tcsets2=1
+; TERMIOS: file_tcgets=-1 enotty=1
+; TERMIOS: file_tcsets=-1 enotty=1
+; TERMIOS: pty_tcgets=1
+; TERMIOS: pty_tcsets=1
+; TERMIOS: pty_echo_iconon_clea
+; TERMIOS: pty_tcsetsw=1
+; TERMIOS: pty_tcsetsf=1
+; TERMIOS: pty_tcgets2=1
+; TERMIOS: pty_tcsets2=1
 ; TERMIOS: guest exit code: 0

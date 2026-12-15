@@ -1,10 +1,6 @@
-// A guest that fails a syscall and keeps running. `write` to fd 7 is not one of
-// the descriptors cold forwards, so it returns -EBADF in a0; the guest saves it,
-// writes to stdout to prove it survived, and exits with the negated errno.
-//
-// A hello world never fails a syscall, which is how a broken thread pointer hid
-// behind a green suite: libc reaches errno through TP, so the first *failed*
-// syscall is the first thing that touches it.
+// A guest that fails a syscall and survives: `write` to fd 7 returns -EBADF, which the
+// guest prints and exits with. A hello world never fails a syscall — libc reaches errno
+// through TP, so the first failed syscall is the first thing that touches it.
 //   rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O \
 //         errno_riscv64.rs -o errno_riscv64.o
 #![no_std]

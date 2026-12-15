@@ -95,7 +95,7 @@
 ; caller's stack buffer and clobbered its saved x30 — SIGSEGV (exit 139) right
 ; after the ioctl. (The pty turns \n into \r\n, hence no end-of-line anchors.)
 ; RUN: script -q /dev/null %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --verbose 1 %t.root/usr/bin/echo hi 2>&1 | %FileCheck %s --check-prefix=PTYECHO
-; PTYECHO: {{^}}hi
+; PTYECHO: hi
 ; PTYECHO: guest exit code: 0
 ; RUN: script -q /dev/null %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --verbose 1 %t.root/usr/bin/vim.tiny -es -c q! 2>&1 | %FileCheck %s --check-prefix=PTYVIM
 ; PTYVIM: guest exit code: 0

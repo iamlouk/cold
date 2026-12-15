@@ -508,14 +508,9 @@ pub fn install_crash_handlers() -> Result<(), String> {
     Ok(())
 }
 
-/// Linux's signal numbers (asm-generic, so the same on aarch64 and riscv64) and the
-/// Darwin number each one becomes. The two disagree for most of the ones a guest
-/// uses: `SIGUSR1` is 10 on Linux and 30 here.
-///
-/// One table, not two: the inverse lookup is what a host-delivered signal needs, and
-/// a second hand-written table is a chance for the two to disagree. The signals cold
-/// keeps for itself (`SIGTRAP`, `SIGBUS`, `SIGSEGV`) and the uncatchable
-/// `SIGKILL`/`SIGSTOP` are absent, so both lookups refuse them.
+/// Linux (asm-generic) signal numbers mapped to Darwin's, which disagree for most a guest
+/// uses (`SIGUSR1` is 10 on Linux, 30 here). One table serves both directions; the signals
+/// cold keeps for itself and `SIGKILL`/`SIGSTOP` are absent, so both lookups refuse them.
 const SIGNAL_NUMBERS: [(u64, i32); 24] = [
     (1, 1),   // SIGHUP
     (2, 2),   // SIGINT
@@ -738,13 +733,9 @@ pub const SIGNAL_BASE: i32 = 128;
 pub type SigJmpBuf = [u32; 49];
 
 thread_local! {
-    /// Where this thread's signal handler goes when the guest is finished.
-    ///
-    /// A handler cannot return to the loader — returning resumes the interrupted instruction, which
-    /// is guest code — so it jumps back to `run_guest_body`. `sigsetjmp`/`siglongjmp` rather than
-    /// `setjmp`/`longjmp` because the mask has to be restored: a jump that left SIGTRAP blocked
-    /// would stop the next `brk` from trapping. Per thread because `siglongjmp` across threads is
-    /// undefined.
+    /// Where this thread's signal handler goes when the guest is finished: a handler cannot
+    /// return to the loader, so it `siglongjmp`s back to `run_guest_body` (sig-variant so the
+    /// mask is restored). Per thread: `siglongjmp` across threads is undefined.
     static JUMP: UnsafeCell<SigJmpBuf> = const { UnsafeCell::new([0; 49]) };
 
     /// The exit status the trap handler left `run_guest_body`'s frame with. One cell, so a stale
@@ -1511,19 +1502,31 @@ pub const XATTR_REPLACE: i32 = 0x4;
 pub const XATTR_POSITION: u32 = 0;
 
 /// The xattr calls, each with the Linux-side `nofollow` already folded into `options`.
-/// `path`/`name` are NUL-terminated; `value`/`list` are raw buffers of `size` bytes.
+/// `path`/`name` are NUL-terminated; `value`/`list` are raw buffers of `size` bytes. An empty
+/// buffer is passed as NULL: Darwin's `getxattr` answers a size query only with a NULL
+/// pointer (a non-NULL zero-size buffer is ERANGE there), and `listxattr` returns the needed
+/// length for either.
+fn xattr_buf(buf: &mut [u8]) -> (*mut u8, usize) {
+    if buf.is_empty() {
+        (std::ptr::null_mut(), 0)
+    } else {
+        (buf.as_mut_ptr(), buf.len())
+    }
+}
+
 pub fn getxattr_path(
     path: &[u8],
     name: &[u8],
     value: &mut [u8],
     options: i32,
 ) -> Result<usize, i32> {
+    let (ptr, len) = xattr_buf(value);
     let r = unsafe {
         getxattr(
             path.as_ptr(),
             name.as_ptr(),
-            value.as_mut_ptr(),
-            value.len(),
+            ptr,
+            len,
             XATTR_POSITION,
             options,
         )
@@ -1535,16 +1538,8 @@ pub fn getxattr_path(
 }
 
 pub fn fgetxattr_fd(fd: i32, name: &[u8], value: &mut [u8], options: i32) -> Result<usize, i32> {
-    let r = unsafe {
-        fgetxattr(
-            fd,
-            name.as_ptr(),
-            value.as_mut_ptr(),
-            value.len(),
-            XATTR_POSITION,
-            options,
-        )
-    };
+    let (ptr, len) = xattr_buf(value);
+    let r = unsafe { fgetxattr(fd, name.as_ptr(), ptr, len, XATTR_POSITION, options) };
     if r < 0 {
         return Err(last_errno());
     }
@@ -1600,7 +1595,8 @@ pub fn fremovexattr_fd(fd: i32, name: &[u8], options: i32) -> Result<(), i32> {
 }
 
 pub fn listxattr_path(path: &[u8], list: &mut [u8], options: i32) -> Result<usize, i32> {
-    let r = unsafe { listxattr(path.as_ptr(), list.as_mut_ptr(), list.len(), options) };
+    let (ptr, len) = xattr_buf(list);
+    let r = unsafe { listxattr(path.as_ptr(), ptr, len, options) };
     if r < 0 {
         return Err(last_errno());
     }
@@ -1608,7 +1604,8 @@ pub fn listxattr_path(path: &[u8], list: &mut [u8], options: i32) -> Result<usiz
 }
 
 pub fn flistxattr_fd(fd: i32, list: &mut [u8], options: i32) -> Result<usize, i32> {
-    let r = unsafe { flistxattr(fd, list.as_mut_ptr(), list.len(), options) };
+    let (ptr, len) = xattr_buf(list);
+    let r = unsafe { flistxattr(fd, ptr, len, options) };
     if r < 0 {
         return Err(last_errno());
     }
@@ -1773,19 +1770,14 @@ pub const S_IFIFO: u16 = 0o010000;
 pub const S_IFLNK: u16 = 0o120000;
 pub const S_IFSOCK: u16 = 0o140000;
 
-/// The range `mprotect` will actually touch for `addr..addr+len`: it rounds the start *down* and
-/// the end *up* to whole host pages, 16 KiB on Apple Silicon. The overlap guard must match.
-pub fn seal_range(addr: u64, len: u64) -> (u64, u64) {
+/// Page-align a range to the host page size (16 KiB on Apple Silicon) and flip it to RX.
+pub fn mprotect_exec_page(addr: usize, len: u64) -> Result<(), String> {
     let page = host_page_size() as u64;
     // Saturating, not wrapping: `len` can come from a guest, and a range that runs off the end must
     // round to the last page.
-    let end = addr.saturating_add(len).saturating_add(page - 1) & !(page - 1);
-    (addr & !(page - 1), end)
-}
-
-/// Page-align a range to the host page size and flip it to RX.
-pub fn mprotect_exec_page(addr: usize, len: u64) -> Result<(), String> {
-    let (start, end) = seal_range(addr as u64, len);
+    let end = crate::elf::checked_align_up((addr as u64).saturating_add(len), page)
+        .unwrap_or(!(page - 1));
+    let start = addr as u64 & !(page - 1);
     mprotect_exec(start as usize, (end - start) as usize)
 }
 

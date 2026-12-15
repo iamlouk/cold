@@ -1,12 +1,7 @@
-//! The guest's view of the filesystem.
-//!
-//! Two views: the legacy one, chosen with `--fs-mode` (`passthrough` hands paths to the
-//! host unchanged, `chroot` re-roots every path under `--fs-root`, `deny` refuses anything
-//! outside it), and a [`LayerStack`] built from `--layer` specs. Both isolated views resolve
-//! the path themselves, one component at a time, because a symlink is where a re-rooted path
-//! would escape. The legacy `resolve` allocates nothing and runs inside the SIGTRAP handler;
-//! a stack resolve may allocate or block on a 9p layer, so the runtime runs it from a
-//! `BlockingOp`'s `perform`, never inline in the handler (see `layer.rs`'s module doc).
+//! The guest's filesystem view: the legacy `--fs-mode` (`passthrough`/`chroot`/`deny`) or a
+//! [`LayerStack`] from `--layer` specs. Both resolve paths component-wise (a symlink is where
+//! a re-rooted path would escape); the legacy `resolve` runs in the SIGTRAP handler, a stack
+//! resolve only from a `BlockingOp`'s `perform` (it may block on a 9p layer).
 
 use crate::layer::LayerStack;
 use crate::runtime::{

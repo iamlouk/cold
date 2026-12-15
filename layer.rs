@@ -1,23 +1,11 @@
-//! The layer-based filesystem core (phase C): the [`Layer`] trait, [`LayerStack`], the
-//! disk layer with overlay tombstones, the `--layer SPEC` parser, and the stack's
-//! guest-path resolution. The runtime holds the stack as `FsView::Stack` (see
-//! `runtime/fs.rs`) and routes the fs arms of `runtime/syscall.rs` through it.
+//! The layer-based filesystem core: the [`Layer`] trait, [`LayerStack`], the disk layer with
+//! overlay tombstones, the `--layer SPEC` parser, and the stack's guest-path resolution.
 //!
-//! Layers speak Linux errno ([`LErr`]) natively and take absolute, already-normalized guest
-//! paths (no `.`/`..`) as byte slices that may not be UTF-8. The one non-obvious contract:
-//! the runtime never calls a layer method from inside the SIGTRAP handler — every call goes
-//! through a `BlockingOp`'s `perform`, with the runtime lock dropped, so even a 9p layer
-//! (whose every call is a network round trip that allocates) is safe. The disk layer wraps
-//! the `sys.rs` host wrappers, re-rooting each guest path under its base directory
-//! component-wise with `..` clamped at the base — the same confinement discipline
-//! `FsRoot::walk` uses today.
-//!
-//! Tombstones (user decision 2026-12-14, superseding the design doc's `.cold-meta/tomb/` tree):
-//! a deletion on an RW disk layer never touches lower layers; it is recorded in a single JSON
-//! file `.cold.meta.json` at that layer's root — `{"version":1,"tombstones":["/a/b",...]}`,
-//! written atomically (temp file + rename) on every mutation that changes the set. The
-//! in-memory sorted set is the source of truth: a missing file is an empty set, a corrupt file
-//! fails layer open loudly.
+//! Layers speak Linux errno ([`LErr`]) and take absolute, normalized guest paths as byte
+//! slices. The one non-obvious contract: the runtime never calls a layer method from inside
+//! the SIGTRAP handler — every call goes through a `BlockingOp`'s `perform` with the runtime
+//! lock dropped, so even a 9p layer is safe. Tombstones live in one `.cold.meta.json` at the
+//! RW layer's root, written atomically on every mutating change.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -30,9 +18,9 @@ use crate::procfs::ProcLayer;
 use crate::runtime::{
     canonical, host_open_flags, linux_errno, next_component, strip_nul, walk, GUEST_PATH_MAX,
     LINUX_EBADF, LINUX_EEXIST, LINUX_EINVAL, LINUX_EIO, LINUX_EISDIR, LINUX_ELOOP,
-    LINUX_ENAMETOOLONG, LINUX_ENOENT, LINUX_ENOTDIR, LINUX_EROFS, LINUX_EXDEV, LINUX_O_ACCMODE,
-    LINUX_O_CREAT, LINUX_O_DIRECTORY, LINUX_O_NOFOLLOW, LINUX_O_RDONLY, LINUX_O_TRUNC,
-    LINUX_O_WRONLY, READ_CHUNK, SEEK_CUR, SEEK_END, SEEK_SET,
+    LINUX_ENAMETOOLONG, LINUX_ENOENT, LINUX_ENOTDIR, LINUX_ENOTSUP, LINUX_EROFS, LINUX_EXDEV,
+    LINUX_O_ACCMODE, LINUX_O_CREAT, LINUX_O_DIRECTORY, LINUX_O_NOFOLLOW, LINUX_O_RDONLY,
+    LINUX_O_TRUNC, LINUX_O_WRONLY, READ_CHUNK, SEEK_CUR, SEEK_END, SEEK_SET,
 };
 use crate::sys;
 
@@ -139,6 +127,28 @@ pub trait Layer: Send + Sync {
     }
     fn set_attr(&self, path: &[u8], attr: &SetAttr) -> Result<(), LErr> {
         let _ = (path, attr);
+        Err(LINUX_EROFS)
+    }
+    fn mknod(&self, path: &[u8], mode: u32, dev: u64) -> Result<(), LErr> {
+        let _ = (path, mode, dev);
+        Err(LINUX_EROFS)
+    }
+    // ---- xattr: reads answer ENOTSUP, mutations EROFS, until a layer implements them ----
+    fn getxattr(&self, path: &[u8], name: &[u8], out: &mut [u8]) -> Result<usize, LErr> {
+        let _ = (path, name, out);
+        Err(LINUX_ENOTSUP)
+    }
+    fn listxattr(&self, path: &[u8], out: &mut [u8]) -> Result<usize, LErr> {
+        let _ = (path, out);
+        Err(LINUX_ENOTSUP)
+    }
+    /// `options` are Darwin's xattr options, translated by the caller.
+    fn setxattr(&self, path: &[u8], name: &[u8], value: &[u8], options: i32) -> Result<(), LErr> {
+        let _ = (path, name, value, options);
+        Err(LINUX_EROFS)
+    }
+    fn removexattr(&self, path: &[u8], name: &[u8]) -> Result<(), LErr> {
+        let _ = (path, name);
         Err(LINUX_EROFS)
     }
 }
@@ -278,15 +288,10 @@ impl LayerStack {
         self.cwd = path.to_vec();
     }
 
-    /// Normalize a raw guest path (NUL-terminated or not) into `out` as an absolute,
-    /// symlink-resolved, NUL-terminated guest path, and return the index of the NUL. `base`
-    /// is the directory relative paths resolve against (`None` = the tracked cwd); absolute
-    /// paths and absolute symlink targets start at the guest root `/`, and `..` is clamped
-    /// there. This is the same component-queue walk `FsRoot` uses (shared `walk`), with the
-    /// per-component symlink probes redirected to [`LayerStack::readlink`] — so a symlink can
-    /// never take the walk outside the stack. The walk itself allocates nothing, but each
-    /// probe may hit a remote layer, so the runtime only calls this from a `BlockingOp`'s
-    /// `perform` (see the module doc).
+    /// Normalize a raw guest path into `out` as an absolute, symlink-resolved, NUL-terminated
+    /// guest path (returning the NUL index); `..` is clamped at the guest root, and symlink
+    /// probes go to [`LayerStack::readlink`] so a link can never escape the stack. The walk
+    /// allocates nothing but may hit a remote layer, so only call it from a `BlockingOp`.
     pub fn resolve(
         &self,
         path: &[u8],
@@ -447,6 +452,74 @@ impl LayerStack {
         self.first_writable()
             .ok_or(LINUX_EROFS)?
             .set_attr(path, attr)
+    }
+
+    /// `mknod` creates the node in the first writable layer, like `mkdir`.
+    pub fn mknod(&self, path: &[u8], mode: u32, dev: u64) -> Result<(), LErr> {
+        self.first_writable()
+            .ok_or(LINUX_EROFS)?
+            .mknod(path, mode, dev)
+    }
+
+    /// xattr reads use the same first-hit rule as [`LayerStack::stat`].
+    pub fn getxattr(&self, path: &[u8], name: &[u8], out: &mut [u8]) -> Result<usize, LErr> {
+        for layer in &self.layers {
+            if layer.tombstoned(path) {
+                return Err(LINUX_ENOENT);
+            }
+            if layer.stat(path, false).is_ok() {
+                return layer.getxattr(path, name, out);
+            }
+        }
+        Err(LINUX_ENOENT)
+    }
+
+    /// As `getxattr`.
+    pub fn listxattr(&self, path: &[u8], out: &mut [u8]) -> Result<usize, LErr> {
+        for layer in &self.layers {
+            if layer.tombstoned(path) {
+                return Err(LINUX_ENOENT);
+            }
+            if layer.stat(path, false).is_ok() {
+                return layer.listxattr(path, out);
+            }
+        }
+        Err(LINUX_ENOENT)
+    }
+
+    /// xattr mutations land in the first writable layer, copying the file up first when it
+    /// exists only in a lower layer (as overlayfs does).
+    pub fn setxattr(
+        &self,
+        path: &[u8],
+        name: &[u8],
+        value: &[u8],
+        options: i32,
+    ) -> Result<(), LErr> {
+        let w = self.first_writable().ok_or(LINUX_EROFS)?;
+        match w.setxattr(path, name, value, options) {
+            Ok(()) => Ok(()),
+            Err(LINUX_ENOENT) => {
+                let st = self.stat(path, false)?;
+                self.copy_entry(path, path, &st, w)?;
+                w.setxattr(path, name, value, options)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// As `setxattr`.
+    pub fn removexattr(&self, path: &[u8], name: &[u8]) -> Result<(), LErr> {
+        let w = self.first_writable().ok_or(LINUX_EROFS)?;
+        match w.removexattr(path, name) {
+            Ok(()) => Ok(()),
+            Err(LINUX_ENOENT) => {
+                let st = self.stat(path, false)?;
+                self.copy_entry(path, path, &st, w)?;
+                w.removexattr(path, name)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn first_writable(&self) -> Option<&dyn Layer> {
@@ -637,6 +710,26 @@ impl Layer for LayerStack {
 
     fn set_attr(&self, path: &[u8], attr: &SetAttr) -> Result<(), LErr> {
         LayerStack::set_attr(self, path, attr)
+    }
+
+    fn mknod(&self, path: &[u8], mode: u32, dev: u64) -> Result<(), LErr> {
+        LayerStack::mknod(self, path, mode, dev)
+    }
+
+    fn getxattr(&self, path: &[u8], name: &[u8], out: &mut [u8]) -> Result<usize, LErr> {
+        LayerStack::getxattr(self, path, name, out)
+    }
+
+    fn listxattr(&self, path: &[u8], out: &mut [u8]) -> Result<usize, LErr> {
+        LayerStack::listxattr(self, path, out)
+    }
+
+    fn setxattr(&self, path: &[u8], name: &[u8], value: &[u8], options: i32) -> Result<(), LErr> {
+        LayerStack::setxattr(self, path, name, value, options)
+    }
+
+    fn removexattr(&self, path: &[u8], name: &[u8]) -> Result<(), LErr> {
+        LayerStack::removexattr(self, path, name)
     }
 }
 
@@ -942,6 +1035,41 @@ impl Layer for DiskLayer {
             sys::utimensat_path(sys::AT_FDCWD, host, &times, 0).map_err(linux_errno)?;
         }
         Ok(())
+    }
+
+    fn mknod(&self, path: &[u8], mode: u32, dev: u64) -> Result<(), LErr> {
+        self.require_writable()?;
+        let mut buf = [0u8; HOST_PATH_BUF];
+        let n = self.host_path(path, &mut buf)?;
+        crate::runtime::mknod_host(sys::AT_FDCWD, &buf[..=n], mode as u64, dev)
+            .map_err(|e| e as LErr)
+            .and_then(|()| self.clear_tombstone(path))
+    }
+
+    fn getxattr(&self, path: &[u8], name: &[u8], out: &mut [u8]) -> Result<usize, LErr> {
+        let mut buf = [0u8; HOST_PATH_BUF];
+        let n = self.host_path(path, &mut buf)?;
+        sys::getxattr_path(&buf[..=n], name, out, 0).map_err(linux_errno)
+    }
+
+    fn listxattr(&self, path: &[u8], out: &mut [u8]) -> Result<usize, LErr> {
+        let mut buf = [0u8; HOST_PATH_BUF];
+        let n = self.host_path(path, &mut buf)?;
+        sys::listxattr_path(&buf[..=n], out, 0).map_err(linux_errno)
+    }
+
+    fn setxattr(&self, path: &[u8], name: &[u8], value: &[u8], options: i32) -> Result<(), LErr> {
+        self.require_writable()?;
+        let mut buf = [0u8; HOST_PATH_BUF];
+        let n = self.host_path(path, &mut buf)?;
+        sys::setxattr_path(&buf[..=n], name, value, options).map_err(linux_errno)
+    }
+
+    fn removexattr(&self, path: &[u8], name: &[u8]) -> Result<(), LErr> {
+        self.require_writable()?;
+        let mut buf = [0u8; HOST_PATH_BUF];
+        let n = self.host_path(path, &mut buf)?;
+        sys::removexattr_path(&buf[..=n], name, 0).map_err(linux_errno)
     }
 }
 

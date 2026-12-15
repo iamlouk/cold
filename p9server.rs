@@ -1,28 +1,7 @@
-//! The 9P2000.L **server** core: sync, std-threads, generic over [`Layer`] — the served tree
-//! may be a single layer or a whole [`LayerStack`] (which is itself a [`Layer`], so `cold-9p`
-//! can serve an overlay built from `--layer` specs). Matching the ninep.md locks: std-only
-//! sync core (clap is cold's only dependency), unix socket AND TCP transports, one thread per
-//! connection, blocking I/O.
-//!
-//! Shape: [`P9Server::handle_conn`] is one connection's message loop — read a frame (the size
-//! prefix), [`Msg::decode`], dispatch, encode the reply. The per-connection [`Session`] holds
-//! the fid table mapping `fid -> (absolute guest path within the served layer, open handle)`.
-//! `Tversion` is answered once per connection and negotiates `msize`; `Tread`/`Treaddir` counts
-//! are clamped to `msize - HEADER - count`, so a client cannot make the server allocate past
-//! the negotiated bound (the ninep.md DoS fix). A frame that fails to decode gets an `Rerror`
-//! and the connection survives; a bad size field desyncs the stream, so the connection closes
-//! after one `Rerror`. `Rerror.ecode` is a Linux errno, which is what [`Layer`] methods
-//! already return.
-//!
-//! RO enforcement at the protocol boundary (design §3): every mutating message (`Twrite`,
-//! `Tremove`, `Twstat`, `Tmkdir`, `Tsymlink`, `Tlink`, `Trename`, `Tlcreate`, and `Tlopen`
-//! with a mutating access mode) is answered `Rerror(EROFS)` when the served layer is not
-//! writable, before any layer call. `Tlcreate` creates through the layer (a served stack
-//! copies up), and `Treadlink` reads the link via the layer's `readlink`, so a served
-//! [`crate::layer::LayerStack`] answers both with its merged/tombstoned view. An `O_PATH`
-//! `Tlopen` is a path-only open: the layer's handle answers EBADF on read/write. Symlink
-//! targets are additionally served the c-design §5.2 way: `Tlopen` on a symlink fid succeeds
-//! and `Tread` on it returns the target bytes.
+//! The 9P2000.L server core: sync, std-only (clap is cold's only dependency), generic over
+//! [`Layer`]; unix socket or TCP, one thread per connection. [`P9Server::handle_conn`] is one
+//! connection's loop: frame, decode, dispatch, reply. Mutating messages get `Rerror(EROFS)`
+//! unless the served layer is writable; `Rerror.ecode` is a Linux errno, as [`Layer`] returns.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -109,6 +88,12 @@ fn rerr(tag: u16, e: LErr) -> Msg {
         tag,
         ecode: e as u32,
     }
+}
+
+/// Resolve `fid` to its path for a handler, or produce the `Rerror` answer so the
+/// call site is one `match` instead of a repeated block.
+fn fid_path(s: &Session, fid: u32) -> Result<Vec<u8>, LErr> {
+    s.fid(fid).map(|f| f.path.clone())
 }
 
 /// The qid of a layer stat: the type byte from the S_IFMT bits, the path = the inode.
@@ -303,8 +288,8 @@ impl<L: Layer + 'static> P9Server<L> {
                 names,
             } => self.walk(s, tag, fid, newfid, names),
             Msg::Tlstat { tag, fid } => {
-                let path = match s.fid(fid) {
-                    Ok(f) => f.path.clone(),
+                let path = match fid_path(s, fid) {
+                    Ok(p) => p,
                     Err(e) => return rerr(tag, e),
                 };
                 match self.layer.stat(&path, false) {
@@ -325,8 +310,8 @@ impl<L: Layer + 'static> P9Server<L> {
                 ..
             } => self.tlcreate(s, tag, fid, name, flags, mode),
             Msg::Treadlink { tag, fid } => {
-                let path = match s.fid(fid) {
-                    Ok(f) => f.path.clone(),
+                let path = match fid_path(s, fid) {
+                    Ok(p) => p,
                     Err(e) => return rerr(tag, e),
                 };
                 let mut buf = vec![0u8; GUEST_PATH_MAX];
@@ -388,8 +373,8 @@ impl<L: Layer + 'static> P9Server<L> {
                 if let Err(e) = self.require_rw() {
                     return rerr(tag, e);
                 }
-                let path = match s.fid(fid) {
-                    Ok(f) => f.path.clone(),
+                let path = match fid_path(s, fid) {
+                    Ok(p) => p,
                     Err(e) => return rerr(tag, e),
                 };
                 let dir = self
@@ -409,8 +394,8 @@ impl<L: Layer + 'static> P9Server<L> {
                 if let Err(e) = self.require_rw() {
                     return rerr(tag, e);
                 }
-                let path = match s.fid(fid) {
-                    Ok(f) => f.path.clone(),
+                let path = match fid_path(s, fid) {
+                    Ok(p) => p,
                     Err(e) => return rerr(tag, e),
                 };
                 let id = |s: &[u8]| std::str::from_utf8(s).ok().and_then(|t| t.parse().ok());
@@ -560,8 +545,8 @@ impl<L: Layer + 'static> P9Server<L> {
         if names.iter().any(|n| !valid_name(n)) {
             return rerr(tag, LINUX_EINVAL);
         }
-        let src = match s.fid(fid) {
-            Ok(f) => f.path.clone(),
+        let src = match fid_path(s, fid) {
+            Ok(p) => p,
             Err(e) => return rerr(tag, e),
         };
         let mut path = src;
@@ -609,8 +594,8 @@ impl<L: Layer + 'static> P9Server<L> {
         if !valid_name(&name) {
             return rerr(tag, LINUX_EINVAL);
         }
-        let dir = match s.fid(fid) {
-            Ok(f) => f.path.clone(),
+        let dir = match fid_path(s, fid) {
+            Ok(p) => p,
             Err(e) => return rerr(tag, e),
         };
         let path = join_path(&dir, &name);
@@ -645,8 +630,8 @@ impl<L: Layer + 'static> P9Server<L> {
         // O_PATH is a path-only open: not a mutation, and the layer returns a handle whose
         // read/write answer EBADF (Linux semantics for a path-only descriptor).
         if flags & LINUX_O_PATH != 0 {
-            let path = match s.fid(fid) {
-                Ok(f) => f.path.clone(),
+            let path = match fid_path(s, fid) {
+                Ok(p) => p,
                 Err(e) => return rerr(tag, e),
             };
             return match self.layer.open(&path, flags, 0) {
@@ -680,8 +665,8 @@ impl<L: Layer + 'static> P9Server<L> {
         if flags & LINUX_O_CREAT as u32 != 0 {
             return rerr(tag, LINUX_EINVAL);
         }
-        let path = match s.fid(fid) {
-            Ok(f) => f.path.clone(),
+        let path = match fid_path(s, fid) {
+            Ok(p) => p,
             Err(e) => return rerr(tag, e),
         };
         let st = match self.layer.stat(&path, false) {
@@ -758,8 +743,8 @@ impl<L: Layer + 'static> P9Server<L> {
     }
 
     fn treaddir(&self, s: &mut Session, tag: u16, fid: u32, offset: u64, count: u32) -> Msg {
-        let path = match s.fid(fid) {
-            Ok(f) => f.path.clone(),
+        let path = match fid_path(s, fid) {
+            Ok(p) => p,
             Err(e) => return rerr(tag, e),
         };
         let ents = match self.layer.read_dir(&path) {
