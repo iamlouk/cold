@@ -1495,7 +1495,7 @@ fn prepare_guest(
     let stack_base = mem.alloc(STACK_SIZE)?;
     // AT_ENTRY is the *executable's* entry, even when cold starts at the interpreter's:
     // musl's `__dls3` jumps to auxv AT_ENTRY when its work is done.
-    let stack_top = build_initial_stack(
+    let (stack_top, auxv) = build_initial_stack(
         stack_base,
         guest_args,
         &env.resolve(),
@@ -1510,7 +1510,7 @@ fn prepare_guest(
     let rtld = if rt.musl {
         RtldGlobal { addr: 0, maps: vec![0; rt.images.len()], slots: 0 }
     } else {
-        setup_rtld_global(&rt.images, &rt.global, stack_top, mem)?
+        setup_rtld_global(&rt.images, &rt.global, stack_top, auxv, mem)?
     };
     // Every image's map, not just the main one: `dlopen` hands a map back as the handle,
     // and reads a 0 as "a previous load failed".
@@ -1634,10 +1634,12 @@ pub(crate) fn run_guest_hvf(
         crate::hvf::register_vcpu_pub(vcpu.id());
         let start = crate::hvf::HVF_START.get().expect("just installed");
         crate::hvf::setup_vcpu(&mut vcpu, start, stack_top, tp, stub, scratch_top);
-        let code = crate::hvf::run_vcpu(&mut vcpu, start, scratch_top)?;
+        // Destroy the vCPU even when the run errored: a live vCPU makes `vm_destroy`
+        // fail with HV_BUSY below, which would mask the real error.
+        let code = crate::hvf::run_vcpu(&mut vcpu, start, scratch_top);
         crate::hvf::unregister_vcpu_pub(vcpu.id());
         vcpu.destroy()?;
-        Ok(code)
+        code
     })();
     // Wait for every guest thread's vCPU to be destroyed before the VM: `hv_vm_destroy`
     // fails with HV_BUSY while any vCPU exists, and `exit_group` only flags the others to
@@ -1739,7 +1741,7 @@ pub(crate) fn run_guest_interp(
 ) -> Result<(i32, usize), String> {
     let main = &images[0];
     let stack_base = MemMap::alloc(&mut flat, STACK_SIZE)?;
-    let stack_top = build_initial_stack(
+    let (stack_top, auxv) = build_initial_stack(
         stack_base,
         guest_args,
         &env.resolve(),
@@ -1749,7 +1751,7 @@ pub(crate) fn run_guest_interp(
         0,
         &mut flat,
     )?;
-    let rtld = setup_rtld_global(images, scope, stack_top, &mut flat)?;
+    let rtld = setup_rtld_global(images, scope, stack_top, auxv, &mut flat)?;
 
     let mut cpu = CPU::with_memory(flat);
     {

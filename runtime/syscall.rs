@@ -314,6 +314,22 @@ fn darwin_rlimit(resource: u64) -> Option<i32> {
 /// caller, rather than a table keyed on the value: `AT_EACCESS` and `AT_REMOVEDIR` are both `0x200`
 /// on Linux. Any other bit is `EINVAL` — except `AT_NO_AUTOMOUNT`, which is accepted and dropped:
 /// macOS has no automounts, so the flag cannot change what the host does.
+/// Whether a `dirfd` argument is Linux's `AT_FDCWD`. The kernel reads it as a 32-bit int,
+/// so a guest may pass -100 zero-extended; compare the low 32 bits, sign-extended.
+pub(crate) fn is_at_fdcwd(dirfd: u64) -> bool {
+    dirfd as u32 as i32 as i64 == AT_FDCWD
+}
+
+/// What a `newfstatat`/`statx` call stats: the descriptor itself, or a path.
+pub(crate) enum StatTarget<'b> {
+    Fd(i32),
+    Path {
+        dir: i32,
+        path: &'b [u8],
+        flags: i32,
+    },
+}
+
 pub(crate) fn host_at_flag(flags: u64, linux: u64, darwin: i32) -> Result<i32, u64> {
     let flags = flags & !LINUX_AT_NO_AUTOMOUNT;
     if flags & !linux != 0 {
@@ -1114,19 +1130,60 @@ impl Process {
     }
 
     /// The host descriptor behind a guest one, or `None` if the guest never opened it.
+    /// The kernel reads fd arguments as 32-bit ints, so the upper half of the register
+    /// is undefined and must be truncated, not compared.
     pub(crate) fn host_fd(&mut self, guest: u64) -> Option<i32> {
-        let idx = usize::try_from(guest).ok()?;
+        let idx = usize::try_from(guest as u32).ok()?;
         self.fds.get(idx)?.as_ref().map(|e| e.fd)
     }
 
     /// The host directory descriptor behind a guest one. `AT_FDCWD` is -100 on Linux and -2 on
     /// Darwin, so it is not a table lookup.
     pub(crate) fn host_dirfd(&mut self, guest: u64) -> Option<i32> {
-        if guest as i64 == AT_FDCWD {
+        if is_at_fdcwd(guest) {
             Some(sys::AT_FDCWD)
         } else {
             self.host_fd(guest)
         }
+    }
+
+    /// The target half of `newfstatat`/`statx`: either the descriptor itself, when the raw
+    /// path is empty with `AT_EMPTY_PATH` (checked on the *raw* path, because chroot-mode
+    /// resolution rewrites "" to the root), or the host dirfd plus the resolved path in `pbuf`.
+    fn stat_target<'b>(
+        &mut self,
+        mem: &dyn Mem,
+        dirfd: u64,
+        path: u64,
+        flags: u64,
+        pbuf: &'b mut [u8],
+    ) -> Result<StatTarget<'b>, u64> {
+        let mut raw = [0u8; GUEST_PATH_MAX];
+        let raw = guest_path_raw(mem, path, &mut raw)?;
+        if raw.len() == 1 && flags & LINUX_AT_EMPTY_PATH != 0 {
+            let Some(host) = self.host_fd(dirfd) else {
+                return Err(LINUX_EBADF);
+            };
+            return Ok(StatTarget::Fd(host));
+        }
+        let resolved = self
+            .fs()
+            .resolve(raw, flags & LINUX_AT_SYMLINK_NOFOLLOW == 0, pbuf)?;
+        let Some(dir) = self.host_dirfd(dirfd) else {
+            return Err(LINUX_EBADF);
+        };
+        // `lstat` is `fstatat` with `AT_SYMLINK_NOFOLLOW`, the only flag here. `AT_EMPTY_PATH`
+        // is Linux's and has no host meaning: it only mattered above.
+        let host_flags = host_at_flag(
+            flags & !LINUX_AT_EMPTY_PATH,
+            LINUX_AT_SYMLINK_NOFOLLOW,
+            sys::AT_SYMLINK_NOFOLLOW,
+        )?;
+        Ok(StatTarget::Path {
+            dir,
+            path: resolved.as_bytes(),
+            flags: host_flags,
+        })
     }
 
     /// Put `host` at the lowest free guest number, which is what `dup` does. `None` when the table
@@ -1721,36 +1778,21 @@ impl Process {
             LINUX_SYS_NEWFSTATAT => {
                 let (dirfd, path, buf, flags) = (a[0], a[1], a[2], a[3]);
                 let mut pbuf = [0u8; PATH_BUF];
-                let path = match guest_path(self.fs(), mem, path, flags & LINUX_AT_SYMLINK_NOFOLLOW == 0, &mut pbuf) {
-                    Ok(p) => p,
+                let target = match self.stat_target(mem, dirfd, path, flags, &mut pbuf) {
+                    Ok(t) => t,
                     Err(e) => return SysResult::Value(errno(e)),
                 };
-                // An empty path with `AT_EMPTY_PATH` means "the descriptor itself".
-                if path.len() == 1 && flags & LINUX_AT_EMPTY_PATH != 0 {
-                    let Some(host) = self.host_fd(dirfd) else {
-                        return SysResult::Value(errno(LINUX_EBADF));
-                    };
-                    return match sys::fstat_fd(host) {
+                match target {
+                    StatTarget::Fd(host) => match sys::fstat_fd(host) {
                         Ok(st) => write_stat(mem, buf, &st),
                         Err(e) => SysResult::Value(guest_errno(e)),
-                    };
-                }
-                let Some(host_dir) = self.host_dirfd(dirfd) else {
-                    return SysResult::Value(errno(LINUX_EBADF));
-                };
-                // `lstat` is `fstatat` with `AT_SYMLINK_NOFOLLOW`, the only flag here.
-                // `AT_EMPTY_PATH` is Linux's and has no host meaning: it only mattered above.
-                let host_flags = match host_at_flag(
-                    flags & !LINUX_AT_EMPTY_PATH,
-                    LINUX_AT_SYMLINK_NOFOLLOW,
-                    sys::AT_SYMLINK_NOFOLLOW,
-                ) {
-                    Ok(f) => f,
-                    Err(e) => return SysResult::Value(errno(e)),
-                };
-                match sys::fstatat_path_flags(host_dir, path, host_flags) {
-                    Ok(st) => write_stat(mem, buf, &st),
-                    Err(e) => SysResult::Value(guest_errno(e)),
+                    },
+                    StatTarget::Path { dir, path, flags } => {
+                        match sys::fstatat_path_flags(dir, path, flags) {
+                            Ok(st) => write_stat(mem, buf, &st),
+                            Err(e) => SysResult::Value(guest_errno(e)),
+                        }
+                    }
                 }
             }
             // `statx`: the same host `fstatat` as `newfstatat`, into the 256-byte `statx`
@@ -1758,33 +1800,21 @@ impl Process {
             LINUX_SYS_STATX => {
                 let (dirfd, path, flags, buf) = (a[0], a[1], a[2], a[4]);
                 let mut pbuf = [0u8; PATH_BUF];
-                let path = match guest_path(self.fs(), mem, path, flags & LINUX_AT_SYMLINK_NOFOLLOW == 0, &mut pbuf) {
-                    Ok(p) => p,
+                let target = match self.stat_target(mem, dirfd, path, flags, &mut pbuf) {
+                    Ok(t) => t,
                     Err(e) => return SysResult::Value(errno(e)),
                 };
-                if path.len() == 1 && flags & LINUX_AT_EMPTY_PATH != 0 {
-                    let Some(host) = self.host_fd(dirfd) else {
-                        return SysResult::Value(errno(LINUX_EBADF));
-                    };
-                    return match sys::fstat_fd(host) {
+                match target {
+                    StatTarget::Fd(host) => match sys::fstat_fd(host) {
                         Ok(st) => write_statx(mem, buf, &st),
                         Err(e) => SysResult::Value(guest_errno(e)),
-                    };
-                }
-                let Some(host_dir) = self.host_dirfd(dirfd) else {
-                    return SysResult::Value(errno(LINUX_EBADF));
-                };
-                let host_flags = match host_at_flag(
-                    flags & !LINUX_AT_EMPTY_PATH,
-                    LINUX_AT_SYMLINK_NOFOLLOW,
-                    sys::AT_SYMLINK_NOFOLLOW,
-                ) {
-                    Ok(f) => f,
-                    Err(e) => return SysResult::Value(errno(e)),
-                };
-                match sys::fstatat_path_flags(host_dir, path, host_flags) {
-                    Ok(st) => write_statx(mem, buf, &st),
-                    Err(e) => SysResult::Value(guest_errno(e)),
+                    },
+                    StatTarget::Path { dir, path, flags } => {
+                        match sys::fstatat_path_flags(dir, path, flags) {
+                            Ok(st) => write_statx(mem, buf, &st),
+                            Err(e) => SysResult::Value(guest_errno(e)),
+                        }
+                    }
                 }
             }
             // `exit` ends one thread; `exit_group` ends the process. Only the main
@@ -2517,7 +2547,7 @@ impl Process {
             // `execveat` names the image relative to a directory descriptor. `AT_FDCWD` is the only
             // case cold can express as a plain path.
             LINUX_SYS_EXECVEAT => {
-                if a[0] as i64 != AT_FDCWD {
+                if !is_at_fdcwd(a[0]) {
                     self.warn_once(
                         LINUX_SYS_EXECVEAT,
                         "execveat: only AT_FDCWD is supported, returning ENOSYS",

@@ -1708,12 +1708,18 @@ const AT_EGID: u64 = 14;
 const AT_SECURE: u64 = 23;
 const AT_RANDOM: u64 = 25;
 const AT_EXECFN: u64 = 31;
+const AT_MINSIGSTKSZ: u64 = 51;
+/// What the arm64 kernel reports in `AT_MINSIGSTKSZ` at minimum: `MINSIGSTKSZ` from
+/// `arch/arm64/include/uapi/asm/signal.h` (it adds SVE context on top at runtime; cold's
+/// own signal frame is smaller than the kernel's, so the base is a safe value).
+pub(crate) const ARM64_MINSIGSTKSZ: u64 = 5120;
 /// How many `(tag, value)` pairs the auxv carries, not counting `AT_NULL`.
-const AUXV_LEN: usize = 13;
+const AUXV_LEN: usize = 14;
 
 /// Build the initial process stack at the top of `stack_base..+STACK_SIZE` and
-/// return the value SP should have at `e_entry` (16-byte aligned). From the top
-/// down: the argv/envp/AT_RANDOM strings, then `[argc][argv..][NULL][envp..]...`.
+/// return the value SP should have at `e_entry` (16-byte aligned) and the address
+/// of the auxv array. From the top down: the argv/envp/AT_RANDOM strings, then
+/// `[argc][argv..][NULL][envp..][auxv..][AT_NULL]`.
 /// `at_base` is `AT_BASE`, the interpreter's load address (0 when there is none).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_initial_stack<S: AsRef<str>>(
@@ -1725,7 +1731,7 @@ pub(crate) fn build_initial_stack<S: AsRef<str>>(
     entry: u64,
     at_base: u64,
     mem: &mut dyn Mem,
-) -> Result<u64, String> {
+) -> Result<(u64, u64), String> {
     let env_strs: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     // argc, argv, NULL, envp, NULL, the auxv pairs, AT_NULL, and one spare word.
     let ptrs_len = (1 + guest_args.len() + 1 + env_strs.len() + 1 + AUXV_LEN * 2 + 2) * 8;
@@ -1772,6 +1778,8 @@ pub(crate) fn build_initial_stack<S: AsRef<str>>(
         (AT_SECURE, 0),
         (AT_RANDOM, random_ptr),
         (AT_EXECFN, argv.first().copied().unwrap_or(0)),
+        // glibc's sysconf_sigstksz asserts this is non-zero.
+        (AT_MINSIGSTKSZ, ARM64_MINSIGSTKSZ),
     ];
 
     let mut sp = str_area & !(STACK_ALIGN as u64 - 1);
@@ -1792,13 +1800,15 @@ pub(crate) fn build_initial_stack<S: AsRef<str>>(
         put(*e, mem)?;
     }
     put(0, mem)?;
+    // argc, argv + NULL, envp + NULL, then the auxv pairs.
+    let auxv_ptr = sp + 8 * (1 + argv.len() + 1 + envp.len() + 1) as u64;
     for (k, v) in &auxv {
         put(*k, mem)?;
         put(*v, mem)?;
     }
     put(AT_NULL, mem)?;
     put(0, mem)?;
-    Ok(sp)
+    Ok((sp, auxv_ptr))
 }
 
 // ---------------------------------------------------------------------------
@@ -2468,9 +2478,10 @@ mod tests {
         let mut mem = simrv64i::Memory::with_size(1 << 18);
         let base = MemMap::alloc(&mut mem, STACK_SIZE).unwrap();
         let args = ["cold"];
-        let sp = build_initial_stack(base, &args, &[], 0, 0, 0, 0, &mut mem).unwrap();
+        let (sp, auxv) = build_initial_stack(base, &args, &[], 0, 0, 0, 0, &mut mem).unwrap();
         // argc, argv[0], the argv NULL, the envp NULL, then the auxv pairs.
         let mut at = sp + 8 * 4;
+        assert_eq!(at, auxv);
         let mut seen = Vec::new();
         loop {
             let tag = mem.read_u64(at).unwrap();
@@ -2486,6 +2497,8 @@ mod tests {
         assert_eq!(get(AT_EUID), Some(sys::euid()));
         assert_eq!(get(AT_GID), Some(sys::gid()));
         assert_eq!(get(AT_EGID), Some(sys::egid()));
+        // glibc's sysconf_sigstksz asserts this one is present and non-zero.
+        assert_eq!(get(AT_MINSIGSTKSZ), Some(ARM64_MINSIGSTKSZ));
     }
 
     /// The root is canonicalised but the guest's cwd is not, so the join has to happen after

@@ -345,6 +345,10 @@ mod tests {
     fn chroot_re_roots_absolute_paths() {
         assert_eq!(resolve(FsMode::Chroot, "/r", "/r", "/etc/hosts").unwrap(), "/r/etc/hosts");
         assert_eq!(resolve(FsMode::Chroot, "/r", "/r", "/").unwrap(), "/r");
+        // An empty path resolves to the root itself, so `AT_EMPTY_PATH` ("the
+        // descriptor itself") must be tested on the *raw* guest path, before resolve.
+        assert_eq!(resolve(FsMode::Chroot, "/r", "/r", "").unwrap(), "/r");
+        assert_eq!(resolve(FsMode::Passthrough, "/r", "/r", "").unwrap(), "");
     }
 
     #[test]
