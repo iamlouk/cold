@@ -1,0 +1,20 @@
+; Whole-file PROT_EXEC mmap followed by a file-backed MAP_FIXED re-map at a
+; 4 KiB-aligned interior address spanning several host pages, then a bulk read of
+; the re-mapped span — the exact musl per-segment pass that used to EFAULT under
+; hvf when the guest's loader mapped libpython (the re-map fragmented the region
+; table and the fill could no longer find one region for the whole range).
+;
+; REQUIRES: macos-aarch64
+
+; RUN: mkdir -p %t.d
+; RUN: cp %cold %t.d/cold-hvf
+; RUN: codesign -s - -f --entitlements %S/../hv.entitlements %t.d/cold-hvf
+; RUN: %t.d/cold-hvf run --backend hvf --verbose 1 %fixtures/remapfill.elf %fixtures/remapfill.elf 2>&1 | %FileCheck %s --check-prefix=HVF
+; RUN: %coldok run --backend native --verbose 1 %fixtures/remapfill.elf %fixtures/remapfill.elf 2>&1 | %FileCheck %s --check-prefix=NATIVE
+
+; HVF-NOT: Bad address
+; HVF: {{^}}remap_fill=1{{$}}
+; HVF: guest exit code: 0
+; NATIVE-NOT: Bad address
+; NATIVE: {{^}}remap_fill=1{{$}}
+; NATIVE: guest exit code: 0

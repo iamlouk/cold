@@ -1,0 +1,22 @@
+; Alpine python3 (dynamic musl, needs libpython3.12.so.1.0) under HVF.
+;
+; The r12 blocker is fixed: musl's whole-file exec mmap of libpython plus the
+; per-segment MAP_FIXED re-map no longer EFAULTs under hvf, so the guest starts —
+; the loader's "Bad address" / "Error loading shared library" lines must not
+; appear. Python currently still dies in libpython's own early init (SIGSEGV,
+; deterministic), so the pin is the exit code at the frontier, not `hello` yet.
+;
+; REQUIRES: macos-aarch64
+; REQUIRES: sysroot-alpine
+
+; RUN: mkdir -p %t.d
+; RUN: cp %cold %t.d/cold-hvf
+; RUN: codesign -s - -f --entitlements %S/../hv.entitlements %t.d/cold-hvf
+; RUN: sh -c '"$@" || true' -- %t.d/cold-hvf run --backend hvf --sysroot %examples/sysroot-alpine --fs-mode chroot --fs-root %examples/sysroot-alpine --clear-env --verbose 1 %examples/sysroot-alpine/usr/bin/python3 -c 'print("hello")' 2>&1 | %FileCheck %s --check-prefix=HVF
+
+
+; The library mapped and the guest ran: no load failure, and it dies in
+; libpython init rather than in the loader.
+; HVF-NOT: Bad address
+; HVF-NOT: Error loading shared library
+; HVF: guest exit code: 139

@@ -248,13 +248,93 @@ impl HvfMem {
         self.live = false;
     }
 
-    /// The region holding `addr..addr+len`, and the host offset into it.
+    /// The region holding `addr..addr+len`, and the host offset into it. Regions split
+    /// from one allocation (a `MAP_FIXED` re-map or an `mprotect` over part of a mapping)
+    /// stay contiguous in both IPA and host space, so they merge into one host slice; a
+    /// punched hole or a freshly carved page ends the span, and a range reaching past it
+    /// is not guest memory.
     fn locate(&self, addr: u64, len: u64) -> Option<(*mut u8, u64)> {
         let end = addr.checked_add(len)?;
+        let mut i = self
+            .regions
+            .iter()
+            .position(|r| addr >= r.ipa && addr < r.ipa + r.len)?;
+        let first = &self.regions[i];
+        let (first_host, first_ipa) = (first.host, first.ipa);
+        let mut ipa_end = first_ipa + first.len;
+        let mut host_end = (first_host as usize).wrapping_add(first.len as usize);
+        while ipa_end < end {
+            let next = self.regions.get(i + 1)?;
+            if next.ipa != ipa_end || (next.host as usize) != host_end {
+                return None;
+            }
+            ipa_end = next.ipa + next.len;
+            host_end = (next.host as usize).wrapping_add(next.len as usize);
+            i += 1;
+        }
+        Some((first_host, addr - first_ipa))
+    }
+
+    /// The region fully containing host page `p..p+len`, if any. Regions are always
+    /// host-page aligned, so a page is either wholly inside one region or wholly outside.
+    fn region_at(&self, p: u64, len: u64) -> Option<usize> {
         self.regions
             .iter()
-            .find(|r| addr >= r.ipa && end <= r.ipa + r.len)
-            .map(|r| (r.host, addr - r.ipa))
+            .position(|r| p >= r.ipa && p + len <= r.ipa + r.len)
+    }
+
+    /// Split any region crossing `boundary` into two, keeping both halves' host pointers
+    /// inside the same allocation, so `locate` can still span them.
+    fn split_region_at(&mut self, boundary: u64) {
+        let mut out = Vec::with_capacity(self.regions.len() + 1);
+        for r in std::mem::take(&mut self.regions) {
+            if r.ipa < boundary && boundary < r.ipa + r.len {
+                out.push(Region {
+                    ipa: r.ipa,
+                    host: r.host,
+                    len: boundary - r.ipa,
+                    prot: r.prot,
+                    file_backed: r.file_backed,
+                });
+                out.push(Region {
+                    ipa: boundary,
+                    // SAFETY: `boundary` is inside the allocation this region owns.
+                    host: unsafe { r.host.add((boundary - r.ipa) as usize) },
+                    len: r.ipa + r.len - boundary,
+                    prot: r.prot,
+                    file_backed: r.file_backed,
+                });
+            } else {
+                out.push(r);
+            }
+        }
+        out.sort_unstable_by_key(|r| r.ipa);
+        self.regions = out;
+    }
+
+    /// Give host page `p..p+len` a new prot in the table, splitting the region it lies in
+    /// at the page boundaries. The host pages stay mapped and keep their contents.
+    fn set_page_prot(&mut self, p: u64, len: u64, prot: u64) {
+        self.split_region_at(p);
+        self.split_region_at(p + len);
+        if let Some(r) = self.regions.iter_mut().find(|r| r.ipa == p && r.len == len) {
+            r.prot = prot;
+        }
+    }
+
+    /// Zero host page `p` of the region at `p`: a re-mapped page must not leak the previous
+    /// mapping's contents, since Linux hands out zeroed pages.
+    fn zero_page(&mut self, p: u64) {
+        let Some((host, len)) = self
+            .regions
+            .iter()
+            .find(|r| r.ipa == p)
+            .map(|r| (r.host, r.len))
+        else {
+            return;
+        };
+        // SAFETY: the region owns its allocation and `p` is its start.
+        unsafe { std::slice::from_raw_parts_mut(host, len as usize) }.fill(0);
     }
 
     /// Drop `start..end` from the table, keeping the parts of any region that stick out.
@@ -457,13 +537,29 @@ impl MemMap for HvfMem {
                         && (self.any_mapped(p, p.max(addr))
                             || self.any_mapped(covered_end, p + page));
                     if !shared {
-                        if self.live {
-                            vm_unmap(p, page as usize).map_err(|e| {
-                                format!("hv_vm_unmap({p:#x}, {page:#x}) failed: {e}")
-                            })?;
+                        if self.region_at(p, page).is_some() {
+                            // The page is already published in a region: keep its host
+                            // pages and only change the protection. Punching and
+                            // re-carving would fragment the region into one-page
+                            // allocations, and a bulk access spanning the fragments
+                            // (the file fill or code patch right after this re-map)
+                            // would no longer find one region for the whole range.
+                            if self.live {
+                                vm_protect(p, page as usize, memory_flags(prot)).map_err(|e| {
+                                    format!("hv_vm_protect({p:#x}, {page:#x}) failed: {e}")
+                                })?;
+                            }
+                            self.set_page_prot(p, page, prot);
+                            self.zero_page(p);
+                        } else {
+                            if self.live {
+                                vm_unmap(p, page as usize).map_err(|e| {
+                                    format!("hv_vm_unmap({p:#x}, {page:#x}) failed: {e}")
+                                })?;
+                            }
+                            self.punch(p, p + page);
+                            self.carve(p, page, prot)?;
                         }
-                        self.punch(p, p + page);
-                        self.carve(p, page, prot)?;
                         self.register_guest_range(p.max(addr), covered_end);
                     }
                 }
@@ -586,47 +682,10 @@ impl MemMap for HvfMem {
                 vm_protect(p, page as usize, memory_flags(prot))
                     .map_err(|e| format!("hv_vm_protect({p:#x}, {page:#x}) failed: {e}"))?;
             }
-            // Split every overlapped region so only this page changes prot: an image is
-            // one region spanning all its segments, and sealing the text segment must not
-            // make the data segment read-only at stage 2.
-            let mut kept = Vec::with_capacity(self.regions.len() + 2);
-            for r in std::mem::take(&mut self.regions) {
-                if r.ipa + r.len <= p || r.ipa >= p + page {
-                    kept.push(r);
-                    continue;
-                }
-                let mid_start = r.ipa.max(p);
-                let mid_end = (r.ipa + r.len).min(p + page);
-                if r.ipa < mid_start {
-                    kept.push(Region {
-                        ipa: r.ipa,
-                        host: r.host,
-                        len: mid_start - r.ipa,
-                        prot: r.prot,
-                        file_backed: r.file_backed,
-                    });
-                }
-                kept.push(Region {
-                    ipa: mid_start,
-                    // SAFETY: `mid_start` is inside the allocation this region owns.
-                    host: unsafe { r.host.add((mid_start - r.ipa) as usize) },
-                    len: mid_end - mid_start,
-                    prot,
-                    file_backed: r.file_backed,
-                });
-                if r.ipa + r.len > mid_end {
-                    kept.push(Region {
-                        ipa: mid_end,
-                        // SAFETY: as above.
-                        host: unsafe { r.host.add((mid_end - r.ipa) as usize) },
-                        len: r.ipa + r.len - mid_end,
-                        prot: r.prot,
-                        file_backed: r.file_backed,
-                    });
-                }
-            }
-            kept.sort_unstable_by_key(|r| r.ipa);
-            self.regions = kept;
+            // Split the overlapped region so only this page changes prot: an image is one
+            // region spanning all its segments, and sealing the text segment must not make
+            // the data segment read-only at stage 2.
+            self.set_page_prot(p, page, prot);
             p += page;
         }
         Ok(())
@@ -785,5 +844,60 @@ mod tests {
         assert_eq!(round_up(0x4000, 0x4000), 0x4000);
         // Saturating: no panic, and the result stays page-aligned.
         assert_eq!(round_up(u64::MAX - 1, 0x4000) % 0x4000, 0);
+    }
+
+    /// One region over a leaked buffer, as `carve` would make it.
+    fn region_with_buffer(ipa: u64, len: u64) -> (*mut u8, HvfMem) {
+        let buf = vec![0xAAu8; len as usize].into_boxed_slice();
+        let host = Box::into_raw(buf) as *mut u8;
+        let mut m = HvfMem::new();
+        m.regions.push(Region {
+            ipa,
+            host,
+            len,
+            prot: PROT_READ | PROT_WRITE,
+            file_backed: false,
+        });
+        (host, m)
+    }
+
+    #[test]
+    fn locate_spans_host_contiguous_region_splits() {
+        let (host, mut m) = region_with_buffer(0x100000, 0x10000);
+        m.split_region_at(0x104000);
+        m.split_region_at(0x108000);
+        // The three pieces share one allocation, so a range spanning them is one
+        // host slice — this is what a bulk fill/patch over a re-mapped segment needs.
+        assert_eq!(m.locate(0x103000, 0x5000), Some((host, 0x3000)));
+        // A hole (a punched gap) ends the span.
+        m.punch(0x104000, 0x108000);
+        assert_eq!(m.locate(0x103000, 0x5000), None);
+        assert_eq!(m.locate(0x103000, 0x1000), Some((host, 0x3000)));
+    }
+
+    #[test]
+    fn map_fixed_reuses_region_pages_and_zeroes_them() {
+        let (host, mut m) = region_with_buffer(0x100000, 0x10000);
+        m.register_guest_range(0x100000, 0x110000);
+        // A 4 KiB-aligned interior re-map, like musl's data-segment re-map: the
+        // pages it fully covers must keep the region's host pages (only the prot
+        // changes and the pages are zeroed), not become one-page allocations.
+        let page = m.page();
+        let addr = 0x100000 + page / 4; // 4 KiB-aligned, interior to a host page
+        let len = (page * 2) as usize;
+        let got = m
+            .map_guest(addr, len, PROT_READ | PROT_WRITE, MAP_FIXED)
+            .expect("map_guest");
+        assert_eq!(got, addr);
+        // The region table still spans the whole original allocation in big,
+        // host-contiguous pieces, so a bulk access across the re-mapped span works.
+        assert!(m.locate(addr, len as u64).is_some());
+        // The fully covered host page was zeroed, not left with the old contents;
+        // the partial first/last host pages keep them, like the native backend.
+        // SAFETY: the buffer is the region's own allocation and outlives the test.
+        let buf = unsafe { std::slice::from_raw_parts(host, 0x10000) };
+        assert!(buf[0x4000..0x8000].iter().all(|&b| b == 0));
+        assert!(buf[..0x4000].iter().all(|&b| b == 0xAA));
+        assert!(buf[0x8000..].iter().all(|&b| b == 0xAA));
     }
 }

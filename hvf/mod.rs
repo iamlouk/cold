@@ -637,7 +637,18 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
                 // ESR_EL1: EC_SVC64 is a syscall, EC_BRK_LOWER a loader stub, 0x24/0x25
                 // a data abort.
                 let esr = vcpu.regs().esr();
-                match exception_class(esr) {
+                // Vector-mediated exits report EC_HVC64 in the exit record and keep the real
+                // class in ESR_EL1; an exception delivered raw (vector did not run) carries
+                // its real class in the exit record instead.
+                let ec = {
+                    let s = exception_class(syndrome);
+                    if s == EC_HVC64 {
+                        exception_class(esr)
+                    } else {
+                        s
+                    }
+                };
+                match ec {
                     EC_SVC64 | EC_HVC64 => {
                         if let Some(code) = handle_syscall_exit(vcpu, start)? {
                             return Ok(code);
@@ -670,7 +681,7 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
                         // instruction's own address, then the resume point is one past it.
                         let brk_pc = match lock_mem().read_u32(pc) {
                             Ok(w) if crate::aarch64::brk_imm(w).is_some() => pc,
-                            _ => pc - 4,
+                            _ => pc.wrapping_sub(4),
                         };
                         if trace() {
                             eprintln!("[hvf] brk pc={brk_pc:#x} imm={imm:#x} spsr={spsr:#x}");
@@ -705,6 +716,28 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
                                 );
                             }
                             continue;
+                        }
+                        match kind {
+                            // A rewritten `mrs x<rt>, tpidr_el0` / `msr tpidr_el0, x<rt>`.
+                            // Under HVF the load-time code runs `tpidr_el0` natively on the
+                            // vCPU's own system register, so the patched sites must use that
+                            // same register — not the host thread-local the native handler
+                            // reads (macOS reserves the host's TPIDR_EL0).
+                            Trap::TpRead(rt) => {
+                                let tp = vcpu.regs().tpidr();
+                                let mut regs = vcpu.regs();
+                                regs.set(rt as usize, tp);
+                                resume_guest(&mut regs, start.trampoline, brk_pc + 4, spsr);
+                                continue;
+                            }
+                            Trap::TpWrite(rt) => {
+                                let tp = vcpu.regs().x(rt as usize);
+                                vcpu.regs().set_tpidr(tp);
+                                let mut regs = vcpu.regs();
+                                resume_guest(&mut regs, start.trampoline, brk_pc + 4, spsr);
+                                continue;
+                            }
+                            _ => {}
                         }
                         let Trap::Dlfcn(call) = kind else {
                             return Err(format!(
