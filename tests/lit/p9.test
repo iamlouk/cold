@@ -84,6 +84,37 @@
 ; A non-symlink answers EINVAL (busybox's readlink prints nothing for it; the exit is nonzero).
 ; RUN: sh -c '%cold load --arch aarch64 --layer 9p:unix:%t.sock:rw --run %examples/busybox -- readlink /keep.txt >/dev/null 2>&1; test $? -ne 0'
 
+; ---- p9lstat: the 9P2000.L walk leaves a final symlink unfollowed ----
+; lstat over 9p reports the link itself (busybox `ls -l` shows the `l` mode and `-> target`,
+; not the target's stat), and readlink of a *dangling* link answers its target, not ENOENT.
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock:rw --run --verbose 1 %examples/busybox -- ln -s /nonexistent-target /dang 2>&1 | %FileCheck %s --check-prefix=DANGLNK
+; DANGLNK: guest exit code: 0
+; RUN: sh -c 'test -L %t.tree/dang && test "$(readlink %t.tree/dang)" = /nonexistent-target'
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock:rw --run --verbose 1 %examples/busybox -- readlink /dang 2>&1 | %FileCheck %s --check-prefix=DANGRL
+; DANGRL: {{^}}/nonexistent-target{{$}}
+; DANGRL: guest exit code: 0
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock:rw --run --verbose 1 %examples/busybox -- ls -l /dang 2>&1 | %FileCheck %s --check-prefix=DANGLS
+; DANGLS: {{^}}l
+; DANGLS: /dang -> /nonexistent-target{{$}}
+; DANGLS: guest exit code: 0
+; The existing /link lstats as a link too (not as keep.txt, which a follow-last walk would report).
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock:rw --run --verbose 1 %examples/busybox -- ls -l /link 2>&1 | %FileCheck %s --check-prefix=LNKL
+; LNKL: {{^}}l
+; LNKL: /link -> keep.txt{{$}}
+; LNKL: guest exit code: 0
+; Opening the dangling link follows it and fails ENOENT (nonzero exit), and rm removes the
+; link itself (the walk no longer follows it, so Tremove cannot hit the target).
+; RUN: sh -c '%cold load --arch aarch64 --layer 9p:unix:%t.sock:rw --run %examples/busybox -- cat /dang >/dev/null 2>&1; test $? -ne 0'
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock:rw --run --verbose 1 %examples/busybox -- rm /dang 2>&1 | %FileCheck %s --check-prefix=DANGRM
+; DANGRM: guest exit code: 0
+; RUN: sh -c 'test ! -L %t.tree/dang'
+
+; ---- p9chmod: chmod over 9p is a Tsetattr carrying only ATTR_MODE ----
+; (touch above already exercised the ATTR_MTIME/ATTR_ATIME path through Tsetattr.)
+; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock:rw --run --verbose 1 %examples/busybox -- chmod 600 /keep.txt 2>&1 | %FileCheck %s --check-prefix=CHMOD
+; CHMOD: guest exit code: 0
+; RUN: sh -c 'test "$(stat -f %Lp %t.tree/keep.txt)" = 600'
+
 ; ---- p9ro-client: a `:ro` spec refuses mutations client-side with EROFS ----
 ; RUN: %coldok load --arch aarch64 --layer 9p:unix:%t.sock:ro --run %examples/busybox -- touch /keep.txt 2>&1 | %FileCheck %s --check-prefix=ROCLI
 ; ROCLI: Read-only file system

@@ -1,5 +1,8 @@
 //! The 9P2000.L client layer: a [`Layer`] backed by a 9p server over unix socket or TCP.
-//! One outstanding request per connection, serialized by a `Mutex` (TODO(perf): pipelining).
+//! One outstanding request per connection, serialized by a `Mutex`. Pipelining was measured
+//! (`pipelining_microbench`, run with `-- --ignored`): 1.4-2x on 64B Treads over a loopback
+//! unix socket (~1.5-3us/op saved) — marginal next to the SIGTRAP+BlockingOp cost every guest
+//! syscall already pays, so it stays serialized (TODO(perf) if a remote transport ever lands).
 //! Reached only from a `BlockingOp`'s `perform`, never inline in the SIGTRAP handler.
 
 use std::io::{self, Read, Write};
@@ -11,11 +14,10 @@ use std::time::Duration;
 use crate::layer::{FileHandle, LErr, Layer, LayerStat, SetAttr, LINUX_O_PATH, MODE_PERMS};
 use crate::p9::{self, Msg, Stat};
 use crate::runtime::{
-    LINUX_EINVAL, LINUX_EIO, LINUX_ENAMETOOLONG, LINUX_ENOENT, LINUX_EROFS, LINUX_O_ACCMODE,
-    LINUX_O_APPEND, LINUX_O_CREAT, LINUX_O_DIRECTORY, LINUX_O_EXCL, LINUX_O_TRUNC, SEEK_CUR,
-    SEEK_END, SEEK_SET,
+    LINUX_EINVAL, LINUX_EIO, LINUX_ELOOP, LINUX_ENAMETOOLONG, LINUX_ENOENT, LINUX_EROFS,
+    LINUX_O_ACCMODE, LINUX_O_APPEND, LINUX_O_CREAT, LINUX_O_DIRECTORY, LINUX_O_EXCL,
+    LINUX_O_NOFOLLOW, LINUX_O_TRUNC, SEEK_CUR, SEEK_END, SEEK_SET,
 };
-use crate::sys;
 
 /// The fid `Tattach` gives us: the server's root.
 const ROOT_FID: u32 = 0;
@@ -31,19 +33,23 @@ const NEW_ENTRY_GID: u32 = u32::MAX;
 /// The `count:4` field of `Tread`/`Rread`/`Twrite`.
 const COUNT_LEN: usize = 4;
 /// The `O_*` bits 9P2000.L `Tlopen` understands; the numeric space is Linux's (design §5.2).
-/// `O_CREAT` is deliberately absent — creation is `Tlcreate`'s job — and `O_PATH` passes
-/// through so the server answers a path-only open.
+/// `O_CREAT` is deliberately absent — creation is `Tlcreate`'s job — and `O_PATH`/`O_NOFOLLOW`
+/// pass through so the server answers a path-only open (a nofollow non-path open of a
+/// symlink is refused client-side with ELOOP before any Tlopen).
 const OPEN_FLAGS_9P: u32 = (LINUX_O_ACCMODE
     | LINUX_O_TRUNC
     | LINUX_O_APPEND
     | LINUX_O_EXCL
     | LINUX_O_DIRECTORY
+    | LINUX_O_NOFOLLOW
     | LINUX_O_PATH as u64) as u32;
 /// 9P2000.L `Rerror.ecode` is a Linux errno; anything outside the Linux range is garbage.
 const MAX_LINUX_ERRNO: u32 = 4095;
 /// 9P2000.L stat carries no nlink/rdev/ctime — the fixed values the layer reports.
 const WIRE_NLINK: u32 = 1;
 const WIRE_RDEV: u64 = 0;
+/// Symlink-resolution cap, same value as the runtime walk's `MAX_SYMLINKS` (private there).
+const MAX_SYMLINKS: usize = 40;
 
 /// A framed 9P byte stream: whole messages out, exact byte counts in.
 pub trait Transport: Send {
@@ -218,6 +224,85 @@ fn clunk(c: &mut Conn, fid: u32) -> Result<(), LErr> {
     c.call(Msg::Tclunk { tag, fid }, p9::R_CLUNK).map(|_| ())
 }
 
+/// `Tlstat` on `fid`; the caller clunks the fid on error.
+fn lstat_fid(c: &mut Conn, fid: u32) -> Result<Stat, LErr> {
+    let tag = c.tag();
+    match c.call(Msg::Tlstat { tag, fid }, p9::R_LSTAT) {
+        Ok(Msg::Rlstat { stat, .. }) => Ok(stat),
+        Ok(_) => Err(LINUX_EIO),
+        Err(e) => Err(e),
+    }
+}
+
+/// `Treadlink` on `fid`; the caller clunks the fid on error.
+fn readlink_fid(c: &mut Conn, fid: u32) -> Result<Vec<u8>, LErr> {
+    let tag = c.tag();
+    match c.call(Msg::Treadlink { tag, fid }, p9::R_READLINK) {
+        Ok(Msg::Rreadlink { target, .. }) => Ok(target),
+        Ok(_) => Err(LINUX_EIO),
+        Err(e) => Err(e),
+    }
+}
+
+/// Re-join path components as an absolute guest path (`/` when empty).
+fn join_comps(comps: &[&[u8]]) -> Vec<u8> {
+    let mut p = Vec::new();
+    for c in comps {
+        p.push(b'/');
+        p.extend_from_slice(c);
+    }
+    if p.is_empty() {
+        p.push(b'/');
+    }
+    p
+}
+
+/// The target of a symlink at `path`'s last component, spliced into the parent's place:
+/// absolute targets replace the whole path, relative ones append to the parent.
+fn splice_target(path: &[u8], target: &[u8]) -> Vec<u8> {
+    if target.first() == Some(&b'/') {
+        return target.to_vec();
+    }
+    let (parent, _) = split_parent(path);
+    let mut p = join_comps(&parent);
+    if p != b"/" {
+        p.push(b'/');
+    }
+    p.extend_from_slice(target);
+    p
+}
+
+/// Walk to `path` following a final symlink (Linux `follow_last` semantics), returning the
+/// fid and its stat. The wire walk leaves a final symlink unfollowed (9P2000.L: its last
+/// qid carries QTSYMLINK), so the follow happens here: Treadlink the fid, splice the target
+/// over the last component, and re-walk — capped like the runtime walk.
+fn walk_follow(c: &mut Conn, path: &[u8]) -> Result<(u32, Stat), LErr> {
+    let mut path = path.to_vec();
+    for _ in 0..MAX_SYMLINKS {
+        let fid = walk_path(c, &path)?;
+        let st = match lstat_fid(c, fid) {
+            Ok(st) => st,
+            Err(e) => {
+                let _ = clunk(c, fid);
+                return Err(e);
+            }
+        };
+        if st.qid.ty != p9::QTSYMLINK {
+            return Ok((fid, st));
+        }
+        let target = match readlink_fid(c, fid) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = clunk(c, fid);
+                return Err(e);
+            }
+        };
+        let _ = clunk(c, fid);
+        path = splice_target(&path, &target);
+    }
+    Err(LINUX_ELOOP)
+}
+
 /// p9 stat → the layer's Linux-shaped stat. uid/gid travel as decimal strings on the wire.
 fn layer_stat(s: &Stat) -> LayerStat {
     let id = |s: &[u8]| {
@@ -355,32 +440,35 @@ impl Layer for P9ClientLayer {
         self.writable
     }
 
-    fn stat(&self, path: &[u8], _follow_last: bool) -> Result<LayerStat, LErr> {
-        // The wire walk follows the last component server-side; a true nofollow lstat is not
-        // expressible in this codec (there is no Treadlink/lstat-nofollow message in use).
+    fn stat(&self, path: &[u8], follow_last: bool) -> Result<LayerStat, LErr> {
         let mut c = self.lock();
-        let fid = walk_path(&mut c, path)?;
-        let tag = c.tag();
-        let r = c.call(Msg::Tlstat { tag, fid }, p9::R_LSTAT);
+        // The wire walk leaves a final symlink unfollowed, so follow_last is honored here:
+        // nofollow stats the link itself, follow resolves it client-side (walk_follow).
+        let (fid, st) = if follow_last {
+            walk_follow(&mut c, path)?
+        } else {
+            let fid = walk_path(&mut c, path)?;
+            let st = match lstat_fid(&mut c, fid) {
+                Ok(st) => st,
+                Err(e) => {
+                    let _ = clunk(&mut c, fid);
+                    return Err(e);
+                }
+            };
+            (fid, st)
+        };
         clunk(&mut c, fid)?;
-        match r? {
-            Msg::Rlstat { stat, .. } => Ok(layer_stat(&stat)),
-            _ => Err(LINUX_EIO),
-        }
+        Ok(layer_stat(&st))
     }
 
     fn readlink(&self, path: &[u8], out: &mut [u8]) -> Result<usize, LErr> {
-        // A real Treadlink: any 9P2000.L server answers it, and a non-symlink gets EINVAL —
-        // which is exactly what the resolve walk's per-component probe expects.
+        // A real Treadlink on the walked fid — the walk does not follow the final component,
+        // so this reaches the link itself, dangling or not. A non-symlink gets EINVAL, which
+        // is exactly what the resolve walk's per-component probe expects.
         let mut c = self.lock();
         let fid = walk_path(&mut c, path)?;
-        let tag = c.tag();
-        let target = match c.call(Msg::Treadlink { tag, fid }, p9::R_READLINK) {
-            Ok(Msg::Rreadlink { target, .. }) => target,
-            Ok(_) => {
-                let _ = clunk(&mut c, fid);
-                return Err(LINUX_EIO);
-            }
+        let target = match readlink_fid(&mut c, fid) {
+            Ok(t) => t,
             Err(e) => {
                 let _ = clunk(&mut c, fid);
                 return Err(e);
@@ -398,7 +486,7 @@ impl Layer for P9ClientLayer {
         // Treaddir loop: each reply carries dirent records up to `count`, the record's
         // own offset is the cookie for the next call, and an empty reply ends the listing.
         let mut c = self.lock();
-        let fid = walk_path(&mut c, path)?;
+        let (fid, _) = walk_follow(&mut c, path)?;
         let mut ents = Vec::new();
         let mut offset = 0u64;
         let mut result = Ok(());
@@ -497,7 +585,35 @@ impl Layer for P9ClientLayer {
             };
         }
         let mut c = self.lock();
+        // The walk leaves a final symlink unfollowed; decide client-side what that means for
+        // this open: follow it (Linux's default), ELOOP (O_NOFOLLOW without O_PATH), or keep
+        // the fid on the link (O_PATH, with or without O_NOFOLLOW — path-only either way).
         let fid = walk_path(&mut c, path)?;
+        let st = match lstat_fid(&mut c, fid) {
+            Ok(st) => st,
+            Err(e) => {
+                let _ = clunk(&mut c, fid);
+                return Err(e);
+            }
+        };
+        let is_link = st.qid.ty == p9::QTSYMLINK;
+        let fid = if is_link && flags & LINUX_O_NOFOLLOW as u32 == 0 {
+            let target = match readlink_fid(&mut c, fid) {
+                Ok(t) => t,
+                Err(e) => {
+                    let _ = clunk(&mut c, fid);
+                    return Err(e);
+                }
+            };
+            let _ = clunk(&mut c, fid);
+            walk_follow(&mut c, &splice_target(path, &target))?.0
+        } else {
+            if is_link && flags & LINUX_O_PATH == 0 {
+                let _ = clunk(&mut c, fid);
+                return Err(LINUX_ELOOP);
+            }
+            fid
+        };
         let tag = c.tag();
         let r = c.call(
             Msg::Tlopen {
@@ -625,34 +741,59 @@ impl Layer for P9ClientLayer {
     fn set_attr(&self, path: &[u8], attr: &SetAttr) -> Result<(), LErr> {
         self.require_writable()?;
         let mut c = self.lock();
-        let fid = walk_path(&mut c, path)?;
-        let tag = c.tag();
-        let r = c.call(Msg::Tlstat { tag, fid }, p9::R_LSTAT);
-        let Msg::Rlstat { mut stat, .. } = r? else {
-            let _ = clunk(&mut c, fid);
-            return Err(LINUX_EIO);
-        };
-        let secs = |t: i64| t.clamp(0, i64::from(u32::MAX)) as u32;
-        if let Some(mode) = attr.mode {
-            stat.mode = (stat.mode & u32::from(sys::S_IFMT)) | (mode & MODE_PERMS);
+        // chmod/utimes follow the final symlink, as on Linux.
+        let (fid, _) = walk_follow(&mut c, path)?;
+        // Tsetattr carries only the fields to change (the `valid` bits), not a whole stat
+        // echo like Twstat. The wire times are sec+nsec; the layer's are seconds.
+        let secs = |t: i64| t.clamp(0, i64::MAX) as u64;
+        let mut valid = 0u32;
+        let mut mode = 0u32;
+        let mut uid = 0u32;
+        let mut gid = 0u32;
+        let mut size = 0u64;
+        let mut atime_sec = 0u64;
+        let mut mtime_sec = 0u64;
+        if let Some(m) = attr.mode {
+            valid |= p9::ATTR_MODE;
+            mode = m & MODE_PERMS;
         }
-        if let Some(uid) = attr.uid {
-            stat.uid = uid.to_string().into_bytes();
+        if let Some(u) = attr.uid {
+            valid |= p9::ATTR_UID;
+            uid = u;
         }
-        if let Some(gid) = attr.gid {
-            stat.gid = gid.to_string().into_bytes();
+        if let Some(g) = attr.gid {
+            valid |= p9::ATTR_GID;
+            gid = g;
         }
-        if let Some(size) = attr.size {
-            stat.length = size;
-        }
-        if let Some(t) = attr.mtime {
-            stat.mtime = secs(t);
+        if let Some(s) = attr.size {
+            valid |= p9::ATTR_SIZE;
+            size = s;
         }
         if let Some(t) = attr.atime {
-            stat.atime = secs(t);
+            valid |= p9::ATTR_ATIME;
+            atime_sec = secs(t);
+        }
+        if let Some(t) = attr.mtime {
+            valid |= p9::ATTR_MTIME;
+            mtime_sec = secs(t);
         }
         let tag = c.tag();
-        let r = c.call(Msg::Twstat { tag, fid, stat }, p9::R_WSTAT);
+        let r = c.call(
+            Msg::Tsetattr {
+                tag,
+                fid,
+                valid,
+                mode,
+                uid,
+                gid,
+                size,
+                atime_sec,
+                atime_nsec: 0,
+                mtime_sec,
+                mtime_nsec: 0,
+            },
+            p9::R_SETATTR,
+        );
         clunk(&mut c, fid)?;
         r.map(|_| ())
     }
@@ -776,7 +917,8 @@ mod tests {
     use super::*;
     use crate::p9::{Qid, QTDIR, QTFILE};
     use crate::runtime::{
-        LINUX_ENOENT, LINUX_ENOSYS, LINUX_EROFS, LINUX_O_CREAT, LINUX_O_RDWR, LINUX_O_WRONLY,
+        LINUX_ENOENT, LINUX_ENOSYS, LINUX_EROFS, LINUX_O_CREAT, LINUX_O_NOFOLLOW, LINUX_O_RDWR,
+        LINUX_O_WRONLY,
     };
     use std::collections::VecDeque;
     use std::net::TcpListener;
@@ -823,6 +965,22 @@ mod tests {
             version: 1,
             path: 42,
         }
+    }
+
+    fn link_qid() -> Qid {
+        Qid {
+            ty: p9::QTSYMLINK,
+            ..qid()
+        }
+    }
+
+    /// A stat whose qid says "symlink" (what a walk that leaves the final component
+    /// unfollowed returns for a link).
+    fn link_stat(name: &[u8], len: u64) -> Stat {
+        let mut st = file_stat(name, 0, len);
+        st.qid = link_qid();
+        st.mode = u32::from(crate::sys::S_IFLNK) | 0o777;
+        st
     }
 
     fn file_stat(name: &[u8], mode: u32, len: u64) -> Stat {
@@ -1093,38 +1251,43 @@ mod tests {
                 tag: 1,
                 qids: vec![qid()],
             },
-            Msg::Rlopen {
+            // open's own Tlstat (the final component is not a symlink, so no follow).
+            Msg::Rlstat {
                 tag: 2,
+                stat: file_stat(b"f", 0o100644, 11),
+            },
+            Msg::Rlopen {
+                tag: 3,
                 qid: qid(),
                 iounit: 8192,
             },
             Msg::Rread {
-                tag: 3,
-                data: b"hello".to_vec(),
-            },
-            Msg::Rread {
                 tag: 4,
-                data: b" world".to_vec(),
+                data: b"hello".to_vec(),
             },
             Msg::Rread {
                 tag: 5,
+                data: b" world".to_vec(),
+            },
+            Msg::Rread {
+                tag: 6,
                 data: b"hello".to_vec(),
             },
-            Msg::Rwrite { tag: 6, count: 2 },
+            Msg::Rwrite { tag: 7, count: 2 },
             Msg::Rread {
-                tag: 7,
+                tag: 8,
                 data: b"llo".to_vec(),
             },
-            Msg::Rlstat {
-                tag: 8,
-                stat: file_stat(b"f", 0o100644, 11),
-            },
-            // SEEK_END needs the size: one more Tlstat, then the drop clunks.
             Msg::Rlstat {
                 tag: 9,
                 stat: file_stat(b"f", 0o100644, 11),
             },
-            Msg::Rclunk { tag: 10 },
+            // SEEK_END needs the size: one more Tlstat, then the drop clunks.
+            Msg::Rlstat {
+                tag: 10,
+                stat: file_stat(b"f", 0o100644, 11),
+            },
+            Msg::Rclunk { tag: 11 },
         ]);
         let (layer, mock) = scripted(&script, true);
 
@@ -1159,44 +1322,45 @@ mod tests {
                     newfid: 1,
                     names: vec![b"f".to_vec()]
                 },
+                Msg::Tlstat { tag: 2, fid: 1 },
                 Msg::Tlopen {
-                    tag: 2,
+                    tag: 3,
                     fid: 1,
                     flags: LINUX_O_RDWR as u32
                 },
                 Msg::Tread {
-                    tag: 3,
-                    fid: 1,
-                    offset: 0,
-                    count: 16
-                },
-                Msg::Tread {
                     tag: 4,
                     fid: 1,
-                    offset: 5,
+                    offset: 0,
                     count: 16
                 },
                 Msg::Tread {
                     tag: 5,
                     fid: 1,
+                    offset: 5,
+                    count: 16
+                },
+                Msg::Tread {
+                    tag: 6,
+                    fid: 1,
                     offset: 0,
                     count: 16
                 },
                 Msg::Twrite {
-                    tag: 6,
+                    tag: 7,
                     fid: 1,
                     offset: 5,
                     data: b"XY".to_vec()
                 },
                 Msg::Tread {
-                    tag: 7,
+                    tag: 8,
                     fid: 1,
                     offset: 7,
                     count: 16
                 },
-                Msg::Tlstat { tag: 8, fid: 1 },
                 Msg::Tlstat { tag: 9, fid: 1 },
-                Msg::Tclunk { tag: 10, fid: 1 },
+                Msg::Tlstat { tag: 10, fid: 1 },
+                Msg::Tclunk { tag: 11, fid: 1 },
             ]
         );
     }
@@ -1209,6 +1373,11 @@ mod tests {
             script.push(Msg::Rwalk {
                 tag,
                 qids: vec![qid()],
+            });
+            tag += 1;
+            script.push(Msg::Rlstat {
+                tag,
+                stat: file_stat(b"f", 0o100644, 1),
             });
             tag += 1;
             script.push(Msg::Rlopen {
@@ -1346,12 +1515,16 @@ mod tests {
                 tag: 1,
                 qids: vec![qid()],
             },
-            Msg::Rlopen {
+            Msg::Rlstat {
                 tag: 2,
+                stat: file_stat(b"f", 0o100644, 1),
+            },
+            Msg::Rlopen {
+                tag: 3,
                 qid: qid(),
                 iounit: 0,
             },
-            Msg::Rclunk { tag: 3 },
+            Msg::Rclunk { tag: 4 },
         ]);
         let (layer, mock) = scripted(&script, true);
         let h = layer
@@ -1368,12 +1541,13 @@ mod tests {
                     newfid: 1,
                     names: vec![b"f".to_vec()]
                 },
+                Msg::Tlstat { tag: 2, fid: 1 },
                 Msg::Tlopen {
-                    tag: 2,
+                    tag: 3,
                     fid: 1,
                     flags: LINUX_O_PATH
                 },
-                Msg::Tclunk { tag: 3, fid: 1 },
+                Msg::Tclunk { tag: 4, fid: 1 },
             ]
         );
     }
@@ -1396,20 +1570,24 @@ mod tests {
                 tag: 1,
                 qids: vec![qid()],
             },
-            Msg::Rreaddir {
+            Msg::Rlstat {
                 tag: 2,
+                stat: file_stat(b"d", 0o40755, 4096),
+            },
+            Msg::Rreaddir {
+                tag: 3,
                 data: first,
             },
             // A non-empty reply whose last cookie asks for more: one more call, then done.
             Msg::Rreaddir {
-                tag: 3,
+                tag: 4,
                 data: rec(3, p9::QTFILE, b"g"),
             },
             Msg::Rreaddir {
-                tag: 4,
+                tag: 5,
                 data: Vec::new(),
             },
-            Msg::Rclunk { tag: 5 },
+            Msg::Rclunk { tag: 6 },
         ]);
         let (layer, mock) = scripted(&script, false);
         let ents = layer.read_dir(b"/d").expect("read_dir");
@@ -1444,25 +1622,26 @@ mod tests {
                     newfid: 1,
                     names: vec![b"d".to_vec()]
                 },
+                Msg::Tlstat { tag: 2, fid: 1 },
                 Msg::Treaddir {
-                    tag: 2,
+                    tag: 3,
                     fid: 1,
                     offset: 0,
                     count
                 },
                 Msg::Treaddir {
-                    tag: 3,
+                    tag: 4,
                     fid: 1,
                     offset: 2,
                     count
                 },
                 Msg::Treaddir {
-                    tag: 4,
+                    tag: 5,
                     fid: 1,
                     offset: 3,
                     count
                 },
-                Msg::Tclunk { tag: 5, fid: 1 },
+                Msg::Tclunk { tag: 6, fid: 1 },
             ]
         );
     }
@@ -1476,11 +1655,15 @@ mod tests {
                 tag: 1,
                 qids: vec![qid()],
             },
-            Msg::Rreaddir {
+            Msg::Rlstat {
                 tag: 2,
+                stat: file_stat(b"d", 0o40755, 4096),
+            },
+            Msg::Rreaddir {
+                tag: 3,
                 data: vec![0xAA; p9::QID_LEN - 1],
             },
-            Msg::Rclunk { tag: 3 },
+            Msg::Rclunk { tag: 4 },
         ]);
         let (layer, _) = scripted(&script, false);
         assert_eq!(layer.read_dir(b"/d"), Err(LINUX_EIO));
@@ -1497,11 +1680,15 @@ mod tests {
                 tag: 1,
                 qids: vec![qid()],
             },
-            Msg::Rreaddir {
+            Msg::Rlstat {
                 tag: 2,
+                stat: file_stat(b"d", 0o40755, 4096),
+            },
+            Msg::Rreaddir {
+                tag: 3,
                 data: stuck.into_vec(),
             },
-            Msg::Rclunk { tag: 3 },
+            Msg::Rclunk { tag: 4 },
         ]);
         let (layer, _) = scripted(&script, false);
         assert_eq!(layer.read_dir(b"/d"), Err(LINUX_EIO));
@@ -1555,7 +1742,8 @@ mod tests {
             Msg::Rlink { tag: 15 },
             Msg::Rclunk { tag: 16 },
             Msg::Rclunk { tag: 17 },
-            // set_attr /a/b (mode 0o600, size 5)
+            // set_attr /a/b (mode 0o600, size 5): walk_follow's Tlstat, then one Tsetattr
+            // carrying only the requested fields — no whole-stat echo like Twstat.
             Msg::Rwalk {
                 tag: 18,
                 qids: vec![q, q],
@@ -1564,7 +1752,7 @@ mod tests {
                 tag: 19,
                 stat: file_stat(b"b", 0o100644, 100),
             },
-            Msg::Rwstat { tag: 20 },
+            Msg::Rsetattr { tag: 20 },
             Msg::Rclunk { tag: 21 },
         ]);
         let (layer, mock) = scripted(&script, true);
@@ -1668,10 +1856,18 @@ mod tests {
                 names: vec![b"a".to_vec(), b"b".to_vec()],
             },
             Msg::Tlstat { tag: 19, fid: 8 },
-            Msg::Twstat {
+            Msg::Tsetattr {
                 tag: 20,
                 fid: 8,
-                stat: file_stat(b"b", 0o100600, 5),
+                valid: p9::ATTR_MODE | p9::ATTR_SIZE,
+                mode: 0o600,
+                uid: 0,
+                gid: 0,
+                size: 5,
+                atime_sec: 0,
+                atime_nsec: 0,
+                mtime_sec: 0,
+                mtime_nsec: 0,
             },
             Msg::Tclunk { tag: 21, fid: 8 },
         ];
@@ -1764,6 +1960,234 @@ mod tests {
         );
     }
 
+    #[test]
+    fn stat_nofollow_stats_the_link_itself() {
+        // lstat("/l"): the wire walk leaves the final symlink unfollowed, so one Tlstat on
+        // the walked fid answers the link's own stat — no readlink, no second walk.
+        let mut script = handshake();
+        script.extend([
+            Msg::Rwalk {
+                tag: 1,
+                qids: vec![link_qid()],
+            },
+            Msg::Rlstat {
+                tag: 2,
+                stat: link_stat(b"l", 8),
+            },
+            Msg::Rclunk { tag: 3 },
+        ]);
+        let (layer, mock) = scripted(&script, false);
+        let st = layer.stat(b"/l", false).expect("lstat");
+        assert_eq!(
+            st.mode & u32::from(crate::sys::S_IFMT),
+            u32::from(crate::sys::S_IFLNK)
+        );
+        assert_eq!(st.size, 8);
+        let sent = sent_msgs(&mock);
+        assert_eq!(
+            &sent[2..],
+            &[
+                Msg::Twalk {
+                    tag: 1,
+                    fid: ROOT_FID,
+                    newfid: 1,
+                    names: vec![b"l".to_vec()]
+                },
+                Msg::Tlstat { tag: 2, fid: 1 },
+                Msg::Tclunk { tag: 3, fid: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn stat_follow_resolves_a_final_symlink_client_side() {
+        // stat("/l", follow): walk + lstat (QTSYMLINK) + readlink "d/t" + clunk, then walk the
+        // spliced path /d/t and lstat it.
+        let mut script = handshake();
+        script.extend([
+            Msg::Rwalk {
+                tag: 1,
+                qids: vec![link_qid()],
+            },
+            Msg::Rlstat {
+                tag: 2,
+                stat: link_stat(b"l", 3),
+            },
+            Msg::Rreadlink {
+                tag: 3,
+                target: b"d/t".to_vec(),
+            },
+            Msg::Rclunk { tag: 4 },
+            Msg::Rwalk {
+                tag: 5,
+                qids: vec![qid(), qid()],
+            },
+            Msg::Rlstat {
+                tag: 6,
+                stat: file_stat(b"t", 0o100644, 42),
+            },
+            Msg::Rclunk { tag: 7 },
+        ]);
+        let (layer, mock) = scripted(&script, false);
+        let st = layer.stat(b"/l", true).expect("stat follow");
+        assert_eq!(st.mode, 0o100644);
+        assert_eq!(st.size, 42);
+        let sent = sent_msgs(&mock);
+        assert_eq!(
+            &sent[2..],
+            &[
+                Msg::Twalk {
+                    tag: 1,
+                    fid: ROOT_FID,
+                    newfid: 1,
+                    names: vec![b"l".to_vec()]
+                },
+                Msg::Tlstat { tag: 2, fid: 1 },
+                Msg::Treadlink { tag: 3, fid: 1 },
+                Msg::Tclunk { tag: 4, fid: 1 },
+                Msg::Twalk {
+                    tag: 5,
+                    fid: ROOT_FID,
+                    newfid: 2,
+                    names: vec![b"d".to_vec(), b"t".to_vec()]
+                },
+                Msg::Tlstat { tag: 6, fid: 2 },
+                Msg::Tclunk { tag: 7, fid: 2 },
+            ]
+        );
+    }
+
+    #[test]
+    fn readlink_answers_a_dangling_links_target() {
+        // The walk does not follow the final component, so a dangling link is reached and its
+        // target answered — not ENOENT.
+        let mut script = handshake();
+        script.extend([
+            Msg::Rwalk {
+                tag: 1,
+                qids: vec![link_qid()],
+            },
+            Msg::Rreadlink {
+                tag: 2,
+                target: b"/nope".to_vec(),
+            },
+            Msg::Rclunk { tag: 3 },
+        ]);
+        let (layer, _) = scripted(&script, false);
+        let mut buf = [0u8; 64];
+        let n = layer
+            .readlink(b"/dang", &mut buf)
+            .expect("readlink of a dangling link");
+        assert_eq!(&buf[..n], b"/nope");
+    }
+
+    #[test]
+    fn open_with_o_nofollow_on_a_symlink_is_eloop() {
+        let mut script = handshake();
+        script.extend([
+            Msg::Rwalk {
+                tag: 1,
+                qids: vec![link_qid()],
+            },
+            Msg::Rlstat {
+                tag: 2,
+                stat: link_stat(b"l", 3),
+            },
+            Msg::Rclunk { tag: 3 },
+        ]);
+        let (layer, mock) = scripted(&script, true);
+        assert_eq!(
+            layer
+                .open(b"/l", LINUX_O_NOFOLLOW as u32 | LINUX_O_RDWR as u32, 0)
+                .err(),
+            Some(LINUX_ELOOP)
+        );
+        let sent = sent_msgs(&mock);
+        assert_eq!(
+            &sent[2..],
+            &[
+                Msg::Twalk {
+                    tag: 1,
+                    fid: ROOT_FID,
+                    newfid: 1,
+                    names: vec![b"l".to_vec()]
+                },
+                Msg::Tlstat { tag: 2, fid: 1 },
+                Msg::Tclunk { tag: 3, fid: 1 },
+            ],
+            "no Tlopen is sent for a nofollow open of a symlink"
+        );
+    }
+
+    #[test]
+    fn open_follows_a_final_symlink_before_tlopen() {
+        // open("/l", O_RDWR) with l -> f: walk + lstat + readlink + clunk, then walk /f,
+        // lstat it, and Tlopen the resolved fid.
+        let mut script = handshake();
+        script.extend([
+            Msg::Rwalk {
+                tag: 1,
+                qids: vec![link_qid()],
+            },
+            Msg::Rlstat {
+                tag: 2,
+                stat: link_stat(b"l", 1),
+            },
+            Msg::Rreadlink {
+                tag: 3,
+                target: b"f".to_vec(),
+            },
+            Msg::Rclunk { tag: 4 },
+            Msg::Rwalk {
+                tag: 5,
+                qids: vec![qid()],
+            },
+            Msg::Rlstat {
+                tag: 6,
+                stat: file_stat(b"f", 0o100644, 9),
+            },
+            Msg::Rlopen {
+                tag: 7,
+                qid: qid(),
+                iounit: 0,
+            },
+            Msg::Rclunk { tag: 8 },
+        ]);
+        let (layer, mock) = scripted(&script, true);
+        let h = layer
+            .open(b"/l", LINUX_O_RDWR as u32, 0)
+            .expect("open follows the link");
+        drop(h);
+        let sent = sent_msgs(&mock);
+        assert_eq!(
+            &sent[2..],
+            &[
+                Msg::Twalk {
+                    tag: 1,
+                    fid: ROOT_FID,
+                    newfid: 1,
+                    names: vec![b"l".to_vec()]
+                },
+                Msg::Tlstat { tag: 2, fid: 1 },
+                Msg::Treadlink { tag: 3, fid: 1 },
+                Msg::Tclunk { tag: 4, fid: 1 },
+                Msg::Twalk {
+                    tag: 5,
+                    fid: ROOT_FID,
+                    newfid: 2,
+                    names: vec![b"f".to_vec()]
+                },
+                Msg::Tlstat { tag: 6, fid: 2 },
+                Msg::Tlopen {
+                    tag: 7,
+                    fid: 2,
+                    flags: LINUX_O_RDWR as u32
+                },
+                Msg::Tclunk { tag: 8, fid: 2 },
+            ]
+        );
+    }
+
     // ---- real-socket smoke tests: a scripted mini server on a thread ----
 
     /// Answer the fixed mini-script: version/attach/walk/lstat/clunk, Rerror(ENOSYS) else.
@@ -1837,6 +2261,153 @@ mod tests {
         drop(layer);
         let _ = server.join();
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Micro-bench, not part of the suite (`cargo test -- --ignored --nocapture`): N small
+    /// Treads over one loopback connection, serialized through the client (one round trip
+    /// per request) vs pipelined (all requests written back-to-back, replies read after).
+    /// The numbers decide whether request pipelining is worth its complexity (the module
+    /// doc's TODO(perf)); they are recorded in the r13-9p review note.
+    #[test]
+    #[ignore = "micro-bench, not part of the suite"]
+    fn pipelining_microbench() {
+        use crate::layer::DiskLayer;
+        use crate::p9server::P9Server;
+        use std::os::unix::ffi::OsStrExt;
+        use std::thread;
+        use std::time::Instant;
+        const N: usize = 2000;
+        const READ: u32 = 64;
+
+        let dir = std::env::temp_dir().join(format!("cold-p9-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f"), vec![b'x'; N * READ as usize]).unwrap();
+        let server = Arc::new(P9Server::new(
+            DiskLayer::new(dir.as_os_str().as_bytes(), true).unwrap(),
+        ));
+
+        fn raw_rpc(stream: &mut UnixStream, msg: Msg) -> Msg {
+            stream.write_all(&msg.encode()).unwrap();
+            let mut hdr = [0u8; p9::HEADER_LEN];
+            stream.read_exact(&mut hdr).unwrap();
+            let size = u32::from_le_bytes(
+                hdr[p9::OFF_SIZE..p9::OFF_SIZE + p9::SIZE_LEN]
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            let mut frame = hdr.to_vec();
+            frame.resize(size, 0);
+            stream.read_exact(&mut frame[p9::HEADER_LEN..]).unwrap();
+            Msg::decode(&frame).unwrap().0
+        }
+
+        // ---- serialized: one full round trip per Tread through the client handle ----
+        let (c1, s1) = UnixStream::pair().unwrap();
+        let srv = Arc::clone(&server);
+        let server_thread = thread::spawn(move || srv.handle_conn(s1));
+        let layer = P9ClientLayer::connect(Box::new(UnixTransport(c1)), true).unwrap();
+        let mut h = layer
+            .open(b"/f", crate::runtime::LINUX_O_RDONLY as u32, 0)
+            .unwrap();
+        let mut buf = [0u8; READ as usize];
+        let t0 = Instant::now();
+        for _ in 0..N {
+            assert_eq!(h.read(&mut buf).unwrap(), READ as usize);
+        }
+        let serialized = t0.elapsed();
+        drop(h);
+        drop(layer);
+        let _ = server_thread.join();
+
+        // ---- pipelined: handshake + walk + lopen raw, then all N Treads in one write ----
+        let (mut c2, s2) = UnixStream::pair().unwrap();
+        let srv = Arc::clone(&server);
+        let server_thread = thread::spawn(move || srv.handle_conn(s2));
+        raw_rpc(
+            &mut c2,
+            Msg::Tversion {
+                tag: p9::NOTAG,
+                msize: p9::DEFAULT_MSIZE,
+                version: p9::VERSION_9P2000L.as_bytes().to_vec(),
+            },
+        );
+        raw_rpc(
+            &mut c2,
+            Msg::Tattach {
+                tag: 0,
+                fid: 0,
+                afid: p9::NOFID,
+                uname: b"bench".to_vec(),
+                aname: Vec::new(),
+            },
+        );
+        raw_rpc(
+            &mut c2,
+            Msg::Twalk {
+                tag: 1,
+                fid: 0,
+                newfid: 1,
+                names: vec![b"f".to_vec()],
+            },
+        );
+        raw_rpc(
+            &mut c2,
+            Msg::Tlopen {
+                tag: 2,
+                fid: 1,
+                flags: crate::runtime::LINUX_O_RDONLY as u32,
+            },
+        );
+        let mut batch = Vec::new();
+        for i in 0..N {
+            batch.extend_from_slice(
+                &Msg::Tread {
+                    tag: 3 + i as u16,
+                    fid: 1,
+                    offset: 0,
+                    count: READ,
+                }
+                .encode(),
+            );
+        }
+        // Read the replies on a second thread: with all N requests written before any reply
+        // is read, a naive read-after-write would deadlock once the socket buffers fill.
+        let mut c2r = c2.try_clone().unwrap();
+        let reader = thread::spawn(move || {
+            for _ in 0..N {
+                let c2 = &mut c2r;
+                let mut hdr = [0u8; p9::HEADER_LEN];
+                c2.read_exact(&mut hdr).unwrap();
+                let size = u32::from_le_bytes(
+                    hdr[p9::OFF_SIZE..p9::OFF_SIZE + p9::SIZE_LEN]
+                        .try_into()
+                        .unwrap(),
+                ) as usize;
+                let mut frame = hdr.to_vec();
+                frame.resize(size, 0);
+                c2.read_exact(&mut frame[p9::HEADER_LEN..]).unwrap();
+                assert!(matches!(Msg::decode(&frame).unwrap().0, Msg::Rread { .. }));
+            }
+        });
+        let t0 = Instant::now();
+        c2.write_all(&batch).unwrap();
+        reader.join().unwrap();
+        let pipelined = t0.elapsed();
+        drop(c2);
+        let _ = server_thread.join();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        println!(
+            "pipelining microbench: {N} x {READ}B Treads over a unix-socket loopback\n  \
+             serialized: {:?} ({:.2?} per op)\n  pipelined:  {:?} ({:.2?} per op)\n  \
+             speedup:    {:.2}x",
+            serialized,
+            serialized / N as u32,
+            pipelined,
+            pipelined / N as u32,
+            serialized.as_secs_f64() / pipelined.as_secs_f64(),
+        );
     }
 
     #[test]
