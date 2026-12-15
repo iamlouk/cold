@@ -14,10 +14,9 @@
 ;    work (fd arguments are read as 32-bit ints, and AT_EMPTY_PATH is checked on
 ;    the raw path before chroot resolution), and vim.tiny runs because the auxv
 ;    carries AT_MINSIGSTKSZ and _rtld_global_ro has dl_auxv/dl_minsigstacksize.
-;  * under hvf, wc and cat run to completion; ls dies with a guest instruction
-;    abort (a jump to an unmapped link-time PLT address) right after its first
-;    TCGETS ioctl. The teardown no longer masks it with HV_BUSY: the vCPU is
-;    destroyed on the error path too, so the real error is what cold reports.
+;  * under hvf, wc/cat/ls/grep/sed/sort/tar/vim.tiny run to completion: the VM runs
+;    the ifunc resolvers (glibc's memcpy/memmove/strlen/memset JUMP_SLOTs) on the
+;    vCPU before the entry stub, so no GOT slot keeps its link-time lazy-stub value.
 ;  * the binutils block below (r11-d): the real Debian arm64 as/ld/objdump/
 ;    readelf/nm run a small workload end to end in the chroot — as assembles a
 ;    .s to a real .o (pinned by its size and by nm reading it), ld links a static
@@ -175,8 +174,35 @@
 ; CATHVF: {{^}}line3{{$}}
 ; CATHVF: guest exit code: 0
 
-; ls under hvf: the guest branches to an unmapped link-time PLT address right after
-; its first TCGETS ioctl. The vCPU is destroyed on the error path now, so the real
-; instruction abort is reported instead of the HV_BUSY teardown mask.
+; ls under hvf: the VM ran glibc's ifunc resolvers before the entry stub, so the
+; memcpy/strlen/memset JUMP_SLOTs hold implementations, not link-time .plt[0]
+; addresses — the first PLT call no longer jumps to an unmapped page.
 ; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --backend hvf --clear-env --env TERM=dumb --env PATH=/usr/bin --verbose 1 %t.root/usr/bin/ls /etc 2>&1 | %FileCheck %s --check-prefix=LSHVF
-; LSHVF: error: guest instruction abort at pc=0x{{[0-9a-f]+}} (syndrome 0x5a000000)
+; LSHVF: {{^}}motd{{$}}
+; LSHVF: guest exit code: 0
+
+; The rest of the toolset under hvf, same chroot: each first calls through an ifunc
+; PLT slot, so each pins that the resolver ran on the vCPU.
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --backend hvf --clear-env --env TERM=dumb --env PATH=/usr/bin --verbose 1 %t.root/usr/bin/grep line /etc/motd 2>&1 | %FileCheck %s --check-prefix=GREPHVF
+; GREPHVF: {{^}}line2{{$}}
+; GREPHVF: {{^}}line3{{$}}
+; GREPHVF: guest exit code: 0
+
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --backend hvf --clear-env --env TERM=dumb --env PATH=/usr/bin --verbose 1 %t.root/usr/bin/sed s/line/LINE/ /etc/motd 2>&1 | %FileCheck %s --check-prefix=SEDHVF
+; SEDHVF: {{^}}hello cold{{$}}
+; SEDHVF: {{^}}LINE2{{$}}
+; SEDHVF: {{^}}LINE3{{$}}
+; SEDHVF: guest exit code: 0
+
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --backend hvf --clear-env --env TERM=dumb --env PATH=/usr/bin --verbose 1 %t.root/usr/bin/sort /tmp/sortme.txt 2>&1 | %FileCheck %s --check-prefix=SORTHVF
+; SORTHVF: {{^}}a{{$}}
+; SORTHVF: {{^}}b{{$}}
+; SORTHVF: {{^}}c{{$}}
+; SORTHVF: guest exit code: 0
+
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --backend hvf --clear-env --env TERM=dumb --env PATH=/usr/bin --verbose 1 %t.root/usr/bin/tar --version 2>&1 | %FileCheck %s --check-prefix=TARHVF
+; TARHVF: {{^}}tar (GNU tar) 1.34{{$}}
+; TARHVF: guest exit code: 0
+
+; RUN: %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --backend hvf --clear-env --env TERM=dumb --env PATH=/usr/bin --verbose 1 %t.root/usr/bin/vim.tiny -es -c q! 2>&1 | %FileCheck %s --check-prefix=VIMHVF
+; VIMHVF: guest exit code: 0
