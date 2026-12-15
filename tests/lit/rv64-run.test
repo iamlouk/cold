@@ -59,6 +59,39 @@
 ; RUN: %not %cold load --arch riscv64 --sysroot %t.d/empty %t.d/dynmain.elf 2>&1 | %FileCheck %s --check-prefix=RV64_DYNAMIC_MISSING
 ; RV64_DYNAMIC_MISSING: libfoo.so
 
+; ---- rv64-dynamic-init.test ----
+; A dynamically linked rv64 guest's initialisers: cold is its ld.so (the
+; PT_INTERP is not loaded for rv64), so it must run libinit.so's DT_INIT_ARRAY
+; itself before jumping to the executable's entry — the same job the native
+; entry stub does on aarch64.
+;
+; The library's initialiser writes to stdout and stores 42 into a global; the
+; executable then reads that global through the PLT and exits with it. Both
+; halves are pinned: the line proves the initialiser's ecall ran, and exit 42
+; proves its store was visible to main — a skipped initialiser would print
+; nothing and exit 0.
+;
+; The fixtures are assembled here rather than committed because the point is
+; the .init_array entry, not the code.
+; RUN: mkdir -p %t.d
+; RUN: %python -c "open('%t.d/libinit.s','w').write('.text\n.globl marker\nmarker:\n  lla t0, INIT_RAN\n  ld a0, 0(t0)\n  ret\n.globl init_fn\ninit_fn:\n  li a7, 64\n  li a0, 1\n  lla a1, MSG\n  lla a2, MSG_END\n  sub a2, a2, a1\n  ecall\n  lla t0, INIT_RAN\n  li t1, 42\n  sd t1, 0(t0)\n  ret\n.section .rodata\nMSG: .ascii \"libinit ran\\n\"\nMSG_END:\n.section .data\nINIT_RAN: .quad 0\n.section .init_array\n.quad init_fn\n')"
+; RUN: %python -c "open('%t.d/initmain.s','w').write('.text\n.globl _start\n_start:\n  call marker\n  li a7, 94\n  ecall\n')"
+; RUN: %llvmmc -triple=riscv64-unknown-linux-gnu -mattr=+d -filetype=obj -o %t.d/libinit.o %t.d/libinit.s
+; RUN: %llvmmc -triple=riscv64-unknown-linux-gnu -mattr=+d -filetype=obj -o %t.d/initmain.o %t.d/initmain.s
+; RUN: %ldlld -shared -soname libinit.so -o %t.d/libinit.so %t.d/libinit.o
+; RUN: %ldlld -pie -o %t.d/initmain.elf %t.d/initmain.o -L%t.d -linit
+; RUN: %coldok load --arch riscv64 --run --verbose 1 --sysroot %t.d %t.d/initmain.elf | %FileCheck %s --check-prefix=RV64_DYN_INIT
+
+; The initialiser ran before main: its write is the first line of output.
+; RV64_DYN_INIT: {{^}}libinit ran{{$}}
+
+; One initialiser (the library's .init_array entry; the pie has none), and it ran.
+; RV64_DYN_INIT: dynamic: 2 image(s), {{[0-9]+}} relocs, 0 svc patched
+; RV64_DYN_INIT: initialisers: 1
+
+; marker() read the 42 the initialiser stored, so the guest exits with it.
+; RV64_DYN_INIT: guest exit code: 42
+
 ; ---- rv64-errno.test ----
 ; A guest that fails a syscall and keeps running. `write` to fd 7 is not a
 ; descriptor cold forwards, so the guest gets -EBADF in a0 and carries on.
@@ -317,7 +350,8 @@
 ; control block.
 ; GLIBC_HELLO_RISCV64: TLS: tp=0x{{[1-9a-f][0-9a-f]*}} blocks libc.so.6+0x0
 
-; libc's DT_INIT and DT_INIT_ARRAY, run from the entry stub before main.
+; libc's DT_INIT and DT_INIT_ARRAY, run by the loader before e_entry (on the
+; interpreter the loader calls each one on the CPU directly).
 ; GLIBC_HELLO_RISCV64: initialisers: 2
 
 ; The link maps cold builds for glibc's startup. The number is the total

@@ -1131,3 +1131,42 @@ fn set_guest_cwd_joins_onto_the_root_and_clamps_dotdot() {
     let p = fs.resolve(b"b\0", true, &mut out).expect("resolve");
     assert_eq!(p.as_path(), b"/r/a/b");
 }
+
+/// The loader runs a dynamic rv64 guest's initialisers by pointing `ra` at a sentinel and
+/// stepping the interpreter until the callee's `ret` lands there. Pin both halves: the call
+/// really runs and returns, and a trap inside the callee surfaces as the trap error rather
+/// than a silent return.
+#[cfg(feature = "rv64")]
+#[test]
+fn interp_call_runs_a_function_until_its_ret() {
+    // addi a0, a0, 1 ; ret
+    const FN: u64 = simrv64i::MEMORY_BASE;
+    const ADD_A0_1: u32 = 0x0015_0513;
+    const RET: u32 = 0x0000_8067;
+    let mut mem = Memory::with_size(1 << 20);
+    mem.write_u32(FN, ADD_A0_1).unwrap();
+    mem.write_u32(FN + 4, RET).unwrap();
+    let mut cpu = CPU::with_memory(mem);
+    let mut host = InterpHost;
+    call_interp_fn(&mut cpu, &mut host, FN, 0x8_0000, [41, 0, 0]).unwrap();
+    assert_eq!(cpu.pc(), INTERP_CALL_SENTINEL, "the ret landed on the sentinel");
+    assert_eq!(cpu.reg(REG_A0), 42, "the callee ran with a0 = its first argument");
+    assert_eq!(cpu.reg(REG_SP), 0x8_0000, "sp was installed for the call");
+}
+
+/// A callee that executes `ebreak` must not be mistaken for a returned call.
+#[cfg(feature = "rv64")]
+#[test]
+fn interp_call_surfaces_a_trap_in_the_callee() {
+    const FN: u64 = simrv64i::MEMORY_BASE;
+    const EBREAK: u32 = 0x0010_0073;
+    let mut mem = Memory::with_size(1 << 20);
+    mem.write_u32(FN, EBREAK).unwrap();
+    let mut cpu = CPU::with_memory(mem);
+    let mut host = InterpHost;
+    let err = call_interp_fn(&mut cpu, &mut host, FN, 0x8_0000, [0, 0, 0]).unwrap_err();
+    assert!(
+        matches!(err, InterpError::Trap { pc } if pc == FN),
+        "a trap inside the initialiser is the trap error: {err:?}"
+    );
+}
