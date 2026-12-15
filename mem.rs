@@ -97,6 +97,11 @@ pub trait MemMap {
     /// Make `addr..addr+len` executable and no longer writable. May be a no-op; nothing above the
     /// seam may rely on a write to sealed memory failing.
     fn seal_exec(&mut self, addr: u64, len: u64) -> Result<(), String>;
+    /// Is any of `addr..addr+len` JIT code memory that cold has patched and can re-protect?
+    /// The default says no: only the native host backend has JIT pages.
+    fn is_code(&self, _addr: u64, _len: u64) -> bool {
+        false
+    }
     /// The guest's `mmap`: map `len` bytes at `addr` (0 for "anywhere"). Always anonymous — a
     /// file-backed mapping is filled in by the caller.
     fn map_guest(&mut self, addr: u64, len: usize, prot: u64, flags: u64) -> Result<u64, String>;
@@ -174,14 +179,13 @@ fn mappings_mut() -> RwLockWriteGuard<'static, Vec<Mapping>> {
     MAPPINGS.write().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Punch `start..end` out of the registry, keeping the parts of any mapping that stick out on
+/// Punch `start..end` out of `maps`, keeping the parts of any mapping that stick out on
 /// either side, then record `replacement` if there is one.
 ///
 /// Dropping a whole entry on a partial overlap would make `contains` deny memory that is still
 /// mapped, turning a working guest pointer into a spurious `EFAULT`.
-fn replace_range(start: u64, end: u64, replacement: Option<(u64, u64)>) {
-    let mut maps = mappings_mut();
-    let old = std::mem::take(&mut *maps);
+fn replace_range_in(maps: &mut Vec<Mapping>, start: u64, end: u64, replacement: Option<(u64, u64)>) {
+    let old = std::mem::take(maps);
     let mut kept = Vec::with_capacity(old.len() + 2);
     for m in old {
         if m.end <= start || m.start >= end {
@@ -204,6 +208,23 @@ fn replace_range(start: u64, end: u64, replacement: Option<(u64, u64)>) {
     *maps = kept;
 }
 
+fn replace_range(start: u64, end: u64, replacement: Option<(u64, u64)>) {
+    replace_range_in(&mut mappings_mut(), start, end, replacement);
+}
+
+/// Whether any part of `start..end` is in `maps`. Sorted and disjoint, so the first
+/// entry that can overlap is the first with `end > start`.
+fn any_in(maps: &[Mapping], start: u64, end: u64) -> bool {
+    // Entries before the first with `end > start` all end at or before `start`, so only
+    // that one can overlap `start..end`.
+    maps.get(maps.partition_point(|m| m.end <= start))
+        .is_some_and(|m| m.start < end)
+}
+
+fn any_mapped(start: u64, end: u64) -> bool {
+    any_in(&mappings(), start, end)
+}
+
 /// Record a mapping so `contains` can answer for it.
 fn register_mapping(start: u64, len: u64) -> Result<(), String> {
     let end = start
@@ -213,14 +234,27 @@ fn register_mapping(start: u64, len: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether any part of `start..end` is in the registry. Sorted and disjoint, so the first
-/// entry that can overlap is the first with `end > start`.
-fn any_mapped(start: u64, end: u64) -> bool {
-    let maps = mappings();
-    // Entries before the first with `end > start` all end at or before `start`, so only
-    // that one can overlap `start..end`.
-    maps.get(maps.partition_point(|m| m.end <= start))
-        .is_some_and(|m| m.start < end)
+/// The guest ranges that are JIT code memory: allocated by `alloc_code` or by a runtime
+/// `PROT_EXEC` mapping. macOS only lets a JIT page gain write or exec while the thread's
+/// write-protect is off (`sys::mprotect_jit`), so `protect_guest` needs to know which ranges
+/// those are. Same shape and locking as `MAPPINGS`.
+static CODE_MAPPINGS: RwLock<Vec<Mapping>> = RwLock::new(Vec::new());
+
+fn code_mappings() -> RwLockReadGuard<'static, Vec<Mapping>> {
+    CODE_MAPPINGS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn register_code(start: u64, len: u64) -> Result<(), String> {
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| format!("code mapping at {start:#x} of {len:#x} bytes wraps"))?;
+    let mut maps = CODE_MAPPINGS.write().unwrap_or_else(|e| e.into_inner());
+    replace_range_in(&mut maps, start, end, Some((start, end)));
+    Ok(())
+}
+
+fn any_code(start: u64, end: u64) -> bool {
+    any_in(&code_mappings(), start, end)
 }
 
 /// `MAP_FIXED` at the guest's 4 KiB page size, on a host whose page is 16 KiB.
@@ -316,7 +350,12 @@ impl MemMap for HostMem {
     fn alloc_code(&mut self, len: usize) -> Result<u64, String> {
         let base = sys::mmap_rw_jit(len)?;
         register_mapping(base as u64, len as u64)?;
+        register_code(base as u64, len as u64)?;
         Ok(base as u64)
+    }
+
+    fn is_code(&self, addr: u64, len: u64) -> bool {
+        addr.checked_add(len).is_some_and(|end| any_code(addr, end))
     }
 
     fn reserve(&mut self, addr: u64, _len: usize) -> Result<u64, String> {
@@ -389,6 +428,8 @@ impl MemMap for HostMem {
         // refuses.
         let _ = sys::munmap_range(start, (end - start) as usize);
         replace_range(start, end, None);
+        let mut code = CODE_MAPPINGS.write().unwrap_or_else(|e| e.into_inner());
+        replace_range_in(&mut code, start, end, None);
         Ok(())
     }
 
@@ -402,8 +443,24 @@ impl MemMap for HostMem {
         if start < addr || end > addr.saturating_add(len as u64) {
             warn_round_out(addr, len as u64, start, end);
         }
-        sys::mprotect_range(start, (end - start) as usize, host_prot(prot))
-            .map_err(|e| format!("mprotect({addr:#x}, {len:#x}, {prot:#x}) failed: errno {e}"))
+        // This host accepts `mprotect(RWX)` on JIT memory but does not honour the X bit, so a
+        // guest asking for write+exec on code would get an unexecutable page: drop the W.
+        let prot = if any_code(start, end) && prot & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC) {
+            prot & !PROT_WRITE
+        } else {
+            prot
+        };
+        // A JIT page only gains write or exec through the write-protect dance; a plain `mprotect`
+        // would fail with `EPERM` for exactly the re-protections a dynamic loader issues.
+        let host_prot = host_prot(prot);
+        let res = if any_code(start, end) && prot & (PROT_WRITE | PROT_EXEC) != 0 {
+            sys::mprotect_jit(start as usize, (end - start) as usize, host_prot)
+                .map_err(|e| e)
+        } else {
+            sys::mprotect_range(start, (end - start) as usize, host_prot)
+                .map_err(|e| format!("errno {e}"))
+        };
+        res.map_err(|e| format!("mprotect({addr:#x}, {len:#x}, {prot:#x}) failed: {e}"))
     }
 }
 

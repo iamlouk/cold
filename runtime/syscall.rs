@@ -143,12 +143,64 @@ fn host_clock(clock: i32) -> Result<sys::Timespec, u64> {
     Ok(ts)
 }
 
+/// Rewrite the trap instructions in the executable segments of the ELF mapped at `base`
+/// (`len` bytes, filled from its file). This is the loader's patch applied to memory the
+/// guest's own dynamic linker mapped at runtime; data segments are left alone.
+fn patch_mapped_elf(mem: &mut dyn Mem, base: u64, len: usize) -> Result<(), u64> {
+    use crate::elf::{parse_ehdr, parse_phdrs, PF_X, PT_LOAD};
+    // The header and program headers sit at the start of the mapping for every mapped ELF;
+    // a short read leaves a zeroed tail, which simply fails to parse as an ELF.
+    let head = mem.bytes(base, len).map_err(|_| errno(LINUX_EFAULT))?;
+    let Ok(ehdr) = parse_ehdr(head) else {
+        return Ok(());
+    };
+    let Ok(phdrs) = parse_phdrs(head, ehdr.phoff, ehdr.phnum) else {
+        return Ok(());
+    };
+    for p in phdrs.iter().filter(|p| p.p_type == PT_LOAD && p.flags & PF_X != 0) {
+        let start = base + p.vaddr;
+        let seg = mem
+            .bytes_mut(start, p.filesz as usize)
+            .map_err(|_| errno(LINUX_EFAULT))?;
+        crate::aarch64::patch_code(seg);
+    }
+    Ok(())
+}
+
+/// Apply protections to a freshly mapped ELF at `base`: each `PT_LOAD` gets its own header
+/// protection (executable ones are sealed, i.e. flipped to RX through the JIT dance), and the
+/// rest of the range keeps the requested protection without `PROT_EXEC`. `prot` is the protection
+/// the guest's whole-file `mmap` asked for.
+fn protect_mapped_elf(mem: &mut dyn Mem, base: u64, len: usize, prot: u64) -> Result<(), u64> {
+    use crate::elf::{parse_ehdr, parse_phdrs, PF_X, PT_LOAD};
+    let head = mem.bytes(base, len).map_err(|_| errno(LINUX_EFAULT))?;
+    let phdrs = match parse_ehdr(head).and_then(|e| parse_phdrs(head, e.phoff, e.phnum)) {
+        Ok(p) => p,
+        Err(_) => return Ok(()),
+    };
+    for p in phdrs.iter().filter(|p| p.p_type == PT_LOAD) {
+        let start = base + p.vaddr;
+        let seg_len = p.memsz as usize;
+        // Data segments stay writable: the guest's loader applies relocations right after
+        // mapping. A segment that is both writable and executable (an `-N` link) gets R|X:
+        // this host accepts `mprotect(RWX)` on JIT memory but does not honour the X bit, so
+        // asking for W and X together would leave the segment unexecutable.
+        let seg_prot = if p.flags & PF_X != 0 {
+            crate::mem::PROT_READ | PROT_EXEC
+        } else {
+            crate::mem::PROT_READ | PROT_WRITE
+        };
+        let _ = prot;
+        mem.protect_guest(start, seg_len, seg_prot)
+            .map_err(|_| errno(LINUX_ENOMEM))?;
+    }
+    Ok(())
+}
+
 /// Refuse a guest request to make memory executable, and say so. cold rewrites guest instructions
 /// at load time, and the `brk` immediate is the only thing that tells a syscall trap from a guest's
-/// own `brk`, so code that appears after the loader has run would escape both rewrites.
-///
-/// TODO: allowing this needs the instruction patching to be prohibited for the region, which means
-/// tracking which pages cold has rewritten.
+/// own `brk`, so code that appears after the loader has run would escape both rewrites — which is
+/// why only file-backed mappings cold has itself filled and patched may go executable at runtime.
 pub(crate) fn refuse_exec(what: &str) -> u64 {
     sys::write_str(2, "warning: guest ");
     sys::write_str(2, what);
@@ -1694,6 +1746,124 @@ impl Process {
             let _ = sys::lseek_fd(host, at, SEEK_SET);
         }
         result
+    }
+
+    /// Is the file behind `fd` at `off` an ELF image? Just the magic and `e_type`: the only
+    /// decision this feeds is whether a file-backed mapping gets JIT backing.
+    fn peek_is_elf(&mut self, fd: u64, off: u64) -> bool {
+        let Some(host) = self.host_fd(fd) else {
+            return false;
+        };
+        let mut head = [0u8; 20];
+        match sys::pread_fd(host, &mut head, off as i64) {
+            Ok(n) if n == head.len() => {
+                head[..4] == [0x7f, b'E', b'L', b'F'] && matches!(u16::from_le_bytes([head[16], head[17]]), 2 | 3)
+            }
+            _ => false,
+        }
+    }
+
+    /// A guest `mmap` with `PROT_EXEC`. A dynamic loader (musl's ld.so on a handoff, or
+    /// `dlopen`) maps shared libraries this way at runtime, after the loader has finished, so
+    /// the blanket refusal would make every `DT_NEEDED` library unloadable. Instead cold maps
+    /// the file into JIT memory, rewrites the trap instructions in its code segments — the
+    /// same patch the loader applies to images — and then seals it executable.
+    ///
+    /// Two shapes reach here: musl's whole-file first pass (`addr == 0`, no `MAP_FIXED`) and
+    /// its per-segment `MAP_FIXED` re-maps over the range the first pass already mapped.
+    /// Anonymous executable memory from scratch stays refused: its traps could never be
+    /// rewritten, because cold is not told when the guest writes code into it.
+    fn mmap_exec(
+        &mut self,
+        mem: &mut dyn Mem,
+        addr: u64,
+        len: u64,
+        prot: u64,
+        flags: u64,
+        fd: u64,
+        off: u64,
+    ) -> SysResult {
+        let file_backed = flags & MAP_ANONYMOUS == 0 && self.host_fd(fd).is_some();
+        if file_backed && flags & crate::mem::MAP_FIXED == 0 {
+            let len = len as usize;
+            let base = match mem.alloc_code(len) {
+                Ok(b) => b,
+                Err(_) => return SysResult::Value(errno(LINUX_ENOMEM)),
+            };
+            let filled = self
+                .fill_from_file(mem, base, len, fd, off)
+                .and_then(|()| patch_mapped_elf(mem, base, len));
+            if let Err(e) = filled {
+                let _ = mem.unmap_guest(base, len);
+                return SysResult::Value(e);
+            }
+            // Protect per ELF segment rather than the whole range: code segments are sealed
+            // executable, data segments stay writable for the relocations the guest's loader
+            // applies right after mapping (its per-segment re-maps adjust from here).
+            if let Err(e) = protect_mapped_elf(mem, base, len, prot) {
+                let _ = mem.unmap_guest(base, len);
+                return SysResult::Value(e);
+            }
+            return SysResult::Value(base);
+        }
+        // musl's per-segment pass re-maps with `MAP_FIXED` over the whole-file mapping. The
+        // re-map places the segment's file page at its vaddr, so the range is refilled from
+        // the file (or zeroed, for an anonymous bss tail), the traps are rewritten, and the
+        // requested protection is applied. Only cold-managed code memory may go executable.
+        if flags & crate::mem::MAP_FIXED != 0 && mem.is_code(addr, len) {
+            if mem
+                .protect_guest(addr, len as usize, crate::mem::PROT_READ | PROT_WRITE)
+                .is_err()
+            {
+                return SysResult::Value(errno(LINUX_ENOMEM));
+            }
+            let contents = if file_backed {
+                self.fill_from_file(mem, addr, len as usize, fd, off)
+            } else {
+                match mem.bytes_mut(addr, len as usize) {
+                    Ok(b) => {
+                        b.fill(0);
+                        Ok(())
+                    }
+                    Err(_) => Err(errno(LINUX_EFAULT)),
+                }
+            };
+            if let Err(e) = contents {
+                return SysResult::Value(e);
+            }
+            if let Ok(code) = mem.bytes_mut(addr, len as usize) {
+                crate::aarch64::patch_code(code);
+            }
+            return match mem.protect_guest(addr, len as usize, prot) {
+                Ok(()) => SysResult::Value(addr),
+                Err(_) => SysResult::Value(errno(LINUX_ENOMEM)),
+            };
+        }
+        SysResult::Value(refuse_exec("mmap"))
+    }
+
+    /// Make `addr..addr+len` executable: rewrite the trap instructions in the range (it must
+    /// be cold-managed code memory, writable again first if it was sealed), then apply `prot`.
+    fn patch_exec_range(
+        &mut self,
+        mem: &mut dyn Mem,
+        addr: u64,
+        len: u64,
+        prot: u64,
+    ) -> Result<(), u64> {
+        if !mem.is_code(addr, len) {
+            return Err(refuse_exec("mprotect"));
+        }
+        // Sealed JIT pages are not writable at the host level either, so unseal before patching.
+        mem.protect_guest(addr, len as usize, crate::mem::PROT_READ | PROT_WRITE)
+            .map_err(|_| errno(LINUX_ENOMEM))?;
+        let code = mem
+            .bytes_mut(addr, len as usize)
+            .map_err(|_| errno(LINUX_EFAULT))?;
+        crate::aarch64::patch_code(code);
+        mem.protect_guest(addr, len as usize, prot)
+            .map_err(|_| errno(LINUX_ENOMEM))?;
+        Ok(())
     }
 
     /// `ioctl`: forward the requests whose argument means the same thing on both systems, and
@@ -3479,11 +3649,11 @@ impl Process {
                 if len == 0 {
                     return SysResult::Value(errno(LINUX_EINVAL));
                 }
-                if prot & PROT_EXEC != 0 {
-                    return SysResult::Value(refuse_exec("mmap"));
-                }
                 let len = len as usize;
                 let file_backed = flags & MAP_ANONYMOUS == 0 && fd as i64 >= 0;
+                if prot & PROT_EXEC != 0 {
+                    return self.mmap_exec(mem, addr, len as u64, prot, flags, fd, off);
+                }
                 // A file-backed MAP_SHARED mapping is a real host mmap of the file, so writes
                 // reach it. MAP_PRIVATE (and backends without file mmap) use the anonymous
                 // copy-in path: map anonymous, read the file in, then set the real protection.
@@ -3500,7 +3670,18 @@ impl Process {
                     }
                 }
                 let map_prot = if file_backed { prot | PROT_WRITE } else { prot };
-                let base = match mem.map_guest(addr, len, map_prot, flags) {
+                // A file-backed mapping of an ELF shared object gets JIT backing even when the
+                // first `mmap` is not executable: a dynamic loader re-maps its code segments
+                // `MAP_FIXED` with `PROT_EXEC` afterwards, and only JIT memory can go
+                // executable (and be patched) on this host.
+                let elf_backed = file_backed
+                    && flags & crate::mem::MAP_FIXED == 0
+                    && self.peek_is_elf(fd, off);
+                let base = match if elf_backed {
+                    mem.alloc_code(len)
+                } else {
+                    mem.map_guest(addr, len, map_prot, flags)
+                } {
                     Ok(b) => b,
                     Err(_) => return SysResult::Value(errno(LINUX_ENOMEM)),
                 };
@@ -3518,10 +3699,17 @@ impl Process {
                             prot,
                         });
                     }
-                    let filled = self.fill_from_file(mem, base, len, fd, off).and_then(|()| {
-                        mem.protect_guest(base, len, prot)
-                            .map_err(|_| errno(LINUX_ENOMEM))
-                    });
+                    // A `MAP_FIXED` re-map can leave partially covered host pages sealed
+                    // executable, and `read` into one fails with `EFAULT`, so make the whole
+                    // range writable before filling it.
+                    let filled = mem
+                        .protect_guest(base, len, crate::mem::PROT_READ | PROT_WRITE)
+                        .map_err(|_| errno(LINUX_ENOMEM))
+                        .and_then(|()| self.fill_from_file(mem, base, len, fd, off))
+                        .and_then(|()| {
+                            mem.protect_guest(base, len, prot)
+                                .map_err(|_| errno(LINUX_ENOMEM))
+                        });
                     if let Err(e) = filled {
                         let _ = mem.unmap_guest(base, len);
                         return SysResult::Value(e);
@@ -3601,7 +3789,12 @@ impl Process {
                     return SysResult::Value(errno(LINUX_ENOMEM));
                 }
                 if prot & PROT_EXEC != 0 {
-                    return SysResult::Value(refuse_exec("mprotect"));
+                    // Only already-patched JIT code memory can be (re-)sealed executable;
+                    // anything else stays refused, because its traps were never rewritten.
+                    return match self.patch_exec_range(mem, addr, len, prot) {
+                        Ok(()) => SysResult::Value(0),
+                        Err(e) => SysResult::Value(e),
+                    };
                 }
                 match mem.protect_guest(addr, len as usize, prot) {
                     Ok(()) => SysResult::Value(0),
