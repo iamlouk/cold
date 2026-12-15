@@ -351,7 +351,7 @@ impl FileHandle for ProcHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::{LINUX_O_CREAT, LINUX_O_WRONLY};
+    use crate::runtime::{GUEST_PATH_MAX, LINUX_O_CREAT, LINUX_O_WRONLY};
 
     fn layer() -> ProcLayer {
         ProcLayer::with_identity(b"guest\0arg1\0".to_vec(), b"/guest.elf".to_vec())
@@ -451,6 +451,31 @@ mod tests {
             panic!("uptime shape: {:?}", String::from_utf8_lossy(&up))
         };
         assert!(a.contains(&b'.') && b.contains(&b'.'), "{:?}", String::from_utf8_lossy(&up));
+    }
+
+    #[test]
+    fn a_very_long_cmdline_is_served_whole() {
+        // The cmdline bytes are generated and sized at open time, never copied into a
+        // fixed buffer: an argv[0] longer than Linux PATH_MAX must round-trip exactly.
+        const LONG_PATH: usize = 4 * GUEST_PATH_MAX + 100; // > 4096 (Linux PATH_MAX)
+        let mut argv0 = vec![b'a'; LONG_PATH];
+        argv0.extend_from_slice(b".elf");
+        let mut cmdline = argv0.clone();
+        cmdline.push(0);
+        cmdline.extend_from_slice(b"arg1\0arg2\0");
+        let l = ProcLayer::with_identity(cmdline.clone(), argv0.clone());
+
+        let mut h = l.open(b"/proc/self/cmdline", 0, 0).unwrap();
+        assert_eq!(h.lseek(0, SEEK_END).unwrap(), cmdline.len() as u64);
+        assert_eq!(h.lseek(0, SEEK_SET).unwrap(), 0);
+        assert_eq!(read_all(&mut *h), cmdline);
+
+        // /proc/self/exe likewise serves the full target when the caller's buffer fits.
+        let mut out = vec![0u8; argv0.len() + 1];
+        let n = l.readlink(b"/proc/self/exe", &mut out).unwrap();
+        assert_eq!(&out[..n], &argv0[..]);
+        let mut tiny = [0u8; 8];
+        assert_eq!(l.readlink(b"/proc/self/exe", &mut tiny), Err(LINUX_ENAMETOOLONG));
     }
 
     #[test]
