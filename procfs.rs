@@ -6,19 +6,16 @@
 //!
 //! Content is host-derived where a `sys.rs` wrapper makes it cheap (`uptime`, `meminfo`,
 //! the pid in `status`) and plausible static text otherwise, each marked synthetic. Like
-//! real procfs, files report `size = 0` — which also keeps `stat` allocation-free, as the
-//! resolve path requires.
+//! real procfs, files report `size = 0`.
 
 use std::io::{Cursor, Read};
 
 use crate::layer::{DirEnt, FileHandle, Layer, LayerStat, LErr, MUTATING_OPEN_MASK};
 use crate::runtime::{
-    LINUX_EINVAL, LINUX_EIO, LINUX_ENAMETOOLONG, LINUX_ENOENT, LINUX_ENOTDIR, LINUX_EROFS,
+    LINUX_EINVAL, LINUX_EIO, LINUX_EISDIR, LINUX_ENAMETOOLONG, LINUX_ENOENT, LINUX_ENOTDIR,
+    LINUX_EROFS, SEEK_CUR, SEEK_END, SEEK_SET,
 };
 use crate::sys;
-
-/// Linux `EISDIR` — not in the runtime's errno table yet, so named here.
-const LINUX_EISDIR: LErr = 21;
 
 // ---- synthetic modes: procfs entries are world-readable, never writable ----
 
@@ -34,12 +31,6 @@ const PROC_LINK_MODE: u32 = sys::S_IFLNK as u32 | 0o777;
 const DT_DIR: u8 = 4;
 const DT_REG: u8 = 8;
 const DT_LNK: u8 = 10;
-
-// ---- Linux lseek whence values (the same 0/1/2 Darwin uses) ----
-
-const SEEK_SET: i32 = 0;
-const SEEK_CUR: i32 = 1;
-const SEEK_END: i32 = 2;
 
 /// Inodes are synthetic; they only need to be stable and distinct per entry.
 const PROC_INO_BASE: u64 = 1;

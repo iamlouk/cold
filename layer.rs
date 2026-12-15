@@ -5,10 +5,11 @@
 //!
 //! Layers speak Linux errno ([`LErr`]) natively and take absolute, already-normalized guest
 //! paths (no `.`/`..`) as byte slices that may not be UTF-8. The one non-obvious contract:
-//! `stat`/`readlink` run inside the SIGTRAP handler under the runtime lock and must not
-//! allocate; `read_dir`/`open` are only called from `BlockingOp` commits and may allocate. The
-//! disk layer wraps the `sys.rs` host wrappers, re-rooting each guest path under its base
-//! directory component-wise with `..` clamped at the base — the same confinement discipline
+//! the runtime never calls a layer method from inside the SIGTRAP handler — every call goes
+//! through a `BlockingOp`'s `perform`, with the runtime lock dropped, so even a 9p layer
+//! (whose every call is a network round trip that allocates) is safe. The disk layer wraps
+//! the `sys.rs` host wrappers, re-rooting each guest path under its base directory
+//! component-wise with `..` clamped at the base — the same confinement discipline
 //! `FsRoot::walk` uses today.
 //!
 //! Tombstones (user decision 2026-12-14, superseding the design doc's `.cold-meta/tomb/` tree):
@@ -28,8 +29,9 @@ use crate::p9client::P9ClientLayer;
 use crate::procfs::ProcLayer;
 use crate::runtime::{
     canonical, host_open_flags, linux_errno, next_component, strip_nul, walk, GUEST_PATH_MAX,
-    LINUX_EIO, LINUX_ENAMETOOLONG, LINUX_ENOENT, LINUX_EROFS, LINUX_O_ACCMODE, LINUX_O_CREAT,
-    LINUX_O_TRUNC,
+    LINUX_EEXIST, LINUX_EIO, LINUX_EISDIR, LINUX_ELOOP, LINUX_ENAMETOOLONG, LINUX_ENOENT,
+    LINUX_EROFS, LINUX_EXDEV, LINUX_O_ACCMODE, LINUX_O_CREAT, LINUX_O_RDONLY, LINUX_O_TRUNC,
+    LINUX_O_WRONLY, READ_CHUNK,
 };
 use crate::sys;
 
@@ -86,21 +88,22 @@ pub trait FileHandle: Send + Sync {
 /// One filesystem layer. Paths are absolute, guest-style, '/'-separated, NUL-free byte slices,
 /// already normalized by the stack (no `.`/`..`); each layer resolves them against its own root
 /// and must keep them confined (the disk layer re-roots under its base dir exactly like
-/// `FsRoot::walk` does today). All methods are sync. Methods marked **[inline]** run in the
-/// SIGTRAP handler and must not allocate; the rest are only called from `BlockingOp` commits.
+/// `FsRoot::walk` does today). All methods are sync. The runtime calls every method from a
+/// `BlockingOp`'s `perform`, with no lock held (see the module doc), so a layer may allocate
+/// and block — a 9p layer does both on every call.
 pub trait Layer: Send + Sync {
     fn name(&self) -> &'static str;
     /// Whether this layer accepts mutations at all (per-layer RO/RW config).
     fn writable(&self) -> bool;
 
-    // ---- metadata (inline, allocation-free) ----
+    // ---- metadata ----
     fn stat(&self, path: &[u8], follow_last: bool) -> Result<LayerStat, LErr>;
     fn readlink(&self, path: &[u8], out: &mut [u8]) -> Result<usize, LErr>;
 
-    // ---- directory listing (allocates; BlockingOp only) ----
+    // ---- directory listing ----
     fn read_dir(&self, path: &[u8]) -> Result<Vec<DirEnt>, LErr>;
 
-    // ---- open/create (allocates; BlockingOp only) ----
+    // ---- open/create ----
     /// `flags` are Linux `O_*` bits (the disk layer maps them via the shared `host_open_flags`).
     fn open(&self, path: &[u8], flags: u32, mode: u32) -> Result<Box<dyn FileHandle>, LErr>;
 
@@ -216,8 +219,9 @@ impl LayerStack {
     /// paths and absolute symlink targets start at the guest root `/`, and `..` is clamped
     /// there. This is the same component-queue walk `FsRoot` uses (shared `walk`), with the
     /// per-component symlink probes redirected to [`LayerStack::readlink`] — so a symlink can
-    /// never take the walk outside the stack. Allocates nothing: it runs inside the SIGTRAP
-    /// handler.
+    /// never take the walk outside the stack. The walk itself allocates nothing, but each
+    /// probe may hit a remote layer, so the runtime only calls this from a `BlockingOp`'s
+    /// `perform` (see the module doc).
     pub fn resolve(
         &self,
         path: &[u8],
@@ -276,10 +280,12 @@ impl LayerStack {
     }
 
     /// A read-only open follows the first-hit rule; a mutating open (write access, `O_CREAT`,
-    /// `O_TRUNC`) goes to the first writable layer, never to a lower one.
+    /// `O_TRUNC`) goes to the first writable layer, never to a lower one — with copy-up when
+    /// the entry exists only below (see [`LayerStack::open_mutating`]).
     pub fn open(&self, path: &[u8], flags: u32, mode: u32) -> Result<Box<dyn FileHandle>, LErr> {
         if u64::from(flags) & MUTATING_OPEN_MASK != 0 {
-            return self.first_writable().ok_or(LINUX_EROFS)?.open(path, flags, mode);
+            let w = self.first_writable().ok_or(LINUX_EROFS)?;
+            return self.open_mutating(path, flags, mode, w);
         }
         for layer in &self.layers {
             if layer.tombstoned(path) {
@@ -300,13 +306,34 @@ impl LayerStack {
         self.first_writable().ok_or(LINUX_EROFS)?.unlink(path, dir)
     }
     pub fn rename(&self, old: &[u8], new: &[u8]) -> Result<(), LErr> {
-        self.first_writable().ok_or(LINUX_EROFS)?.rename(old, new)
+        let w = self.first_writable().ok_or(LINUX_EROFS)?;
+        match w.rename(old, new) {
+            Ok(()) => Ok(()),
+            // The source may live only in a lower layer: copy it up as `new`, then delete
+            // (tombstone) `old`. Copy first, so a failure cannot lose the data.
+            Err(LINUX_ENOENT) => {
+                let st = self.stat(old, false)?;
+                self.copy_entry(old, new, &st, w)?;
+                w.unlink(old, false)
+            }
+            Err(e) => Err(e),
+        }
     }
     pub fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), LErr> {
         self.first_writable().ok_or(LINUX_EROFS)?.symlink(target, path)
     }
     pub fn link(&self, old: &[u8], new: &[u8]) -> Result<(), LErr> {
-        self.first_writable().ok_or(LINUX_EROFS)?.link(old, new)
+        let w = self.first_writable().ok_or(LINUX_EROFS)?;
+        match w.link(old, new) {
+            Ok(()) => Ok(()),
+            // A hard link across layers is a copy (the two files then diverge, as a
+            // cross-device link would not — noted in the design's edge cases).
+            Err(LINUX_ENOENT) => {
+                let st = self.stat(old, false)?;
+                self.copy_entry(old, new, &st, w)
+            }
+            Err(e) => Err(e),
+        }
     }
     pub fn set_attr(&self, path: &[u8], attr: &SetAttr) -> Result<(), LErr> {
         self.first_writable().ok_or(LINUX_EROFS)?.set_attr(path, attr)
@@ -315,7 +342,126 @@ impl LayerStack {
     fn first_writable(&self) -> Option<&dyn Layer> {
         self.layers.iter().find(|l| l.writable()).map(|l| &**l)
     }
+
+    /// A mutating `open` in the first writable layer `w`, with copy-up: when `w` has no entry
+    /// at `path` but a lower layer does, the file is copied up (mode preserved) *before* the
+    /// open — with `O_CREAT` the upper would otherwise create an empty file shadowing the
+    /// lower one. With `O_CREAT`, a parent directory that exists only below is created in `w`
+    /// first, so creating a file in a base-only directory works. A path that exists nowhere
+    /// is left to `w.open`, which answers ENOENT.
+    fn open_mutating(
+        &self,
+        path: &[u8],
+        flags: u32,
+        mode: u32,
+        w: &dyn Layer,
+    ) -> Result<Box<dyn FileHandle>, LErr> {
+        if w.stat(path, false).is_err() {
+            match self.stat(path, false) {
+                Ok(st) => {
+                    let kind = st.mode & sys::S_IFMT as u32;
+                    if kind == sys::S_IFDIR as u32 {
+                        return Err(LINUX_EISDIR);
+                    }
+                    if kind != sys::S_IFREG as u32 {
+                        // `O_NOFOLLOW` write on a symlink is ELOOP, as on Linux.
+                        return Err(LINUX_ELOOP);
+                    }
+                    self.copy_entry(path, path, &st, w)?;
+                }
+                Err(LINUX_ENOENT) => {
+                    if flags & LINUX_O_CREAT as u32 != 0 {
+                        // The parent may exist only below; copy the directory up.
+                        let _ = self.ensure_parents(w, path);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        w.open(path, flags, mode)
+    }
+
+    /// Copy one entry (a regular file, or a symlink recreated as a link) from wherever the
+    /// stack finds it (`src`) to `dst` in the writable layer `w`. A directory tree is not a
+    /// cheap copy: `EXDEV`, the honest cross-device answer.
+    fn copy_entry(&self, src: &[u8], dst: &[u8], st: &LayerStat, w: &dyn Layer) -> Result<(), LErr> {
+        let kind = st.mode & sys::S_IFMT as u32;
+        if kind == sys::S_IFLNK as u32 {
+            let mut buf = [0u8; GUEST_PATH_MAX];
+            let n = self.readlink(src, &mut buf)?;
+            return w.symlink(&buf[..n], dst);
+        }
+        if kind != sys::S_IFREG as u32 {
+            return Err(LINUX_EXDEV);
+        }
+        self.copy_file(src, dst, st, w)
+    }
+
+    /// Copy the regular file `src` to `dst` in the writable layer `w`, preserving `st`'s
+    /// permission bits (the create mode is umask-masked on the host, so `set_attr` applies
+    /// the real one after the copy).
+    fn copy_file(&self, src: &[u8], dst: &[u8], st: &LayerStat, w: &dyn Layer) -> Result<(), LErr> {
+        self.ensure_parents(w, dst)?;
+        let mut src_h = self.open(src, LINUX_O_RDONLY as u32, 0)?;
+        let mut data = Vec::new();
+        let mut chunk = [0u8; READ_CHUNK];
+        loop {
+            match src_h.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => data.extend_from_slice(&chunk[..n]),
+                Err(e) => return Err(e),
+            }
+        }
+        drop(src_h);
+        let perms = st.mode & MODE_PERMS;
+        {
+            let mut dst_h =
+                w.open(dst, (LINUX_O_CREAT | LINUX_O_WRONLY | LINUX_O_TRUNC) as u32, perms)?;
+            let mut at = 0;
+            while at < data.len() {
+                at += dst_h.write(&data[at..])?;
+            }
+        }
+        w.set_attr(dst, &SetAttr { mode: Some(perms), ..SetAttr::default() })
+    }
+
+    /// Create `path`'s parent directories in the writable layer `w`, when the parent exists
+    /// somewhere below (overlay semantics: a base-only directory is copied up on the first
+    /// write into it). `Err(LINUX_ENOENT)` when the parent exists nowhere.
+    fn ensure_parents(&self, w: &dyn Layer, path: &[u8]) -> Result<(), LErr> {
+        let Some(slash) = path.iter().rposition(|&b| b == b'/') else {
+            return Ok(());
+        };
+        if slash == 0 {
+            return Ok(()); // the parent is the root, which always exists
+        }
+        let parent = &path[..slash];
+        if self.stat(parent, true).is_err() {
+            return Err(LINUX_ENOENT);
+        }
+        // `mkdir` each ancestor in the upper, ignoring EEXIST; a tombstoned ancestor means the
+        // stack view considers the whole subtree deleted, so stop there.
+        let mut at = 1usize;
+        let mut end = 1usize;
+        while let Some(comp) = next_component(parent, &mut at) {
+            end += comp.len();
+            if w.tombstoned(&parent[..end]) {
+                return Err(LINUX_ENOENT);
+            }
+            match w.mkdir(&parent[..end], DIR_MODE) {
+                Ok(()) | Err(LINUX_EEXIST) => {}
+                Err(e) => return Err(e),
+            }
+            end += 1; // the '/' before the next component
+        }
+        Ok(())
+    }
 }
+
+/// Permission bits of a mode word: everything but the `S_IFMT` type bits.
+pub(crate) const MODE_PERMS: u32 = 0o7777;
+/// Mode used for directories created by copy-up (`ensure_parents`).
+const DIR_MODE: u32 = 0o755;
 
 /// A stack is itself a layer, so `cold-9p` can serve a whole stack (overlay included) through
 /// the same [`Layer`] interface: every method is the stack's inherent first-hit/routing rule.
@@ -1069,6 +1215,7 @@ mod tests {
             // The RW upper needs the same parent dirs: O_CREAT/mkdir do not create them.
             std::fs::create_dir_all(rw.join("etc")).expect("rw/etc");
             std::fs::write(base.join("etc/motd"), b"base\n").expect("motd");
+            std::fs::write(base.join("note"), b"note\n").expect("note");
             let s = format!("overlay:{}:{}", base.display(), rw.display());
             let stack = LayerStack::from_specs(&[spec(&s)]).expect("overlay stack");
             Overlay { root, base, rw, stack }
@@ -1291,6 +1438,83 @@ mod tests {
         assert_eq!(h.read(&mut buf).unwrap(), 2);
         assert_eq!(&buf[..2], b"xy");
         assert_eq!(h.stat().unwrap().size, 2);
+    }
+
+    #[test]
+    fn copy_up_on_mutating_open_of_a_base_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let ov = Overlay::new("copyup");
+        std::fs::set_permissions(ov.base.join("etc/motd"), std::fs::Permissions::from_mode(0o640))
+            .expect("chmod");
+        // O_RDWR (no O_CREAT/O_TRUNC) on a base-only file: the file is copied up, the base is
+        // untouched, and the copy keeps the base's mode.
+        {
+            let mut h = ov.stack.open(b"/etc/motd", LINUX_O_RDWR as u32, 0).expect("copy-up open");
+            assert_eq!(h.write(b"X").unwrap(), 1);
+        }
+        assert!(ov.rw.join("etc/motd").exists(), "the copy landed in the upper");
+        assert_eq!(std::fs::read(ov.base.join("etc/motd")).unwrap(), b"base\n", "base untouched");
+        assert_eq!(std::fs::read(ov.rw.join("etc/motd")).unwrap(), b"Xase\n");
+        let st = ov.stack.stat(b"/etc/motd", true).expect("stat");
+        assert_eq!(st.mode & MODE_PERMS, 0o640, "mode preserved through the copy-up");
+        // A read-only open still hits the base (no copy): the upper shadows only after the
+        // copy-up, which is exactly overlay semantics.
+    }
+
+    #[test]
+    fn o_creat_on_a_base_only_file_copies_up_instead_of_shadowing_empty() {
+        let ov = Overlay::new("creat-copyup");
+        // O_CREAT on a base-only file must copy the content up, not create an empty upper
+        // file that shadows the base.
+        let mut h =
+            ov.stack.open(b"/note", (LINUX_O_CREAT | LINUX_O_RDWR) as u32, 0o644).expect("open");
+        let mut buf = [0u8; 8];
+        assert_eq!(h.read(&mut buf).unwrap(), 5);
+        assert_eq!(&buf[..5], b"note\n");
+        assert_eq!(std::fs::read(ov.base.join("note")).unwrap(), b"note\n", "base untouched");
+    }
+
+    #[test]
+    fn o_creat_works_in_a_base_only_directory() {
+        let ov = Overlay::new("creat");
+        // /etc exists only in the base; creating /etc/new must copy the directory up.
+        {
+            let mut h = ov
+                .stack
+                .open(b"/etc/new", (LINUX_O_CREAT | LINUX_O_WRONLY | LINUX_O_TRUNC) as u32, 0o644)
+                .expect("create in a base-only dir");
+            h.write(b"hi\n").unwrap();
+        }
+        assert_eq!(std::fs::read(ov.rw.join("etc/new")).unwrap(), b"hi\n");
+        assert!(!ov.base.join("etc/new").exists());
+        // And a path whose parent exists nowhere is still ENOENT.
+        assert_eq!(
+            ov.stack.open(b"/nope/x", (LINUX_O_CREAT | LINUX_O_WRONLY) as u32, 0o644).err(),
+            Some(LINUX_ENOENT)
+        );
+    }
+
+    #[test]
+    fn cross_layer_rename_and_link_of_base_only_files() {
+        let ov = Overlay::new("xrename");
+        std::fs::write(ov.base.join("etc/orig"), b"orig\n").expect("orig");
+        // Rename of a base-only file: copy to the new path in the upper, tombstone the old.
+        ov.stack.rename(b"/etc/motd", b"/etc/motd2").expect("rename");
+        assert_eq!(std::fs::read(ov.rw.join("etc/motd2")).unwrap(), b"base\n");
+        assert!(!ov.rw.join("etc/motd").exists());
+        assert_eq!(ov.stack.stat(b"/etc/motd", true), Err(LINUX_ENOENT), "old is tombstoned");
+        assert_eq!(std::fs::read(ov.base.join("etc/motd")).unwrap(), b"base\n", "base untouched");
+        // Link of a base-only file is a copy; the source stays visible.
+        ov.stack.link(b"/etc/orig", b"/etc/hard").expect("link");
+        assert_eq!(std::fs::read(ov.rw.join("etc/hard")).unwrap(), b"orig\n");
+        assert!(ov.stack.stat(b"/etc/orig", true).is_ok(), "the link source survives");
+        // Renaming a path that exists nowhere is still ENOENT, and a base-only directory is
+        // not a cheap copy (EXDEV), not a propagated host error.
+        std::fs::create_dir_all(ov.base.join("only")).expect("base/only");
+        assert_eq!(ov.stack.rename(b"/etc/nope", b"/etc/x"), Err(LINUX_ENOENT));
+        assert_eq!(ov.stack.rename(b"/only", b"/only2"), Err(LINUX_EXDEV));
+        assert_eq!(ov.stack.link(b"/only", b"/only2"), Err(LINUX_EXDEV));
+        assert!(ov.base.join("only").is_dir(), "the base dir is untouched");
     }
 
     #[test]

@@ -9,6 +9,36 @@ use crate::layer::{DirEnt, LayerStack};
 /// one process do not collide.
 static EXEC_TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The execute bits of a mode: an image must be a regular file with at least one.
+const EXEC_MODE_MASK: u32 = 0o111;
+
+/// `execve`'s image in Stack mode, done in `BlockingOp::LayerExecImage` (off the handler):
+/// there is no host path, so the image is checked, read through the stack and spooled to a
+/// temp file (leaked there; the re-exec'd cold reads it at load), whose path is returned.
+pub(crate) fn exec_image_temp(stack: &LayerStack, path: &[u8]) -> Result<String, u64> {
+    let st = stack.stat(path, true)?;
+    if st.mode & sys::S_IFMT as u32 != sys::S_IFREG as u32 || st.mode & EXEC_MODE_MASK == 0 {
+        return Err(LINUX_EACCES);
+    }
+    let mut h = stack.open(path, LINUX_O_RDONLY as u32, 0)?;
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; READ_CHUNK];
+    loop {
+        match h.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(e) => return Err(e),
+        }
+    }
+    let tmp = std::env::temp_dir().join(format!(
+        "cold-exec-{}-{}",
+        sys::pid(),
+        EXEC_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::write(&tmp, &bytes).map_err(|_| LINUX_EIO)?;
+    Ok(tmp.display().to_string())
+}
+
 /// What an `ioctl` does with its argument, which decides how it crosses `Mem`.
 pub(crate) enum IoctlArg {
     /// The request takes no argument.
@@ -215,9 +245,9 @@ pub(crate) fn guest_string_array(mem: &dyn Mem, addr: u64) -> Result<Vec<String>
 
 /// The same, then rewritten into the path the guest's filesystem view calls for. `buf` has to
 /// hold the guest path plus the `--fs-root` prefix, in the legacy view. `follow_last` is whether
-/// the syscall follows a symlink in the final component. In `FsView::Stack` mode the result is
-/// the normalized absolute *guest* path (still NUL-terminated); the fs arms that need a
-/// `dirfd`-relative base call [`Process::stack_path`] instead.
+/// the syscall follows a symlink in the final component. Legacy view only: every Stack-mode arm
+/// resolves through `BlockingOp::LayerResolve` (see [`Process::stack_resolve_pass`]), because a
+/// layer walk allocates and must not run in the handler.
 pub(crate) fn guest_path<'b>(
     fs: &FsView,
     mem: &dyn Mem,
@@ -229,10 +259,8 @@ pub(crate) fn guest_path<'b>(
     let raw = guest_path_raw(mem, addr, &mut raw)?;
     match fs {
         FsView::Legacy(root) => Ok(root.resolve(raw, follow_last, buf)?.as_bytes()),
-        FsView::Stack(stack) => {
-            let n = stack.resolve(raw, None, follow_last, buf)?;
-            Ok(&buf[..=n])
-        }
+        // Unreachable: the Stack arms dispatch to the staged path before calling this.
+        FsView::Stack(_) => Err(LINUX_ENOSYS),
     }
 }
 
@@ -1116,8 +1144,9 @@ pub(crate) fn dir_records_out(
 
 impl Process {
     /// `newfstatat`/`statx` in Stack mode. `statx` selects the 256-byte layout via `statx`.
-    /// Metadata calls are inline (they allocate nothing); the `AT_EMPTY_PATH` fd case
-    /// dispatches on the fd variant like `fstat`.
+    /// Three passes over `drive`: resolve the path, `stat` it, then write the staged stat into
+    /// the guest — writing a fixed struct allocates nothing, so only the layer calls leave
+    /// the handler. The `AT_EMPTY_PATH` fd case dispatches on the fd variant like `fstat`.
     fn stack_stat(&mut self, mem: &mut dyn Mem, dirfd: u64, path: u64, flags: u64, buf: u64, statx: bool) -> SysResult {
         let mut raw = [0u8; GUEST_PATH_MAX];
         let raw = match guest_path_raw(mem, path, &mut raw) {
@@ -1152,24 +1181,18 @@ impl Process {
             return SysResult::Value(errno(LINUX_EINVAL));
         }
         let follow_last = flags & LINUX_AT_SYMLINK_NOFOLLOW == 0;
-        let mut pbuf = [0u8; PATH_BUF];
-        let p = match self.stack_path(mem, dirfd, path, follow_last, &mut pbuf) {
-            Ok(p) => p,
-            Err(e) => return SysResult::Value(errno(e)),
-        };
-        let Some(stack) = self.stack() else {
-            return SysResult::Value(errno(LINUX_ENOSYS));
-        };
-        // Inline on purpose: the stack's `stat` probes allocate nothing (SIGTRAP rule).
-        match stack.stat(&p[..p.len() - 1], follow_last) {
-            Ok(st) => {
-                if statx {
-                    write_statx(mem, buf, &darwin_stat_from_layer(&st))
-                } else {
-                    write_stat(mem, buf, &darwin_stat_from_layer(&st))
-                }
+        if let Some(LayerStage::Stat(st)) =
+            take_layer_stage_if(|s| matches!(s, LayerStage::Stat(_)))
+        {
+            let st = darwin_stat_from_layer(&st);
+            return if statx { write_statx(mem, buf, &st) } else { write_stat(mem, buf, &st) };
+        }
+        match self.stack_resolve_pass(mem, dirfd, path, follow_last, 1) {
+            Ok(mut ps) => {
+                let p = ps.pop().unwrap();
+                SysResult::Blocking(BlockingOp::LayerStatPath { path: p, follow_last })
             }
-            Err(e) => SysResult::Value(errno(e)),
+            Err(r) => r,
         }
     }
 
@@ -1191,9 +1214,26 @@ impl Process {
         // on — `sh` prints "not found" and keeps going. Cold re-execs itself instead, so without
         // this check the whole process would end with a loader error. The new cold is given the
         // *host* path, which is what `load` reads.
-        let image = match self.resolve_executable(mem, path) {
-            Ok(p) => p,
-            Err(e) => return SysResult::Value(errno(e)),
+        // In Stack mode the image is read through the stack, which allocates, so the path is
+        // resolved and spooled to a temp file in `BlockingOp` passes before the `ExecOp` is
+        // built here; the staged temp path arrives as `LayerStage::Image`.
+        let image = if self.stack().is_some() {
+            match take_layer_stage_if(|s| matches!(s, LayerStage::Image(_))) {
+                Some(LayerStage::Image(img)) => img,
+                _ => {
+                    return match self.stack_resolve_pass(mem, AT_FDCWD as u64, path, true, 1) {
+                        Ok(mut ps) => SysResult::Blocking(BlockingOp::LayerExecImage {
+                            path: ps.pop().unwrap(),
+                        }),
+                        Err(r) => r,
+                    };
+                }
+            }
+        } else {
+            match self.resolve_executable(mem, path) {
+                Ok(p) => p,
+                Err(e) => return SysResult::Value(errno(e)),
+            }
         };
         let guest_argv = match guest_string_array(mem, argv) {
             Ok(v) => v,
@@ -1254,47 +1294,19 @@ impl Process {
         }
     }
 
-    /// The host path `path` names, if `execve` could run it, or the errno Linux would give.
-    /// In the legacy view that is the resolved host path; in `FsView::Stack` mode there is no
-    /// host path, so the image is read through the stack and handed to the re-exec'd cold as a
-    /// temp file (leaked there; the new cold reads it at load).
+    /// The host path `path` names, in the legacy view, or the errno Linux would give.
     fn resolve_executable(&self, mem: &dyn Mem, path: u64) -> Result<String, u64> {
-        const EXEC_MODE_MASK: u32 = 0o111;
-        match self.fs() {
-            FsView::Legacy(_) => {
-                let mut buf = [0u8; PATH_BUF];
-                let host = guest_path(self.fs(), mem, path, true, &mut buf)?;
-                let st = sys::fstatat_path(sys::AT_FDCWD, host).map_err(linux_errno)?;
-                if st.st_mode & sys::S_IFMT != sys::S_IFREG {
-                    return Err(LINUX_EACCES);
-                }
-                if st.st_mode as u32 & EXEC_MODE_MASK == 0 {
-                    return Err(LINUX_EACCES);
-                }
-                // Drop the terminator: the caller takes a path, not a C string.
-                Ok(String::from_utf8_lossy(&host[..host.len() - 1]).into_owned())
-            }
-            FsView::Stack(stack) => {
-                let mut raw = [0u8; GUEST_PATH_MAX];
-                let raw = guest_path_raw(mem, path, &mut raw)?;
-                let mut buf = [0u8; PATH_BUF];
-                let n = stack.resolve(raw, None, true, &mut buf)?;
-                let st = stack.stat(&buf[..n], true)?;
-                if st.mode & sys::S_IFMT as u32 != sys::S_IFREG as u32
-                    || st.mode & EXEC_MODE_MASK == 0
-                {
-                    return Err(LINUX_EACCES);
-                }
-                let bytes = self.fs().read_file(raw)?;
-                let tmp = std::env::temp_dir().join(format!(
-                    "cold-exec-{}-{}",
-                    sys::pid(),
-                    EXEC_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                ));
-                std::fs::write(&tmp, &bytes).map_err(|_| LINUX_EIO)?;
-                Ok(tmp.display().to_string())
-            }
+        let mut buf = [0u8; PATH_BUF];
+        let host = guest_path(self.fs(), mem, path, true, &mut buf)?;
+        let st = sys::fstatat_path(sys::AT_FDCWD, host).map_err(linux_errno)?;
+        if st.st_mode & sys::S_IFMT != sys::S_IFREG {
+            return Err(LINUX_EACCES);
         }
+        if st.st_mode as u32 & EXEC_MODE_MASK == 0 {
+            return Err(LINUX_EACCES);
+        }
+        // Drop the terminator: the caller takes a path, not a C string.
+        Ok(String::from_utf8_lossy(&host[..host.len() - 1]).into_owned())
     }
 
     /// The guest's descriptor table as guest=host pairs, for an exec'd image. Only host
@@ -1398,6 +1410,81 @@ impl Process {
         }
     }
 
+    /// The layer stack, mutably (`chdir` sets the tracked cwd), in `BlockingOp::perform`.
+    pub(crate) fn stack_mut(&mut self) -> Option<&mut LayerStack> {
+        match &mut self.fs {
+            FsView::Stack(stack) => Some(stack),
+            FsView::Legacy(_) => None,
+        }
+    }
+
+    /// One path argument copied out of the guest plus its `dirfd` base, ready for
+    /// `BlockingOp::LayerResolve`. Copying out is the sanctioned inline allocation: the resolve
+    /// itself runs in `perform`, off the lock.
+    fn resolve_req(
+        &self,
+        mem: &dyn Mem,
+        dirfd: u64,
+        addr: u64,
+        follow_last: bool,
+    ) -> Result<ResolveReq, u64> {
+        let mut raw = [0u8; GUEST_PATH_MAX];
+        let raw = guest_path_raw(mem, addr, &mut raw)?;
+        let base = self.stack_dirfd(dirfd)?.map(|b| b.to_vec());
+        Ok(ResolveReq { raw: raw.to_vec(), base, follow_last })
+    }
+
+    /// One pass of a Stack-mode path syscall: if the previous pass staged resolved paths, hand
+    /// them back (`Ok`); otherwise `Err` carries the `LayerResolve` op to return, so the walk
+    /// runs in `perform` and never in the handler. `n` is how many paths the arm resolves.
+    fn stack_resolve_pass(
+        &self,
+        mem: &dyn Mem,
+        dirfd: u64,
+        addr: u64,
+        follow_last: bool,
+        n: usize,
+    ) -> Result<Vec<Vec<u8>>, SysResult> {
+        if let Some(LayerStage::Paths(ps)) = take_layer_stage() {
+            if ps.len() == n {
+                return Ok(ps);
+            }
+            set_layer_stage(Some(LayerStage::Paths(ps)));
+        }
+        let req = match self.resolve_req(mem, dirfd, addr, follow_last) {
+            Ok(r) => r,
+            Err(e) => return Err(SysResult::Value(errno(e))),
+        };
+        Err(SysResult::Blocking(BlockingOp::LayerResolve { raws: vec![req] }))
+    }
+
+    /// The same, for an arm that resolves two paths (the order matters: `linkat`/`renameat`
+    /// resolve old first, then new).
+    fn stack_resolve_pass2(
+        &self,
+        mem: &dyn Mem,
+        old: (u64, u64, bool),
+        new: (u64, u64, bool),
+    ) -> Result<(Vec<u8>, Vec<u8>), SysResult> {
+        if let Some(LayerStage::Paths(ps)) = take_layer_stage() {
+            if ps.len() == 2 {
+                let mut ps = ps;
+                let new = ps.pop().unwrap();
+                let old = ps.pop().unwrap();
+                return Ok((old, new));
+            }
+            set_layer_stage(Some(LayerStage::Paths(ps)));
+        }
+        let mut raws = Vec::with_capacity(2);
+        for (dirfd, addr, follow_last) in [old, new] {
+            match self.resolve_req(mem, dirfd, addr, follow_last) {
+                Ok(r) => raws.push(r),
+                Err(e) => return Err(SysResult::Value(errno(e))),
+            }
+        }
+        Err(SysResult::Blocking(BlockingOp::LayerResolve { raws }))
+    }
+
     /// The base a `dirfd` argument gives relative paths in Stack mode: `AT_FDCWD` means the
     /// tracked cwd (`None`), a layer fd contributes the guest path it was opened as. A host fd
     /// has no guest path, so it cannot be a dirfd there.
@@ -1409,42 +1496,6 @@ impl Process {
             Some(Fd::Layer { path, .. }) => Ok(Some(path)),
             _ => Err(LINUX_EBADF),
         }
-    }
-
-    /// Read the guest path at `addr` and normalize it against the stack: the result in `buf`
-    /// is the absolute, symlink-resolved, NUL-terminated guest path, borrowing `buf`.
-    /// `dirfd` picks the base for relative paths (see [`Process::stack_dirfd`]).
-    fn stack_path<'b>(
-        &self,
-        mem: &dyn Mem,
-        dirfd: u64,
-        addr: u64,
-        follow_last: bool,
-        buf: &'b mut [u8],
-    ) -> Result<&'b [u8], u64> {
-        let mut raw = [0u8; GUEST_PATH_MAX];
-        let raw = guest_path_raw(mem, addr, &mut raw)?;
-        let FsView::Stack(stack) = &self.fs else {
-            return Err(LINUX_ENOSYS);
-        };
-        let base = self.stack_dirfd(dirfd)?;
-        let n = stack.resolve(raw, base, follow_last, buf)?;
-        Ok(&buf[..=n])
-    }
-
-    /// The guest's `chdir` in Stack mode: the path is normalized against the stack, must be
-    /// a directory there, and becomes the tracked cwd. `p` is the NUL-terminated resolved path.
-    fn stack_chdir(&mut self, p: &[u8]) -> Result<(), u64> {
-        let FsView::Stack(stack) = &mut self.fs else {
-            return Err(LINUX_ENOSYS);
-        };
-        let path = strip_nul(p);
-        let st = stack.stat(path, true)?;
-        if st.mode & sys::S_IFMT as u32 != sys::S_IFDIR as u32 {
-            return Err(LINUX_ENOTDIR);
-        }
-        stack.set_guest_cwd(path);
-        Ok(())
     }
 
     /// The host directory descriptor behind a guest one. `AT_FDCWD` is -100 on Linux and -2 on
@@ -2006,20 +2057,23 @@ impl Process {
             LINUX_SYS_OPENAT => {
                 let (dirfd, path, flags, mode) = (a[0], a[1], a[2], a[3]);
                 if self.stack().is_some() {
-                    // Stack mode: normalize against the stack, then open through it. Owned:
-                    // the op is performed after the guard drops, so the path cannot borrow
-                    // this stack buffer.
-                    let mut buf = [0u8; PATH_BUF];
-                    let p = match self.stack_path(mem, dirfd, path, flags & LINUX_O_NOFOLLOW == 0, &mut buf) {
-                        Ok(p) => p,
-                        Err(e) => return SysResult::Value(errno(e)),
+                    // Stack mode: normalize against the stack (off the handler, via the
+                    // staged resolve), then open through it. The path is owned: the op is
+                    // performed after the guard drops.
+                    return match self.stack_resolve_pass(
+                        mem,
+                        dirfd,
+                        path,
+                        flags & LINUX_O_NOFOLLOW == 0,
+                        1,
+                    ) {
+                        Ok(mut ps) => SysResult::Blocking(BlockingOp::LayerOpen {
+                            path: ps.pop().unwrap(),
+                            flags: flags as u32,
+                            mode: mode as u32,
+                        }),
+                        Err(r) => r,
                     };
-                    // The stack takes NUL-free paths; drop the terminator the resolve appended.
-                    return SysResult::Blocking(BlockingOp::LayerOpen {
-                        path: p[..p.len() - 1].to_vec(),
-                        flags: flags as u32,
-                        mode: mode as u32,
-                    });
                 }
                 let Some(host_dir) = self.host_dirfd(dirfd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
@@ -2301,15 +2355,13 @@ impl Process {
             LINUX_SYS_MKDIRAT => {
                 let (dirfd, path, mode) = (a[0], a[1], a[2]);
                 if self.stack().is_some() {
-                    let mut buf = [0u8; PATH_BUF];
-                    let p = match self.stack_path(mem, dirfd, path, false, &mut buf) {
-                        Ok(p) => p,
-                        Err(e) => return SysResult::Value(errno(e)),
+                    return match self.stack_resolve_pass(mem, dirfd, path, false, 1) {
+                        Ok(mut ps) => SysResult::Blocking(BlockingOp::LayerOp(LayerOp::Mkdir {
+                            path: ps.pop().unwrap(),
+                            mode: mode as u32,
+                        })),
+                        Err(r) => r,
                     };
-                    return SysResult::Blocking(BlockingOp::LayerOp(LayerOp::Mkdir {
-                        path: p[..p.len() - 1].to_vec(),
-                        mode: mode as u32,
-                    }));
                 }
                 let Some(dir) = self.host_dirfd(dirfd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
@@ -2330,24 +2382,16 @@ impl Process {
                     if host_at_flag(flags, LINUX_AT_REMOVEDIR, 0).is_err() {
                         return SysResult::Value(errno(LINUX_EINVAL));
                     }
-                    let mut buf = [0u8; PATH_BUF];
-                    let p = match self.stack_path(mem, dirfd, path, false, &mut buf) {
-                        Ok(p) => p,
-                        Err(e) => return SysResult::Value(errno(e)),
+                    // The ENOENT existence probe moved into the op's `perform`, with the
+                    // unlink itself: the stack's unlink turns a lower-layer-only hit into a
+                    // tombstone, but a path that exists nowhere is ENOENT.
+                    return match self.stack_resolve_pass(mem, dirfd, path, false, 1) {
+                        Ok(mut ps) => SysResult::Blocking(BlockingOp::LayerOp(LayerOp::Unlink {
+                            path: ps.pop().unwrap(),
+                            dir: flags & LINUX_AT_REMOVEDIR != 0,
+                        })),
+                        Err(r) => r,
                     };
-                    let guest = &p[..p.len() - 1];
-                    // Linux answers ENOENT for a path that exists nowhere; the stack's
-                    // unlink turns a lower-layer-only hit into a tombstone, so check first.
-                    let Some(stack) = self.stack() else {
-                        return SysResult::Value(errno(LINUX_ENOSYS));
-                    };
-                    if let Err(e) = stack.stat(guest, false) {
-                        return SysResult::Value(errno(e));
-                    }
-                    return SysResult::Blocking(BlockingOp::LayerOp(LayerOp::Unlink {
-                        path: guest.to_vec(),
-                        dir: flags & LINUX_AT_REMOVEDIR != 0,
-                    }));
                 }
                 let Some(dir) = self.host_dirfd(dirfd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
@@ -2375,15 +2419,13 @@ impl Process {
                         Ok(p) => p,
                         Err(e) => return SysResult::Value(errno(e)),
                     };
-                    let mut pbuf = [0u8; PATH_BUF];
-                    let p = match self.stack_path(mem, dirfd, path, false, &mut pbuf) {
-                        Ok(p) => p,
-                        Err(e) => return SysResult::Value(errno(e)),
+                    return match self.stack_resolve_pass(mem, dirfd, path, false, 1) {
+                        Ok(mut ps) => SysResult::Blocking(BlockingOp::LayerOp(LayerOp::Symlink {
+                            target: target[..target.len() - 1].to_vec(),
+                            path: ps.pop().unwrap(),
+                        })),
+                        Err(r) => r,
                     };
-                    return SysResult::Blocking(BlockingOp::LayerOp(LayerOp::Symlink {
-                        target: target[..target.len() - 1].to_vec(),
-                        path: p[..p.len() - 1].to_vec(),
-                    }));
                 }
                 let Some(dir) = self.host_dirfd(dirfd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
@@ -2412,20 +2454,17 @@ impl Process {
                         return SysResult::Value(errno(LINUX_EINVAL));
                     }
                     let follow = flags & LINUX_AT_SYMLINK_FOLLOW != 0;
-                    let mut obuf = [0u8; PATH_BUF];
-                    let old = match self.stack_path(mem, olddirfd, oldpath, follow, &mut obuf) {
-                        Ok(p) => p,
-                        Err(e) => return SysResult::Value(errno(e)),
+                    return match self.stack_resolve_pass2(
+                        mem,
+                        (olddirfd, oldpath, follow),
+                        (newdirfd, newpath, false),
+                    ) {
+                        Ok((old, new)) => SysResult::Blocking(BlockingOp::LayerOp(LayerOp::Link {
+                            old,
+                            new,
+                        })),
+                        Err(r) => r,
                     };
-                    let mut nbuf = [0u8; PATH_BUF];
-                    let new = match self.stack_path(mem, newdirfd, newpath, false, &mut nbuf) {
-                        Ok(p) => p,
-                        Err(e) => return SysResult::Value(errno(e)),
-                    };
-                    return SysResult::Blocking(BlockingOp::LayerOp(LayerOp::Link {
-                        old: old[..old.len() - 1].to_vec(),
-                        new: new[..new.len() - 1].to_vec(),
-                    }));
                 }
                 let (Some(olddir), Some(newdir)) =
                     (self.host_dirfd(olddirfd), self.host_dirfd(newdirfd))
@@ -2462,29 +2501,20 @@ impl Process {
                     return SysResult::Value(errno(LINUX_ENOSYS));
                 }
                 if self.stack().is_some() {
-                    let mut obuf = [0u8; PATH_BUF];
-                    let old = match self.stack_path(mem, olddirfd, oldpath, false, &mut obuf) {
-                        Ok(p) => p,
-                        Err(e) => return SysResult::Value(errno(e)),
+                    // The `RENAME_NOREPLACE` existence check moved into the op's `perform`,
+                    // next to the rename (see `LayerOp::Rename`).
+                    return match self.stack_resolve_pass2(
+                        mem,
+                        (olddirfd, oldpath, false),
+                        (newdirfd, newpath, false),
+                    ) {
+                        Ok((old, new)) => SysResult::Blocking(BlockingOp::LayerOp(LayerOp::Rename {
+                            old,
+                            new,
+                            noreplace: flags & LINUX_RENAME_NOREPLACE != 0,
+                        })),
+                        Err(r) => r,
                     };
-                    let mut nbuf = [0u8; PATH_BUF];
-                    let new = match self.stack_path(mem, newdirfd, newpath, false, &mut nbuf) {
-                        Ok(p) => p,
-                        Err(e) => return SysResult::Value(errno(e)),
-                    };
-                    // `RENAME_NOREPLACE` is a check followed by a plain rename: the window between
-                    // them is not atomic, but nothing else in cold is either.
-                    if flags & LINUX_RENAME_NOREPLACE != 0 {
-                        if let Some(stack) = self.stack() {
-                            if stack.stat(&new[..new.len() - 1], false).is_ok() {
-                                return SysResult::Value(errno(LINUX_EEXIST));
-                            }
-                        }
-                    }
-                    return SysResult::Blocking(BlockingOp::LayerOp(LayerOp::Rename {
-                        old: old[..old.len() - 1].to_vec(),
-                        new: new[..new.len() - 1].to_vec(),
-                    }));
                 }
                 let (Some(olddir), Some(newdir)) =
                     (self.host_dirfd(olddirfd), self.host_dirfd(newdirfd))
@@ -2519,26 +2549,26 @@ impl Process {
                     return SysResult::Value(errno(LINUX_EINVAL));
                 }
                 if self.stack().is_some() {
-                    let mut buf = [0u8; PATH_BUF];
-                    let p = match self.stack_path(mem, dirfd, path, true, &mut buf) {
-                        Ok(p) => p,
-                        Err(e) => return SysResult::Value(errno(e)),
-                    };
-                    let Some(stack) = self.stack() else {
-                        return SysResult::Value(errno(LINUX_ENOSYS));
-                    };
-                    return match stack.stat(&p[..p.len() - 1], true) {
-                        Ok(st) => {
-                            // The layers carry the host's ids, and cold reports the host's own
-                            // identity, so the owner's permission bits decide; X_OK is the only
-                            // mode bit cold checks.
-                            if mode & LINUX_X_OK != 0 && st.mode & 0o111u32 == 0 {
-                                SysResult::Value(errno(LINUX_EACCES))
-                            } else {
-                                SysResult::Value(0)
-                            }
-                        }
-                        Err(e) => SysResult::Value(errno(e)),
+                    // The stat goes through the staged passes (a layer stat allocates);
+                    // the X_OK check below runs on the staged stat, inline.
+                    if let Some(LayerStage::Stat(st)) =
+                        take_layer_stage_if(|s| matches!(s, LayerStage::Stat(_)))
+                    {
+                        // The layers carry the host's ids, and cold reports the host's own
+                        // identity, so the owner's permission bits decide; X_OK is the only
+                        // mode bit cold checks.
+                        return if mode & LINUX_X_OK != 0 && st.mode & EXEC_MODE_MASK == 0 {
+                            SysResult::Value(errno(LINUX_EACCES))
+                        } else {
+                            SysResult::Value(0)
+                        };
+                    }
+                    return match self.stack_resolve_pass(mem, dirfd, path, true, 1) {
+                        Ok(mut ps) => SysResult::Blocking(BlockingOp::LayerStatPath {
+                            path: ps.pop().unwrap(),
+                            follow_last: true,
+                        }),
+                        Err(r) => r,
                     };
                 }
                 let Some(dir) = self.host_dirfd(dirfd) else {
@@ -2556,15 +2586,13 @@ impl Process {
             }
             LINUX_SYS_CHDIR => {
                 if self.stack().is_some() {
-                    // `chdir` takes one argument: the path, resolved against the cwd.
-                    let mut buf = [0u8; PATH_BUF];
-                    let p = match self.stack_path(mem, AT_FDCWD as u64, a[0], true, &mut buf) {
-                        Ok(p) => p,
-                        Err(e) => return SysResult::Value(errno(e)),
-                    };
-                    return match self.stack_chdir(p) {
-                        Ok(()) => SysResult::Value(0),
-                        Err(e) => SysResult::Value(errno(e)),
+                    // `chdir` takes one argument: the path, resolved against the cwd; the
+                    // directory check and cwd update happen in the op's `perform`.
+                    return match self.stack_resolve_pass(mem, AT_FDCWD as u64, a[0], true, 1) {
+                        Ok(mut ps) => SysResult::Blocking(BlockingOp::LayerOp(LayerOp::Chdir {
+                            path: ps.pop().unwrap(),
+                        })),
+                        Err(r) => r,
                     };
                 }
                 let mut buf = [0u8; PATH_BUF];
@@ -2583,13 +2611,11 @@ impl Process {
                     // a host fd in a stack view does not, so it is refused as in the other
                     // isolated modes.
                     return match self.fd_entry(a[0]) {
-                        Some(Fd::Layer { path, .. }) => {
-                            let path = path.clone();
-                            match self.stack_chdir(&path) {
-                                Ok(()) => SysResult::Value(0),
-                                Err(e) => SysResult::Value(errno(e)),
-                            }
-                        }
+                        // The fd's stored path is already resolved; the directory check and
+                        // cwd update happen in the op's `perform`.
+                        Some(Fd::Layer { path, .. }) => SysResult::Blocking(BlockingOp::LayerOp(
+                            LayerOp::Chdir { path: path.clone() },
+                        )),
                         _ => SysResult::Value(errno(LINUX_ENOSYS)),
                     };
                 }
@@ -2625,15 +2651,13 @@ impl Process {
             LINUX_SYS_FCHMODAT => {
                 let (dirfd, path, mode) = (a[0], a[1], a[2]);
                 if self.stack().is_some() {
-                    let mut buf = [0u8; PATH_BUF];
-                    let p = match self.stack_path(mem, dirfd, path, true, &mut buf) {
-                        Ok(p) => p,
-                        Err(e) => return SysResult::Value(errno(e)),
+                    return match self.stack_resolve_pass(mem, dirfd, path, true, 1) {
+                        Ok(mut ps) => SysResult::Blocking(BlockingOp::LayerOp(LayerOp::SetAttr {
+                            path: ps.pop().unwrap(),
+                            attr: SetAttr { mode: Some(mode as u32), ..SetAttr::default() },
+                        })),
+                        Err(r) => r,
                     };
-                    return SysResult::Blocking(BlockingOp::LayerOp(LayerOp::SetAttr {
-                        path: p[..p.len() - 1].to_vec(),
-                        attr: SetAttr { mode: Some(mode as u32), ..SetAttr::default() },
-                    }));
                 }
                 let Some(dir) = self.host_dirfd(dirfd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
@@ -2675,19 +2699,23 @@ impl Process {
                     if host_at_flag(flags, LINUX_AT_SYMLINK_NOFOLLOW, 0).is_err() {
                         return SysResult::Value(errno(LINUX_EINVAL));
                     }
-                    let mut buf = [0u8; PATH_BUF];
-                    let p = match self.stack_path(mem, dirfd, path, flags & LINUX_AT_SYMLINK_NOFOLLOW == 0, &mut buf) {
-                        Ok(p) => p,
-                        Err(e) => return SysResult::Value(errno(e)),
+                    return match self.stack_resolve_pass(
+                        mem,
+                        dirfd,
+                        path,
+                        flags & LINUX_AT_SYMLINK_NOFOLLOW == 0,
+                        1,
+                    ) {
+                        Ok(mut ps) => SysResult::Blocking(BlockingOp::LayerOp(LayerOp::SetAttr {
+                            path: ps.pop().unwrap(),
+                            attr: SetAttr {
+                                uid: (uid as i64 != -1).then_some(uid as u32),
+                                gid: (gid as i64 != -1).then_some(gid as u32),
+                                ..SetAttr::default()
+                            },
+                        })),
+                        Err(r) => r,
                     };
-                    return SysResult::Blocking(BlockingOp::LayerOp(LayerOp::SetAttr {
-                        path: p[..p.len() - 1].to_vec(),
-                        attr: SetAttr {
-                            uid: (uid as i64 != -1).then_some(uid as u32),
-                            gid: (gid as i64 != -1).then_some(gid as u32),
-                            ..SetAttr::default()
-                        },
-                    }));
                 }
                 let Some(dir) = self.host_dirfd(dirfd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
@@ -2712,11 +2740,6 @@ impl Process {
                     if host_at_flag(flags, LINUX_AT_SYMLINK_NOFOLLOW, 0).is_err() {
                         return SysResult::Value(errno(LINUX_EINVAL));
                     }
-                    let mut buf = [0u8; PATH_BUF];
-                    let p = match self.stack_path(mem, dirfd, path, flags & LINUX_AT_SYMLINK_NOFOLLOW == 0, &mut buf) {
-                        Ok(p) => p,
-                        Err(e) => return SysResult::Value(errno(e)),
-                    };
                     // A null `times` means "both to now"; the sentinels are Linux's
                     // `UTIME_NOW`/`UTIME_OMIT`, and `None` in the attr means "leave unchanged".
                     let now = match host_clock(HOST_REALTIME) {
@@ -2744,10 +2767,19 @@ impl Process {
                             };
                         }
                     }
-                    return SysResult::Blocking(BlockingOp::LayerOp(LayerOp::SetAttr {
-                        path: p[..p.len() - 1].to_vec(),
-                        attr,
-                    }));
+                    return match self.stack_resolve_pass(
+                        mem,
+                        dirfd,
+                        path,
+                        flags & LINUX_AT_SYMLINK_NOFOLLOW == 0,
+                        1,
+                    ) {
+                        Ok(mut ps) => SysResult::Blocking(BlockingOp::LayerOp(LayerOp::SetAttr {
+                            path: ps.pop().unwrap(),
+                            attr,
+                        })),
+                        Err(r) => r,
+                    };
                 }
                 let Some(dir) = self.host_dirfd(dirfd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
@@ -2811,12 +2843,19 @@ impl Process {
                 let (path, buf) = (a[0], a[1]);
                 if self.stack().is_some() {
                     // The stack has no host path; the layers expose no fs geometry, so the
-                    // answer is the synthetic one (see `write_layer_statfs`).
-                    let mut pbuf = [0u8; PATH_BUF];
-                    if let Err(e) = self.stack_path(mem, AT_FDCWD as u64, path, true, &mut pbuf) {
-                        return SysResult::Value(errno(e));
+                    // answer is the synthetic one (see `write_layer_statfs`) — but the path is
+                    // still resolved+stat'd through the staged passes first, so a missing path
+                    // is ENOENT rather than a synthetic answer.
+                    if take_layer_stage_if(|s| matches!(s, LayerStage::Stat(_))).is_some() {
+                        return write_layer_statfs(mem, buf);
                     }
-                    return write_layer_statfs(mem, buf);
+                    return match self.stack_resolve_pass(mem, AT_FDCWD as u64, path, true, 1) {
+                        Ok(mut ps) => SysResult::Blocking(BlockingOp::LayerStatPath {
+                            path: ps.pop().unwrap(),
+                            follow_last: true,
+                        }),
+                        Err(r) => r,
+                    };
                 }
                 let mut pbuf = [0u8; PATH_BUF];
                 let path = match guest_path(self.fs(), mem, path, true, &mut pbuf) {
@@ -3540,27 +3579,23 @@ impl Process {
                     return SysResult::Value(errno(LINUX_EINVAL));
                 }
                 if self.stack().is_some() {
-                    let mut pbuf = [0u8; PATH_BUF];
-                    // Borrowed, not copied out: `readlinkat` runs here under the lock, and the
-                    // stack's `readlink` probe allocates nothing (SIGTRAP rule).
-                    let p = match self.stack_path(mem, dirfd, path, false, &mut pbuf) {
-                        Ok(p) => p,
-                        Err(e) => return SysResult::Value(errno(e)),
-                    };
-                    let Some(stack) = self.stack() else {
-                        return SysResult::Value(errno(LINUX_ENOSYS));
-                    };
-                    let mut out = [0u8; GUEST_PATH_MAX];
-                    let cap = (len as usize).min(GUEST_PATH_MAX);
-                    return match stack.readlink(&p[..p.len() - 1], &mut out[..cap]) {
-                        Ok(n) => {
-                            if mem.copy_to(buf, &out[..n]).is_err() {
-                                SysResult::Value(errno(LINUX_EFAULT))
-                            } else {
-                                SysResult::Value(n as u64)
-                            }
-                        }
-                        Err(e) => SysResult::Value(errno(e)),
+                    // Resolve and readlink both leave the handler (a 9p readlink is a round
+                    // trip); the staged target is copied into the guest inline, capped at the
+                    // guest's length like Linux truncates to `bufsiz`.
+                    if let Some(LayerStage::Link(target)) =
+                        take_layer_stage_if(|s| matches!(s, LayerStage::Link(_)))
+                    {
+                        let n = (len as usize).min(target.len());
+                        return match mem.copy_to(buf, &target[..n]) {
+                            Ok(()) => SysResult::Value(n as u64),
+                            Err(_) => SysResult::Value(errno(LINUX_EFAULT)),
+                        };
+                    }
+                    return match self.stack_resolve_pass(mem, dirfd, path, false, 1) {
+                        Ok(mut ps) => SysResult::Blocking(BlockingOp::LayerReadlink {
+                            path: ps.pop().unwrap(),
+                        }),
+                        Err(r) => r,
                     };
                 }
                 let Some(host_dir) = self.host_dirfd(dirfd) else {

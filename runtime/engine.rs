@@ -35,30 +35,39 @@ pub(crate) trait Engine {
 
 /// Translate one syscall and do whatever it needs. No lock is held across a blocking host call.
 pub(crate) fn drive<E: Engine>(engine: &mut E, nr: u64, a: [u64; 6]) -> Resume {
-    // Bound first: a temporary in a `match` scrutinee lives for the whole match, which would hold
-    // the lock across the `Sigreturn` arm.
-    let result =
-        with_thread(|thread| engine.with_mem(|mem| runtime().translate(thread, nr, a, mem)));
-    match result {
-        SysResult::Value(v) => Resume::Continue(v),
-        // The borrow from `translate` is gone and `perform` runs without it: a blocking
-        // op must not hold guest memory, or no other guest thread can make progress.
-        SysResult::Blocking(mut op) => {
-            let out = op.perform();
-            Resume::Continue(engine.with_mem(|mem| commit(out, mem)))
-        }
-        SysResult::Exec(op) => Resume::Continue(engine.exec(op)),
-        SysResult::Exit(code) => Resume::Exit(code),
-        SysResult::ExitProcess(code) => Resume::ExitProcess(code),
-        SysResult::Sigreturn => {
-            if engine.sigreturn() {
-                Resume::Resumed
-            } else {
-                Resume::Continue(errno(LINUX_ENOSYS))
+    loop {
+        // Bound first: a temporary in a `match` scrutinee lives for the whole match, which would hold
+        // the lock across the `Sigreturn` arm.
+        let result =
+            with_thread(|thread| engine.with_mem(|mem| runtime().translate(thread, nr, a, mem)));
+        match result {
+            SysResult::Value(v) => return Resume::Continue(v),
+            // The borrow from `translate` is gone and `perform` runs without it: a blocking
+            // op must not hold guest memory, or no other guest thread can make progress.
+            SysResult::Blocking(mut op) => {
+                let out = op.perform();
+                // A Stack-mode layer call (resolve/stat/readlink/exec-image) stages its result
+                // instead of answering: re-enter `translate`, which consumes the stage. The
+                // layer work itself ran in `perform`, with no lock held.
+                if let Outcome::Stage(stage) = out {
+                    set_layer_stage(Some(stage));
+                    continue;
+                }
+                return Resume::Continue(engine.with_mem(|mem| commit(out, mem)));
             }
+            SysResult::Exec(op) => return Resume::Continue(engine.exec(op)),
+            SysResult::Exit(code) => return Resume::Exit(code),
+            SysResult::ExitProcess(code) => return Resume::ExitProcess(code),
+            SysResult::Sigreturn => {
+                return if engine.sigreturn() {
+                    Resume::Resumed
+                } else {
+                    Resume::Continue(errno(LINUX_ENOSYS))
+                }
+            }
+            SysResult::Clone(op) => return Resume::Continue(engine.clone_thread(op)),
+            SysResult::Fork => return Resume::Continue(engine.fork()),
         }
-        SysResult::Clone(op) => Resume::Continue(engine.clone_thread(op)),
-        SysResult::Fork => Resume::Continue(engine.fork()),
     }
 }
 
