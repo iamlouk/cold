@@ -556,7 +556,7 @@ fn clone3_refuses_a_stack_that_wraps() {
 }
 
 /// The trap immediate names the destination register, so the decoder has to
-/// agree with `patch_thread_pointer` about which immediates exist, and none
+/// agree with `patch_code` about which immediates exist, and none
 /// of them may collide with another trap's range.
 ///
 /// `rt == 31` is `xzr`, which the patcher turns into a `nop` instead of a

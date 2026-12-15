@@ -1697,7 +1697,7 @@ pub(crate) fn patch_and_seal(
     if arch != ArchKind::AArch64 {
         return Ok(None);
     }
-    // One slice borrow for all three passes over the group.
+    // One slice borrow for both passes over the group.
     let imgs = &images[group];
     check_seal_ranges(imgs, mem)?;
     let mut patched = 0;
@@ -1708,8 +1708,9 @@ pub(crate) fn patch_and_seal(
                 let seg = img.addr(p.vaddr);
                 // Still writable here: the seal below happens after the patch.
                 let code = mem.bytes_mut(seg, p.filesz as usize)?;
-                patched += aarch64::patch_syscalls(code);
-                tp_patched += aarch64::patch_thread_pointer(code);
+                let (s, t) = aarch64::patch_code(code);
+                patched += s;
+                tp_patched += t;
             }
         }
     }

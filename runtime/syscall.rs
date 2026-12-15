@@ -2062,6 +2062,10 @@ impl Process {
                 };
                 // Copied out here, under the lock, so `perform` needs no guest memory: holding the
                 // registry across a write to a full pipe would stall others.
+                // TODO(perf): on host-mapped backends (HostMem, HVF's identity window) the guest
+                // buffer *is* host memory, so the copy could be skipped with pinning against a
+                // concurrent munmap — measured 1 MiB write at 17.6 µs/call vs 0.59 µs host
+                // (r10 perf report #3).
                 let data = match mem.bytes(buf, count as usize) {
                     Ok(src) => src.to_vec(),
                     Err(_) => return SysResult::Value(errno(LINUX_EFAULT)),
@@ -2110,6 +2114,9 @@ impl Process {
                 let (fd, buf, count) = (a[0], a[1], a[2]);
                 // Validated now, so a bad pointer is `EFAULT` *before* the host call: consuming
                 // bytes and then failing to deliver them would lose them.
+                // TODO(perf): the read still bounces through a `vec![0; len]` in `perform` +
+                // copy-back in `commit`; zero-copy on host-mapped backends would roughly double
+                // read throughput (r10 perf report #3: 14.5 vs 29.1 GB/s host).
                 if mem.bytes(buf, count as usize).is_err() {
                     return SysResult::Value(errno(LINUX_EFAULT));
                 }

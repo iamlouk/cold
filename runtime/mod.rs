@@ -2487,6 +2487,10 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
         Some(Trap::Syscall) => {
             // A syscall. It is translated in ordinary context, on a cold stack, so `fork` and
             // `pthread_create` are legal there.
+            // TODO(perf): pure-`Value` syscalls could be answered inline here (like the
+            // Dlfcn/TpRead arms already are) instead of paying the trampoline round trip —
+            // measured native getpid 3.2 µs vs 1.6 µs for an inline arm (r10 perf report
+            // #1); blocking ops must stay on the trampoline.
             if !sys::tramp_enter(uc, syscall_trampoline as extern "C" fn() -> ! as usize) {
                 sys::write_str(2, "error: syscall trampolines nested too deep\n");
                 sys::jump_out(EXIT_GUEST_TRAP);
