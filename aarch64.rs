@@ -204,12 +204,22 @@ fn patch_word(word: u32) -> Option<(u32, bool)> {
     let rt = word & 0x1f;
     match word & 0xffff_ffe0 {
         // `rt == 31` is `xzr`: there is no slot to fill, so both become a `nop`.
-        AARCH64_MRS_TPIDR_EL0 => {
-            Some((if rt == 31 { AARCH64_NOP } else { brk(BRK_TPIDR + rt as u16) }, true))
-        }
-        AARCH64_MSR_TPIDR_EL0 => {
-            Some((if rt == 31 { AARCH64_NOP } else { brk(BRK_TPIDR_SET + rt as u16) }, true))
-        }
+        AARCH64_MRS_TPIDR_EL0 => Some((
+            if rt == 31 {
+                AARCH64_NOP
+            } else {
+                brk(BRK_TPIDR + rt as u16)
+            },
+            true,
+        )),
+        AARCH64_MSR_TPIDR_EL0 => Some((
+            if rt == 31 {
+                AARCH64_NOP
+            } else {
+                brk(BRK_TPIDR_SET + rt as u16)
+            },
+            true,
+        )),
         _ => None,
     }
 }
@@ -288,7 +298,11 @@ pub fn patch_pthread_self(code: &mut [u8]) -> usize {
     let mut off = 0usize;
     while off + 2 * INSN_SIZE <= code.len() {
         let w0 = u32::from_le_bytes(code[off..off + INSN_SIZE].try_into().unwrap());
-        let w1 = u32::from_le_bytes(code[off + INSN_SIZE..off + 2 * INSN_SIZE].try_into().unwrap());
+        let w1 = u32::from_le_bytes(
+            code[off + INSN_SIZE..off + 2 * INSN_SIZE]
+                .try_into()
+                .unwrap(),
+        );
         // `mrs x0, tpidr_el0` followed by `sub x0, x0, #imm` (any imm): the sub is
         // the struct-pthread offset and must go.
         if w0 == AARCH64_MRS_TPIDR_EL0 && w1 & 0xFFE0_0000 == 0xD100_0000 {
@@ -412,7 +426,11 @@ mod tests {
     /// Where does `ldr x<rt>, [pc, #imm]` at word `i` actually load from?
     fn ldr_target(stub: &[u8], i: usize) -> usize {
         let w = word(stub, i);
-        assert_eq!(w & 0xff00_0000, 0x5800_0000, "word {i} is not an ldr literal");
+        assert_eq!(
+            w & 0xff00_0000,
+            0x5800_0000,
+            "word {i} is not an ldr literal"
+        );
         let imm19 = ((w >> 5) & 0x7_ffff) as i64;
         let imm19 = (imm19 << 45) >> 45; // sign-extend from bit 18
         ((i * 4) as i64 + imm19 * 4) as usize
@@ -425,7 +443,10 @@ mod tests {
         let stub = entry_stub(entry, sp, &inits, None);
 
         // 5 setup words + 4 for (argc, argv, envp) + 2 per init, then 2 + n quads.
-        assert_eq!(stub.len(), (9 + 2 * inits.len()) * 4 + (2 + inits.len()) * 8);
+        assert_eq!(
+            stub.len(),
+            (9 + 2 * inits.len()) * 4 + (2 + inits.len()) * 8
+        );
 
         assert_eq!(word(&stub, 1), AARCH64_MOV_SP_X17);
         // Initialisers take (argc, argv, envp), read off the guest stack.
@@ -466,7 +487,10 @@ mod tests {
         let stub = entry_stub(entry, sp, &inits, Some(early));
 
         // 5 fixed + 3 early + 4 argv + 2 per init words, then 3 + n quads.
-        assert_eq!(stub.len(), (12 + 2 * inits.len()) * 4 + (3 + inits.len()) * 8);
+        assert_eq!(
+            stub.len(),
+            (12 + 2 * inits.len()) * 4 + (3 + inits.len()) * 8
+        );
 
         assert_eq!(word(&stub, 2), AARCH64_MOV_X0_ONE);
         assert_eq!(word(&stub, 4), AARCH64_BLR_X9);
@@ -543,7 +567,11 @@ mod tests {
     #[test]
     fn patch_code_rewrites_mrs_msr_into_traps() {
         let mut code = Vec::new();
-        for w in [AARCH64_MRS_TPIDR_EL0 | 8, AARCH64_MSR_TPIDR_EL0 | 9, 0xd65f_03c0] {
+        for w in [
+            AARCH64_MRS_TPIDR_EL0 | 8,
+            AARCH64_MSR_TPIDR_EL0 | 9,
+            0xd65f_03c0,
+        ] {
             code.extend_from_slice(&w.to_le_bytes());
         }
         assert_eq!(patch_code(&mut code), (0, 2));
@@ -684,7 +712,11 @@ mod tests {
         let stub = native_stub(shim);
         assert_eq!(stub.len(), NATIVE_STUB_WORDS);
         let bytes: Vec<u8> = stub.iter().flat_map(|w| w.to_le_bytes()).collect();
-        assert_eq!(ldr_target(&bytes, 0), 2 * INSN_SIZE, "the literal is after the code");
+        assert_eq!(
+            ldr_target(&bytes, 0),
+            2 * INSN_SIZE,
+            "the literal is after the code"
+        );
         assert_eq!(quad(&bytes, ldr_target(&bytes, 0)), shim);
         assert_eq!(stub[1], 0xD61F_0200, "br x16, not blr (which sets x30)");
     }

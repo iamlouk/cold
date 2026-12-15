@@ -41,8 +41,7 @@ impl Riscv64 {
                 r.rtype, r.p
             )
         })?;
-        let hi = hi20(delta)
-            .ok_or_else(|| format!("rv64: pcrel delta {delta:#x} overflows"))?;
+        let hi = hi20(delta).ok_or_else(|| format!("rv64: pcrel delta {delta:#x} overflows"))?;
         Ok(delta - (hi << 12))
     }
 }
@@ -71,8 +70,7 @@ impl Arch for Riscv64 {
         0
     }
     fn paired_high(&self, rtype: u32) -> Option<u32> {
-        matches!(rtype, R_RISCV_PCREL_LO12_I | R_RISCV_PCREL_LO12_S)
-            .then_some(R_RISCV_PCREL_HI20)
+        matches!(rtype, R_RISCV_PCREL_LO12_I | R_RISCV_PCREL_LO12_S).then_some(R_RISCV_PCREL_HI20)
     }
     fn apply(&self, r: &Reloc, image: &mut [u8]) -> Result<(), String> {
         let sa = r.s.wrapping_add(r.addend as u64);
@@ -80,8 +78,8 @@ impl Arch for Riscv64 {
         match r.rtype {
             R_RISCV_64 => write_u64(image, r.p, sa),
             R_RISCV_PCREL_HI20 => {
-                let hi = hi20(delta)
-                    .ok_or_else(|| format!("pcrel_hi20 out of range: {delta:#x}"))?;
+                let hi =
+                    hi20(delta).ok_or_else(|| format!("pcrel_hi20 out of range: {delta:#x}"))?;
                 if !(-(1 << 19)..(1 << 19)).contains(&hi) {
                     return Err(format!("pcrel_hi20 out of range: {hi:#x}"));
                 }
@@ -103,8 +101,7 @@ impl Arch for Riscv64 {
             }
             R_RISCV_CALL | R_RISCV_CALL_PLT => {
                 // auipc at `place`, jalr at place+4.
-                let hi = hi20(delta)
-                    .ok_or_else(|| format!("call out of range: {delta:#x}"))?;
+                let hi = hi20(delta).ok_or_else(|| format!("call out of range: {delta:#x}"))?;
                 if !(-(1 << 19)..(1 << 19)).contains(&hi) {
                     return Err(format!("call out of range: {hi:#x}"));
                 }
@@ -113,14 +110,21 @@ impl Arch for Riscv64 {
                     return Err(format!("call lo12 out of range: {lo:#x}"));
                 }
                 let auipc = read_u32(image, r.p)?;
-                write_u32(image, r.p, (auipc & 0xfff) | (((hi as u32) & 0xf_ffff) << 12))?;
+                write_u32(
+                    image,
+                    r.p,
+                    (auipc & 0xfff) | (((hi as u32) & 0xf_ffff) << 12),
+                )?;
                 // `r.p + INSN_SIZE` is checked: `p` comes from the file via `r_offset`.
-                let jalr_at = r
-                    .p
-                    .checked_add(INSN_SIZE)
-                    .ok_or_else(|| format!("call place {:#x} overflows", r.p))?;
+                let jalr_at =
+                    r.p.checked_add(INSN_SIZE)
+                        .ok_or_else(|| format!("call place {:#x} overflows", r.p))?;
                 let jalr = read_u32(image, jalr_at)?;
-                write_u32(image, jalr_at, (jalr & 0x000f_ffff) | (((lo as u32) & 0xfff) << 20))
+                write_u32(
+                    image,
+                    jalr_at,
+                    (jalr & 0x000f_ffff) | (((lo as u32) & 0xfff) << 20),
+                )
             }
             // Relaxation hints, not relocations: a non-relaxing linker must ignore both.
             R_RISCV_ALIGN | R_RISCV_RELAX => Ok(()),
@@ -154,7 +158,13 @@ mod tests {
     }
 
     fn reloc(rtype: u32, s: u64, addend: i64, p: u64, paired: Option<i64>) -> Reloc {
-        Reloc { rtype, s, addend, p, paired }
+        Reloc {
+            rtype,
+            s,
+            addend,
+            p,
+            paired,
+        }
     }
 
     /// `sd a0, 0(sp)` and `ld a0, 0(sp)`: same operands, so clobbering the opcode swaps them.
@@ -165,7 +175,10 @@ mod tests {
     #[test]
     fn low12_goes_negative_when_the_high_half_rounds_up() {
         let a = Riscv64;
-        let lo = |delta| a.low12(&reloc(R_RISCV_PCREL_LO12_I, 0, 0, 0, Some(delta))).unwrap();
+        let lo = |delta| {
+            a.low12(&reloc(R_RISCV_PCREL_LO12_I, 0, 0, 0, Some(delta)))
+                .unwrap()
+        };
         assert_eq!(lo(0x7ff), 0x7ff);
         assert_eq!(lo(0x801), -0x7ff);
         assert_eq!(lo(0x1000), 0);
@@ -175,7 +188,9 @@ mod tests {
     /// A low half with no high half is a malformed object, not a zero.
     #[test]
     fn low12_without_a_pair_is_an_error() {
-        let e = Riscv64.low12(&reloc(R_RISCV_PCREL_LO12_I, 0, 0, 0, None)).unwrap_err();
+        let e = Riscv64
+            .low12(&reloc(R_RISCV_PCREL_LO12_I, 0, 0, 0, None))
+            .unwrap_err();
         assert!(e.contains("no paired R_RISCV_PCREL_HI20"), "{e}");
     }
 
@@ -219,13 +234,19 @@ mod tests {
         image.extend_from_slice(&0x0000_0097u32.to_le_bytes()); // auipc ra, 0
         image.extend_from_slice(&0x0000_80e7u32.to_le_bytes()); // jalr ra, 0(ra)
         let delta = 0x1234i64;
-        Riscv64.apply(&reloc(R_RISCV_CALL, delta as u64, 0, 0, None), &mut image).unwrap();
+        Riscv64
+            .apply(&reloc(R_RISCV_CALL, delta as u64, 0, 0, None), &mut image)
+            .unwrap();
         let auipc = u32::from_le_bytes(image[0..4].try_into().unwrap());
         let jalr = u32::from_le_bytes(image[4..8].try_into().unwrap());
         let hi = (auipc as i32) >> 12;
         assert_eq!(hi as i64 * 4096 + i_imm(jalr), delta);
         assert_eq!(auipc & 0xfff, 0x097, "auipc opcode and rd must survive");
-        assert_eq!(jalr & 0x000f_ffff, 0x0000_80e7 & 0x000f_ffff, "jalr operands must survive");
+        assert_eq!(
+            jalr & 0x000f_ffff,
+            0x0000_80e7 & 0x000f_ffff,
+            "jalr operands must survive"
+        );
     }
 
     /// The absolute 64-bit type is what a pointer in `.data` becomes; the addend is part of it.
@@ -245,21 +266,27 @@ mod tests {
     fn relaxation_hints_are_ignored() {
         let mut image = [0u8; 4];
         for rtype in [R_RISCV_ALIGN, R_RISCV_RELAX] {
-            Riscv64.apply(&reloc(rtype, 0, 0, 0, None), &mut image).unwrap();
+            Riscv64
+                .apply(&reloc(rtype, 0, 0, 0, None), &mut image)
+                .unwrap();
         }
         assert_eq!(image, [0u8; 4]);
     }
 
     #[test]
     fn an_unknown_relocation_type_is_an_error() {
-        let e = Riscv64.apply(&reloc(999, 0, 0, 0, None), &mut [0u8; 4]).unwrap_err();
+        let e = Riscv64
+            .apply(&reloc(999, 0, 0, 0, None), &mut [0u8; 4])
+            .unwrap_err();
         assert!(e.contains("unsupported relocation type 999"), "{e}");
     }
 
     /// A place past the end of the image is a malformed object, not a wild write.
     #[test]
     fn a_place_past_the_image_is_an_error() {
-        let e = Riscv64.apply(&reloc(R_RISCV_64, 0, 0, 0x100, None), &mut [0u8; 8]).unwrap_err();
+        let e = Riscv64
+            .apply(&reloc(R_RISCV_64, 0, 0, 0x100, None), &mut [0u8; 8])
+            .unwrap_err();
         assert!(e.contains("out of bounds"), "{e}");
     }
 
@@ -268,13 +295,22 @@ mod tests {
     #[test]
     fn a_call_at_the_top_of_the_address_space_is_an_error() {
         let e = Riscv64
-            .apply(&reloc(R_RISCV_CALL, 0, 0, u64::MAX - 3, None), &mut [0u8; 8])
+            .apply(
+                &reloc(R_RISCV_CALL, 0, 0, u64::MAX - 3, None),
+                &mut [0u8; 8],
+            )
             .unwrap_err();
-        assert!(e.contains("out of bounds") || e.contains("overflows"), "{e}");
+        assert!(
+            e.contains("out of bounds") || e.contains("overflows"),
+            "{e}"
+        );
         let e = Riscv64
             .apply(&reloc(R_RISCV_CALL, 0, 0, u64::MAX, None), &mut [0u8; 8])
             .unwrap_err();
-        assert!(e.contains("out of bounds") || e.contains("overflows"), "{e}");
+        assert!(
+            e.contains("out of bounds") || e.contains("overflows"),
+            "{e}"
+        );
     }
 
     /// `R_RISCV_CALL_PLT` has the same encoding as `R_RISCV_CALL`.
@@ -285,8 +321,12 @@ mod tests {
         a[0..4].copy_from_slice(&0x0000_0097u32.to_le_bytes()); // auipc ra, 0
         a[4..8].copy_from_slice(&0x0000_80e7u32.to_le_bytes()); // jalr ra, 0(ra)
         b.copy_from_slice(&a);
-        Riscv64.apply(&reloc(R_RISCV_CALL, 0x1234, 0, 0, None), &mut a).unwrap();
-        Riscv64.apply(&reloc(R_RISCV_CALL_PLT, 0x1234, 0, 0, None), &mut b).unwrap();
+        Riscv64
+            .apply(&reloc(R_RISCV_CALL, 0x1234, 0, 0, None), &mut a)
+            .unwrap();
+        Riscv64
+            .apply(&reloc(R_RISCV_CALL_PLT, 0x1234, 0, 0, None), &mut b)
+            .unwrap();
         assert_eq!(a, b);
     }
 }

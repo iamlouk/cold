@@ -396,7 +396,10 @@ pub struct Object<'a> {
 pub fn parse_object(buf: &[u8]) -> Result<Object<'_>, String> {
     let ehdr = parse_ehdr(buf)?;
     if ehdr.e_type != ET_REL {
-        return Err(format!("expected ET_REL object, got e_type={}", ehdr.e_type));
+        return Err(format!(
+            "expected ET_REL object, got e_type={}",
+            ehdr.e_type
+        ));
     }
     let shdrs = parse_shdrs(buf, ehdr.shoff, ehdr.shnum)?;
     let shstr = section_data(buf, &shdrs, ehdr.shstrndx as usize)?;
@@ -408,8 +411,7 @@ pub fn parse_object(buf: &[u8]) -> Result<Object<'_>, String> {
             str_at(shstr, sh.name_off)?
         };
         // A bogus alignment would overflow the layout arithmetic downstream.
-        if sh.addralign > MAX_SECTION_ALIGN
-            || (sh.addralign > 1 && !sh.addralign.is_power_of_two())
+        if sh.addralign > MAX_SECTION_ALIGN || (sh.addralign > 1 && !sh.addralign.is_power_of_two())
         {
             return Err(format!(
                 "section {i} ({name}): sh_addralign {:#x} is not a usable alignment \
@@ -506,7 +508,8 @@ fn section_data<'a>(buf: &'a [u8], shdrs: &[Shdr], idx: usize) -> Result<&'a [u8
     let end = off
         .checked_add(sh.size as usize)
         .ok_or("section size overflow")?;
-    buf.get(off..end).ok_or_else(|| "section data out of bounds".into())
+    buf.get(off..end)
+        .ok_or_else(|| "section data out of bounds".into())
 }
 
 pub fn serialize_ehdr(w: &mut Writer, e: &Ehdr) {
@@ -607,13 +610,25 @@ mod tests {
     #[test]
     fn parse_ehdr_refuses_a_truncated_header() {
         let mut w = Writer::new();
-        serialize_ehdr(&mut w, &Ehdr {
-            e_type: ET_DYN, machine: EM_AARCH64, entry: 0, phoff: 64, shoff: 0,
-            phnum: 1, shnum: 0, shstrndx: 0,
-        });
+        serialize_ehdr(
+            &mut w,
+            &Ehdr {
+                e_type: ET_DYN,
+                machine: EM_AARCH64,
+                entry: 0,
+                phoff: 64,
+                shoff: 0,
+                phnum: 1,
+                shnum: 0,
+                shstrndx: 0,
+            },
+        );
         assert!(parse_ehdr(&w.buf).is_ok());
         for cut in [0, 4, EI_NIDENT, EHDR_SIZE - 1] {
-            assert!(parse_ehdr(&w.buf[..cut]).is_err(), "{cut} bytes was accepted");
+            assert!(
+                parse_ehdr(&w.buf[..cut]).is_err(),
+                "{cut} bytes was accepted"
+            );
         }
         // The magic alone is not enough: the class and the byte order are checked
         // before anything is read at an offset. Mutate in place and restore, so
@@ -640,12 +655,23 @@ mod tests {
     #[test]
     fn ehdr_roundtrip() {
         let mut w = Writer::new();
-        serialize_ehdr(&mut w, &Ehdr {
-            e_type: ET_DYN, machine: EM_RISCV, entry: 0x1234, phoff: 64,
-            shoff: 0x200, phnum: 2, shnum: 3, shstrndx: 2,
-        });
+        serialize_ehdr(
+            &mut w,
+            &Ehdr {
+                e_type: ET_DYN,
+                machine: EM_RISCV,
+                entry: 0x1234,
+                phoff: 64,
+                shoff: 0x200,
+                phnum: 2,
+                shnum: 3,
+                shstrndx: 2,
+            },
+        );
         let e = parse_ehdr(&w.buf).unwrap();
-        assert_eq!((e.e_type, e.machine, e.entry, e.phoff, e.shoff, e.phnum, e.shnum, e.shstrndx),
-                   (ET_DYN, EM_RISCV, 0x1234, 64, 0x200, 2, 3, 2));
+        assert_eq!(
+            (e.e_type, e.machine, e.entry, e.phoff, e.shoff, e.phnum, e.shnum, e.shstrndx),
+            (ET_DYN, EM_RISCV, 0x1234, 64, 0x200, 2, 3, 2)
+        );
     }
 }

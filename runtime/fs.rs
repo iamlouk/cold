@@ -194,11 +194,19 @@ impl FsRoot {
                 }
                 out[..path.len()].copy_from_slice(path);
                 out[path.len()] = 0;
-                Ok(ResolvedPath { bytes: &out[..=path.len()] })
+                Ok(ResolvedPath {
+                    bytes: &out[..=path.len()],
+                })
             }
             FsMode::Chroot => {
-                let n =
-                    self.walk(path, &self.root, &self.cwd, self.root.len(), follow_last, out)?;
+                let n = self.walk(
+                    path,
+                    &self.root,
+                    &self.cwd,
+                    self.root.len(),
+                    follow_last,
+                    out,
+                )?;
                 Ok(ResolvedPath { bytes: &out[..=n] })
             }
             FsMode::Deny => {
@@ -223,9 +231,15 @@ impl FsRoot {
         follow_last: bool,
         out: &mut [u8],
     ) -> Result<usize, u64> {
-        walk(path, base, cwd, floor, follow_last, out, &mut |p, target| {
-            sys::readlink_at(sys::AT_FDCWD, p, target).map_err(linux_errno)
-        })
+        walk(
+            path,
+            base,
+            cwd,
+            floor,
+            follow_last,
+            out,
+            &mut |p, target| sys::readlink_at(sys::AT_FDCWD, p, target).map_err(linux_errno),
+        )
     }
 }
 
@@ -248,7 +262,11 @@ pub(crate) fn walk(
     out: &mut [u8],
     probe: SymlinkProbe<'_>,
 ) -> Result<usize, u64> {
-    let start = if path.first() == Some(&b'/') { base } else { cwd };
+    let start = if path.first() == Some(&b'/') {
+        base
+    } else {
+        cwd
+    };
     if start.len() + 1 > out.len() || path.len() > GUEST_PATH_MAX {
         return Err(LINUX_ENAMETOOLONG);
     }
@@ -411,7 +429,8 @@ fn under(path: &[u8], root: &[u8]) -> bool {
     if root == b"/" {
         return true;
     }
-    path.len() >= root.len() && &path[..root.len()] == root
+    path.len() >= root.len()
+        && &path[..root.len()] == root
         && (path.len() == root.len() || path[root.len()] == b'/')
 }
 
@@ -432,13 +451,22 @@ mod tests {
 
     #[test]
     fn passthrough_leaves_the_path_alone() {
-        assert_eq!(resolve(FsMode::Passthrough, "/r", "/r", "/etc/hosts").unwrap(), "/etc/hosts");
-        assert_eq!(resolve(FsMode::Passthrough, "/r", "/r", "rel").unwrap(), "rel");
+        assert_eq!(
+            resolve(FsMode::Passthrough, "/r", "/r", "/etc/hosts").unwrap(),
+            "/etc/hosts"
+        );
+        assert_eq!(
+            resolve(FsMode::Passthrough, "/r", "/r", "rel").unwrap(),
+            "rel"
+        );
     }
 
     #[test]
     fn chroot_re_roots_absolute_paths() {
-        assert_eq!(resolve(FsMode::Chroot, "/r", "/r", "/etc/hosts").unwrap(), "/r/etc/hosts");
+        assert_eq!(
+            resolve(FsMode::Chroot, "/r", "/r", "/etc/hosts").unwrap(),
+            "/r/etc/hosts"
+        );
         assert_eq!(resolve(FsMode::Chroot, "/r", "/r", "/").unwrap(), "/r");
         // An empty path resolves to the root itself, so `AT_EMPTY_PATH` ("the
         // descriptor itself") must be tested on the *raw* guest path, before resolve.
@@ -448,29 +476,56 @@ mod tests {
 
     #[test]
     fn chroot_resolves_relative_paths_against_the_guest_cwd() {
-        assert_eq!(resolve(FsMode::Chroot, "/r", "/r/a/b", "c").unwrap(), "/r/a/b/c");
-        assert_eq!(resolve(FsMode::Chroot, "/r", "/r/a/b", "../c").unwrap(), "/r/a/c");
+        assert_eq!(
+            resolve(FsMode::Chroot, "/r", "/r/a/b", "c").unwrap(),
+            "/r/a/b/c"
+        );
+        assert_eq!(
+            resolve(FsMode::Chroot, "/r", "/r/a/b", "../c").unwrap(),
+            "/r/a/c"
+        );
     }
 
     #[test]
     fn chroot_clamps_dotdot_at_the_root() {
-        assert_eq!(resolve(FsMode::Chroot, "/r", "/r", "../../../etc/hosts").unwrap(), "/r/etc/hosts");
-        assert_eq!(resolve(FsMode::Chroot, "/r", "/r/a", "../../..").unwrap(), "/r");
+        assert_eq!(
+            resolve(FsMode::Chroot, "/r", "/r", "../../../etc/hosts").unwrap(),
+            "/r/etc/hosts"
+        );
+        assert_eq!(
+            resolve(FsMode::Chroot, "/r", "/r/a", "../../..").unwrap(),
+            "/r"
+        );
     }
 
     #[test]
     fn chroot_collapses_repeated_and_trailing_slashes() {
-        assert_eq!(resolve(FsMode::Chroot, "/r", "/r", "//a///b/").unwrap(), "/r/a/b");
-        assert_eq!(resolve(FsMode::Chroot, "/r", "/r", "/./a/./b").unwrap(), "/r/a/b");
+        assert_eq!(
+            resolve(FsMode::Chroot, "/r", "/r", "//a///b/").unwrap(),
+            "/r/a/b"
+        );
+        assert_eq!(
+            resolve(FsMode::Chroot, "/r", "/r", "/./a/./b").unwrap(),
+            "/r/a/b"
+        );
     }
 
     #[test]
     fn deny_refuses_a_path_outside_the_root() {
         assert_eq!(resolve(FsMode::Deny, "/r", "/r", "/r/a").unwrap(), "/r/a");
-        assert_eq!(resolve(FsMode::Deny, "/r", "/r", "/etc/hosts"), Err(LINUX_EACCES));
+        assert_eq!(
+            resolve(FsMode::Deny, "/r", "/r", "/etc/hosts"),
+            Err(LINUX_EACCES)
+        );
         // A sibling whose name merely starts with the root's is not inside it.
-        assert_eq!(resolve(FsMode::Deny, "/r", "/r", "/rx/a"), Err(LINUX_EACCES));
-        assert_eq!(resolve(FsMode::Deny, "/r", "/r", "/r/../etc/hosts"), Err(LINUX_EACCES));
+        assert_eq!(
+            resolve(FsMode::Deny, "/r", "/r", "/rx/a"),
+            Err(LINUX_EACCES)
+        );
+        assert_eq!(
+            resolve(FsMode::Deny, "/r", "/r", "/r/../etc/hosts"),
+            Err(LINUX_EACCES)
+        );
     }
 
     #[test]
@@ -478,7 +533,10 @@ mod tests {
         assert_eq!(resolve(FsMode::Deny, "/r", "/r/a", "b").unwrap(), "/r/a/b");
         assert_eq!(resolve(FsMode::Deny, "/r", "/r/a", "../b").unwrap(), "/r/b");
         // `..` stops at the host's root, not the guest's, so this lands outside.
-        assert_eq!(resolve(FsMode::Deny, "/r", "/r/a", "../../etc"), Err(LINUX_EACCES));
+        assert_eq!(
+            resolve(FsMode::Deny, "/r", "/r/a", "../../etc"),
+            Err(LINUX_EACCES)
+        );
     }
 
     #[test]
@@ -546,7 +604,11 @@ mod tests {
     #[test]
     fn a_relative_root_is_made_absolute() {
         let fs = FsRoot::new(FsMode::Chroot, b"definitely-not-here-cold-test");
-        assert!(fs.root.starts_with(b"/"), "{}", String::from_utf8_lossy(&fs.root));
+        assert!(
+            fs.root.starts_with(b"/"),
+            "{}",
+            String::from_utf8_lossy(&fs.root)
+        );
     }
 
     #[test]

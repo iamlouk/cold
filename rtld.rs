@@ -158,7 +158,10 @@ pub(crate) fn install_tls_geometry(
         .fold(tls_glibc::MIN_ALIGN, u64::max);
     let end = tls_region_end(images, a);
     mem.write_u64(ro + tls_glibc::RTLD_GLOBAL_RO_PAGESIZE, PAGE_SIZE)?;
-    mem.write_u64(ro + tls_glibc::RTLD_GLOBAL_RO_TLS_STATIC_SIZE, align_up(end, align))?;
+    mem.write_u64(
+        ro + tls_glibc::RTLD_GLOBAL_RO_TLS_STATIC_SIZE,
+        align_up(end, align),
+    )?;
     mem.write_u64(ro + tls_glibc::RTLD_GLOBAL_RO_TLS_STATIC_ALIGN, align)?;
     Ok(())
 }
@@ -197,12 +200,36 @@ pub(crate) fn install_rtld_hooks(
     };
     let mut n = 0;
     for (from_ro, off, name) in [
-        (rtld_hooks::MALLOC_FROM_RTLD_GLOBAL_RO, rtld_hooks::CALLOC, "calloc"),
-        (rtld_hooks::MALLOC_FROM_RTLD_GLOBAL_RO, rtld_hooks::FREE, "free"),
-        (rtld_hooks::MALLOC_FROM_RTLD_GLOBAL_RO, rtld_hooks::MALLOC, "malloc"),
-        (rtld_hooks::MALLOC_FROM_RTLD_GLOBAL_RO, rtld_hooks::REALLOC, "realloc"),
-        (rtld_hooks::MUTEX_FROM_RTLD_GLOBAL_RO, rtld_hooks::LOCK, "pthread_mutex_lock"),
-        (rtld_hooks::MUTEX_FROM_RTLD_GLOBAL_RO, rtld_hooks::UNLOCK, "pthread_mutex_unlock"),
+        (
+            rtld_hooks::MALLOC_FROM_RTLD_GLOBAL_RO,
+            rtld_hooks::CALLOC,
+            "calloc",
+        ),
+        (
+            rtld_hooks::MALLOC_FROM_RTLD_GLOBAL_RO,
+            rtld_hooks::FREE,
+            "free",
+        ),
+        (
+            rtld_hooks::MALLOC_FROM_RTLD_GLOBAL_RO,
+            rtld_hooks::MALLOC,
+            "malloc",
+        ),
+        (
+            rtld_hooks::MALLOC_FROM_RTLD_GLOBAL_RO,
+            rtld_hooks::REALLOC,
+            "realloc",
+        ),
+        (
+            rtld_hooks::MUTEX_FROM_RTLD_GLOBAL_RO,
+            rtld_hooks::LOCK,
+            "pthread_mutex_lock",
+        ),
+        (
+            rtld_hooks::MUTEX_FROM_RTLD_GLOBAL_RO,
+            rtld_hooks::UNLOCK,
+            "pthread_mutex_unlock",
+        ),
     ] {
         let f = sym_addr(images, scope, name).ok_or_else(|| {
             format!("{name}: no image defines it, so ld.so's hook table would stay NULL")
@@ -264,7 +291,11 @@ pub(crate) fn call_libc_early_init(images: &[Image], scope: &Scope) -> Result<bo
 /// is a self-pointer, not a dtv, and a general-dynamic TLS access from the main thread
 /// would index it and fault. Needs the slotinfo table and rtld hooks, so it runs after
 /// `setup_rtld_global` and `install_rtld_hooks`. Guest code: native engine only.
-pub(crate) fn call_dl_allocate_tls(images: &[Image], scope: &Scope, tp: u64) -> Result<bool, String> {
+pub(crate) fn call_dl_allocate_tls(
+    images: &[Image],
+    scope: &Scope,
+    tp: u64,
+) -> Result<bool, String> {
     let Some(f) = sym_addr(images, scope, "_dl_allocate_tls") else {
         return Ok(false);
     };
@@ -356,7 +387,11 @@ pub(crate) fn setup_rtld_global(
     auxv: u64,
     mem: &mut dyn Mem,
 ) -> Result<RtldGlobal, String> {
-    let none = RtldGlobal { addr: 0, maps: vec![0; images.len()], slots: 0 };
+    let none = RtldGlobal {
+        addr: 0,
+        maps: vec![0; images.len()],
+        slots: 0,
+    };
     let Some(rtld_global) = sym_addr(images, scope, "_rtld_global") else {
         return Ok(none);
     };
@@ -441,10 +476,17 @@ pub(crate) fn setup_rtld_global(
     // stack's auxv, and cold plays ld.so, so it fills them itself.
     if let Some(ro) = rtld_global_ro(images, scope)? {
         mem.write_u64(ro + tls_glibc::DL_AUXV, auxv)?;
-        mem.write_u64(ro + tls_glibc::DL_MINSIGSTKSZ, crate::load::ARM64_MINSIGSTKSZ)?;
+        mem.write_u64(
+            ro + tls_glibc::DL_MINSIGSTKSZ,
+            crate::load::ARM64_MINSIGSTKSZ,
+        )?;
     }
     if let Some(p) = sym_addr(images, scope, "__libc_enable_secure") {
         mem.write_u32(p, 0)?;
     }
-    Ok(RtldGlobal { addr: rtld_global, maps, slots })
+    Ok(RtldGlobal {
+        addr: rtld_global,
+        maps,
+        slots,
+    })
 }

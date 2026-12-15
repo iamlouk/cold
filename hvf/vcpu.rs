@@ -85,7 +85,11 @@ fn mark_4k_el1(mem: &mut HvfMem, ttbr0: u64, addr: u64) -> Result<(), String> {
         let new_table = mem.alloc(page as usize)?;
         for k in 0..512u64 {
             let child_base = block_base + (k << (shift - 9));
-            let attrs = if shift - 9 == 12 { PAGE_ATTRS } else { BLOCK_ATTRS };
+            let attrs = if shift - 9 == 12 {
+                PAGE_ATTRS
+            } else {
+                BLOCK_ATTRS
+            };
             mem.write_u64(new_table + k * 8, child_base | attrs)?;
         }
         mem.write_u64(entry_addr, new_table | 0b11)?;
@@ -120,7 +124,10 @@ pub fn install_vector_page(mem: &mut HvfMem) -> Result<Vectors, String> {
     mem.copy_to(at, &insns)?;
     mem.protect_guest(at, page as usize, PROT_READ | PROT_EXEC)?;
 
-    Ok(Vectors { vbar: at, trampoline })
+    Ok(Vectors {
+        vbar: at,
+        trampoline,
+    })
 }
 
 /// `MAIR_EL1` attribute 0: Normal, Inner/Outer Write-Back, read/write allocate.
@@ -178,7 +185,9 @@ pub fn install_identity_map(mem: &mut HvfMem, el1_pages: &[u64]) -> Result<u64, 
             mem.write_u64(l2 + j * 8, l3 | 0b11)?;
             for k in 0..512u64 {
                 let page_base = mib_base + (k << 12);
-                let el1 = el1_pages.iter().any(|&p| p <= page_base && page_base < p + page);
+                let el1 = el1_pages
+                    .iter()
+                    .any(|&p| p <= page_base && page_base < p + page);
                 let attrs = if el1 { EL1_PAGE_ATTRS } else { PAGE_ATTRS };
                 mem.write_u64(l3 + k * 8, page_base | attrs)?;
             }
@@ -215,7 +224,10 @@ impl Vcpu {
 
     /// A placeholder for `mem::replace` during a fork rebuild.
     pub(crate) fn none() -> Self {
-        Self { vcpu: 0, exit: std::ptr::null_mut() }
+        Self {
+            vcpu: 0,
+            exit: std::ptr::null_mut(),
+        }
     }
 
     pub fn id(&self) -> hv_vcpu_t {
@@ -413,4 +425,3 @@ impl RegFile for HvfRegs {
         self.set_reg(xreg(i), v);
     }
 }
-

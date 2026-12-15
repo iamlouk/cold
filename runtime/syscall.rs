@@ -115,27 +115,33 @@ const HOST_REALTIME: i32 = sys::CLOCK_REALTIME;
 /// `CLOCK_MONOTONIC` collapse onto Darwin's `CLOCK_MONOTONIC`, which keeps `BOOTTIME >= MONOTONIC`
 /// true. `None` means no host equivalent.
 const CLOCK_MAP: [Option<i32>; 10] = [
-    Some(HOST_REALTIME),                    // CLOCK_REALTIME
-    Some(HOST_MONOTONIC),                   // CLOCK_MONOTONIC
-    Some(DARWIN_CLOCK_PROCESS_CPUTIME_ID),  // CLOCK_PROCESS_CPUTIME_ID
-    Some(DARWIN_CLOCK_THREAD_CPUTIME_ID),   // CLOCK_THREAD_CPUTIME_ID
-    Some(DARWIN_CLOCK_MONOTONIC_RAW),       // CLOCK_MONOTONIC_RAW
-    Some(HOST_REALTIME),                    // CLOCK_REALTIME_COARSE
-    Some(HOST_MONOTONIC),                   // CLOCK_MONOTONIC_COARSE
-    Some(HOST_MONOTONIC),                   // CLOCK_BOOTTIME
-    Some(HOST_REALTIME),                    // CLOCK_REALTIME_ALARM
-    Some(HOST_MONOTONIC),                   // CLOCK_BOOTTIME_ALARM
+    Some(HOST_REALTIME),                   // CLOCK_REALTIME
+    Some(HOST_MONOTONIC),                  // CLOCK_MONOTONIC
+    Some(DARWIN_CLOCK_PROCESS_CPUTIME_ID), // CLOCK_PROCESS_CPUTIME_ID
+    Some(DARWIN_CLOCK_THREAD_CPUTIME_ID),  // CLOCK_THREAD_CPUTIME_ID
+    Some(DARWIN_CLOCK_MONOTONIC_RAW),      // CLOCK_MONOTONIC_RAW
+    Some(HOST_REALTIME),                   // CLOCK_REALTIME_COARSE
+    Some(HOST_MONOTONIC),                  // CLOCK_MONOTONIC_COARSE
+    Some(HOST_MONOTONIC),                  // CLOCK_BOOTTIME
+    Some(HOST_REALTIME),                   // CLOCK_REALTIME_ALARM
+    Some(HOST_MONOTONIC),                  // CLOCK_BOOTTIME_ALARM
 ];
 
 /// The host clock for a guest `clockid`, or `None` for one cold cannot answer.
 pub(crate) fn darwin_clock(linux: u64) -> Option<i32> {
-    CLOCK_MAP.get(usize::try_from(linux).ok()?).copied().flatten()
+    CLOCK_MAP
+        .get(usize::try_from(linux).ok()?)
+        .copied()
+        .flatten()
 }
 
 /// Read a host clock. Raw `clock_gettime`, not `SystemTime`: this runs inside the SIGTRAP handler,
 /// where `SystemTime::now` is not async-signal-safe.
 fn host_clock(clock: i32) -> Result<sys::Timespec, u64> {
-    let mut ts = sys::Timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut ts = sys::Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     // SAFETY: `ts` is a live local of the layout `clock_gettime` writes.
     if unsafe { sys::clock_gettime(clock, &mut ts) } != 0 {
         return Err(errno(sys::last_errno() as u64));
@@ -157,7 +163,10 @@ fn patch_mapped_elf(mem: &mut dyn Mem, base: u64, len: usize) -> Result<(), u64>
     let Ok(phdrs) = parse_phdrs(head, ehdr.phoff, ehdr.phnum) else {
         return Ok(());
     };
-    for p in phdrs.iter().filter(|p| p.p_type == PT_LOAD && p.flags & PF_X != 0) {
+    for p in phdrs
+        .iter()
+        .filter(|p| p.p_type == PT_LOAD && p.flags & PF_X != 0)
+    {
         let start = base + p.vaddr;
         let seg = mem
             .bytes_mut(start, p.filesz as usize)
@@ -389,16 +398,16 @@ pub(crate) fn linux_open_flags(flags: i32) -> u64 {
 /// `NPROC` at 6 and `NOFILE` at 7, Darwin the other way round.
 fn darwin_rlimit(resource: u64) -> Option<i32> {
     Some(match resource {
-        0 => 0,  // CPU
-        1 => 1,  // FSIZE
-        2 => 2,  // DATA
-        3 => 3,  // STACK
-        4 => 4,  // CORE
-        5 => 5,  // RSS
-        6 => 7,  // NPROC
-        7 => 8,  // NOFILE
-        8 => 6,  // MEMLOCK
-        9 => 5,  // AS, which Darwin calls RSS
+        0 => 0, // CPU
+        1 => 1, // FSIZE
+        2 => 2, // DATA
+        3 => 3, // STACK
+        4 => 4, // CORE
+        5 => 5, // RSS
+        6 => 7, // NPROC
+        7 => 8, // NOFILE
+        8 => 6, // MEMLOCK
+        9 => 5, // AS, which Darwin calls RSS
         _ => return None,
     })
 }
@@ -434,7 +443,11 @@ pub(crate) fn host_at_flag(flags: u64, linux: u64, darwin: i32) -> Result<i32, u
 /// `poll`'s timeout is a plain `int` of milliseconds, not a `timespec` pointer like `ppoll`'s:
 /// negative waits forever (`-1` for the host `poll`), zero is a single non-blocking check.
 pub(crate) fn poll_timeout_ms(timeout: i32) -> i32 {
-    if timeout < 0 { -1 } else { timeout }
+    if timeout < 0 {
+        -1
+    } else {
+        timeout
+    }
 }
 
 /// Read a guest `struct timespec` as a duration from now.
@@ -823,7 +836,10 @@ pub(crate) fn gnu_dev_minor(dev: u64) -> u32 {
 pub(crate) fn write_statx(mem: &mut dyn Mem, addr: u64, st: &sys::DarwinStat) -> SysResult {
     let mut out = [0u8; STATX_SIZE];
     let mut put = |off: usize, bytes: &[u8]| out[off..off + bytes.len()].copy_from_slice(bytes);
-    put(STATX_OFF_MASK, &(STATX_BASIC_STATS | STATX_BTIME).to_le_bytes());
+    put(
+        STATX_OFF_MASK,
+        &(STATX_BASIC_STATS | STATX_BTIME).to_le_bytes(),
+    );
     put(STATX_OFF_BLKSIZE, &(st.st_blksize as u32).to_le_bytes());
     // `stx_attributes` stays zero: no STATX_ATTR_* bit is derivable from a Darwin `stat`.
     put(STATX_OFF_NLINK, &st.st_nlink.to_le_bytes());
@@ -842,10 +858,22 @@ pub(crate) fn write_statx(mem: &mut dyn Mem, addr: u64, st: &sys::DarwinStat) ->
         put(off, &ts.tv_sec.to_le_bytes());
         put(off + 8, &(ts.tv_nsec as u32).to_le_bytes());
     }
-    put(STATX_OFF_RDEV_MAJOR, &gnu_dev_major(st.st_rdev as u64).to_le_bytes());
-    put(STATX_OFF_RDEV_MINOR, &gnu_dev_minor(st.st_rdev as u64).to_le_bytes());
-    put(STATX_OFF_DEV_MAJOR, &gnu_dev_major(st.st_dev as u64).to_le_bytes());
-    put(STATX_OFF_DEV_MINOR, &gnu_dev_minor(st.st_dev as u64).to_le_bytes());
+    put(
+        STATX_OFF_RDEV_MAJOR,
+        &gnu_dev_major(st.st_rdev as u64).to_le_bytes(),
+    );
+    put(
+        STATX_OFF_RDEV_MINOR,
+        &gnu_dev_minor(st.st_rdev as u64).to_le_bytes(),
+    );
+    put(
+        STATX_OFF_DEV_MAJOR,
+        &gnu_dev_major(st.st_dev as u64).to_le_bytes(),
+    );
+    put(
+        STATX_OFF_DEV_MINOR,
+        &gnu_dev_minor(st.st_dev as u64).to_le_bytes(),
+    );
     match mem.copy_to(addr, &out) {
         Ok(()) => SysResult::Value(0),
         Err(_) => SysResult::Value(errno(LINUX_EFAULT)),
@@ -860,7 +888,10 @@ const LAYER_STAT_BLKSIZE: i32 = 4096;
 /// serialize, so the two views produce byte-identical `struct stat` layouts. Fields the layer
 /// does not carry (dev, block counts, birth time) are zero.
 pub(crate) fn darwin_stat_from_layer(st: &LayerStat) -> sys::DarwinStat {
-    let ts = |sec: i64| sys::Timespec { tv_sec: sec, tv_nsec: 0 };
+    let ts = |sec: i64| sys::Timespec {
+        tv_sec: sec,
+        tv_nsec: 0,
+    };
     sys::DarwinStat {
         st_dev: 0,
         st_mode: st.mode as u16,
@@ -948,15 +979,15 @@ pub(crate) const TERMIOS2_OFF_OSPEED: usize = 40;
 /// Bits with no counterpart on the other side are dropped: this is a read-only report, so a
 /// dropped bit loses information but cannot change the host's terminal.
 pub(crate) const TERMIOS_IFLAG_MAP: &[(u32, u64)] = &[
-    (0x1, 0x1),       // IGNBRK
-    (0x2, 0x2),       // BRKINT
-    (0x4, 0x4),       // IGNPAR
-    (0x8, 0x8),       // PARMRK
-    (0x10, 0x10),     // INPCK
-    (0x20, 0x20),     // ISTRIP
-    (0x40, 0x40),     // INLCR
-    (0x80, 0x80),     // IGNCR
-    (0x100, 0x100),   // ICRNL
+    (0x1, 0x1),     // IGNBRK
+    (0x2, 0x2),     // BRKINT
+    (0x4, 0x4),     // IGNPAR
+    (0x8, 0x8),     // PARMRK
+    (0x10, 0x10),   // INPCK
+    (0x20, 0x20),   // ISTRIP
+    (0x40, 0x40),   // INLCR
+    (0x80, 0x80),   // IGNCR
+    (0x100, 0x100), // ICRNL
     // No IUCLC: Darwin's 0x200 is IXON, and Linux's IUCLC has no Darwin bit.
     (0x400, 0x200),   // IXON
     (0x800, 0x800),   // IXANY
@@ -965,39 +996,39 @@ pub(crate) const TERMIOS_IFLAG_MAP: &[(u32, u64)] = &[
     (0x4000, 0x4000), // IUTF8
 ];
 pub(crate) const TERMIOS_OFLAG_MAP: &[(u32, u64)] = &[
-    (0x1, 0x1),     // OPOST
-    (0x4, 0x2),     // ONLCR
-    (0x8, 0x10),    // OCRNL
-    (0x10, 0x20),   // ONOCR
-    (0x20, 0x40),   // ONLRET
-    (0x40, 0x80),   // OFILL
+    (0x1, 0x1),      // OPOST
+    (0x4, 0x2),      // ONLCR
+    (0x8, 0x10),     // OCRNL
+    (0x10, 0x20),    // ONOCR
+    (0x20, 0x40),    // ONLRET
+    (0x40, 0x80),    // OFILL
     (0x80, 0x20000), // OFDEL; the NLDLY..FFDLY delay fields only matter for writes
 ];
 pub(crate) const TERMIOS_CFLAG_MAP: &[(u32, u64)] = &[
-    (0x40, 0x400),       // CSTOPB
-    (0x80, 0x800),       // CREAD
-    (0x100, 0x1000),     // PARENB
-    (0x200, 0x2000),     // PARODD
-    (0x400, 0x4000),     // HUPCL
-    (0x800, 0x8000),     // CLOCAL
+    (0x40, 0x400),           // CSTOPB
+    (0x80, 0x800),           // CREAD
+    (0x100, 0x1000),         // PARENB
+    (0x200, 0x2000),         // PARODD
+    (0x400, 0x4000),         // HUPCL
+    (0x800, 0x8000),         // CLOCAL
     (0x8000_0000, 0x3_0000), // CRTSCTS
 ];
 pub(crate) const TERMIOS_LFLAG_MAP: &[(u32, u64)] = &[
-    (0x1, 0x80),         // ISIG
-    (0x2, 0x100),        // ICANON
-    (0x8, 0x8),          // ECHO
-    (0x10, 0x2),         // ECHOE
-    (0x20, 0x4),         // ECHOK
-    (0x40, 0x10),        // ECHONL
-    (0x80, 0x8000_0000), // NOFLSH
-    (0x100, 0x40_0000),  // TOSTOP
-    (0x200, 0x40),       // ECHOCTL
-    (0x400, 0x20),       // ECHOPRT
-    (0x800, 0x1),        // ECHOKE
-    (0x1000, 0x80_0000), // FLUSHO
+    (0x1, 0x80),           // ISIG
+    (0x2, 0x100),          // ICANON
+    (0x8, 0x8),            // ECHO
+    (0x10, 0x2),           // ECHOE
+    (0x20, 0x4),           // ECHOK
+    (0x40, 0x10),          // ECHONL
+    (0x80, 0x8000_0000),   // NOFLSH
+    (0x100, 0x40_0000),    // TOSTOP
+    (0x200, 0x40),         // ECHOCTL
+    (0x400, 0x20),         // ECHOPRT
+    (0x800, 0x1),          // ECHOKE
+    (0x1000, 0x80_0000),   // FLUSHO
     (0x4000, 0x2000_0000), // PENDIN
-    (0x8000, 0x400),     // IEXTEN
-    (0x1_0000, 0x800),   // EXTPROC
+    (0x8000, 0x400),       // IEXTEN
+    (0x1_0000, 0x800),     // EXTPROC
 ];
 /// `c_cc` index on each side, as `(linux, darwin)` pairs. Linux's `VSWTC` has no Darwin slot.
 pub(crate) const TERMIOS_CC_MAP: &[(usize, usize)] = &[
@@ -1079,8 +1110,14 @@ pub(crate) fn linux_termios_bytes(t: &sys::DarwinTermios) -> [u8; LINUX_TERMIOS_
     }
     let mut out = [0u8; LINUX_TERMIOS_SIZE];
     let mut put = |off: usize, bytes: &[u8]| out[off..off + bytes.len()].copy_from_slice(bytes);
-    put(TERMIOS_OFF_IFLAG, &map_flags(TERMIOS_IFLAG_MAP, t.c_iflag).to_le_bytes());
-    put(TERMIOS_OFF_OFLAG, &map_flags(TERMIOS_OFLAG_MAP, t.c_oflag).to_le_bytes());
+    put(
+        TERMIOS_OFF_IFLAG,
+        &map_flags(TERMIOS_IFLAG_MAP, t.c_iflag).to_le_bytes(),
+    );
+    put(
+        TERMIOS_OFF_OFLAG,
+        &map_flags(TERMIOS_OFLAG_MAP, t.c_oflag).to_le_bytes(),
+    );
     let csize = match t.c_cflag & DARWIN_CS_SIZE {
         DARWIN_CS6 => LINUX_CS6,
         DARWIN_CS7 => LINUX_CS7,
@@ -1097,7 +1134,10 @@ pub(crate) fn linux_termios_bytes(t: &sys::DarwinTermios) -> [u8; LINUX_TERMIOS_
         TERMIOS_OFF_CFLAG,
         &(csize | map_flags(TERMIOS_CFLAG_MAP, t.c_cflag) | baud).to_le_bytes(),
     );
-    put(TERMIOS_OFF_LFLAG, &map_flags(TERMIOS_LFLAG_MAP, t.c_lflag).to_le_bytes());
+    put(
+        TERMIOS_OFF_LFLAG,
+        &map_flags(TERMIOS_LFLAG_MAP, t.c_lflag).to_le_bytes(),
+    );
     // Darwin has no `c_line`, so it stays zero.
     for (linux, darwin) in TERMIOS_CC_MAP {
         out[TERMIOS_OFF_CC + linux] = t.c_cc[*darwin];
@@ -1205,12 +1245,31 @@ pub(crate) fn dir_records_out(
     n as u64
 }
 
+/// The six raw `mmap` argument registers, grouped so `mmap_exec` stays under the
+/// argument-count limit without losing names.
+struct MmapArgs {
+    addr: u64,
+    len: u64,
+    prot: u64,
+    flags: u64,
+    fd: u64,
+    off: u64,
+}
+
 impl Process {
     /// `newfstatat`/`statx` in Stack mode. `statx` selects the 256-byte layout via `statx`.
     /// Three passes over `drive`: resolve the path, `stat` it, then write the staged stat into
     /// the guest — writing a fixed struct allocates nothing, so only the layer calls leave
     /// the handler. The `AT_EMPTY_PATH` fd case dispatches on the fd variant like `fstat`.
-    fn stack_stat(&mut self, mem: &mut dyn Mem, dirfd: u64, path: u64, flags: u64, buf: u64, statx: bool) -> SysResult {
+    fn stack_stat(
+        &mut self,
+        mem: &mut dyn Mem,
+        dirfd: u64,
+        path: u64,
+        flags: u64,
+        buf: u64,
+        statx: bool,
+    ) -> SysResult {
         let mut raw = [0u8; GUEST_PATH_MAX];
         let raw = match guest_path_raw(mem, path, &mut raw) {
             Ok(r) => r,
@@ -1248,12 +1307,19 @@ impl Process {
             take_layer_stage_if(|s| matches!(s, LayerStage::Stat(_)))
         {
             let st = darwin_stat_from_layer(&st);
-            return if statx { write_statx(mem, buf, &st) } else { write_stat(mem, buf, &st) };
+            return if statx {
+                write_statx(mem, buf, &st)
+            } else {
+                write_stat(mem, buf, &st)
+            };
         }
         match self.stack_resolve_pass(mem, dirfd, path, follow_last, 1) {
             Ok(mut ps) => {
                 let p = ps.pop().unwrap();
-                SysResult::Blocking(BlockingOp::LayerStatPath { path: p, follow_last })
+                SysResult::Blocking(BlockingOp::LayerStatPath {
+                    path: p,
+                    follow_last,
+                })
             }
             Err(r) => r,
         }
@@ -1261,7 +1327,13 @@ impl Process {
 
     /// `execve`: re-exec cold with the guest's new image. Everything the host call needs is copied
     /// out here, under the lock, so `execv` runs with nothing held.
-    pub(crate) fn exec_op(&mut self, mem: &mut dyn Mem, path: u64, argv: u64, envp: u64) -> SysResult {
+    pub(crate) fn exec_op(
+        &mut self,
+        mem: &mut dyn Mem,
+        path: u64,
+        argv: u64,
+        envp: u64,
+    ) -> SysResult {
         if self.exec.is_none() {
             self.warn_once(
                 LINUX_SYS_EXECVE,
@@ -1494,7 +1566,11 @@ impl Process {
         let mut raw = [0u8; GUEST_PATH_MAX];
         let raw = guest_path_raw(mem, addr, &mut raw)?;
         let base = self.stack_dirfd(dirfd)?.map(|b| b.to_vec());
-        Ok(ResolveReq { raw: raw.to_vec(), base, follow_last })
+        Ok(ResolveReq {
+            raw: raw.to_vec(),
+            base,
+            follow_last,
+        })
     }
 
     /// One pass of a Stack-mode path syscall: if the previous pass staged resolved paths, hand
@@ -1518,7 +1594,9 @@ impl Process {
             Ok(r) => r,
             Err(e) => return Err(SysResult::Value(errno(e))),
         };
-        Err(SysResult::Blocking(BlockingOp::LayerResolve { raws: vec![req] }))
+        Err(SysResult::Blocking(BlockingOp::LayerResolve {
+            raws: vec![req],
+        }))
     }
 
     /// The same, for an arm that resolves two paths (the order matters: `linkat`/`renameat`
@@ -1757,7 +1835,8 @@ impl Process {
         let mut head = [0u8; 20];
         match sys::pread_fd(host, &mut head, off as i64) {
             Ok(n) if n == head.len() => {
-                head[..4] == [0x7f, b'E', b'L', b'F'] && matches!(u16::from_le_bytes([head[16], head[17]]), 2 | 3)
+                head[..4] == [0x7f, b'E', b'L', b'F']
+                    && matches!(u16::from_le_bytes([head[16], head[17]]), 2 | 3)
             }
             _ => false,
         }
@@ -1773,16 +1852,15 @@ impl Process {
     /// its per-segment `MAP_FIXED` re-maps over the range the first pass already mapped.
     /// Anonymous executable memory from scratch stays refused: its traps could never be
     /// rewritten, because cold is not told when the guest writes code into it.
-    fn mmap_exec(
-        &mut self,
-        mem: &mut dyn Mem,
-        addr: u64,
-        len: u64,
-        prot: u64,
-        flags: u64,
-        fd: u64,
-        off: u64,
-    ) -> SysResult {
+    fn mmap_exec(&mut self, mem: &mut dyn Mem, a: MmapArgs) -> SysResult {
+        let MmapArgs {
+            addr,
+            len,
+            prot,
+            flags,
+            fd,
+            off,
+        } = a;
         let file_backed = flags & MAP_ANONYMOUS == 0 && self.host_fd(fd).is_some();
         if file_backed && flags & crate::mem::MAP_FIXED == 0 {
             let len = len as usize;
@@ -1876,7 +1954,13 @@ impl Process {
     /// (0x5402..=0x5404) stay refused: a translated *write* could silently change the host
     /// terminal, and a half-translated one is worse than none. `ENOTTY` is the fallback, as
     /// on Linux.
-    pub(crate) fn ioctl(&mut self, fd: u64, request: u64, arg: u64, mem: &mut dyn Mem) -> SysResult {
+    pub(crate) fn ioctl(
+        &mut self,
+        fd: u64,
+        request: u64,
+        arg: u64,
+        mem: &mut dyn Mem,
+    ) -> SysResult {
         // A layer fd is an open file, not a host descriptor; nothing it could ask means
         // anything, so it gets the same ENOTTY fallback as an unsupported request.
         if matches!(self.fd_entry(fd), Some(Fd::Layer { .. })) {
@@ -1980,7 +2064,8 @@ impl Process {
                 let Some(Fd::Layer { flags, .. }) = self.fd_entry_mut(guest) else {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
-                *flags = (*flags & LINUX_O_ACCMODE as u32) | (arg as u32 & !(LINUX_O_ACCMODE as u32));
+                *flags =
+                    (*flags & LINUX_O_ACCMODE as u32) | (arg as u32 & !(LINUX_O_ACCMODE as u32));
                 SysResult::Value(0)
             }
             // No process to own the descriptor but this one.
@@ -2076,7 +2161,8 @@ impl Process {
                 // packs the op, the comparison and both arguments.
                 let op = ((val3 >> FUTEX_WAKE_OP_OP_SHIFT) & 0xf) as u32;
                 let cmp = ((val3 >> FUTEX_WAKE_OP_CMP_SHIFT) & 0xf) as u32;
-                let mut op_arg = ((val3 >> FUTEX_WAKE_OP_ARG_SHIFT) & FUTEX_WAKE_OP_ARG_MASK) as u32;
+                let mut op_arg =
+                    ((val3 >> FUTEX_WAKE_OP_ARG_SHIFT) & FUTEX_WAKE_OP_ARG_MASK) as u32;
                 let cmp_arg = (val3 & FUTEX_WAKE_OP_ARG_MASK) as u32;
                 if op & FUTEX_OP_OPARG_SHIFT != 0 {
                     op_arg <<= FUTEX_WAKE_OP_ARG_SHIFT;
@@ -2187,7 +2273,11 @@ impl Process {
         // Absolute. Both cases go through `host_clock`, the same host clock `darwin_clock`
         // answers for the guest's `CLOCK_MONOTONIC` and `CLOCK_REALTIME`: the deadline and the
         // reading it is compared against have to come from one clock.
-        let clock = if realtime { HOST_REALTIME } else { HOST_MONOTONIC };
+        let clock = if realtime {
+            HOST_REALTIME
+        } else {
+            HOST_MONOTONIC
+        };
         let ts = host_clock(clock)?;
         let now = Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32);
         Ok(Some(rel.saturating_sub(now)))
@@ -2338,7 +2428,13 @@ impl Process {
                 let mut buf = [0u8; PATH_BUF];
                 // Owned: `OpenAt` is performed after the guard drops, so the path cannot
                 // borrow this stack buffer.
-                let path = match guest_path(self.fs(), mem, path, flags & LINUX_O_NOFOLLOW == 0, &mut buf) {
+                let path = match guest_path(
+                    self.fs(),
+                    mem,
+                    path,
+                    flags & LINUX_O_NOFOLLOW == 0,
+                    &mut buf,
+                ) {
                     Ok(p) => p.to_vec(),
                     Err(e) => return SysResult::Value(errno(e)),
                 };
@@ -2424,7 +2520,12 @@ impl Process {
                             let Some(host) = self.host_fd(guest) else {
                                 return SysResult::Value(errno(LINUX_EBADF));
                             };
-                            return SysResult::Blocking(BlockingOp::ReadDir { guest, host, buf, count });
+                            return SysResult::Blocking(BlockingOp::ReadDir {
+                                guest,
+                                host,
+                                buf,
+                                count,
+                            });
                         }
                     }
                 }
@@ -2704,8 +2805,7 @@ impl Process {
                 }
             }
             LINUX_SYS_LINKAT => {
-                let (olddirfd, oldpath, newdirfd, newpath, flags) =
-                    (a[0], a[1], a[2], a[3], a[4]);
+                let (olddirfd, oldpath, newdirfd, newpath, flags) = (a[0], a[1], a[2], a[3], a[4]);
                 if self.stack().is_some() {
                     if host_at_flag(flags, LINUX_AT_SYMLINK_FOLLOW, 0).is_err() {
                         return SysResult::Value(errno(LINUX_EINVAL));
@@ -2716,10 +2816,9 @@ impl Process {
                         (olddirfd, oldpath, follow),
                         (newdirfd, newpath, false),
                     ) {
-                        Ok((old, new)) => SysResult::Blocking(BlockingOp::LayerOp(LayerOp::Link {
-                            old,
-                            new,
-                        })),
+                        Ok((old, new)) => {
+                            SysResult::Blocking(BlockingOp::LayerOp(LayerOp::Link { old, new }))
+                        }
                         Err(r) => r,
                     };
                 }
@@ -2729,7 +2828,13 @@ impl Process {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
                 let mut obuf = [0u8; PATH_BUF];
-                let oldpath = match guest_path(self.fs(), mem, oldpath, flags & LINUX_AT_SYMLINK_FOLLOW != 0, &mut obuf) {
+                let oldpath = match guest_path(
+                    self.fs(),
+                    mem,
+                    oldpath,
+                    flags & LINUX_AT_SYMLINK_FOLLOW != 0,
+                    &mut obuf,
+                ) {
                     Ok(p) => p,
                     Err(e) => return SysResult::Value(errno(e)),
                 };
@@ -2738,10 +2843,11 @@ impl Process {
                     Ok(p) => p,
                     Err(e) => return SysResult::Value(errno(e)),
                 };
-                let flags = match host_at_flag(flags, LINUX_AT_SYMLINK_FOLLOW, sys::AT_SYMLINK_FOLLOW) {
-                    Ok(f) => f,
-                    Err(e) => return SysResult::Value(errno(e)),
-                };
+                let flags =
+                    match host_at_flag(flags, LINUX_AT_SYMLINK_FOLLOW, sys::AT_SYMLINK_FOLLOW) {
+                        Ok(f) => f,
+                        Err(e) => return SysResult::Value(errno(e)),
+                    };
                 match sys::link_at(olddir, oldpath, newdir, newpath, flags) {
                     Ok(()) => SysResult::Value(0),
                     Err(e) => SysResult::Value(guest_errno(e)),
@@ -2765,11 +2871,13 @@ impl Process {
                         (olddirfd, oldpath, false),
                         (newdirfd, newpath, false),
                     ) {
-                        Ok((old, new)) => SysResult::Blocking(BlockingOp::LayerOp(LayerOp::Rename {
-                            old,
-                            new,
-                            noreplace: flags & LINUX_RENAME_NOREPLACE != 0,
-                        })),
+                        Ok((old, new)) => {
+                            SysResult::Blocking(BlockingOp::LayerOp(LayerOp::Rename {
+                                old,
+                                new,
+                                noreplace: flags & LINUX_RENAME_NOREPLACE != 0,
+                            }))
+                        }
                         Err(r) => r,
                     };
                 }
@@ -2790,8 +2898,7 @@ impl Process {
                 };
                 // `RENAME_NOREPLACE` is a check followed by a plain rename: the window between them
                 // is not atomic, but nothing else in cold is either.
-                if flags & LINUX_RENAME_NOREPLACE != 0
-                    && sys::fstatat_path(newdir, newpath).is_ok()
+                if flags & LINUX_RENAME_NOREPLACE != 0 && sys::fstatat_path(newdir, newpath).is_ok()
                 {
                     return SysResult::Value(errno(LINUX_EEXIST));
                 }
@@ -2870,9 +2977,11 @@ impl Process {
                     return match self.fd_entry(a[0]) {
                         // The fd's stored path is already resolved; the directory check and
                         // cwd update happen in the op's `perform`.
-                        Some(Fd::Layer { path, .. }) => SysResult::Blocking(BlockingOp::LayerOp(
-                            LayerOp::Chdir { path: path.clone() },
-                        )),
+                        Some(Fd::Layer { path, .. }) => {
+                            SysResult::Blocking(BlockingOp::LayerOp(LayerOp::Chdir {
+                                path: path.clone(),
+                            }))
+                        }
                         _ => SysResult::Value(errno(LINUX_ENOSYS)),
                     };
                 }
@@ -2894,7 +3003,10 @@ impl Process {
                     let path = path.clone();
                     return SysResult::Blocking(BlockingOp::LayerOp(LayerOp::SetAttr {
                         path,
-                        attr: SetAttr { mode: Some(a[1] as u32), ..SetAttr::default() },
+                        attr: SetAttr {
+                            mode: Some(a[1] as u32),
+                            ..SetAttr::default()
+                        },
                     }));
                 }
                 let Some(host) = self.host_fd(a[0]) else {
@@ -2911,7 +3023,10 @@ impl Process {
                     return match self.stack_resolve_pass(mem, dirfd, path, true, 1) {
                         Ok(mut ps) => SysResult::Blocking(BlockingOp::LayerOp(LayerOp::SetAttr {
                             path: ps.pop().unwrap(),
-                            attr: SetAttr { mode: Some(mode as u32), ..SetAttr::default() },
+                            attr: SetAttr {
+                                mode: Some(mode as u32),
+                                ..SetAttr::default()
+                            },
                         })),
                         Err(r) => r,
                     };
@@ -2978,11 +3093,21 @@ impl Process {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
                 let mut buf = [0u8; PATH_BUF];
-                let path = match guest_path(self.fs(), mem, path, flags & LINUX_AT_SYMLINK_NOFOLLOW == 0, &mut buf) {
+                let path = match guest_path(
+                    self.fs(),
+                    mem,
+                    path,
+                    flags & LINUX_AT_SYMLINK_NOFOLLOW == 0,
+                    &mut buf,
+                ) {
                     Ok(p) => p,
                     Err(e) => return SysResult::Value(errno(e)),
                 };
-                let flags = match host_at_flag(flags, LINUX_AT_SYMLINK_NOFOLLOW, sys::AT_SYMLINK_NOFOLLOW) {
+                let flags = match host_at_flag(
+                    flags,
+                    LINUX_AT_SYMLINK_NOFOLLOW,
+                    sys::AT_SYMLINK_NOFOLLOW,
+                ) {
                     Ok(f) => f,
                     Err(e) => return SysResult::Value(errno(e)),
                 };
@@ -3008,9 +3133,11 @@ impl Process {
                         attr.atime = Some(now);
                         attr.mtime = Some(now);
                     } else {
-                        for (i, slot) in [&mut attr.atime, &mut attr.mtime].into_iter().enumerate() {
+                        for (i, slot) in [&mut attr.atime, &mut attr.mtime].into_iter().enumerate()
+                        {
                             // Checked: `times` is the guest's, and a pair near the top would wrap.
-                            let Some(at) = times.checked_add((i as u64) * TIMESPEC_SIZE as u64) else {
+                            let Some(at) = times.checked_add((i as u64) * TIMESPEC_SIZE as u64)
+                            else {
                                 return SysResult::Value(errno(LINUX_EFAULT));
                             };
                             let ts = match guest_timespec(mem, at) {
@@ -3042,7 +3169,13 @@ impl Process {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
                 let mut buf = [0u8; PATH_BUF];
-                let path = match guest_path(self.fs(), mem, path, flags & LINUX_AT_SYMLINK_NOFOLLOW == 0, &mut buf) {
+                let path = match guest_path(
+                    self.fs(),
+                    mem,
+                    path,
+                    flags & LINUX_AT_SYMLINK_NOFOLLOW == 0,
+                    &mut buf,
+                ) {
                     Ok(p) => p,
                     Err(e) => return SysResult::Value(errno(e)),
                 };
@@ -3080,7 +3213,11 @@ impl Process {
                         };
                     }
                 }
-                let flags = match host_at_flag(flags, LINUX_AT_SYMLINK_NOFOLLOW, sys::AT_SYMLINK_NOFOLLOW) {
+                let flags = match host_at_flag(
+                    flags,
+                    LINUX_AT_SYMLINK_NOFOLLOW,
+                    sys::AT_SYMLINK_NOFOLLOW,
+                ) {
                     Ok(f) => f,
                     Err(e) => return SysResult::Value(errno(e)),
                 };
@@ -3147,7 +3284,10 @@ impl Process {
                     let path = path.clone();
                     return SysResult::Blocking(BlockingOp::LayerOp(LayerOp::SetAttr {
                         path,
-                        attr: SetAttr { size: Some(len), ..SetAttr::default() },
+                        attr: SetAttr {
+                            size: Some(len),
+                            ..SetAttr::default()
+                        },
                     }));
                 }
                 let Some(host) = self.host_fd(fd) else {
@@ -3412,7 +3552,10 @@ impl Process {
                     Err(e) => return SysResult::Value(guest_errno(e)),
                 };
                 // Free memory would need the mach host statistics API, a second FFI surface.
-                self.warn_once(nr, "sysinfo: freeram, sharedram, bufferram and swap are reported as zero");
+                self.warn_once(
+                    nr,
+                    "sysinfo: freeram, sharedram, bufferram and swap are reported as zero",
+                );
                 let mut out = [0u8; SYSINFO_SIZE];
                 out[SYSINFO_UPTIME..SYSINFO_UPTIME + 8]
                     .copy_from_slice(&(uptime as i64).to_le_bytes());
@@ -3476,9 +3619,9 @@ impl Process {
                         SysResult::Value(0)
                     }
                     // Nothing to set: no privileges to drop, no parent to outlive.
-                    LINUX_PR_SET_DUMPABLE
-                    | LINUX_PR_SET_NO_NEW_PRIVS
-                    | LINUX_PR_SET_PDEATHSIG => SysResult::Value(0),
+                    LINUX_PR_SET_DUMPABLE | LINUX_PR_SET_NO_NEW_PRIVS | LINUX_PR_SET_PDEATHSIG => {
+                        SysResult::Value(0)
+                    }
                     LINUX_PR_SET_VMA => {
                         if a2 == LINUX_PR_SET_VMA_ANON_NAME {
                             SysResult::Value(0)
@@ -3487,10 +3630,7 @@ impl Process {
                         }
                     }
                     _ => {
-                        self.warn_once(
-                            nr | (op << 32),
-                            "prctl: this operation is not implemented",
-                        );
+                        self.warn_once(nr | (op << 32), "prctl: this operation is not implemented");
                         SysResult::Value(errno(LINUX_EINVAL))
                     }
                 }
@@ -3652,7 +3792,17 @@ impl Process {
                 let len = len as usize;
                 let file_backed = flags & MAP_ANONYMOUS == 0 && fd as i64 >= 0;
                 if prot & PROT_EXEC != 0 {
-                    return self.mmap_exec(mem, addr, len as u64, prot, flags, fd, off);
+                    return self.mmap_exec(
+                        mem,
+                        MmapArgs {
+                            addr,
+                            len: len as u64,
+                            prot,
+                            flags,
+                            fd,
+                            off,
+                        },
+                    );
                 }
                 // A file-backed MAP_SHARED mapping is a real host mmap of the file, so writes
                 // reach it. MAP_PRIVATE (and backends without file mmap) use the anonymous
@@ -3674,9 +3824,8 @@ impl Process {
                 // first `mmap` is not executable: a dynamic loader re-maps its code segments
                 // `MAP_FIXED` with `PROT_EXEC` afterwards, and only JIT memory can go
                 // executable (and be patched) on this host.
-                let elf_backed = file_backed
-                    && flags & crate::mem::MAP_FIXED == 0
-                    && self.peek_is_elf(fd, off);
+                let elf_backed =
+                    file_backed && flags & crate::mem::MAP_FIXED == 0 && self.peek_is_elf(fd, off);
                 let base = match if elf_backed {
                     mem.alloc_code(len)
                 } else {

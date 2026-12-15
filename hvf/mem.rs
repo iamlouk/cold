@@ -118,12 +118,25 @@ impl HvfMem {
         let Some(end) = ipa.checked_add(len) else {
             return Err(format!("region {ipa:#x}+{len:#x} wraps"));
         };
-        if let Some(r) = self.regions.iter().find(|r| r.ipa < end && r.ipa + r.len > ipa) {
-            return Err(format!("region {ipa:#x}..{end:#x} overlaps {:#x}..{:#x}", r.ipa, r.ipa + r.len));
+        if let Some(r) = self
+            .regions
+            .iter()
+            .find(|r| r.ipa < end && r.ipa + r.len > ipa)
+        {
+            return Err(format!(
+                "region {ipa:#x}..{end:#x} overlaps {:#x}..{:#x}",
+                r.ipa,
+                r.ipa + r.len
+            ));
         }
         let host = vm_allocate(len as usize)
             .map_err(|e| format!("hv_vm_allocate({len:#x}) failed: {e}"))?;
-        self.regions.push(Region { ipa, host, len, prot });
+        self.regions.push(Region {
+            ipa,
+            host,
+            len,
+            prot,
+        });
         self.regions.sort_unstable_by_key(|r| r.ipa);
         // A fixed-address carve (brk heap, loaded image) must not be handed out again
         // by the next anonymous `map_guest`.
@@ -258,11 +271,13 @@ fn memory_flags(prot: u64) -> hv_memory_flags_t {
 
 impl MemAccess for HvfMem {
     fn read_u32(&self, addr: u64) -> Result<u32, String> {
-        self.bytes(addr, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        self.bytes(addr, 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
     }
 
     fn read_u64(&self, addr: u64) -> Result<u64, String> {
-        self.bytes(addr, 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+        self.bytes(addr, 8)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
     }
 
     fn write_u64(&mut self, addr: u64, v: u64) -> Result<(), String> {
@@ -381,11 +396,13 @@ impl MemMap for HvfMem {
                     // when those parts belong to an existing mapping.
                     let whole = p >= addr && p + page <= req_end;
                     let shared = !whole
-                        && (self.any_mapped(p, p.max(addr)) || self.any_mapped(covered_end, p + page));
+                        && (self.any_mapped(p, p.max(addr))
+                            || self.any_mapped(covered_end, p + page));
                     if !shared {
                         if self.live {
-                            vm_unmap(p, page as usize)
-                                .map_err(|e| format!("hv_vm_unmap({p:#x}, {page:#x}) failed: {e}"))?;
+                            vm_unmap(p, page as usize).map_err(|e| {
+                                format!("hv_vm_unmap({p:#x}, {page:#x}) failed: {e}")
+                            })?;
                         }
                         self.punch(p, p + page);
                         self.carve(p, page, prot)?;
@@ -423,8 +440,9 @@ impl MemMap for HvfMem {
     fn protect_guest(&mut self, addr: u64, len: usize, prot: u64) -> Result<(), String> {
         let (start, end) = self.page_range(addr, len as u64);
         if self.live {
-            vm_protect(start, (end - start) as usize, memory_flags(prot))
-                .map_err(|e| format!("hv_vm_protect({start:#x}, {:#x}) failed: {e}", end - start))?;
+            vm_protect(start, (end - start) as usize, memory_flags(prot)).map_err(|e| {
+                format!("hv_vm_protect({start:#x}, {:#x}) failed: {e}", end - start)
+            })?;
         }
         // Split every overlapped region so only the covered pages change prot: an image is
         // one region spanning all its segments, and sealing the text segment must not make
@@ -479,37 +497,69 @@ pub struct HvfMemGuard<'a>(pub std::sync::MutexGuard<'a, Option<HvfMem>>);
 impl std::ops::Deref for HvfMemGuard<'_> {
     type Target = HvfMem;
     fn deref(&self) -> &HvfMem {
-        self.0.as_ref().expect("HVF_MEM is installed while the backend runs")
+        self.0
+            .as_ref()
+            .expect("HVF_MEM is installed while the backend runs")
     }
 }
 
 impl std::ops::DerefMut for HvfMemGuard<'_> {
     fn deref_mut(&mut self) -> &mut HvfMem {
-        self.0.as_mut().expect("HVF_MEM is installed while the backend runs")
+        self.0
+            .as_mut()
+            .expect("HVF_MEM is installed while the backend runs")
     }
 }
 
 impl MemAccess for HvfMemGuard<'_> {
-    fn read_u32(&self, addr: u64) -> Result<u32, String> { (**self).read_u32(addr) }
-    fn read_u64(&self, addr: u64) -> Result<u64, String> { (**self).read_u64(addr) }
-    fn write_u64(&mut self, addr: u64, v: u64) -> Result<(), String> { (**self).write_u64(addr, v) }
-    fn write_u32(&mut self, addr: u64, v: u32) -> Result<(), String> { (**self).write_u32(addr, v) }
-    fn write_u16(&mut self, addr: u64, v: u16) -> Result<(), String> { (**self).write_u16(addr, v) }
-    fn write_u8(&mut self, addr: u64, v: u8) -> Result<(), String> { (**self).write_u8(addr, v) }
-    fn copy_to(&mut self, addr: u64, src: &[u8]) -> Result<(), String> { (**self).copy_to(addr, src) }
-    fn bytes(&self, addr: u64, len: usize) -> Result<&[u8], String> { (**self).bytes(addr, len) }
+    fn read_u32(&self, addr: u64) -> Result<u32, String> {
+        (**self).read_u32(addr)
+    }
+    fn read_u64(&self, addr: u64) -> Result<u64, String> {
+        (**self).read_u64(addr)
+    }
+    fn write_u64(&mut self, addr: u64, v: u64) -> Result<(), String> {
+        (**self).write_u64(addr, v)
+    }
+    fn write_u32(&mut self, addr: u64, v: u32) -> Result<(), String> {
+        (**self).write_u32(addr, v)
+    }
+    fn write_u16(&mut self, addr: u64, v: u16) -> Result<(), String> {
+        (**self).write_u16(addr, v)
+    }
+    fn write_u8(&mut self, addr: u64, v: u8) -> Result<(), String> {
+        (**self).write_u8(addr, v)
+    }
+    fn copy_to(&mut self, addr: u64, src: &[u8]) -> Result<(), String> {
+        (**self).copy_to(addr, src)
+    }
+    fn bytes(&self, addr: u64, len: usize) -> Result<&[u8], String> {
+        (**self).bytes(addr, len)
+    }
     fn bytes_mut(&mut self, addr: u64, len: usize) -> Result<&mut [u8], String> {
         (**self).bytes_mut(addr, len)
     }
-    fn contains(&self, addr: u64, len: u64) -> bool { (**self).contains(addr, len) }
+    fn contains(&self, addr: u64, len: u64) -> bool {
+        (**self).contains(addr, len)
+    }
 }
 
 impl MemMap for HvfMemGuard<'_> {
-    fn page_size(&self) -> u64 { (**self).page_size() }
-    fn alloc(&mut self, len: usize) -> Result<u64, String> { (**self).alloc(len) }
-    fn alloc_code(&mut self, len: usize) -> Result<u64, String> { (**self).alloc_code(len) }
-    fn reserve(&mut self, addr: u64, len: usize) -> Result<u64, String> { (**self).reserve(addr, len) }
-    fn seal_exec(&mut self, addr: u64, len: u64) -> Result<(), String> { (**self).seal_exec(addr, len) }
+    fn page_size(&self) -> u64 {
+        (**self).page_size()
+    }
+    fn alloc(&mut self, len: usize) -> Result<u64, String> {
+        (**self).alloc(len)
+    }
+    fn alloc_code(&mut self, len: usize) -> Result<u64, String> {
+        (**self).alloc_code(len)
+    }
+    fn reserve(&mut self, addr: u64, len: usize) -> Result<u64, String> {
+        (**self).reserve(addr, len)
+    }
+    fn seal_exec(&mut self, addr: u64, len: u64) -> Result<(), String> {
+        (**self).seal_exec(addr, len)
+    }
     fn map_guest(&mut self, addr: u64, len: usize, prot: u64, flags: u64) -> Result<u64, String> {
         (**self).map_guest(addr, len, prot, flags)
     }
@@ -531,9 +581,7 @@ impl Mem for HvfMem {
     fn madvise(&self, addr: u64, len: usize, advice: i32) -> Result<(), i32> {
         // The IPA is not a host address: translate through the region table and advise
         // the host pages the guest mapping is made of.
-        let (host, off) = self
-            .locate(addr, len as u64)
-            .ok_or(LINUX_ENOMEM as i32)?;
+        let (host, off) = self.locate(addr, len as u64).ok_or(LINUX_ENOMEM as i32)?;
         sys::madvise_range(host as u64 + off, len, advice)
     }
 }

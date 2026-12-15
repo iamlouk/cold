@@ -26,7 +26,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::layer::{FileHandle, Layer, LayerStat, LErr, SetAttr, LINUX_O_PATH, MODE_PERMS};
+use crate::layer::{FileHandle, LErr, Layer, LayerStat, SetAttr, LINUX_O_PATH, MODE_PERMS};
 use crate::p9::{self, Msg, Stat};
 use crate::runtime::{
     LINUX_EINVAL, LINUX_EIO, LINUX_ENAMETOOLONG, LINUX_ENOENT, LINUX_EROFS, LINUX_O_ACCMODE,
@@ -138,12 +138,16 @@ impl Conn {
         let mut hdr = [0u8; p9::HEADER_LEN];
         self.transport.recv_exact(&mut hdr).map_err(|_| LINUX_EIO)?;
         let size = u32::from_le_bytes(
-            hdr[p9::OFF_SIZE..p9::OFF_SIZE + p9::SIZE_LEN].try_into().unwrap(),
+            hdr[p9::OFF_SIZE..p9::OFF_SIZE + p9::SIZE_LEN]
+                .try_into()
+                .unwrap(),
         );
         p9::check_msg_size(size).map_err(|_| LINUX_EIO)?;
         let mut frame = hdr.to_vec();
         frame.resize(size as usize, 0);
-        self.transport.recv_exact(&mut frame[p9::HEADER_LEN..]).map_err(|_| LINUX_EIO)?;
+        self.transport
+            .recv_exact(&mut frame[p9::HEADER_LEN..])
+            .map_err(|_| LINUX_EIO)?;
         match Msg::decode(&frame) {
             Ok((reply, used)) if used == frame.len() => match reply {
                 Msg::Rerror { ecode, .. } => Err(ecode_to_lerr(ecode)),
@@ -167,7 +171,9 @@ impl Conn {
 
 /// Split a normalized absolute guest path into its components (no empty ones).
 fn components(path: &[u8]) -> Vec<&[u8]> {
-    path.split(|&b| b == b'/').filter(|c| !c.is_empty()).collect()
+    path.split(|&b| b == b'/')
+        .filter(|c| !c.is_empty())
+        .collect()
 }
 
 /// Split a path into its parent's components and its final component.
@@ -191,7 +197,15 @@ fn walk_comps(c: &mut Conn, comps: &[&[u8]]) -> Result<u32, LErr> {
         let next = c.alloc_fid();
         let names: Vec<Vec<u8>> = chunk.iter().map(|n| n.to_vec()).collect();
         let tag = c.tag();
-        let walked = c.call(Msg::Twalk { tag, fid: cur, newfid: next, names }, p9::R_WALK);
+        let walked = c.call(
+            Msg::Twalk {
+                tag,
+                fid: cur,
+                newfid: next,
+                names,
+            },
+            p9::R_WALK,
+        );
         let full = matches!(&walked, Ok(Msg::Rwalk { qids, .. }) if qids.len() == chunk.len());
         if !full {
             if cur != ROOT_FID {
@@ -224,7 +238,12 @@ fn clunk(c: &mut Conn, fid: u32) -> Result<(), LErr> {
 
 /// p9 stat → the layer's Linux-shaped stat. uid/gid travel as decimal strings on the wire.
 fn layer_stat(s: &Stat) -> LayerStat {
-    let id = |s: &[u8]| std::str::from_utf8(s).ok().and_then(|t| t.parse().ok()).unwrap_or(0);
+    let id = |s: &[u8]| {
+        std::str::from_utf8(s)
+            .ok()
+            .and_then(|t| t.parse().ok())
+            .unwrap_or(0)
+    };
     LayerStat {
         mode: s.mode,
         size: s.length,
@@ -279,8 +298,12 @@ impl P9ClientLayer {
     }
 
     fn connect(transport: Box<dyn Transport>, writable: bool) -> Result<P9ClientLayer, String> {
-        let mut conn =
-            Conn { transport, msize: p9::DEFAULT_MSIZE, next_tag: 0, next_fid: FIRST_FID };
+        let mut conn = Conn {
+            transport,
+            msize: p9::DEFAULT_MSIZE,
+            next_tag: 0,
+            next_fid: FIRST_FID,
+        };
         let r = conn
             .transact(Msg::Tversion {
                 tag: p9::NOTAG,
@@ -320,7 +343,12 @@ impl P9ClientLayer {
                 p9::type_name(r.type_byte()).unwrap_or("unknown")
             ));
         }
-        Ok(P9ClientLayer { shared: Arc::new(Shared { conn: Mutex::new(conn) }), writable })
+        Ok(P9ClientLayer {
+            shared: Arc::new(Shared {
+                conn: Mutex::new(conn),
+            }),
+            writable,
+        })
     }
 
     fn require_writable(&self) -> Result<(), LErr> {
@@ -395,7 +423,15 @@ impl Layer for P9ClientLayer {
         loop {
             let count = max_read_count(c.msize) as u32;
             let tag = c.tag();
-            let data = match c.call(Msg::Treaddir { tag, fid, offset, count }, p9::R_READDIR) {
+            let data = match c.call(
+                Msg::Treaddir {
+                    tag,
+                    fid,
+                    offset,
+                    count,
+                },
+                p9::R_READDIR,
+            ) {
                 Ok(Msg::Rreaddir { data, .. }) => data,
                 Ok(_) => {
                     result = Err(LINUX_EIO);
@@ -412,14 +448,17 @@ impl Layer for P9ClientLayer {
             let mut at = 0usize;
             while at < data.len() {
                 let mut r = p9::Reader::at(&data, at);
-                let parsed: Result<(p9::Qid, u64, u8, Vec<u8>), p9::P9Error> = (|| {
-                    Ok((r.qid()?, r.u64()?, r.u8()?, r.string()?.to_vec()))
-                })();
+                let parsed: Result<(p9::Qid, u64, u8, Vec<u8>), p9::P9Error> =
+                    (|| Ok((r.qid()?, r.u64()?, r.u8()?, r.string()?.to_vec())))();
                 match parsed {
                     Ok((qid, next, kind, name)) if next > offset => {
                         offset = next;
                         at = r.pos();
-                        ents.push(crate::layer::DirEnt { name, kind, ino: qid.path });
+                        ents.push(crate::layer::DirEnt {
+                            name,
+                            kind,
+                            ino: qid.path,
+                        });
                     }
                     _ => {
                         result = Err(LINUX_EIO);
@@ -460,9 +499,11 @@ impl Layer for P9ClientLayer {
                 p9::R_LCREATE,
             );
             return match r {
-                Ok(Msg::Rlcreate { .. }) => {
-                    Ok(Box::new(P9Handle { shared: self.shared.clone(), fid: dfid, offset: 0 }))
-                }
+                Ok(Msg::Rlcreate { .. }) => Ok(Box::new(P9Handle {
+                    shared: self.shared.clone(),
+                    fid: dfid,
+                    offset: 0,
+                })),
                 Ok(_) => {
                     let _ = clunk(&mut c, dfid);
                     Err(LINUX_EIO)
@@ -476,9 +517,20 @@ impl Layer for P9ClientLayer {
         let mut c = self.lock();
         let fid = walk_path(&mut c, path)?;
         let tag = c.tag();
-        let r = c.call(Msg::Tlopen { tag, fid, flags: flags & OPEN_FLAGS_9P }, p9::R_LOPEN);
+        let r = c.call(
+            Msg::Tlopen {
+                tag,
+                fid,
+                flags: flags & OPEN_FLAGS_9P,
+            },
+            p9::R_LOPEN,
+        );
         match r {
-            Ok(_) => Ok(Box::new(P9Handle { shared: self.shared.clone(), fid, offset: 0 })),
+            Ok(_) => Ok(Box::new(P9Handle {
+                shared: self.shared.clone(),
+                fid,
+                offset: 0,
+            })),
             Err(e) => {
                 let _ = clunk(&mut c, fid);
                 Err(e)
@@ -496,7 +548,13 @@ impl Layer for P9ClientLayer {
         let dfid = walk_comps(&mut c, &parent)?;
         let tag = c.tag();
         let r = c.call(
-            Msg::Tmkdir { tag, dfid, name: name.to_vec(), mode, gid: NEW_ENTRY_GID },
+            Msg::Tmkdir {
+                tag,
+                dfid,
+                name: name.to_vec(),
+                mode,
+                gid: NEW_ENTRY_GID,
+            },
             p9::R_MKDIR,
         );
         clunk(&mut c, dfid)?;
@@ -523,7 +581,12 @@ impl Layer for P9ClientLayer {
         let dfid = walk_comps(&mut c, &new_parent)?;
         let tag = c.tag();
         let r = c.call(
-            Msg::Trename { tag, fid, dfid, name: new_name.to_vec() },
+            Msg::Trename {
+                tag,
+                fid,
+                dfid,
+                name: new_name.to_vec(),
+            },
             p9::R_RENAME,
         );
         clunk(&mut c, dfid)?;
@@ -564,7 +627,12 @@ impl Layer for P9ClientLayer {
         let fid = walk_path(&mut c, old)?;
         let tag = c.tag();
         let r = c.call(
-            Msg::Tlink { tag, dfid, fid, name: new_name.to_vec() },
+            Msg::Tlink {
+                tag,
+                dfid,
+                fid,
+                name: new_name.to_vec(),
+            },
             p9::R_LINK,
         );
         clunk(&mut c, dfid)?;
@@ -631,8 +699,18 @@ impl FileHandle for P9Handle {
                 return Ok(0);
             }
             let tag = c.tag();
-            let r = c.call(Msg::Tread { tag, fid: self.fid, offset, count }, p9::R_READ)?;
-            let Msg::Rread { data, .. } = r else { return Err(LINUX_EIO) };
+            let r = c.call(
+                Msg::Tread {
+                    tag,
+                    fid: self.fid,
+                    offset,
+                    count,
+                },
+                p9::R_READ,
+            )?;
+            let Msg::Rread { data, .. } = r else {
+                return Err(LINUX_EIO);
+            };
             let n = data.len();
             buf[..n].copy_from_slice(&data);
             n
@@ -647,10 +725,17 @@ impl FileHandle for P9Handle {
             let mut c = self.lock();
             let tag = c.tag();
             let r = c.call(
-                Msg::Twrite { tag, fid: self.fid, offset, data: buf.to_vec() },
+                Msg::Twrite {
+                    tag,
+                    fid: self.fid,
+                    offset,
+                    data: buf.to_vec(),
+                },
                 p9::R_WRITE,
             )?;
-            let Msg::Rwrite { count, .. } = r else { return Err(LINUX_EIO) };
+            let Msg::Rwrite { count, .. } = r else {
+                return Err(LINUX_EIO);
+            };
             count
         };
         self.offset = offset + u64::from(count);
@@ -728,13 +813,20 @@ mod tests {
 
     impl Transport for MockHandle {
         fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
-            self.0.lock().unwrap_or_else(|e| e.into_inner()).sent.extend_from_slice(bytes);
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sent
+                .extend_from_slice(bytes);
             Ok(())
         }
         fn recv_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
             let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
             if m.replies.len() < buf.len() {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "mock script exhausted"));
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "mock script exhausted",
+                ));
             }
             let cont = m.replies.make_contiguous();
             buf.copy_from_slice(&cont[..buf.len()]);
@@ -744,7 +836,11 @@ mod tests {
     }
 
     fn qid() -> Qid {
-        Qid { ty: QTFILE, version: 1, path: 42 }
+        Qid {
+            ty: QTFILE,
+            version: 1,
+            path: 42,
+        }
     }
 
     fn file_stat(name: &[u8], mode: u32, len: u64) -> Stat {
@@ -771,7 +867,14 @@ mod tests {
                 msize: p9::DEFAULT_MSIZE,
                 version: p9::VERSION_9P2000L.as_bytes().to_vec(),
             },
-            Msg::Rattach { tag: 0, qid: Qid { ty: QTDIR, version: 0, path: 1 } },
+            Msg::Rattach {
+                tag: 0,
+                qid: Qid {
+                    ty: QTDIR,
+                    version: 0,
+                    path: 1,
+                },
+            },
         ]
     }
 
@@ -779,14 +882,22 @@ mod tests {
     /// handshake.
     fn scripted(script: &[Msg], writable: bool) -> (P9ClientLayer, MockHandle) {
         let replies: VecDeque<u8> = script.iter().flat_map(|m| m.encode()).collect();
-        let mock = MockHandle(Arc::new(Mutex::new(MockTransport { sent: Vec::new(), replies })));
+        let mock = MockHandle(Arc::new(Mutex::new(MockTransport {
+            sent: Vec::new(),
+            replies,
+        })));
         let layer = P9ClientLayer::connect(Box::new(mock.clone()), writable).expect("handshake");
         (layer, mock)
     }
 
     /// Decode the request stream the client sent, one frame at a time.
     fn sent_msgs(mock: &MockHandle) -> Vec<Msg> {
-        let log = mock.0.lock().unwrap_or_else(|e| e.into_inner()).sent.clone();
+        let log = mock
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sent
+            .clone();
         let mut out = Vec::new();
         let mut at = 0;
         while at < log.len() {
@@ -833,17 +944,24 @@ mod tests {
             sent: Vec::new(),
             replies: script.iter().flat_map(|m| m.encode()).collect(),
         })));
-        let e = P9ClientLayer::connect(Box::new(mock), true).err().expect("must fail");
+        let e = P9ClientLayer::connect(Box::new(mock), true)
+            .err()
+            .expect("must fail");
         assert!(e.contains("9P2000.u"), "{e}");
 
         // Server answers Rerror to Tattach.
         let mut script = handshake();
-        script[1] = Msg::Rerror { tag: 0, ecode: LINUX_EINVAL as u32 };
+        script[1] = Msg::Rerror {
+            tag: 0,
+            ecode: LINUX_EINVAL as u32,
+        };
         let mock = MockHandle(Arc::new(Mutex::new(MockTransport {
             sent: Vec::new(),
             replies: script.iter().flat_map(|m| m.encode()).collect(),
         })));
-        let e = P9ClientLayer::connect(Box::new(mock), true).err().expect("must fail");
+        let e = P9ClientLayer::connect(Box::new(mock), true)
+            .err()
+            .expect("must fail");
         assert!(e.contains("errno 22"), "{e}");
     }
 
@@ -851,12 +969,24 @@ mod tests {
     fn stat_walks_lstats_translates_and_clunks() {
         let mut script = handshake();
         script.extend([
-            Msg::Rwalk { tag: 1, qids: vec![qid(), qid()] },
-            Msg::Rlstat { tag: 2, stat: file_stat(b"hosts", 0o100644, 12) },
+            Msg::Rwalk {
+                tag: 1,
+                qids: vec![qid(), qid()],
+            },
+            Msg::Rlstat {
+                tag: 2,
+                stat: file_stat(b"hosts", 0o100644, 12),
+            },
             Msg::Rclunk { tag: 3 },
             // The root path: a zero-name walk, then lstat of the cloned fid.
-            Msg::Rwalk { tag: 4, qids: vec![] },
-            Msg::Rlstat { tag: 5, stat: file_stat(b"", 0o40755, 4096) },
+            Msg::Rwalk {
+                tag: 4,
+                qids: vec![],
+            },
+            Msg::Rlstat {
+                tag: 5,
+                stat: file_stat(b"", 0o40755, 4096),
+            },
             Msg::Rclunk { tag: 6 },
         ]);
         let (layer, mock) = scripted(&script, false);
@@ -893,7 +1023,12 @@ mod tests {
                 },
                 Msg::Tlstat { tag: 2, fid: 1 },
                 Msg::Tclunk { tag: 3, fid: 1 },
-                Msg::Twalk { tag: 4, fid: ROOT_FID, newfid: 2, names: vec![] },
+                Msg::Twalk {
+                    tag: 4,
+                    fid: ROOT_FID,
+                    newfid: 2,
+                    names: vec![]
+                },
                 Msg::Tlstat { tag: 5, fid: 2 },
                 Msg::Tclunk { tag: 6, fid: 2 },
             ]
@@ -905,13 +1040,41 @@ mod tests {
         // One scripted client per case: a failed walk still sends a Tclunk for the fid it
         // allocated, so each case's script is [walk reply, Rclunk{tag:2}].
         let cases: [(Msg, &[u8], LErr); 5] = [
-            (Msg::Rerror { tag: 1, ecode: LINUX_ENOENT as u32 }, b"/x", LINUX_ENOENT),
-            (Msg::Rerror { tag: 1, ecode: LINUX_EROFS as u32 }, b"/x", LINUX_EROFS),
+            (
+                Msg::Rerror {
+                    tag: 1,
+                    ecode: LINUX_ENOENT as u32,
+                },
+                b"/x",
+                LINUX_ENOENT,
+            ),
+            (
+                Msg::Rerror {
+                    tag: 1,
+                    ecode: LINUX_EROFS as u32,
+                },
+                b"/x",
+                LINUX_EROFS,
+            ),
             // A walk that resolves only one of two names.
-            (Msg::Rwalk { tag: 1, qids: vec![qid()] }, b"/a/b", LINUX_ENOENT),
+            (
+                Msg::Rwalk {
+                    tag: 1,
+                    qids: vec![qid()],
+                },
+                b"/a/b",
+                LINUX_ENOENT,
+            ),
             // Garbage ecodes clamp to EIO.
             (Msg::Rerror { tag: 1, ecode: 0 }, b"/x", LINUX_EIO),
-            (Msg::Rerror { tag: 1, ecode: MAX_LINUX_ERRNO + 1 }, b"/x", LINUX_EIO),
+            (
+                Msg::Rerror {
+                    tag: 1,
+                    ecode: MAX_LINUX_ERRNO + 1,
+                },
+                b"/x",
+                LINUX_EIO,
+            ),
         ];
         for (walk_reply, path, want) in cases {
             let mut script = handshake();
@@ -919,12 +1082,20 @@ mod tests {
             script.push(Msg::Rclunk { tag: 2 });
             let (layer, mock) = scripted(&script, false);
             assert_eq!(layer.stat(path, true), Err(want));
-            let names = components(path).iter().map(|c| c.to_vec()).collect::<Vec<_>>();
+            let names = components(path)
+                .iter()
+                .map(|c| c.to_vec())
+                .collect::<Vec<_>>();
             let sent = sent_msgs(&mock);
             assert_eq!(
                 &sent[2..],
                 &[
-                    Msg::Twalk { tag: 1, fid: ROOT_FID, newfid: 1, names },
+                    Msg::Twalk {
+                        tag: 1,
+                        fid: ROOT_FID,
+                        newfid: 1,
+                        names
+                    },
                     Msg::Tclunk { tag: 2, fid: 1 },
                 ][..],
                 "a failed walk clunks its fid before answering"
@@ -936,16 +1107,41 @@ mod tests {
     fn open_read_lseek_write_flow_tracks_offset_client_side() {
         let mut script = handshake();
         script.extend([
-            Msg::Rwalk { tag: 1, qids: vec![qid()] },
-            Msg::Rlopen { tag: 2, qid: qid(), iounit: 8192 },
-            Msg::Rread { tag: 3, data: b"hello".to_vec() },
-            Msg::Rread { tag: 4, data: b" world".to_vec() },
-            Msg::Rread { tag: 5, data: b"hello".to_vec() },
+            Msg::Rwalk {
+                tag: 1,
+                qids: vec![qid()],
+            },
+            Msg::Rlopen {
+                tag: 2,
+                qid: qid(),
+                iounit: 8192,
+            },
+            Msg::Rread {
+                tag: 3,
+                data: b"hello".to_vec(),
+            },
+            Msg::Rread {
+                tag: 4,
+                data: b" world".to_vec(),
+            },
+            Msg::Rread {
+                tag: 5,
+                data: b"hello".to_vec(),
+            },
             Msg::Rwrite { tag: 6, count: 2 },
-            Msg::Rread { tag: 7, data: b"llo".to_vec() },
-            Msg::Rlstat { tag: 8, stat: file_stat(b"f", 0o100644, 11) },
+            Msg::Rread {
+                tag: 7,
+                data: b"llo".to_vec(),
+            },
+            Msg::Rlstat {
+                tag: 8,
+                stat: file_stat(b"f", 0o100644, 11),
+            },
             // SEEK_END needs the size: one more Tlstat, then the drop clunks.
-            Msg::Rlstat { tag: 9, stat: file_stat(b"f", 0o100644, 11) },
+            Msg::Rlstat {
+                tag: 9,
+                stat: file_stat(b"f", 0o100644, 11),
+            },
             Msg::Rclunk { tag: 10 },
         ]);
         let (layer, mock) = scripted(&script, true);
@@ -975,13 +1171,47 @@ mod tests {
         assert_eq!(
             &sent[2..],
             &[
-                Msg::Twalk { tag: 1, fid: ROOT_FID, newfid: 1, names: vec![b"f".to_vec()] },
-                Msg::Tlopen { tag: 2, fid: 1, flags: LINUX_O_RDWR as u32 },
-                Msg::Tread { tag: 3, fid: 1, offset: 0, count: 16 },
-                Msg::Tread { tag: 4, fid: 1, offset: 5, count: 16 },
-                Msg::Tread { tag: 5, fid: 1, offset: 0, count: 16 },
-                Msg::Twrite { tag: 6, fid: 1, offset: 5, data: b"XY".to_vec() },
-                Msg::Tread { tag: 7, fid: 1, offset: 7, count: 16 },
+                Msg::Twalk {
+                    tag: 1,
+                    fid: ROOT_FID,
+                    newfid: 1,
+                    names: vec![b"f".to_vec()]
+                },
+                Msg::Tlopen {
+                    tag: 2,
+                    fid: 1,
+                    flags: LINUX_O_RDWR as u32
+                },
+                Msg::Tread {
+                    tag: 3,
+                    fid: 1,
+                    offset: 0,
+                    count: 16
+                },
+                Msg::Tread {
+                    tag: 4,
+                    fid: 1,
+                    offset: 5,
+                    count: 16
+                },
+                Msg::Tread {
+                    tag: 5,
+                    fid: 1,
+                    offset: 0,
+                    count: 16
+                },
+                Msg::Twrite {
+                    tag: 6,
+                    fid: 1,
+                    offset: 5,
+                    data: b"XY".to_vec()
+                },
+                Msg::Tread {
+                    tag: 7,
+                    fid: 1,
+                    offset: 7,
+                    count: 16
+                },
                 Msg::Tlstat { tag: 8, fid: 1 },
                 Msg::Tlstat { tag: 9, fid: 1 },
                 Msg::Tclunk { tag: 10, fid: 1 },
@@ -994,9 +1224,16 @@ mod tests {
         let mut script = handshake();
         let mut tag = 1u16;
         for _ in 0..3 {
-            script.push(Msg::Rwalk { tag, qids: vec![qid()] });
+            script.push(Msg::Rwalk {
+                tag,
+                qids: vec![qid()],
+            });
             tag += 1;
-            script.push(Msg::Rlopen { tag, qid: qid(), iounit: 0 });
+            script.push(Msg::Rlopen {
+                tag,
+                qid: qid(),
+                iounit: 0,
+            });
             tag += 1;
         }
         for _ in 0..3 {
@@ -1035,7 +1272,10 @@ mod tests {
     fn ro_layer_refuses_mutations_before_any_io() {
         let (ro, mock) = scripted(&handshake(), false);
         assert!(!ro.writable());
-        let attr = SetAttr { mode: Some(0o600), ..SetAttr::default() };
+        let attr = SetAttr {
+            mode: Some(0o600),
+            ..SetAttr::default()
+        };
         assert_eq!(ro.mkdir(b"/a", 0o755), Err(LINUX_EROFS));
         assert_eq!(ro.unlink(b"/a", false), Err(LINUX_EROFS));
         assert_eq!(ro.rename(b"/a", b"/b"), Err(LINUX_EROFS));
@@ -1044,10 +1284,15 @@ mod tests {
         assert_eq!(ro.set_attr(b"/a", &attr), Err(LINUX_EROFS));
         // O_CREAT is a mutation too: EROFS before any I/O on a :ro layer.
         assert_eq!(
-            ro.open(b"/n", (LINUX_O_CREAT | LINUX_O_WRONLY) as u32, 0o644).err(),
+            ro.open(b"/n", (LINUX_O_CREAT | LINUX_O_WRONLY) as u32, 0o644)
+                .err(),
             Some(LINUX_EROFS)
         );
-        assert_eq!(sent_msgs(&mock).len(), 2, "RO refusals send nothing beyond the handshake");
+        assert_eq!(
+            sent_msgs(&mock).len(),
+            2,
+            "RO refusals send nothing beyond the handshake"
+        );
     }
 
     #[test]
@@ -1056,8 +1301,15 @@ mod tests {
         // handle's drop clunks that same fid.
         let mut script = handshake();
         script.extend([
-            Msg::Rwalk { tag: 1, qids: vec![qid()] },
-            Msg::Rlcreate { tag: 2, qid: qid(), iounit: 0 },
+            Msg::Rwalk {
+                tag: 1,
+                qids: vec![qid()],
+            },
+            Msg::Rlcreate {
+                tag: 2,
+                qid: qid(),
+                iounit: 0,
+            },
             Msg::Rclunk { tag: 3 },
         ]);
         let (layer, mock) = scripted(&script, true);
@@ -1069,7 +1321,12 @@ mod tests {
         assert_eq!(
             &sent[2..],
             &[
-                Msg::Twalk { tag: 1, fid: ROOT_FID, newfid: 1, names: vec![b"d".to_vec()] },
+                Msg::Twalk {
+                    tag: 1,
+                    fid: ROOT_FID,
+                    newfid: 1,
+                    names: vec![b"d".to_vec()]
+                },
                 Msg::Tlcreate {
                     tag: 2,
                     fid: 1,
@@ -1085,21 +1342,33 @@ mod tests {
         // A failed Tlcreate (EEXIST) clunks the dir fid and answers the errno.
         let mut script = handshake();
         script.extend([
-            Msg::Rwalk { tag: 1, qids: vec![qid()] },
+            Msg::Rwalk {
+                tag: 1,
+                qids: vec![qid()],
+            },
             Msg::Rerror { tag: 2, ecode: 17 }, // EEXIST
             Msg::Rclunk { tag: 3 },
         ]);
         let (layer, _) = scripted(&script, true);
         assert_eq!(
-            layer.open(b"/d/f", (LINUX_O_CREAT | LINUX_O_EXCL) as u32, 0o644).err(),
+            layer
+                .open(b"/d/f", (LINUX_O_CREAT | LINUX_O_EXCL) as u32, 0o644)
+                .err(),
             Some(17)
         );
 
         // O_PATH|O_CREAT ignores the create (Linux semantics): a plain O_PATH Tlopen.
         let mut script = handshake();
         script.extend([
-            Msg::Rwalk { tag: 1, qids: vec![qid()] },
-            Msg::Rlopen { tag: 2, qid: qid(), iounit: 0 },
+            Msg::Rwalk {
+                tag: 1,
+                qids: vec![qid()],
+            },
+            Msg::Rlopen {
+                tag: 2,
+                qid: qid(),
+                iounit: 0,
+            },
             Msg::Rclunk { tag: 3 },
         ]);
         let (layer, mock) = scripted(&script, true);
@@ -1111,8 +1380,17 @@ mod tests {
         assert_eq!(
             &sent[2..],
             &[
-                Msg::Twalk { tag: 1, fid: ROOT_FID, newfid: 1, names: vec![b"f".to_vec()] },
-                Msg::Tlopen { tag: 2, fid: 1, flags: LINUX_O_PATH },
+                Msg::Twalk {
+                    tag: 1,
+                    fid: ROOT_FID,
+                    newfid: 1,
+                    names: vec![b"f".to_vec()]
+                },
+                Msg::Tlopen {
+                    tag: 2,
+                    fid: 1,
+                    flags: LINUX_O_PATH
+                },
                 Msg::Tclunk { tag: 3, fid: 1 },
             ]
         );
@@ -1132,11 +1410,23 @@ mod tests {
         first.extend_from_slice(&rec(2, p9::QTFILE, b"f"));
         let mut script = handshake();
         script.extend([
-            Msg::Rwalk { tag: 1, qids: vec![qid()] },
-            Msg::Rreaddir { tag: 2, data: first },
+            Msg::Rwalk {
+                tag: 1,
+                qids: vec![qid()],
+            },
+            Msg::Rreaddir {
+                tag: 2,
+                data: first,
+            },
             // A non-empty reply whose last cookie asks for more: one more call, then done.
-            Msg::Rreaddir { tag: 3, data: rec(3, p9::QTFILE, b"g") },
-            Msg::Rreaddir { tag: 4, data: Vec::new() },
+            Msg::Rreaddir {
+                tag: 3,
+                data: rec(3, p9::QTFILE, b"g"),
+            },
+            Msg::Rreaddir {
+                tag: 4,
+                data: Vec::new(),
+            },
             Msg::Rclunk { tag: 5 },
         ]);
         let (layer, mock) = scripted(&script, false);
@@ -1144,9 +1434,21 @@ mod tests {
         assert_eq!(
             ents,
             vec![
-                crate::layer::DirEnt { name: b"sub".to_vec(), kind: p9::QTDIR, ino: 42 },
-                crate::layer::DirEnt { name: b"f".to_vec(), kind: p9::QTFILE, ino: 42 },
-                crate::layer::DirEnt { name: b"g".to_vec(), kind: p9::QTFILE, ino: 42 },
+                crate::layer::DirEnt {
+                    name: b"sub".to_vec(),
+                    kind: p9::QTDIR,
+                    ino: 42
+                },
+                crate::layer::DirEnt {
+                    name: b"f".to_vec(),
+                    kind: p9::QTFILE,
+                    ino: 42
+                },
+                crate::layer::DirEnt {
+                    name: b"g".to_vec(),
+                    kind: p9::QTFILE,
+                    ino: 42
+                },
             ]
         );
         let sent = sent_msgs(&mock);
@@ -1154,10 +1456,30 @@ mod tests {
         assert_eq!(
             &sent[2..],
             &[
-                Msg::Twalk { tag: 1, fid: ROOT_FID, newfid: 1, names: vec![b"d".to_vec()] },
-                Msg::Treaddir { tag: 2, fid: 1, offset: 0, count },
-                Msg::Treaddir { tag: 3, fid: 1, offset: 2, count },
-                Msg::Treaddir { tag: 4, fid: 1, offset: 3, count },
+                Msg::Twalk {
+                    tag: 1,
+                    fid: ROOT_FID,
+                    newfid: 1,
+                    names: vec![b"d".to_vec()]
+                },
+                Msg::Treaddir {
+                    tag: 2,
+                    fid: 1,
+                    offset: 0,
+                    count
+                },
+                Msg::Treaddir {
+                    tag: 3,
+                    fid: 1,
+                    offset: 2,
+                    count
+                },
+                Msg::Treaddir {
+                    tag: 4,
+                    fid: 1,
+                    offset: 3,
+                    count
+                },
                 Msg::Tclunk { tag: 5, fid: 1 },
             ]
         );
@@ -1168,8 +1490,14 @@ mod tests {
         // A record truncated inside its qid.
         let mut script = handshake();
         script.extend([
-            Msg::Rwalk { tag: 1, qids: vec![qid()] },
-            Msg::Rreaddir { tag: 2, data: vec![0xAA; p9::QID_LEN - 1] },
+            Msg::Rwalk {
+                tag: 1,
+                qids: vec![qid()],
+            },
+            Msg::Rreaddir {
+                tag: 2,
+                data: vec![0xAA; p9::QID_LEN - 1],
+            },
             Msg::Rclunk { tag: 3 },
         ]);
         let (layer, _) = scripted(&script, false);
@@ -1183,8 +1511,14 @@ mod tests {
         stuck.string(b"x");
         let mut script = handshake();
         script.extend([
-            Msg::Rwalk { tag: 1, qids: vec![qid()] },
-            Msg::Rreaddir { tag: 2, data: stuck.into_vec() },
+            Msg::Rwalk {
+                tag: 1,
+                qids: vec![qid()],
+            },
+            Msg::Rreaddir {
+                tag: 2,
+                data: stuck.into_vec(),
+            },
             Msg::Rclunk { tag: 3 },
         ]);
         let (layer, _) = scripted(&script, false);
@@ -1197,30 +1531,57 @@ mod tests {
         let mut script = handshake();
         script.extend([
             // mkdir /a/b
-            Msg::Rwalk { tag: 1, qids: vec![q] },
+            Msg::Rwalk {
+                tag: 1,
+                qids: vec![q],
+            },
             Msg::Rmkdir { tag: 2, qid: q },
             Msg::Rclunk { tag: 3 },
             // unlink /a/b
-            Msg::Rwalk { tag: 4, qids: vec![q, q] },
+            Msg::Rwalk {
+                tag: 4,
+                qids: vec![q, q],
+            },
             Msg::Rremove { tag: 5 },
             // symlink(target=/a/c, path=/a/b)
-            Msg::Rwalk { tag: 6, qids: vec![q] },
+            Msg::Rwalk {
+                tag: 6,
+                qids: vec![q],
+            },
             Msg::Rsymlink { tag: 7, qid: q },
             Msg::Rclunk { tag: 8 },
             // rename /a/b -> /a/d
-            Msg::Rwalk { tag: 9, qids: vec![q, q] },
-            Msg::Rwalk { tag: 10, qids: vec![q] },
+            Msg::Rwalk {
+                tag: 9,
+                qids: vec![q, q],
+            },
+            Msg::Rwalk {
+                tag: 10,
+                qids: vec![q],
+            },
             Msg::Rrename { tag: 11 },
             Msg::Rclunk { tag: 12 },
             // link /a/b -> /a/e
-            Msg::Rwalk { tag: 13, qids: vec![q] },
-            Msg::Rwalk { tag: 14, qids: vec![q, q] },
+            Msg::Rwalk {
+                tag: 13,
+                qids: vec![q],
+            },
+            Msg::Rwalk {
+                tag: 14,
+                qids: vec![q, q],
+            },
             Msg::Rlink { tag: 15 },
             Msg::Rclunk { tag: 16 },
             Msg::Rclunk { tag: 17 },
             // set_attr /a/b (mode 0o600, size 5)
-            Msg::Rwalk { tag: 18, qids: vec![q, q] },
-            Msg::Rlstat { tag: 19, stat: file_stat(b"b", 0o100644, 100) },
+            Msg::Rwalk {
+                tag: 18,
+                qids: vec![q, q],
+            },
+            Msg::Rlstat {
+                tag: 19,
+                stat: file_stat(b"b", 0o100644, 100),
+            },
             Msg::Rwstat { tag: 20 },
             Msg::Rclunk { tag: 21 },
         ]);
@@ -1232,17 +1593,45 @@ mod tests {
         layer.rename(b"/a/b", b"/a/d").expect("rename");
         layer.link(b"/a/b", b"/a/e").expect("link");
         layer
-            .set_attr(b"/a/b", &SetAttr { mode: Some(0o600), size: Some(5), ..SetAttr::default() })
+            .set_attr(
+                b"/a/b",
+                &SetAttr {
+                    mode: Some(0o600),
+                    size: Some(5),
+                    ..SetAttr::default()
+                },
+            )
             .expect("set_attr");
 
         let sent = sent_msgs(&mock);
         let want: Vec<Msg> = vec![
-            Msg::Twalk { tag: 1, fid: 0, newfid: 1, names: vec![b"a".to_vec()] },
-            Msg::Tmkdir { tag: 2, dfid: 1, name: b"b".to_vec(), mode: 0o755, gid: NEW_ENTRY_GID },
+            Msg::Twalk {
+                tag: 1,
+                fid: 0,
+                newfid: 1,
+                names: vec![b"a".to_vec()],
+            },
+            Msg::Tmkdir {
+                tag: 2,
+                dfid: 1,
+                name: b"b".to_vec(),
+                mode: 0o755,
+                gid: NEW_ENTRY_GID,
+            },
             Msg::Tclunk { tag: 3, fid: 1 },
-            Msg::Twalk { tag: 4, fid: 0, newfid: 2, names: vec![b"a".to_vec(), b"b".to_vec()] },
+            Msg::Twalk {
+                tag: 4,
+                fid: 0,
+                newfid: 2,
+                names: vec![b"a".to_vec(), b"b".to_vec()],
+            },
             Msg::Tremove { tag: 5, fid: 2 },
-            Msg::Twalk { tag: 6, fid: 0, newfid: 3, names: vec![b"a".to_vec()] },
+            Msg::Twalk {
+                tag: 6,
+                fid: 0,
+                newfid: 3,
+                names: vec![b"a".to_vec()],
+            },
             Msg::Tsymlink {
                 tag: 7,
                 dfid: 3,
@@ -1251,18 +1640,57 @@ mod tests {
                 gid: NEW_ENTRY_GID,
             },
             Msg::Tclunk { tag: 8, fid: 3 },
-            Msg::Twalk { tag: 9, fid: 0, newfid: 4, names: vec![b"a".to_vec(), b"b".to_vec()] },
-            Msg::Twalk { tag: 10, fid: 0, newfid: 5, names: vec![b"a".to_vec()] },
-            Msg::Trename { tag: 11, fid: 4, dfid: 5, name: b"d".to_vec() },
+            Msg::Twalk {
+                tag: 9,
+                fid: 0,
+                newfid: 4,
+                names: vec![b"a".to_vec(), b"b".to_vec()],
+            },
+            Msg::Twalk {
+                tag: 10,
+                fid: 0,
+                newfid: 5,
+                names: vec![b"a".to_vec()],
+            },
+            Msg::Trename {
+                tag: 11,
+                fid: 4,
+                dfid: 5,
+                name: b"d".to_vec(),
+            },
             Msg::Tclunk { tag: 12, fid: 5 },
-            Msg::Twalk { tag: 13, fid: 0, newfid: 6, names: vec![b"a".to_vec()] },
-            Msg::Twalk { tag: 14, fid: 0, newfid: 7, names: vec![b"a".to_vec(), b"b".to_vec()] },
-            Msg::Tlink { tag: 15, dfid: 6, fid: 7, name: b"e".to_vec() },
+            Msg::Twalk {
+                tag: 13,
+                fid: 0,
+                newfid: 6,
+                names: vec![b"a".to_vec()],
+            },
+            Msg::Twalk {
+                tag: 14,
+                fid: 0,
+                newfid: 7,
+                names: vec![b"a".to_vec(), b"b".to_vec()],
+            },
+            Msg::Tlink {
+                tag: 15,
+                dfid: 6,
+                fid: 7,
+                name: b"e".to_vec(),
+            },
             Msg::Tclunk { tag: 16, fid: 6 },
             Msg::Tclunk { tag: 17, fid: 7 },
-            Msg::Twalk { tag: 18, fid: 0, newfid: 8, names: vec![b"a".to_vec(), b"b".to_vec()] },
+            Msg::Twalk {
+                tag: 18,
+                fid: 0,
+                newfid: 8,
+                names: vec![b"a".to_vec(), b"b".to_vec()],
+            },
             Msg::Tlstat { tag: 19, fid: 8 },
-            Msg::Twstat { tag: 20, fid: 8, stat: file_stat(b"b", 0o100600, 5) },
+            Msg::Twstat {
+                tag: 20,
+                fid: 8,
+                stat: file_stat(b"b", 0o100600, 5),
+            },
             Msg::Tclunk { tag: 21, fid: 8 },
         ];
         assert_eq!(&sent[2..], &want[..]);
@@ -1272,8 +1700,14 @@ mod tests {
     fn readlink_uses_treadlink_and_clunks() {
         let mut script = handshake();
         script.extend([
-            Msg::Rwalk { tag: 1, qids: vec![qid()] },
-            Msg::Rreadlink { tag: 2, target: b"etc/hosts".to_vec() },
+            Msg::Rwalk {
+                tag: 1,
+                qids: vec![qid()],
+            },
+            Msg::Rreadlink {
+                tag: 2,
+                target: b"etc/hosts".to_vec(),
+            },
             Msg::Rclunk { tag: 3 },
         ]);
         let (layer, mock) = scripted(&script, false);
@@ -1285,8 +1719,14 @@ mod tests {
         let mut tiny = [0u8; 4];
         let mut script = handshake();
         script.extend([
-            Msg::Rwalk { tag: 1, qids: vec![qid()] },
-            Msg::Rreadlink { tag: 2, target: b"etc/hosts".to_vec() },
+            Msg::Rwalk {
+                tag: 1,
+                qids: vec![qid()],
+            },
+            Msg::Rreadlink {
+                tag: 2,
+                target: b"etc/hosts".to_vec(),
+            },
             Msg::Rclunk { tag: 3 },
         ]);
         let (layer, _) = scripted(&script, false);
@@ -1295,7 +1735,12 @@ mod tests {
         assert_eq!(
             &sent[2..],
             &[
-                Msg::Twalk { tag: 1, fid: 0, newfid: 1, names: vec![b"l".to_vec()] },
+                Msg::Twalk {
+                    tag: 1,
+                    fid: 0,
+                    newfid: 1,
+                    names: vec![b"l".to_vec()]
+                },
                 Msg::Treadlink { tag: 2, fid: 1 },
                 Msg::Tclunk { tag: 3, fid: 1 },
             ]
@@ -1308,8 +1753,14 @@ mod tests {
         // EINVAL (and clunks its fid), not file content read back as a "target".
         let mut script = handshake();
         script.extend([
-            Msg::Rwalk { tag: 1, qids: vec![qid()] },
-            Msg::Rerror { tag: 2, ecode: LINUX_EINVAL as u32 },
+            Msg::Rwalk {
+                tag: 1,
+                qids: vec![qid()],
+            },
+            Msg::Rerror {
+                tag: 2,
+                ecode: LINUX_EINVAL as u32,
+            },
             Msg::Rclunk { tag: 3 },
         ]);
         let (layer, mock) = scripted(&script, false);
@@ -1319,7 +1770,12 @@ mod tests {
         assert_eq!(
             &sent[2..],
             &[
-                Msg::Twalk { tag: 1, fid: 0, newfid: 1, names: vec![b"f".to_vec()] },
+                Msg::Twalk {
+                    tag: 1,
+                    fid: 0,
+                    newfid: 1,
+                    names: vec![b"f".to_vec()]
+                },
                 Msg::Treadlink { tag: 2, fid: 1 },
                 Msg::Tclunk { tag: 3, fid: 1 },
             ]
@@ -1336,7 +1792,9 @@ mod tests {
                 return;
             }
             let size = u32::from_le_bytes(
-                hdr[p9::OFF_SIZE..p9::OFF_SIZE + p9::SIZE_LEN].try_into().unwrap(),
+                hdr[p9::OFF_SIZE..p9::OFF_SIZE + p9::SIZE_LEN]
+                    .try_into()
+                    .unwrap(),
             );
             assert!(p9::check_msg_size(size).is_ok());
             let mut frame = hdr.to_vec();
@@ -1352,13 +1810,27 @@ mod tests {
                     msize: p9::DEFAULT_MSIZE,
                     version: p9::VERSION_9P2000L.as_bytes().to_vec(),
                 },
-                Msg::Tattach { tag, .. } => {
-                    Msg::Rattach { tag, qid: Qid { ty: QTDIR, version: 0, path: 1 } }
-                }
-                Msg::Twalk { tag, names, .. } => Msg::Rwalk { tag, qids: vec![q; names.len()] },
-                Msg::Tlstat { tag, .. } => Msg::Rlstat { tag, stat: file_stat(b"x", 0o100644, 3) },
+                Msg::Tattach { tag, .. } => Msg::Rattach {
+                    tag,
+                    qid: Qid {
+                        ty: QTDIR,
+                        version: 0,
+                        path: 1,
+                    },
+                },
+                Msg::Twalk { tag, names, .. } => Msg::Rwalk {
+                    tag,
+                    qids: vec![q; names.len()],
+                },
+                Msg::Tlstat { tag, .. } => Msg::Rlstat {
+                    tag,
+                    stat: file_stat(b"x", 0o100644, 3),
+                },
                 Msg::Tclunk { tag, .. } => Msg::Rclunk { tag },
-                other => Msg::Rerror { tag: other.tag(), ecode: LINUX_ENOSYS as u32 },
+                other => Msg::Rerror {
+                    tag: other.tag(),
+                    ecode: LINUX_ENOSYS as u32,
+                },
             };
             if s.write_all(&reply.encode()).is_err() {
                 return;

@@ -4,9 +4,8 @@
 //! which holds the code that runs the guest; everything the loader and linker
 //! do stays flat.
 
-pub mod arch;
 pub mod aarch64;
-pub mod riscv64;
+pub mod arch;
 pub mod elf;
 /// The Hypervisor.framework backend. macOS/aarch64 only: the framework does not exist
 /// elsewhere, and `build.rs` emits an empty bindings file there.
@@ -20,6 +19,7 @@ pub mod p9;
 pub mod p9client;
 pub mod p9server;
 pub mod procfs;
+pub mod riscv64;
 pub mod rtld;
 pub mod runtime;
 pub mod sys;

@@ -11,7 +11,7 @@
 use std::io::{Cursor, Read};
 
 use crate::layer::{
-    DirEnt, FileHandle, Layer, LayerStat, LErr, PathHandle, LINUX_O_PATH, MUTATING_OPEN_MASK,
+    DirEnt, FileHandle, LErr, Layer, LayerStat, PathHandle, LINUX_O_PATH, MUTATING_OPEN_MASK,
 };
 use crate::runtime::{
     LINUX_EINVAL, LINUX_EIO, LINUX_EISDIR, LINUX_ENAMETOOLONG, LINUX_ENOENT, LINUX_ENOTDIR,
@@ -40,8 +40,7 @@ const PROC_INO_BASE: u64 = 1;
 /// `/proc/version`: fixed synthetic text, kept under one read buffer of the fixtures.
 const PROC_VERSION: &str = "Linux version 6.1.0-cold (synthetic procfs) #1 SMP\n";
 /// `/proc/cpuinfo`: plausible static content; cold does no CPU feature detection.
-const PROC_CPUINFO: &str =
-    "processor\t: 0\nmodel name\t: cold synthetic CPU\nBogoMIPS\t: 100.00\n";
+const PROC_CPUINFO: &str = "processor\t: 0\nmodel name\t: cold synthetic CPU\nBogoMIPS\t: 100.00\n";
 
 /// Bytes per KiB, for the meminfo lines.
 const KIB: u64 = 1024;
@@ -99,7 +98,11 @@ impl ProcEntry {
             mode: self.kind.mode(),
             size: 0,
             ino: self.ino,
-            nlink: if matches!(self.kind, ProcKind::Dir) { 2 } else { 1 },
+            nlink: if matches!(self.kind, ProcKind::Dir) {
+                2
+            } else {
+                1
+            },
             uid: 0,
             gid: 0,
             atime: 0,
@@ -112,15 +115,51 @@ impl ProcEntry {
 
 /// The whole table. Order is the order `read_dir` lists a directory in.
 static PROC_ENTRIES: &[ProcEntry] = &[
-    ProcEntry { path: b"/proc", kind: ProcKind::Dir, ino: PROC_INO_BASE + 1 },
-    ProcEntry { path: b"/proc/self", kind: ProcKind::Dir, ino: PROC_INO_BASE + 2 },
-    ProcEntry { path: b"/proc/self/cmdline", kind: ProcKind::File(ProcFile::Cmdline), ino: PROC_INO_BASE + 3 },
-    ProcEntry { path: b"/proc/self/exe", kind: ProcKind::Symlink, ino: PROC_INO_BASE + 4 },
-    ProcEntry { path: b"/proc/self/status", kind: ProcKind::File(ProcFile::Status), ino: PROC_INO_BASE + 5 },
-    ProcEntry { path: b"/proc/cpuinfo", kind: ProcKind::File(ProcFile::Cpuinfo), ino: PROC_INO_BASE + 6 },
-    ProcEntry { path: b"/proc/meminfo", kind: ProcKind::File(ProcFile::Meminfo), ino: PROC_INO_BASE + 7 },
-    ProcEntry { path: b"/proc/uptime", kind: ProcKind::File(ProcFile::Uptime), ino: PROC_INO_BASE + 8 },
-    ProcEntry { path: b"/proc/version", kind: ProcKind::File(ProcFile::Version), ino: PROC_INO_BASE + 9 },
+    ProcEntry {
+        path: b"/proc",
+        kind: ProcKind::Dir,
+        ino: PROC_INO_BASE + 1,
+    },
+    ProcEntry {
+        path: b"/proc/self",
+        kind: ProcKind::Dir,
+        ino: PROC_INO_BASE + 2,
+    },
+    ProcEntry {
+        path: b"/proc/self/cmdline",
+        kind: ProcKind::File(ProcFile::Cmdline),
+        ino: PROC_INO_BASE + 3,
+    },
+    ProcEntry {
+        path: b"/proc/self/exe",
+        kind: ProcKind::Symlink,
+        ino: PROC_INO_BASE + 4,
+    },
+    ProcEntry {
+        path: b"/proc/self/status",
+        kind: ProcKind::File(ProcFile::Status),
+        ino: PROC_INO_BASE + 5,
+    },
+    ProcEntry {
+        path: b"/proc/cpuinfo",
+        kind: ProcKind::File(ProcFile::Cpuinfo),
+        ino: PROC_INO_BASE + 6,
+    },
+    ProcEntry {
+        path: b"/proc/meminfo",
+        kind: ProcKind::File(ProcFile::Meminfo),
+        ino: PROC_INO_BASE + 7,
+    },
+    ProcEntry {
+        path: b"/proc/uptime",
+        kind: ProcKind::File(ProcFile::Uptime),
+        ino: PROC_INO_BASE + 8,
+    },
+    ProcEntry {
+        path: b"/proc/version",
+        kind: ProcKind::File(ProcFile::Version),
+        ino: PROC_INO_BASE + 9,
+    },
 ];
 
 /// The table row for an already-normalized absolute guest path.
@@ -179,7 +218,10 @@ impl ProcLayer {
                 // Seconds since boot from the host; the idle column is synthetic (equal to
                 // uptime, as on a one-CPU view), and the decimals come from the same clock.
                 let secs = sys::uptime_secs().unwrap_or(0);
-                let mut ts = sys::Timespec { tv_sec: 0, tv_nsec: 0 };
+                let mut ts = sys::Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
                 unsafe { sys::clock_gettime(sys::CLOCK_REALTIME, &mut ts) };
                 let centi = (ts.tv_nsec / NSEC_PER_CENTISEC) as u64;
                 format!("{secs}.{centi:02} {secs}.{centi:02}\n").into_bytes()
@@ -187,8 +229,12 @@ impl ProcLayer {
             ProcFile::Meminfo => {
                 // MemTotal is the host's; MemFree is a synthetic half of it.
                 let total = sys::total_memory().unwrap_or(0);
-                format!("MemTotal:       {} kB\nMemFree:        {} kB\n", total / KIB, total / 2 / KIB)
-                    .into_bytes()
+                format!(
+                    "MemTotal:       {} kB\nMemFree:        {} kB\n",
+                    total / KIB,
+                    total / 2 / KIB
+                )
+                .into_bytes()
             }
             ProcFile::Status => format!(
                 "Name:\tguest\nState:\tR (running)\nPid:\t{}\nPPid:\t0\n",
@@ -207,10 +253,12 @@ impl Default for ProcLayer {
 
 /// The guest ELF's path on cold's own command line: the first argument ending in `.elf`.
 fn guest_exe_from_env() -> Option<Vec<u8>> {
-    std::env::args_os().find(|a| a.to_str().is_some_and(|s| s.ends_with(ELF_SUFFIX))).map(|a| {
-        use std::os::unix::ffi::OsStrExt;
-        a.as_os_str().as_bytes().to_vec()
-    })
+    std::env::args_os()
+        .find(|a| a.to_str().is_some_and(|s| s.ends_with(ELF_SUFFIX)))
+        .map(|a| {
+            use std::os::unix::ffi::OsStrExt;
+            a.as_os_str().as_bytes().to_vec()
+        })
 }
 
 /// The guest's argv, NUL-separated, recovered from cold's own command line: the guest argv
@@ -221,7 +269,9 @@ fn guest_exe_from_env() -> Option<Vec<u8>> {
 fn guest_argv_from_env() -> Vec<u8> {
     use std::os::unix::ffi::OsStrExt;
     let args: Vec<_> = std::env::args_os().collect();
-    let Some(start) = args.iter().position(|a| a.to_str().is_some_and(|s| s.ends_with(ELF_SUFFIX)))
+    let Some(start) = args
+        .iter()
+        .position(|a| a.to_str().is_some_and(|s| s.ends_with(ELF_SUFFIX)))
     else {
         return Vec::new();
     };
@@ -246,7 +296,9 @@ impl Layer for ProcLayer {
     }
 
     fn stat(&self, path: &[u8], follow_last: bool) -> Result<LayerStat, LErr> {
-        let Some(e) = lookup(path) else { return Err(LINUX_ENOENT) };
+        let Some(e) = lookup(path) else {
+            return Err(LINUX_ENOENT);
+        };
         if follow_last && matches!(e.kind, ProcKind::Symlink) {
             // The target lives outside the table; the stack's walk splices it into the path
             // before the final stat, so a direct follow here is a miss.
@@ -256,7 +308,9 @@ impl Layer for ProcLayer {
     }
 
     fn readlink(&self, path: &[u8], out: &mut [u8]) -> Result<usize, LErr> {
-        let Some(e) = lookup(path) else { return Err(LINUX_ENOENT) };
+        let Some(e) = lookup(path) else {
+            return Err(LINUX_ENOENT);
+        };
         match e.kind {
             ProcKind::Symlink => {
                 if out.len() < self.exe.len() {
@@ -300,7 +354,9 @@ impl Layer for ProcLayer {
         if u64::from(flags) & MUTATING_OPEN_MASK != 0 {
             return Err(LINUX_EROFS);
         }
-        let Some(e) = lookup(path) else { return Err(LINUX_ENOENT) };
+        let Some(e) = lookup(path) else {
+            return Err(LINUX_ENOENT);
+        };
         match e.kind {
             // resolve() splices a symlink's target into the path before open, and the target
             // is not in this layer — so an open that still names the link misses.
@@ -389,7 +445,10 @@ mod tests {
         assert_eq!(st.mode, PROC_DIR_MODE);
         assert_eq!(st.size, 0, "procfs files and dirs report size 0");
         assert_eq!(l.stat(b"/proc/version", true).unwrap().mode, PROC_FILE_MODE);
-        assert_eq!(l.stat(b"/proc/self/exe", false).unwrap().mode, PROC_LINK_MODE);
+        assert_eq!(
+            l.stat(b"/proc/self/exe", false).unwrap().mode,
+            PROC_LINK_MODE
+        );
         // Following the link leaves the table: the stack's walk splices the target instead.
         assert_eq!(l.stat(b"/proc/self/exe", true), Err(LINUX_ENOENT));
         assert_eq!(l.stat(b"/proc/nope", true), Err(LINUX_ENOENT));
@@ -407,7 +466,10 @@ mod tests {
         let n = l.readlink(b"/proc/self/exe", &mut buf).unwrap();
         assert_eq!(&buf[..n], b"/guest.elf");
         let mut tiny = [0u8; 4];
-        assert_eq!(l.readlink(b"/proc/self/exe", &mut tiny), Err(LINUX_ENAMETOOLONG));
+        assert_eq!(
+            l.readlink(b"/proc/self/exe", &mut tiny),
+            Err(LINUX_ENAMETOOLONG)
+        );
         assert_eq!(l.readlink(b"/proc/version", &mut buf), Err(LINUX_EINVAL));
         assert_eq!(l.readlink(b"/proc/nope", &mut buf), Err(LINUX_ENOENT));
 
@@ -462,7 +524,11 @@ mod tests {
         let (Some(a), Some(b), None) = (parts.next(), parts.next(), parts.next()) else {
             panic!("uptime shape: {:?}", String::from_utf8_lossy(&up))
         };
-        assert!(a.contains(&b'.') && b.contains(&b'.'), "{:?}", String::from_utf8_lossy(&up));
+        assert!(
+            a.contains(&b'.') && b.contains(&b'.'),
+            "{:?}",
+            String::from_utf8_lossy(&up)
+        );
     }
 
     #[test]
@@ -487,13 +553,18 @@ mod tests {
         let n = l.readlink(b"/proc/self/exe", &mut out).unwrap();
         assert_eq!(&out[..n], &argv0[..]);
         let mut tiny = [0u8; 8];
-        assert_eq!(l.readlink(b"/proc/self/exe", &mut tiny), Err(LINUX_ENAMETOOLONG));
+        assert_eq!(
+            l.readlink(b"/proc/self/exe", &mut tiny),
+            Err(LINUX_ENAMETOOLONG)
+        );
     }
 
     #[test]
     fn o_path_opens_a_path_only_handle() {
         let l = layer();
-        let mut h = l.open(b"/proc/version", LINUX_O_PATH, 0).expect("O_PATH open");
+        let mut h = l
+            .open(b"/proc/version", LINUX_O_PATH, 0)
+            .expect("O_PATH open");
         assert_eq!(h.stat().unwrap().mode, PROC_FILE_MODE);
         assert_eq!(h.lseek(0, SEEK_END), Ok(0), "procfs files report size 0");
         let mut buf = [0u8; 8];
@@ -501,14 +572,23 @@ mod tests {
         assert_eq!(h.write(b"x"), Err(LINUX_EBADF));
         // O_PATH|O_DIRECTORY on a file is ENOTDIR; on a directory it works.
         assert_eq!(
-            l.open(b"/proc/version", LINUX_O_PATH | LINUX_O_DIRECTORY as u32, 0).err(),
+            l.open(b"/proc/version", LINUX_O_PATH | LINUX_O_DIRECTORY as u32, 0)
+                .err(),
             Some(LINUX_ENOTDIR)
         );
-        l.open(b"/proc", LINUX_O_PATH | LINUX_O_DIRECTORY as u32, 0).unwrap();
-        assert_eq!(l.open(b"/proc/nope", LINUX_O_PATH, 0).err(), Some(LINUX_ENOENT));
+        l.open(b"/proc", LINUX_O_PATH | LINUX_O_DIRECTORY as u32, 0)
+            .unwrap();
+        assert_eq!(
+            l.open(b"/proc/nope", LINUX_O_PATH, 0).err(),
+            Some(LINUX_ENOENT)
+        );
         // Without O_NOFOLLOW the /proc/self/exe link follows out of the table: ENOENT.
-        assert_eq!(l.open(b"/proc/self/exe", LINUX_O_PATH, 0).err(), Some(LINUX_ENOENT));
-        l.open(b"/proc/self/exe", LINUX_O_PATH | LINUX_O_NOFOLLOW as u32, 0).unwrap();
+        assert_eq!(
+            l.open(b"/proc/self/exe", LINUX_O_PATH, 0).err(),
+            Some(LINUX_ENOENT)
+        );
+        l.open(b"/proc/self/exe", LINUX_O_PATH | LINUX_O_NOFOLLOW as u32, 0)
+            .unwrap();
     }
 
     #[test]
@@ -516,9 +596,13 @@ mod tests {
         let l = layer();
         assert!(!l.writable());
         // A mutating open is EROFS before any table lookup.
-        assert_eq!(l.open(b"/proc/version", LINUX_O_WRONLY as u32, 0).err(), Some(LINUX_EROFS));
         assert_eq!(
-            l.open(b"/proc/new", (LINUX_O_CREAT | LINUX_O_WRONLY) as u32, 0o644).err(),
+            l.open(b"/proc/version", LINUX_O_WRONLY as u32, 0).err(),
+            Some(LINUX_EROFS)
+        );
+        assert_eq!(
+            l.open(b"/proc/new", (LINUX_O_CREAT | LINUX_O_WRONLY) as u32, 0o644)
+                .err(),
             Some(LINUX_EROFS)
         );
         // So is a write on an open handle, and every trait-default mutation.

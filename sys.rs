@@ -134,14 +134,8 @@ thread_local! {
 }
 
 extern "C" {
-    fn mmap(
-        addr: *mut c_void,
-        len: usize,
-        prot: i32,
-        flags: i32,
-        fd: i32,
-        off: i64,
-    ) -> *mut c_void;
+    fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64)
+        -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> i32;
     fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
     fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
@@ -439,11 +433,7 @@ pub fn tramp_resume(uc: *mut c_void) {
     TRAMP_LEVEL.with(|l| l.set(level - 1));
     TRAMP_SAVED.with(|s| unsafe {
         let slot = (*s.get()).0[level - 1].as_ptr();
-        std::ptr::copy_nonoverlapping(
-            slot.add(UC_MC),
-            (uc as *mut u8).add(UC_MC),
-            MCONTEXT_SIZE,
-        );
+        std::ptr::copy_nonoverlapping(slot.add(UC_MC), (uc as *mut u8).add(UC_MC), MCONTEXT_SIZE);
     });
     uc_set(uc, UC_FAR, 0);
     uc_set(uc, UC_ESR, 0);
@@ -457,9 +447,7 @@ pub fn brk_resume() -> ! {
 }
 
 /// Install `f` as the SIGTRAP handler (the guest's patched `brk` sites).
-pub fn install_trap_handler(
-    f: extern "C" fn(i32, *mut c_void, *mut c_void),
-) -> Result<(), String> {
+pub fn install_trap_handler(f: extern "C" fn(i32, *mut c_void, *mut c_void)) -> Result<(), String> {
     install_handler(SIGTRAP, f, SA_ONSTACK | SA_SIGINFO | SA_NODEFER)
 }
 
@@ -671,7 +659,10 @@ extern "C" fn segv_handler(sig: i32, _info: *mut c_void, uc: *mut c_void) {
         CrashExit::Worker => exit_now(SIGNAL_BASE + sig),
         // Say why there is no report: the exit code alone looks like an ordinary crash.
         CrashExit::LockHeld => {
-            write_str(2, "error: fault while holding the runtime lock, so there is no report\n");
+            write_str(
+                2,
+                "error: fault while holding the runtime lock, so there is no report\n",
+            );
             exit_now(SIGNAL_BASE + sig)
         }
     }
@@ -832,7 +823,14 @@ pub fn mmap_at(addr: u64, len: usize, prot: i32, flags: i32) -> Result<u64, i32>
 }
 
 /// `mmap` of file `fd` at offset `off` — a real file-backed mapping, so `MAP_SHARED` writes reach the file.
-pub fn mmap_file_at(addr: u64, len: usize, prot: i32, flags: i32, fd: i32, off: u64) -> Result<u64, i32> {
+pub fn mmap_file_at(
+    addr: u64,
+    len: usize,
+    prot: i32,
+    flags: i32,
+    fd: i32,
+    off: u64,
+) -> Result<u64, i32> {
     let p = unsafe { mmap(addr as *mut c_void, len, prot, flags, fd, off as i64) };
     if p == MAP_FAILED {
         return Err(last_errno());
@@ -1046,7 +1044,14 @@ pub fn fstatat_path(dirfd: i32, path: &[u8]) -> Result<DarwinStat, i32> {
 /// The same, with Darwin's `AT_*` flags — `AT_SYMLINK_NOFOLLOW` makes it an `lstat`.
 pub fn fstatat_path_flags(dirfd: i32, path: &[u8], flags: i32) -> Result<DarwinStat, i32> {
     let mut st: DarwinStat = unsafe { std::mem::zeroed() };
-    if unsafe { fstatat(dirfd, path.as_ptr(), &mut st as *mut DarwinStat as *mut c_void, flags) } != 0
+    if unsafe {
+        fstatat(
+            dirfd,
+            path.as_ptr(),
+            &mut st as *mut DarwinStat as *mut c_void,
+            flags,
+        )
+    } != 0
     {
         return Err(last_errno());
     }
@@ -1092,7 +1097,12 @@ pub fn link_at(fromfd: i32, from: &[u8], tofd: i32, to: &[u8], flag: i32) -> Res
     Ok(())
 }
 
-pub fn utimensat_path(dirfd: i32, path: &[u8], times: &[Timespec; 2], flag: i32) -> Result<(), i32> {
+pub fn utimensat_path(
+    dirfd: i32,
+    path: &[u8],
+    times: &[Timespec; 2],
+    flag: i32,
+) -> Result<(), i32> {
     if unsafe { utimensat(dirfd, path.as_ptr(), times.as_ptr(), flag) } != 0 {
         return Err(last_errno());
     }
@@ -1222,7 +1232,12 @@ pub const WCONTINUED: i32 = 0x10;
 
 /// `wait4`. `status` is the raw `wstatus`, encoded the same on both systems; `usage` is the guest's
 /// 144-byte `struct rusage`.
-pub fn wait4_host(pid: i32, status: &mut i32, options: i32, usage: Option<&mut [i64; 18]>) -> Result<i32, i32> {
+pub fn wait4_host(
+    pid: i32,
+    status: &mut i32,
+    options: i32,
+    usage: Option<&mut [i64; 18]>,
+) -> Result<i32, i32> {
     let usage_ptr = match usage {
         Some(ru) => ru.as_mut_ptr() as *mut c_void,
         None => std::ptr::null_mut(),
@@ -1482,7 +1497,13 @@ pub fn execv(path: &std::path::Path, argv: &[String], envp: &[String]) -> i32 {
     argv_ptrs.push(std::ptr::null());
     let mut envp_ptrs: Vec<*const u8> = c_envp.iter().map(|c| c.as_ptr() as *const u8).collect();
     envp_ptrs.push(std::ptr::null());
-    unsafe { execve(c_path.as_ptr() as *const u8, argv_ptrs.as_ptr(), envp_ptrs.as_ptr()) };
+    unsafe {
+        execve(
+            c_path.as_ptr() as *const u8,
+            argv_ptrs.as_ptr(),
+            envp_ptrs.as_ptr(),
+        )
+    };
     last_errno()
 }
 

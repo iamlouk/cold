@@ -96,7 +96,9 @@ impl Engine for NativeEngine {
     }
 
     fn sigreturn(&mut self) -> bool {
-        with_thread(|thread| runtime().sigreturn(thread, &mut UcontextRegs::new(self.uc), &mut HostMem))
+        with_thread(|thread| {
+            runtime().sigreturn(thread, &mut UcontextRegs::new(self.uc), &mut HostMem)
+        })
     }
 
     fn clone_thread(&mut self, op: CloneOp) -> u64 {

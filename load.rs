@@ -145,7 +145,8 @@ impl Image {
                 arch.name()
             ));
         }
-        let phdrs = parse_phdrs(file, ehdr.phoff, ehdr.phnum).map_err(|e| format!("{name}: {e}"))?;
+        let phdrs =
+            parse_phdrs(file, ehdr.phoff, ehdr.phnum).map_err(|e| format!("{name}: {e}"))?;
         let loads: Vec<&Phdr> = phdrs.iter().filter(|p| p.p_type == PT_LOAD).collect();
         if loads.is_empty() {
             return Err(format!("{name}: no PT_LOAD segments"));
@@ -221,7 +222,10 @@ impl Image {
     pub(crate) fn covers(&self, addr: u64, len: u64) -> bool {
         self.loads().any(|p| {
             let start = self.addr(p.vaddr);
-            addr >= start && addr.checked_add(len).is_some_and(|end| end <= start + p.memsz)
+            addr >= start
+                && addr
+                    .checked_add(len)
+                    .is_some_and(|end| end <= start + p.memsz)
         })
     }
 
@@ -288,8 +292,17 @@ impl Image {
         // is exact when it sits right after the table (the usual layout).
         let mut bound = u64::MAX;
         for a in [
-            d.strtab, d.rela, d.jmprel, d.relr, d.init, d.init_array, d.hash, d.gnu_hash,
-            d.versym, d.verneed, d.verdef,
+            d.strtab,
+            d.rela,
+            d.jmprel,
+            d.relr,
+            d.init,
+            d.init_array,
+            d.hash,
+            d.gnu_hash,
+            d.versym,
+            d.verneed,
+            d.verdef,
         ] {
             if a > d.symtab {
                 bound = bound.min((a - d.symtab) / SYM_SIZE as u64);
@@ -307,12 +320,18 @@ impl Image {
     /// Whether this image carries a libc that runs its own initialisers.
     /// `.dynsym` first, then `.symtab`, the only table a plain static binary has.
     fn defines_libc_start_main(&self) -> Result<bool, String> {
-        if self.dynsyms.iter().any(|s| s.defined && s.name == LIBC_START_MAIN) {
+        if self
+            .dynsyms
+            .iter()
+            .any(|s| s.defined && s.name == LIBC_START_MAIN)
+        {
             return Ok(true);
         }
         let shdrs = parse_shdrs(self.file, self.ehdr.shoff, self.ehdr.shnum)?;
         let syms = parse_symtab(self.file, &shdrs)?;
-        Ok(syms.iter().any(|s| s.shndx != SHN_UNDEF && s.name == LIBC_START_MAIN))
+        Ok(syms
+            .iter()
+            .any(|s| s.shndx != SHN_UNDEF && s.name == LIBC_START_MAIN))
     }
 
     /// Parse `.dynsym` once, at load time.
@@ -366,7 +385,8 @@ impl Image {
             .get(d.strtab as usize..)
             .ok_or_else(|| format!("{}: DT_STRTAB out of range", self.name))?;
         for i in 0..self.dynsyms.len() {
-            v.sym.push(Reader::at(self.file, d.versym as usize + i * 2).u16()?);
+            v.sym
+                .push(Reader::at(self.file, d.versym as usize + i * 2).u16()?);
         }
         // Elf64_Verneed names one library and chains one Elf64_Vernaux per version.
         let mut off = d.verneed;
@@ -444,9 +464,15 @@ impl Image {
             ));
         }
         if !p.align.is_power_of_two() {
-            return Err(format!("{}: PT_TLS align {:#x} is not a power of two", self.name, p.align));
+            return Err(format!(
+                "{}: PT_TLS align {:#x} is not a power of two",
+                self.name, p.align
+            ));
         }
-        if p.offset.checked_add(p.filesz).is_none_or(|end| end > self.file.len() as u64) {
+        if p.offset
+            .checked_add(p.filesz)
+            .is_none_or(|end| end > self.file.len() as u64)
+        {
             return Err(format!("{}: PT_TLS file range out of bounds", self.name));
         }
         // `relocate` writes the block back at `bias + vaddr` and `l_tls_initimage`
@@ -475,7 +501,6 @@ impl Image {
         });
         Ok(())
     }
-
 }
 
 /// Where a relocation whose link-time target is `offset` must be written.
@@ -710,7 +735,17 @@ pub struct LoadConfig<'a> {
 
 /// Load `path`, and with `run` execute it.
 pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<LoadReport, String> {
-    let LoadConfig { arch, run, search, env, fs, exec, inherit_fds, verbose, backend } = *cfg;
+    let LoadConfig {
+        arch,
+        run,
+        search,
+        env,
+        fs,
+        exec,
+        inherit_fds,
+        verbose,
+        backend,
+    } = *cfg;
     sys::set_verbose(verbose);
     let file = read_leaked(path)?;
     let ehdr = parse_ehdr(file)?;
@@ -764,9 +799,7 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             Backend::Hvf => hvf_mem.as_mut().expect("hvf memory for the hvf backend"),
             #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-            Backend::Hvf => {
-                return Err("the hvf backend needs macOS on aarch64".into())
-            }
+            Backend::Hvf => return Err("the hvf backend needs macOS on aarch64".into()),
         },
         #[cfg(feature = "rv64")]
         ArchKind::Riscv64 => flat.as_mut().expect("flat memory for rv64"),
@@ -782,8 +815,12 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     // `__dls2` self-relocates and loads `DT_NEEDED` itself through the guest's fs view.
     // glibc keeps the cold-as-ld.so path.
     let musl_handoff = arch == ArchKind::AArch64
-        && interp_path(file, &images[0])
-            .is_some_and(|p| p.split(|&b| b == b'/').next_back().unwrap_or(p).starts_with(b"ld-musl-"));
+        && interp_path(file, &images[0]).is_some_and(|p| {
+            p.split(|&b| b == b'/')
+                .next_back()
+                .unwrap_or(p)
+                .starts_with(b"ld-musl-")
+        });
     let interp_idx = if musl_handoff {
         let p = interp_path(file, &images[0]).expect("checked above");
         // Read through the view: a host path in the legacy view, the stack in Stack mode.
@@ -805,7 +842,11 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     for img in &mut images {
         img.describe_tls(&*a)?;
     }
-    let tp = if musl_handoff { 0 } else { setup_tls_region(&mut images, &*a, mem)? };
+    let tp = if musl_handoff {
+        0
+    } else {
+        setup_tls_region(&mut images, &*a, mem)?
+    };
     // The loader runs guest code (ifunc resolvers, `__libc_early_init`) before
     // `run_guest` builds the runtime, so publish the TP as soon as the block exists.
     if !musl_handoff {
@@ -818,21 +859,27 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     // cold's own implementations of guest symbols. Only the native engine can call
     // them (the stubs are host code), so the interpreter and the HVF backend get none:
     // under HVF the guest's own libc answers those symbols via real syscalls.
-    let native_base =
-        if run && in_process && !musl_handoff {
-            runtime::install_native_stubs(mem)?
-        } else {
-            0
-        };
+    let native_base = if run && in_process && !musl_handoff {
+        runtime::install_native_stubs(mem)?
+    } else {
+        0
+    };
     // Whoever runs the initialisers also relocates: a static PIE's own `__dls2`
     // applies its `DT_RELR`/`DT_RELA`, so doing it here too adds the bias twice.
     // A musl handoff relocates nothing either: the guest's ld.so does it all.
-    let ctx = RelocCtx { images: &images, scope: &scope, a: &*a, native_base, tp };
-    let (mut relocs_applied, mut pending_ifunc) = if !musl_handoff && loader_runs_initialisers(&images[0])? {
-        relocate(&ctx, all.start..all.end, mem, &mut relocs_skipped)?
-    } else {
-        (0, Vec::new())
+    let ctx = RelocCtx {
+        images: &images,
+        scope: &scope,
+        a: &*a,
+        native_base,
+        tp,
     };
+    let (mut relocs_applied, mut pending_ifunc) =
+        if !musl_handoff && loader_runs_initialisers(&images[0])? {
+            relocate(&ctx, all.start..all.end, mem, &mut relocs_skipped)?
+        } else {
+            (0, Vec::new())
+        };
     // `svc`/`tpidr_el0` patching still applies to a handoff (the guest's syscalls and TLS
     // access must reach cold), but the images are not relocated: musl's `__dls2` does that.
     let (svc_patched, tp_patched) =
@@ -889,12 +936,11 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
         ));
     };
     // ld.so calls this from `_dl_start`, before any initialiser; it is guest code.
-    let early_init =
-        if run && in_process && !musl_handoff {
-            call_libc_early_init(&images, &scope)?
-        } else {
-            false
-        };
+    let early_init = if run && in_process && !musl_handoff {
+        call_libc_early_init(&images, &scope)?
+    } else {
+        false
+    };
     // A musl handoff starts at the interpreter's entry, not the executable's; musl's
     // ld.so then relocates the executable, loads its `DT_NEEDED` and runs the initialisers.
     let entry = match interp_idx {
@@ -902,7 +948,10 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
         None => images[0].entry(),
     };
     let inits = if musl_handoff {
-        Initialisers { run: Vec::new(), deferred: 0 }
+        Initialisers {
+            run: Vec::new(),
+            deferred: 0,
+        }
     } else {
         init_functions(&images, all, mem)?
     };
@@ -920,7 +969,11 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     verify.push(format!("entry instruction: {:#010x}", mem.read_u32(entry)?));
     let blocks: Vec<String> = images
         .iter()
-        .filter_map(|i| i.tls.as_ref().map(|t| format!("{}+{:#x}", i.name, t.tp_offset)))
+        .filter_map(|i| {
+            i.tls
+                .as_ref()
+                .map(|t| format!("{}+{:#x}", i.name, t.tp_offset))
+        })
         .collect();
     verify.push(format!("TLS: tp={tp:#x} blocks {}", blocks.join(" ")));
     verify.push(format!("tp patched: {tp_patched}"));
@@ -953,8 +1006,16 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
         verify.push(format!(
             "ifunc: {} resolver(s) {}{}",
             pending_ifunc.len(),
-            if ifuncs > 0 { "called" } else { "deferred (no --run)" },
-            if names.is_empty() { String::new() } else { format!(" [{}]", names.join(", ")) }
+            if ifuncs > 0 {
+                "called"
+            } else {
+                "deferred (no --run)"
+            },
+            if names.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", names.join(", "))
+            }
         ));
     }
     for p in images[0].loads() {
@@ -974,7 +1035,15 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
             ArchKind::AArch64 => {
                 let musl_at_base = interp_idx.map(|i| images[i].bias);
                 // Cloned into the 'static Process (as is `exec` next); the borrowed config keeps its own.
-                let mut rt = Process::new(images, scope, search.dirs.clone(), root, tp, native_base, fs);
+                let mut rt = Process::new(
+                    images,
+                    scope,
+                    search.dirs.clone(),
+                    root,
+                    tp,
+                    native_base,
+                    fs,
+                );
                 if let Some(at_base) = musl_at_base {
                     rt.set_musl(at_base);
                 }
@@ -1197,9 +1266,8 @@ impl Scope {
         version: Option<&str>,
     ) -> Option<(usize, usize)> {
         let cands = self.syms.get(name)?;
-        let offered = |&(oi, osi): &(usize, usize)| {
-            Some(oi) == from || !images[oi].versions.hidden(osi)
-        };
+        let offered =
+            |&(oi, osi): &(usize, usize)| Some(oi) == from || !images[oi].versions.hidden(osi);
         match version {
             Some(want) => cands
                 .iter()
@@ -1324,8 +1392,9 @@ pub(crate) fn apply_ifuncs(pending: &[PendingIfunc], mem: &mut dyn Mem) -> Resul
 /// macOS/aarch64 — elsewhere the hvf backend is rejected before relocation.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn hand_pending_ifuncs_to_hvf(pending: &mut Vec<PendingIfunc>) {
-    *crate::hvf::PENDING_IFUNCS.lock().unwrap_or_else(|e| e.into_inner()) =
-        std::mem::take(pending);
+    *crate::hvf::PENDING_IFUNCS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = std::mem::take(pending);
 }
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
@@ -1340,7 +1409,13 @@ fn apply_rela_table(
     ifunc_out: &mut Vec<PendingIfunc>,
     skipped: &mut Vec<u32>,
 ) -> Result<usize, String> {
-    let RelocCtx { images, scope, a, native_base, tp } = *ctx;
+    let RelocCtx {
+        images,
+        scope,
+        a,
+        native_base,
+        tp,
+    } = *ctx;
     let img = &images[img_idx];
     let mut n = 0;
     let mut r = Reader::at(img.file, rela_off as usize);
@@ -1367,7 +1442,13 @@ fn apply_rela_table(
             None
         } else if sym_idx == 0 {
             // Symbol 0 is the null symbol: the addend alone carries the value.
-            Some(Resolved { owner: img_idx, value: 0, size: 0, stype: 0, name: "" })
+            Some(Resolved {
+                owner: img_idx,
+                value: 0,
+                size: 0,
+                stype: 0,
+                name: "",
+            })
         } else {
             let s = dynsym(img, sym_idx)?;
             let (name, bind) = (s.name, s.bind);
@@ -1418,7 +1499,11 @@ fn apply_rela_table(
             DynKind::Relative => mem.write_u64(target, img.bias.wrapping_add(addend as u64))?,
             DynKind::Sym => {
                 let r = sym.unwrap();
-                let base = if r.owner == NO_IMAGE { 0 } else { images[r.owner].bias };
+                let base = if r.owner == NO_IMAGE {
+                    0
+                } else {
+                    images[r.owner].bias
+                };
                 let addr = base.wrapping_add(r.value);
                 if r.stype == STT_GNU_IFUNC {
                     // The value is a resolver, not the function; calling it waits.
@@ -1539,7 +1624,10 @@ fn setup_tls_region(images: &mut [Image], a: &dyn Arch, mem: &mut dyn Mem) -> Re
 /// The first offset at or after `cursor` that is congruent to `gap` modulo
 /// `align`: the whole freedom a shared library's block has.
 fn pack_tls_offset(cursor: u64, gap: u64, align: u64) -> u64 {
-    debug_assert!(align.is_power_of_two(), "PT_TLS align is checked in describe_tls");
+    debug_assert!(
+        align.is_power_of_two(),
+        "PT_TLS align is checked in describe_tls"
+    );
     cursor + (gap.wrapping_sub(cursor) & (align - 1))
 }
 
@@ -1551,8 +1639,6 @@ pub(crate) fn tls_region_end(images: &[Image], a: &dyn Arch) -> u64 {
         .map(|t| t.tp_offset + t.memsz)
         .fold(a.tls_tcb_size(), u64::max)
 }
-
-
 
 /// How many 8-byte words one `DT_RELR` bitmap entry covers: its upper 63 bits.
 const RELR_BITMAP_WORDS: u64 = 63;
@@ -1619,8 +1705,15 @@ pub(crate) struct Initialisers {
 /// The initialisers to run before `e_entry`, in ld.so's order: dependencies first
 /// (the group is walked in reverse), and within one image `DT_INIT` before
 /// `DT_INIT_ARRAY`. An array entry of 0 or -1 means "skip".
-pub(crate) fn init_functions(images: &[Image], group: Range<usize>, mem: &dyn Mem) -> Result<Initialisers, String> {
-    let mut out = Initialisers { run: Vec::new(), deferred: 0 };
+pub(crate) fn init_functions(
+    images: &[Image],
+    group: Range<usize>,
+    mem: &dyn Mem,
+) -> Result<Initialisers, String> {
+    let mut out = Initialisers {
+        run: Vec::new(),
+        deferred: 0,
+    };
     for img in images[group].iter().rev() {
         let Some(d) = &img.dyninfo else { continue };
         let mut found = Vec::new();
@@ -1671,8 +1764,9 @@ fn loader_runs_initialisers(img: &Image) -> Result<bool, String> {
         return Ok(true);
     }
     if let Some(d) = &img.dyninfo {
-        let static_pie =
-            d.flags_1 & DF_1_PIE != 0 && d.needed.is_empty() && (d.init != 0 || d.init_arraysz != 0);
+        let static_pie = d.flags_1 & DF_1_PIE != 0
+            && d.needed.is_empty()
+            && (d.init != 0 || d.init_arraysz != 0);
         if static_pie {
             return Ok(false);
         }
@@ -1795,7 +1889,10 @@ pub(crate) fn build_initial_stack<S: AsRef<str>>(
     let env_strs: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     // argc, argv, NULL, envp, NULL, the auxv pairs, AT_NULL, and one spare word.
     let ptrs_len = (1 + guest_args.len() + 1 + env_strs.len() + 1 + AUXV_LEN * 2 + 2) * 8;
-    let strings_len = guest_args.iter().map(|s| s.as_ref().len() + 1).sum::<usize>()
+    let strings_len = guest_args
+        .iter()
+        .map(|s| s.as_ref().len() + 1)
+        .sum::<usize>()
         + env_strs.iter().map(|s| s.len() + 1).sum::<usize>()
         + AT_RANDOM_LEN
         + 1;
@@ -1822,7 +1919,10 @@ pub(crate) fn build_initial_stack<S: AsRef<str>>(
     for e in &env_strs {
         envp.push(place_str(e, mem)?);
     }
-    let random_ptr = place_str("\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10", mem)?;
+    let random_ptr = place_str(
+        "\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10",
+        mem,
+    )?;
 
     let auxv: [(u64, u64); AUXV_LEN] = [
         (AT_PHDR, phdr),
@@ -1979,7 +2079,12 @@ fn parse_dynamic(file: &'static [u8], phdrs: &[Phdr]) -> Result<Option<DynInfo>,
         (info.jmprel, info.pltrelsz),
         (info.relr, info.relrsz),
     ] {
-        if off != 0 && size != 0 && off.checked_add(size).is_none_or(|end| end > file.len() as u64) {
+        if off != 0
+            && size != 0
+            && off
+                .checked_add(size)
+                .is_none_or(|end| end > file.len() as u64)
+        {
             return Err(format!(
                 "DT table {off:#x}+{size:#x} is past the end of the file ({:#x})",
                 file.len()
@@ -2011,9 +2116,9 @@ impl std::fmt::Display for LoadReport {
 mod tests {
     use super::*;
     use crate::mem::MemMap;
-    use crate::rtld::{dtv_slotinfo, global, linkmap, rtld_hooks};
     #[cfg(feature = "rv64")]
     use crate::rtld::build_link_map;
+    use crate::rtld::{dtv_slotinfo, global, linkmap, rtld_hooks};
 
     /// A synthetic image: one `PT_LOAD` over `file` and no dynamic section. Enough for
     /// the relocation and scope code, which reads only `file`, `bias` and the phdrs.
@@ -2051,7 +2156,14 @@ mod tests {
 
     /// One defined global symbol, for the scope tests.
     fn global_sym(name: &'static str, value: u64) -> DynSym {
-        DynSym { name, value, size: 0, stype: 0, bind: STB_GLOBAL, defined: true }
+        DynSym {
+            name,
+            value,
+            size: 0,
+            stype: 0,
+            bind: STB_GLOBAL,
+            defined: true,
+        }
     }
 
     /// A `DynInfo` with only the fields `dynsym_count` reads.
@@ -2106,11 +2218,11 @@ mod tests {
         for i in 0..TOTAL as usize {
             let at = SYMTAB + i * SYM_SIZE;
             let (name, shndx) = match i {
-                0 => (1, 1),            // "foo", defined
-                1 => (5, 1),            // "bar", defined
-                2 => (9, SHN_UNDEF),    // "imp1"
-                3 => (14, SHN_UNDEF),   // "imp2"
-                _ => (19, SHN_UNDEF),   // "imp3"
+                0 => (1, 1),          // "foo", defined
+                1 => (5, 1),          // "bar", defined
+                2 => (9, SHN_UNDEF),  // "imp1"
+                3 => (14, SHN_UNDEF), // "imp2"
+                _ => (19, SHN_UNDEF), // "imp3"
             };
             file[at..at + 4].copy_from_slice(&(name as u32).to_le_bytes());
             file[at + 6..at + 8].copy_from_slice(&shndx.to_le_bytes());
@@ -2143,13 +2255,25 @@ mod tests {
         };
         // nchain 3 < strtab bound 5: the bound wins.
         let img = mk(3);
-        assert_eq!(img.dynsym_count(&dyninfo(SYMTAB, strtab, HASH as u64, 0)).unwrap(), TOTAL);
+        assert_eq!(
+            img.dynsym_count(&dyninfo(SYMTAB, strtab, HASH as u64, 0))
+                .unwrap(),
+            TOTAL
+        );
         // nchain 7 > strtab bound 5: nchain is exact, the bound must not shrink it.
         let img = mk(7);
-        assert_eq!(img.dynsym_count(&dyninfo(SYMTAB, strtab, HASH as u64, 0)).unwrap(), 7);
+        assert_eq!(
+            img.dynsym_count(&dyninfo(SYMTAB, strtab, HASH as u64, 0))
+                .unwrap(),
+            7
+        );
         // strtab before symtab: no bound, nchain stands alone.
         let img = mk(3);
-        assert_eq!(img.dynsym_count(&dyninfo(SYMTAB, 0x80, HASH as u64, 0)).unwrap(), 3);
+        assert_eq!(
+            img.dynsym_count(&dyninfo(SYMTAB, 0x80, HASH as u64, 0))
+                .unwrap(),
+            3
+        );
     }
 
     /// lld's layout puts `.gnu.version` between `.dynsym` and `.dynstr`, so the strtab
@@ -2186,10 +2310,10 @@ mod tests {
         // The table sits past the image's own bytes; only the targets are bounded.
         const TABLE: u64 = 0x2000;
         let entries: [u64; 4] = [
-            VADDR,             // plain: relocate 0x1000, next = 0x1008
-            VADDR + 8,         // plain: relocate 0x1008, next = 0x1010
-            (0b101 << 1) | 1,  // bits 0 and 2: 0x1010 and 0x1020
-            (0b1 << 1) | 1,    // bit 0 of the next run: 0x1010 + 63*8 = 0x1208
+            VADDR,            // plain: relocate 0x1000, next = 0x1008
+            VADDR + 8,        // plain: relocate 0x1008, next = 0x1010
+            (0b101 << 1) | 1, // bits 0 and 2: 0x1010 and 0x1020
+            (0b1 << 1) | 1,   // bit 0 of the next run: 0x1010 + 63*8 = 0x1208
         ];
         let mut file = vec![0u8; TABLE as usize + entries.len() * 8];
         for (i, e) in entries.iter().enumerate() {
@@ -2215,7 +2339,11 @@ mod tests {
             );
         }
         // 0x18 sits between two named words, so the bitmap must not have reached it.
-        assert_eq!(mem.read_u64(base + 0x18).unwrap(), 0x118, "an unnamed word was relocated");
+        assert_eq!(
+            mem.read_u64(base + 0x18).unwrap(),
+            0x118,
+            "an unnamed word was relocated"
+        );
     }
 
     /// The four rules `Scope::lookup` documents, which are ld.so's: a versioned
@@ -2227,7 +2355,10 @@ mod tests {
         let mut old = image("libold.so", Vec::new(), 0x1000, 0x1000, 0x100);
         old.dynsyms = vec![global_sym("foo", 0x10)];
         // `foo@V1`, a non-default version: reachable by name, not by a plain reference.
-        old.versions = Versions { sym: vec![2 | VERSYM_HIDDEN], ..Default::default() };
+        old.versions = Versions {
+            sym: vec![2 | VERSYM_HIDDEN],
+            ..Default::default()
+        };
         old.versions.def.insert(2, "V1");
         let mut new = image("libnew.so", Vec::new(), 0x2000, 0x1000, 0x100);
         new.dynsyms = vec![global_sym("foo", 0x20)];
@@ -2276,7 +2407,10 @@ mod tests {
             align: 8,
         });
         img.name = Box::leak("x".repeat(linkmap::NAME_MAX).into_boxed_str());
-        assert!(build_link_map(&img, &mut mem).is_err(), "a name of NAME_MAX bytes does not fit");
+        assert!(
+            build_link_map(&img, &mut mem).is_err(),
+            "a name of NAME_MAX bytes does not fit"
+        );
         // One byte shorter leaves room for the NUL.
         img.name = Box::leak("x".repeat(linkmap::NAME_MAX - 1).into_boxed_str());
         assert!(build_link_map(&img, &mut mem).is_ok());
@@ -2299,7 +2433,10 @@ mod tests {
         img.dynsyms = vec![global_sym("_rtld_global_ro", 0x68)];
         let images = vec![img];
         let scope = Scope::build(&images);
-        assert_eq!(crate::rtld::rtld_global_ro(&images, &scope), Ok(Some(0x1068)));
+        assert_eq!(
+            crate::rtld::rtld_global_ro(&images, &scope),
+            Ok(Some(0x1068))
+        );
     }
 
     /// Every table offset in `PT_DYNAMIC` is a file offset, and the relocation loops
@@ -2325,7 +2462,10 @@ mod tests {
             align: 8,
         }];
         let file: &'static [u8] = Box::leak(file.into_boxed_slice());
-        assert!(parse_dynamic(file, &phdrs).is_err(), "a DT_RELASZ of u64::MAX wraps");
+        assert!(
+            parse_dynamic(file, &phdrs).is_err(),
+            "a DT_RELASZ of u64::MAX wraps"
+        );
     }
 
     /// A `PT_TLS` segment is mapped twice and only the copy in the TLS region is
@@ -2386,13 +2526,19 @@ mod tests {
             for gap in [0u64, 0x10, 0x1c, 0x40, 0x1234] {
                 for cursor in [0u64, 0x10, 0x18, 0x100, 0x1234, 0x1_0000] {
                     let at = pack_tls_offset(cursor, gap, align);
-                    assert!(at >= cursor, "block at {at:#x} overlaps the cursor {cursor:#x}");
+                    assert!(
+                        at >= cursor,
+                        "block at {at:#x} overlaps the cursor {cursor:#x}"
+                    );
                     assert_eq!(
                         at.wrapping_sub(gap) & (align - 1),
                         0,
                         "gap {gap:#x} align {align:#x} cursor {cursor:#x} -> {at:#x}"
                     );
-                    assert!(at - cursor < align, "placement {at:#x} is not the first fit");
+                    assert!(
+                        at - cursor < align,
+                        "placement {at:#x} is not the first fit"
+                    );
                 }
             }
         }
@@ -2408,7 +2554,12 @@ mod tests {
         assert_eq!(dtv_slotinfo::ENTRY_SIZE, 0x10);
         assert_eq!(dtv_slotinfo::GEN, 0x00);
         assert_eq!(dtv_slotinfo::MAP, 0x08);
-        const { assert!(dtv_slotinfo::MAP + 8 <= dtv_slotinfo::ENTRY_SIZE, "an entry overruns the next") };
+        const {
+            assert!(
+                dtv_slotinfo::MAP + 8 <= dtv_slotinfo::ENTRY_SIZE,
+                "an entry overruns the next"
+            )
+        };
     }
 
     /// The two hook tables are written by offset from `_rtld_global_ro` and both
@@ -2417,7 +2568,10 @@ mod tests {
     fn the_rtld_hook_tables_do_not_overlap() {
         let malloc = rtld_hooks::MALLOC_FROM_RTLD_GLOBAL_RO;
         let mutex = rtld_hooks::MUTEX_FROM_RTLD_GLOBAL_RO;
-        assert!(malloc > mutex, "the malloc table is further from _rtld_global_ro");
+        assert!(
+            malloc > mutex,
+            "the malloc table is further from _rtld_global_ro"
+        );
         assert!(
             mutex >= rtld_hooks::UNLOCK + 8,
             "the mutex table runs into the malloc table"
@@ -2440,11 +2594,36 @@ mod tests {
     #[test]
     fn l_info_covers_every_tag_cold_fills() {
         let filled = [
-            DT_NEEDED, DT_PLTRELSZ, DT_PLTGOT, DT_HASH, DT_STRTAB, DT_SYMTAB, DT_RELA,
-            DT_RELASZ, DT_RELAENT, DT_STRSZ, DT_SYMENT, DT_INIT, DT_FINI, DT_SONAME,
-            DT_RPATH, DT_REL, DT_RELSZ, DT_RELENT, DT_PLTREL, DT_TEXTREL, DT_JMPREL,
-            DT_BIND_NOW, DT_INIT_ARRAY, DT_FINI_ARRAY, DT_INIT_ARRAYSZ, DT_FINI_ARRAYSZ,
-            DT_RUNPATH, DT_FLAGS, DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ,
+            DT_NEEDED,
+            DT_PLTRELSZ,
+            DT_PLTGOT,
+            DT_HASH,
+            DT_STRTAB,
+            DT_SYMTAB,
+            DT_RELA,
+            DT_RELASZ,
+            DT_RELAENT,
+            DT_STRSZ,
+            DT_SYMENT,
+            DT_INIT,
+            DT_FINI,
+            DT_SONAME,
+            DT_RPATH,
+            DT_REL,
+            DT_RELSZ,
+            DT_RELENT,
+            DT_PLTREL,
+            DT_TEXTREL,
+            DT_JMPREL,
+            DT_BIND_NOW,
+            DT_INIT_ARRAY,
+            DT_FINI_ARRAY,
+            DT_INIT_ARRAYSZ,
+            DT_FINI_ARRAYSZ,
+            DT_RUNPATH,
+            DT_FLAGS,
+            DT_PREINIT_ARRAY,
+            DT_PREINIT_ARRAYSZ,
         ];
         for tag in filled {
             assert!(
@@ -2499,7 +2678,10 @@ mod tests {
     /// A `DT_VERSYM` entry is 15 bits of index plus a hidden flag, so mask it.
     #[test]
     fn versym_index_masks_the_hidden_bit() {
-        let v = Versions { sym: vec![0, 1, 2, VERSYM_HIDDEN | 2], ..Default::default() };
+        let v = Versions {
+            sym: vec![0, 1, 2, VERSYM_HIDDEN | 2],
+            ..Default::default()
+        };
         assert_eq!(v.index(2), 2);
         assert_eq!(v.index(3), 2);
         assert!(!v.hidden(2));
@@ -2520,7 +2702,10 @@ mod tests {
     /// "what I provide" or "what I want" depending on the table.
     #[test]
     fn definitions_and_needs_share_the_index_space() {
-        let mut v = Versions { sym: vec![0, 2, 3], ..Default::default() };
+        let mut v = Versions {
+            sym: vec![0, 2, 3],
+            ..Default::default()
+        };
         v.def.insert(2, "V1");
         v.need.insert(3, ("libver.so", "V2"));
         assert_eq!(v.defined_as(1), Some("V1"));
@@ -2639,7 +2824,11 @@ mod tests {
         std::fs::create_dir_all(&rw).unwrap();
 
         // No --layer: the legacy view, exactly as before.
-        let legacy = FsSpec { mode: FsMode::Chroot, root: Some(base.clone()), ..FsSpec::default() };
+        let legacy = FsSpec {
+            mode: FsMode::Chroot,
+            root: Some(base.clone()),
+            ..FsSpec::default()
+        };
         match legacy.resolve(&dir).unwrap() {
             FsView::Legacy(fs) => assert_eq!(fs.mode(), FsMode::Chroot),
             FsView::Stack(_) => panic!("no --layer must give the legacy view"),
@@ -2677,9 +2866,15 @@ mod tests {
         }
 
         // A bad spec is a clean error naming the flag.
-        let spec = FsSpec { layers: vec!["bogus".to_string()], ..FsSpec::default() };
+        let spec = FsSpec {
+            layers: vec!["bogus".to_string()],
+            ..FsSpec::default()
+        };
         let e = spec.resolve(&dir).err().expect("a bad spec must fail");
-        assert!(e.contains("--layer") && e.contains("unknown layer spec"), "{e}");
+        assert!(
+            e.contains("--layer") && e.contains("unknown layer spec"),
+            "{e}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

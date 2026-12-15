@@ -120,8 +120,8 @@ mod helpers {
     /// has to be checked: a hostile `r_offset` would panic.
     fn place(off: u64, len: u64) -> Result<std::ops::Range<usize>, String> {
         let start = usize::try_from(off).map_err(|_| oob(off))?;
-        let end = usize::try_from(off.checked_add(len).ok_or_else(|| oob(off))?)
-            .map_err(|_| oob(off))?;
+        let end =
+            usize::try_from(off.checked_add(len).ok_or_else(|| oob(off))?).map_err(|_| oob(off))?;
         Ok(start..end)
     }
     pub fn read_u32(image: &[u8], off: u64) -> Result<u32, String> {
@@ -144,15 +144,21 @@ mod helpers {
 mod tests {
     use super::*;
     use crate::aarch64::{
-        R_AARCH64_ADD_ABS_LO12_NC, R_AARCH64_ADR_PREL_PG_HI21, R_AARCH64_CALL26,
-        R_AARCH64_JUMP26, R_AARCH64_LDST32_ABS_LO12_NC, R_AARCH64_LDST64_ABS_LO12_NC,
+        R_AARCH64_ADD_ABS_LO12_NC, R_AARCH64_ADR_PREL_PG_HI21, R_AARCH64_CALL26, R_AARCH64_JUMP26,
+        R_AARCH64_LDST32_ABS_LO12_NC, R_AARCH64_LDST64_ABS_LO12_NC,
     };
     use crate::riscv64::{
         R_RISCV_CALL, R_RISCV_PCREL_HI20, R_RISCV_PCREL_LO12_I, R_RISCV_PCREL_LO12_S,
     };
 
     fn reloc(rtype: u32, s: u64, addend: i64, p: u64) -> Reloc {
-        Reloc { rtype, s, addend, p, paired: None }
+        Reloc {
+            rtype,
+            s,
+            addend,
+            p,
+            paired: None,
+        }
     }
 
     /// `b` and `bl` share the immediate field and differ only in the opcode.
@@ -161,11 +167,19 @@ mod tests {
         let a = crate::aarch64::AArch64;
         // target 0x100 from place 0 -> delta>>2 = 0x40
         let mut img = 0x9400_0000u32.to_le_bytes(); // bl <imm26>
-        a.apply(&reloc(R_AARCH64_CALL26, 0x100, 0, 0), &mut img).unwrap();
-        assert_eq!(u32::from_le_bytes(img[0..4].try_into().unwrap()), 0x9400_0040);
+        a.apply(&reloc(R_AARCH64_CALL26, 0x100, 0, 0), &mut img)
+            .unwrap();
+        assert_eq!(
+            u32::from_le_bytes(img[0..4].try_into().unwrap()),
+            0x9400_0040
+        );
         let mut img = 0x1400_0000u32.to_le_bytes(); // b <imm26>
-        a.apply(&reloc(R_AARCH64_JUMP26, 0x100, 0, 0), &mut img).unwrap();
-        assert_eq!(u32::from_le_bytes(img[0..4].try_into().unwrap()), 0x1400_0040);
+        a.apply(&reloc(R_AARCH64_JUMP26, 0x100, 0, 0), &mut img)
+            .unwrap();
+        assert_eq!(
+            u32::from_le_bytes(img[0..4].try_into().unwrap()),
+            0x1400_0040
+        );
     }
 
     /// `add x8, x8, #imm12` carries the low 12 bits in bits 21:10 and nothing else.
@@ -208,7 +222,11 @@ mod tests {
         a.apply(&reloc(R_AARCH64_LDST64_ABS_LO12_NC, 0x12d0, 0, 0), &mut img)
             .unwrap();
         let got = u32::from_le_bytes(img[0..4].try_into().unwrap());
-        assert_eq!(got, 0xf940_0109 | (0x2d0 >> 3) << 10, "ldr x9, [x8, #0x2d0]");
+        assert_eq!(
+            got,
+            0xf940_0109 | (0x2d0 >> 3) << 10,
+            "ldr x9, [x8, #0x2d0]"
+        );
         assert_eq!(got & 0x1f, 9, "Rt must survive");
         assert_eq!((got >> 5) & 0x1f, 8, "Rn must survive");
 
@@ -217,7 +235,11 @@ mod tests {
         a.apply(&reloc(R_AARCH64_LDST32_ABS_LO12_NC, 0x12d0, 0, 0), &mut img)
             .unwrap();
         let got = u32::from_le_bytes(img[0..4].try_into().unwrap());
-        assert_eq!(got, 0xb940_0109 | (0x2d0 >> 2) << 10, "ldr w9, [x8, #0x2d0]");
+        assert_eq!(
+            got,
+            0xb940_0109 | (0x2d0 >> 2) << 10,
+            "ldr w9, [x8, #0x2d0]"
+        );
     }
 
     /// A scaled immediate cannot express an unaligned address, so the linker has to say so.
@@ -239,9 +261,16 @@ mod tests {
         img[0..4].copy_from_slice(&0x0000_0297u32.to_le_bytes());
         img[4..8].copy_from_slice(&0x0002_8067u32.to_le_bytes());
         // target 0x1000 from place 0: delta=0x1000, hi=(0x1000+0x800)>>12=1, lo=0
-        a.apply(&reloc(R_RISCV_CALL, 0x1000, 0, 0), &mut img).unwrap();
-        assert_eq!(u32::from_le_bytes(img[0..4].try_into().unwrap()), 0x0000_1297);
-        assert_eq!(u32::from_le_bytes(img[4..8].try_into().unwrap()), 0x0002_8067);
+        a.apply(&reloc(R_RISCV_CALL, 0x1000, 0, 0), &mut img)
+            .unwrap();
+        assert_eq!(
+            u32::from_le_bytes(img[0..4].try_into().unwrap()),
+            0x0000_1297
+        );
+        assert_eq!(
+            u32::from_le_bytes(img[4..8].try_into().unwrap()),
+            0x0002_8067
+        );
     }
 
     #[test]
@@ -307,8 +336,12 @@ mod tests {
     fn riscv64_pcrel_hi20_rounds_up() {
         let a = crate::riscv64::Riscv64;
         let mut img = 0x0000_0297u32.to_le_bytes(); // auipc t0, 0
-        // delta 0x800 rounds up to hi20 = 1
-        a.apply(&reloc(R_RISCV_PCREL_HI20, 0x800, 0, 0), &mut img).unwrap();
-        assert_eq!(u32::from_le_bytes(img[0..4].try_into().unwrap()), 0x0000_1297);
+                                                    // delta 0x800 rounds up to hi20 = 1
+        a.apply(&reloc(R_RISCV_PCREL_HI20, 0x800, 0, 0), &mut img)
+            .unwrap();
+        assert_eq!(
+            u32::from_le_bytes(img[0..4].try_into().unwrap()),
+            0x0000_1297
+        );
     }
 }

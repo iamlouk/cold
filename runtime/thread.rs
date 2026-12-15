@@ -50,8 +50,12 @@ pub(crate) fn create_thread(mut start: Box<ChildStart>) -> u64 {
         }
     };
     start.stub = stub;
-    let (tid, parent_tid, child_tid, regs) =
-        (start.tid, start.op.parent_tid, start.op.child_tid, start.regs);
+    let (tid, parent_tid, child_tid, regs) = (
+        start.tid,
+        start.op.parent_tid,
+        start.op.child_tid,
+        start.regs,
+    );
     // Both tid words are written here, in the parent, before the thread exists: Linux writes them
     // before `clone` returns. Linux ignores a failed `put_user` on the parent's word; cold reports
     // `EFAULT` for either.
@@ -202,9 +206,21 @@ impl Process {
         }
         SysResult::Clone(CloneOp {
             sp,
-            parent_tid: if flags & LINUX_CLONE_PARENT_SETTID != 0 { parent_tid } else { 0 },
-            child_tid: if flags & LINUX_CLONE_CHILD_SETTID != 0 { child_tid } else { 0 },
-            clear_tid: if flags & LINUX_CLONE_CHILD_CLEARTID != 0 { child_tid } else { 0 },
+            parent_tid: if flags & LINUX_CLONE_PARENT_SETTID != 0 {
+                parent_tid
+            } else {
+                0
+            },
+            child_tid: if flags & LINUX_CLONE_CHILD_SETTID != 0 {
+                child_tid
+            } else {
+                0
+            },
+            clear_tid: if flags & LINUX_CLONE_CHILD_CLEARTID != 0 {
+                child_tid
+            } else {
+                0
+            },
             sig_blocked: thread.sig_blocked,
             tls: child_tls(flags, tls),
         })
@@ -212,7 +228,13 @@ impl Process {
 
     /// `clone3`: the same thread, described by a `struct clone_args`. glibc prefers it, so refusing
     /// would mean relying on the guest's `ENOSYS` fallback.
-    pub(crate) fn clone3_thread(&mut self, thread: &Thread, args: u64, size: u64, mem: &mut dyn Mem) -> SysResult {
+    pub(crate) fn clone3_thread(
+        &mut self,
+        thread: &Thread,
+        args: u64,
+        size: u64,
+        mem: &mut dyn Mem,
+    ) -> SysResult {
         // Linux accepts 64..=PAGE_SIZE; cold refuses anything past the struct it knows, because a
         // larger one may carry a field it would silently ignore.
         if !(CLONE_ARGS_MIN..=CLONE_ARGS_SIZE).contains(&size) {

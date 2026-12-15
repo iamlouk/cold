@@ -25,9 +25,9 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::mem::{Mem, MemAccess, MemMap};
 use crate::runtime::{
-    drive, errno, guest_errno, runtime, with_thread, ChildStart, CloneOp, Engine, ExecOp,
-    RegFile, Resume, NREGS, THREAD_REGS, THREAD_REGS_PC, THREAD_REGS_SP, LINUX_SIGSEGV,
-    LINUX_EFAULT, LINUX_ENOMEM,
+    drive, errno, guest_errno, runtime, with_thread, ChildStart, CloneOp, Engine, ExecOp, RegFile,
+    Resume, LINUX_EFAULT, LINUX_ENOMEM, LINUX_SIGSEGV, NREGS, THREAD_REGS, THREAD_REGS_PC,
+    THREAD_REGS_SP,
 };
 use crate::sys;
 use std::ffi::c_void;
@@ -77,7 +77,6 @@ fn trace() -> bool {
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TRACE.get_or_init(|| std::env::var_os("COLD_HVF_TRACE").is_some())
 }
-
 
 /// A full register-file snapshot: x0..x30, sp, pc.
 fn snapshot_regs(r: &HvfRegs, sp: u64, pc: u64) -> [u64; THREAD_REGS] {
@@ -154,9 +153,7 @@ impl Engine for HvfEngine<'_> {
     /// native engine restores its `ucontext` — the frame code is shared over `RegFile`.
     fn sigreturn(&mut self) -> bool {
         let vcpu = &mut *self.vcpu;
-        with_thread(|thread| {
-            lock_mem_dyn(|mem| runtime().sigreturn(thread, &mut vcpu.regs(), mem))
-        })
+        with_thread(|thread| lock_mem_dyn(|mem| runtime().sigreturn(thread, &mut vcpu.regs(), mem)))
     }
 
     /// `clone`: one vCPU per guest thread. The child runs on a new host thread that
@@ -175,7 +172,12 @@ impl Engine for HvfEngine<'_> {
             drop(unsafe { Box::from_raw(regs as *mut [u64; THREAD_REGS]) });
             return errno(LINUX_EFAULT);
         }
-        let start = Box::new(ChildStart { op, tid, stub: 0, regs });
+        let start = Box::new(ChildStart {
+            op,
+            tid,
+            stub: 0,
+            regs,
+        });
         let arg = Box::into_raw(start);
         // Counted before the spawn: the child may exit and reap itself before this parent
         // runs again, and the count must never go negative.
@@ -232,17 +234,23 @@ impl Engine for HvfEngine<'_> {
         }
         // Both sides rebuild their own VM from the inherited COW pages: re-map the
         // existing host pages, do not allocate new ones.
-        if trace() { eprintln!("[hvf] fork: vm_create pid={pid}"); }
+        if trace() {
+            eprintln!("[hvf] fork: vm_create pid={pid}");
+        }
         if let Err(e) = vm_create() {
             eprintln!("error: hvf fork: vm create: {e}");
             std::process::exit(1);
         }
-        if trace() { eprintln!("[hvf] fork: publish_all pid={pid}"); }
+        if trace() {
+            eprintln!("[hvf] fork: publish_all pid={pid}");
+        }
         if let Err(e) = lock_mem().publish_all() {
             eprintln!("error: hvf fork: republish: {e}");
             std::process::exit(1);
         }
-        if trace() { eprintln!("[hvf] fork: vcpu_create pid={pid}"); }
+        if trace() {
+            eprintln!("[hvf] fork: vcpu_create pid={pid}");
+        }
         let mut vcpu = match Vcpu::create() {
             Ok(v) => v,
             Err(e) => {
@@ -250,9 +258,13 @@ impl Engine for HvfEngine<'_> {
                 std::process::exit(1);
             }
         };
-        if trace() { eprintln!("[hvf] fork: vcpu created pid={pid}"); }
+        if trace() {
+            eprintln!("[hvf] fork: vcpu created pid={pid}");
+        }
         register_vcpu(vcpu.id());
-        if trace() { eprintln!("[hvf] fork: vcpu registered pid={pid}"); }
+        if trace() {
+            eprintln!("[hvf] fork: vcpu registered pid={pid}");
+        }
         {
             let mut r = vcpu.regs();
             restore_regs(&mut r, &saved);
@@ -327,16 +339,23 @@ fn resume_guest(regs: &mut HvfRegs, trampoline: u64, pc: u64, spsr: u64) {
     regs.set_pstate(PSTATE_EL1H);
 }
 
-pub(crate) fn register_vcpu_pub(id: hv_vcpu_t) { register_vcpu(id) }
+pub(crate) fn register_vcpu_pub(id: hv_vcpu_t) {
+    register_vcpu(id)
+}
 
 fn register_vcpu(id: hv_vcpu_t) {
     HVF_VCPUS.lock().unwrap_or_else(|e| e.into_inner()).push(id);
 }
 
-pub(crate) fn unregister_vcpu_pub(id: hv_vcpu_t) { unregister_vcpu(id) }
+pub(crate) fn unregister_vcpu_pub(id: hv_vcpu_t) {
+    unregister_vcpu(id)
+}
 
 fn unregister_vcpu(id: hv_vcpu_t) {
-    HVF_VCPUS.lock().unwrap_or_else(|e| e.into_inner()).retain(|&v| v != id);
+    HVF_VCPUS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&v| v != id);
 }
 
 /// Point a fresh vCPU at the entry stub and arm the MMU/vector state. The first entry
@@ -394,8 +413,15 @@ fn start_pending_step(
 ) {
     use crate::runtime::PendingStep;
     let (f, a0, a1, a2) = match step {
-        PendingStep::Resolve { resolver, .. } | PendingStep::Sym { resolver } => (resolver, 0, 0, 0),
-        PendingStep::Init { addr, argc, argv, envp } => (addr, argc as u64, argv, envp),
+        PendingStep::Resolve { resolver, .. } | PendingStep::Sym { resolver } => {
+            (resolver, 0, 0, 0)
+        }
+        PendingStep::Init {
+            addr,
+            argc,
+            argv,
+            envp,
+        } => (addr, argc as u64, argv, envp),
     };
     let mut regs = vcpu.regs();
     regs.set(0, a0);
@@ -430,7 +456,9 @@ fn handle_syscall_exit(vcpu: &mut Vcpu, start: &HvfStart) -> Result<Option<i32>,
         eprintln!(
             "[hvf] hvc pc={pc:#x} insn={insn:#010x} spsr={spsr:#x} nr={nr} \
              elr={:#x} esr={:#x} far={:#x} args={a:?}",
-            r.elr(), r.esr(), r.far()
+            r.elr(),
+            r.esr(),
+            r.far()
         );
     } else if crate::sys::verbose() >= 2 {
         let name = crate::runtime::syscall_name(nr).unwrap_or("?");
@@ -440,7 +468,10 @@ fn handle_syscall_exit(vcpu: &mut Vcpu, start: &HvfStart) -> Result<Option<i32>,
         );
     }
     let resume = {
-        let mut engine = HvfEngine { vcpu: &mut *vcpu, pc };
+        let mut engine = HvfEngine {
+            vcpu: &mut *vcpu,
+            pc,
+        };
         drive(&mut engine, nr, a)
     };
     if trace() {
@@ -540,7 +571,12 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
             if done_stub == 0 {
                 done_stub = emit_done_stub(&mut *lock_mem())?;
             }
-            frames.push(SavedFrame { pc: start.entry, spsr: 0, ret: 0, lr: vcpu.regs().x(30) });
+            frames.push(SavedFrame {
+                pc: start.entry,
+                spsr: 0,
+                ret: 0,
+                lr: vcpu.regs().x(30),
+            });
             for step in steps.into_iter().rev() {
                 queue.push_front(step);
             }
@@ -579,7 +615,13 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
             eprintln!(
                 "[hvf] exit reason={reason} synd={syndrome:#x} pc={:#x} cpsr={:#x} sp_el1={:#x} \
                  lr={:#x} sp0={:#x} x0={:#x} x1={:#x}",
-                r.pc(), r.pstate(), r.sp_el1(), r.x(30), r.sp(), r.x(0), r.x(1)
+                r.pc(),
+                r.pstate(),
+                r.sp_el1(),
+                r.x(30),
+                r.sp(),
+                r.x(0),
+                r.x(1)
             );
         }
         match reason {
@@ -602,165 +644,175 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
                 // a data abort.
                 let esr = vcpu.regs().esr();
                 match exception_class(esr) {
-                EC_SVC64 | EC_HVC64 => {
-                    if let Some(code) = handle_syscall_exit(vcpu, start)? {
-                        return Ok(code);
-                    }
-                }
-                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                EC_BRK_LOWER => {
-                    use crate::runtime::{dispatch_hvf, PendingStep, Trap};
-                    // The vector entry stashed the guest's ELR/ESR/SPSR on the SP_EL1 frame.
-                    let (pc, spsr, imm) = {
-                        let regs = vcpu.regs();
-                        let frame = regs.sp_el1();
-                        let mem = lock_mem();
-                        (
-                            mem.read_u64(frame + FRAME_ELR)?,
-                            mem.read_u64(frame + FRAME_SPSR)?,
-                            (regs.esr() & 0xffff) as u16,
-                        )
-                    };
-                    // The signal restorer invokes `rt_sigreturn` with `brk #BRK_SYSCALL`:
-                    // same handling as a syscall, with the number in x8.
-                    let kind = crate::runtime::decode_trap(imm);
-                    if kind == Trap::Syscall {
+                    EC_SVC64 | EC_HVC64 => {
                         if let Some(code) = handle_syscall_exit(vcpu, start)? {
                             return Ok(code);
                         }
-                        continue;
                     }
-                    // ELR semantics differ per exception kind: normalise to the `brk`
-                    // instruction's own address, then the resume point is one past it.
-                    let brk_pc = match lock_mem().read_u32(pc) {
-                        Ok(w) if crate::aarch64::brk_imm(w).is_some() => pc,
-                        _ => pc - 4,
-                    };
-                    if trace() {
-                        eprintln!("[hvf] brk pc={brk_pc:#x} imm={imm:#x} spsr={spsr:#x}");
-                    }
-                    if done_stub != 0 && brk_pc == done_stub {
-                        // A deferred step returned: its `ret` landed on the done stub.
-                        let result = vcpu.regs().x(0);
-                        match current.pop() {
-                            Some(PendingStep::Resolve { target, addend, .. }) => {
-                                lock_mem()
-                                    .write_u64(target, result.wrapping_add(addend as u64))?;
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    EC_BRK_LOWER => {
+                        use crate::runtime::{dispatch_hvf, PendingStep, Trap};
+                        // The vector entry stashed the guest's ELR/ESR/SPSR on the SP_EL1 frame.
+                        let (pc, spsr, imm) = {
+                            let regs = vcpu.regs();
+                            let frame = regs.sp_el1();
+                            let mem = lock_mem();
+                            (
+                                mem.read_u64(frame + FRAME_ELR)?,
+                                mem.read_u64(frame + FRAME_SPSR)?,
+                                (regs.esr() & 0xffff) as u16,
+                            )
+                        };
+                        // The signal restorer invokes `rt_sigreturn` with `brk #BRK_SYSCALL`:
+                        // same handling as a syscall, with the number in x8.
+                        let kind = crate::runtime::decode_trap(imm);
+                        if kind == Trap::Syscall {
+                            if let Some(code) = handle_syscall_exit(vcpu, start)? {
+                                return Ok(code);
                             }
-                            // An ifunc `dlsym`: the resolver's result is the call's answer.
-                            Some(PendingStep::Sym { .. }) => {
-                                if let Some(f) = frames.last_mut() {
-                                    f.ret = result;
-                                }
-                            }
-                            Some(PendingStep::Init { .. }) | None => {}
+                            continue;
                         }
-                        if let Some(step) = queue.pop_front() {
+                        // ELR semantics differ per exception kind: normalise to the `brk`
+                        // instruction's own address, then the resume point is one past it.
+                        let brk_pc = match lock_mem().read_u32(pc) {
+                            Ok(w) if crate::aarch64::brk_imm(w).is_some() => pc,
+                            _ => pc - 4,
+                        };
+                        if trace() {
+                            eprintln!("[hvf] brk pc={brk_pc:#x} imm={imm:#x} spsr={spsr:#x}");
+                        }
+                        if done_stub != 0 && brk_pc == done_stub {
+                            // A deferred step returned: its `ret` landed on the done stub.
+                            let result = vcpu.regs().x(0);
+                            match current.pop() {
+                                Some(PendingStep::Resolve { target, addend, .. }) => {
+                                    lock_mem()
+                                        .write_u64(target, result.wrapping_add(addend as u64))?;
+                                }
+                                // An ifunc `dlsym`: the resolver's result is the call's answer.
+                                Some(PendingStep::Sym { .. }) => {
+                                    if let Some(f) = frames.last_mut() {
+                                        f.ret = result;
+                                    }
+                                }
+                                Some(PendingStep::Init { .. }) | None => {}
+                            }
+                            if let Some(step) = queue.pop_front() {
+                                current.push(step);
+                                start_pending_step(vcpu, start, step, done_stub, spsr);
+                            } else if let Some(f) = frames.pop() {
+                                let mut regs = vcpu.regs();
+                                regs.set_ret(f.ret);
+                                regs.set(30, f.lr);
+                                resume_guest(&mut regs, start.trampoline, f.pc, f.spsr);
+                            } else {
+                                return Err(
+                                    "the dlopen done-stub trapped with nothing pending".into()
+                                );
+                            }
+                            continue;
+                        }
+                        let Trap::Dlfcn(call) = kind else {
+                            return Err(format!(
+                                "guest brk #{imm:#x} at {brk_pc:#x} is not a loader stub"
+                            ));
+                        };
+                        let a = vcpu.regs().args();
+                        let (ret, steps) = dispatch_hvf(call, &a, &mut *lock_mem());
+                        if trace() {
+                            eprintln!(
+                                "[hvf]   dlfcn {call:?} -> ret={ret:#x} steps={}",
+                                steps.len()
+                            );
+                        }
+                        if steps.is_empty() {
+                            let mut regs = vcpu.regs();
+                            regs.set_ret(ret);
+                            resume_guest(&mut regs, start.trampoline, brk_pc + 4, spsr);
+                        } else {
+                            if done_stub == 0 {
+                                done_stub = emit_done_stub(&mut *lock_mem())?;
+                            }
+                            let lr = vcpu.regs().x(30);
+                            frames.push(SavedFrame {
+                                pc: brk_pc + 4,
+                                spsr,
+                                ret,
+                                lr,
+                            });
+                            for step in steps.into_iter().rev() {
+                                queue.push_front(step);
+                            }
+                            let step = queue.pop_front().expect("just pushed");
                             current.push(step);
                             start_pending_step(vcpu, start, step, done_stub, spsr);
-                        } else if let Some(f) = frames.pop() {
+                        }
+                    }
+                    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                    EC_BRK_LOWER => {
+                        return Err(format!("guest brk at {fault:#x} (syndrome {syndrome:#x})"));
+                    }
+                    EC_DATA_ABORT_LOWER | EC_DATA_ABORT_SAME => {
+                        // A fault on an address the guest may not touch is SIGSEGV: build the
+                        // frame and point the vCPU at the handler, no host signal involved.
+                        // Mem lock before the runtime lock, as in `drive` (see above).
+                        let delivered = with_thread(|thread| {
+                            let mem = &mut *lock_mem();
+                            let mut rt = runtime();
                             let mut regs = vcpu.regs();
-                            regs.set_ret(f.ret);
-                            regs.set(30, f.lr);
-                            resume_guest(&mut regs, start.trampoline, f.pc, f.spsr);
-                        } else {
-                            return Err("the dlopen done-stub trapped with nothing pending".into());
+                            rt.deliver(thread, LINUX_SIGSEGV, &mut regs, mem)
+                        });
+                        if delivered {
+                            let mut regs = vcpu.regs();
+                            let (rpc, rspsr) = (regs.pc(), regs.pstate());
+                            resume_guest(&mut regs, start.trampoline, rpc, rspsr);
+                            continue;
                         }
-                        continue;
-                    }
-                    let Trap::Dlfcn(call) = kind else {
-                        return Err(format!(
-                            "guest brk #{imm:#x} at {brk_pc:#x} is not a loader stub"
-                        ));
-                    };
-                    let a = vcpu.regs().args();
-                    let (ret, steps) = dispatch_hvf(call, &a, &mut *lock_mem());
-                    if trace() {
-                        eprintln!(
-                            "[hvf]   dlfcn {call:?} -> ret={ret:#x} steps={}",
-                            steps.len()
-                        );
-                    }
-                    if steps.is_empty() {
-                        let mut regs = vcpu.regs();
-                        regs.set_ret(ret);
-                        resume_guest(&mut regs, start.trampoline, brk_pc + 4, spsr);
-                    } else {
-                        if done_stub == 0 {
-                            done_stub = emit_done_stub(&mut *lock_mem())?;
-                        }
-                        let lr = vcpu.regs().x(30);
-                        frames.push(SavedFrame { pc: brk_pc + 4, spsr, ret, lr });
-                        for step in steps.into_iter().rev() {
-                            queue.push_front(step);
-                        }
-                        let step = queue.pop_front().expect("just pushed");
-                        current.push(step);
-                        start_pending_step(vcpu, start, step, done_stub, spsr);
-                    }
-                }
-                #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-                EC_BRK_LOWER => {
-                    return Err(format!(
-                        "guest brk at {fault:#x} (syndrome {syndrome:#x})"
-                    ));
-                }
-                EC_DATA_ABORT_LOWER | EC_DATA_ABORT_SAME => {
-                    // A fault on an address the guest may not touch is SIGSEGV: build the
-                    // frame and point the vCPU at the handler, no host signal involved.
-                    // Mem lock before the runtime lock, as in `drive` (see above).
-                    let delivered = with_thread(|thread| {
-                        let mem = &mut *lock_mem();
-                        let mut rt = runtime();
-                        let mut regs = vcpu.regs();
-                        rt.deliver(thread, LINUX_SIGSEGV, &mut regs, mem)
-                    });
-                    if delivered {
-                        let mut regs = vcpu.regs();
-                        let (rpc, rspsr) = (regs.pc(), regs.pstate());
-                        resume_guest(&mut regs, start.trampoline, rpc, rspsr);
-                        continue;
-                    }
-                    if trace() {
-                        let regs = vcpu.regs();
-                        let ttbr0 = regs.ttbr0();
-                        let mem = lock_mem();
-                        let l1 = mem.read_u64(ttbr0).unwrap_or(0) & !0xfff;
-                        let l1e = mem.read_u64(l1 + ((fault >> 30) & 0x1ff) * 8).unwrap_or(0);
-                        let l2 = l1e & !0xfff;
-                        let l2e = mem.read_u64(l2 + ((fault >> 21) & 0x1ff) * 8).unwrap_or(0);
-                        let l3 = l2e & !0xfff;
-                        let l3e = mem.read_u64(l3 + ((fault >> 12) & 0x1ff) * 8).unwrap_or(0);
-                        eprintln!(
+                        if trace() {
+                            let regs = vcpu.regs();
+                            let ttbr0 = regs.ttbr0();
+                            let mem = lock_mem();
+                            let l1 = mem.read_u64(ttbr0).unwrap_or(0) & !0xfff;
+                            let l1e = mem.read_u64(l1 + ((fault >> 30) & 0x1ff) * 8).unwrap_or(0);
+                            let l2 = l1e & !0xfff;
+                            let l2e = mem.read_u64(l2 + ((fault >> 21) & 0x1ff) * 8).unwrap_or(0);
+                            let l3 = l2e & !0xfff;
+                            let l3e = mem.read_u64(l3 + ((fault >> 12) & 0x1ff) * 8).unwrap_or(0);
+                            eprintln!(
                             "[hvf] abort pc={:#x} far={fault:#x} synd={syndrome:#x} ttbr0={ttbr0:#x} l1e={l1e:#x} l2e={l2e:#x} l3e={l3e:#x}",
                             regs.pc()
                         );
-                        for (s, e) in mem.guest_maps() {
-                            eprintln!("[hvf]   map {s:#x}..{e:#x}");
+                            for (s, e) in mem.guest_maps() {
+                                eprintln!("[hvf]   map {s:#x}..{e:#x}");
+                            }
+                            eprintln!(
+                                "[hvf]   pid={} live={} regions={:?}",
+                                std::process::id(),
+                                mem.is_live(),
+                                mem.region_list()
+                            );
                         }
-                        eprintln!("[hvf]   pid={} live={} regions={:?}", std::process::id(), mem.is_live(), mem.region_list());
+                        return Ok(128 + LINUX_SIGSEGV as i32);
                     }
-                    return Ok(128 + LINUX_SIGSEGV as i32);
-                }
-                EC_INSN_ABORT_LOWER => {
-                    // For an instruction abort the exit's virtual address is 0; the
-                    // guest pc is ELR_EL1.
-                    let elr = vcpu.regs().elr();
-                    return Err(format!(
-                        "guest instruction abort at pc={elr:#x} (syndrome {syndrome:#x})"
-                    ));
-                }
-                EC_WFX => {
-                    return Err(
-                        "guest executed WFI/WFE: cold delivers no interrupts, so it would hang"
-                            .into(),
-                    )
-                }
-                ec => {
-                    return Err(format!(
-                        "unhandled guest exception EC={ec:#x} (syndrome {syndrome:#x})"
-                    ))
-                }
+                    EC_INSN_ABORT_LOWER => {
+                        // For an instruction abort the exit's virtual address is 0; the
+                        // guest pc is ELR_EL1.
+                        let elr = vcpu.regs().elr();
+                        return Err(format!(
+                            "guest instruction abort at pc={elr:#x} (syndrome {syndrome:#x})"
+                        ));
+                    }
+                    EC_WFX => {
+                        return Err(
+                            "guest executed WFI/WFE: cold delivers no interrupts, so it would hang"
+                                .into(),
+                        )
+                    }
+                    ec => {
+                        return Err(format!(
+                            "unhandled guest exception EC={ec:#x} (syndrome {syndrome:#x})"
+                        ))
+                    }
                 }
             }
             other => return Err(format!("unhandled vCPU exit reason {other}")),
@@ -772,7 +824,9 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
 /// Called from `runtime::child_entry` on the new host thread, after the thread's state
 /// is installed.
 pub(crate) fn run_child(start_regs: u64, tls: Option<u64>) -> Result<i32, String> {
-    let start = HVF_START.get().expect("HVF_START installed by run_guest_hvf");
+    let start = HVF_START
+        .get()
+        .expect("HVF_START installed by run_guest_hvf");
     let mut vcpu = Vcpu::create()?;
     register_vcpu(vcpu.id());
     // This vCPU's own SP_EL1 scratch: the vector entry pushes its frame there, so it must
@@ -869,7 +923,11 @@ fn cache_os_log_image_base() {
 /// NODE_NEXT]) and resume at the loop head, or at the not-found exit when the node was the
 /// last. The lookup then misses and `os_log_create` inserts a fresh node. Anything else is
 /// fatal as usual.
-extern "C" fn os_log_skip_dangling_node(sig: i32, _info: *mut std::ffi::c_void, uc: *mut std::ffi::c_void) {
+extern "C" fn os_log_skip_dangling_node(
+    sig: i32,
+    _info: *mut std::ffi::c_void,
+    uc: *mut std::ffi::c_void,
+) {
     use std::sync::atomic::Ordering;
     let pc = sys::uc_get(uc, sys::ucontext::UC_PC);
     let base = OS_LOG_IMAGE_BASE.load(Ordering::Relaxed);
@@ -879,7 +937,11 @@ extern "C" fn os_log_skip_dangling_node(sig: i32, _info: *mut std::ffi::c_void, 
         let node = sys::uc_get(uc, UC_X20);
         let next = unsafe { std::ptr::read_unaligned((node + NODE_NEXT) as *const u64) };
         sys::uc_set(uc, UC_X20, next);
-        let resume = if next == 0 { pc + MISS_EXIT_FWD } else { pc - LOOP_HEAD_BACK };
+        let resume = if next == 0 {
+            pc + MISS_EXIT_FWD
+        } else {
+            pc - LOOP_HEAD_BACK
+        };
         sys::uc_set(uc, sys::ucontext::UC_PC, resume);
         return;
     }

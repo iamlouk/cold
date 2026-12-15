@@ -46,7 +46,9 @@ const STUB_PAGE: usize = 4096;
 
 // The `brk` immediates cold claims must be disjoint: one immediate, one meaning.
 const _: () = assert!(aarch64::BRK_SYSCALL < aarch64::BRK_LOADER);
-const _: () = assert!(crate::rtld::dlfcn::ENTRIES <= (aarch64::BRK_THREAD_START - aarch64::BRK_LOADER) as usize);
+const _: () = assert!(
+    crate::rtld::dlfcn::ENTRIES <= (aarch64::BRK_THREAD_START - aarch64::BRK_LOADER) as usize
+);
 // Every stub must fit the one page `install_native_stubs` allocates.
 const _: () = assert!(NATIVE_SYMBOLS.len() * STUB_SIZE <= STUB_PAGE);
 const _: () = assert!(aarch64::BRK_THREAD_START < aarch64::BRK_TPIDR);
@@ -63,7 +65,11 @@ pub(crate) fn thread_tp(rt: &Process, thread: &Thread) -> u64 {
 }
 
 /// `pthread_self()`: the thread descriptor, which in glibc is the thread pointer.
-pub(crate) fn native_pthread_self(rt: &mut Process, thread: &mut Thread, _mem: &mut dyn Mem) -> u64 {
+pub(crate) fn native_pthread_self(
+    rt: &mut Process,
+    thread: &mut Thread,
+    _mem: &mut dyn Mem,
+) -> u64 {
     thread_tp(rt, thread)
 }
 

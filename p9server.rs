@@ -31,11 +31,11 @@ use std::os::unix::net::UnixListener;
 use std::sync::Arc;
 use std::thread;
 
-use crate::layer::{FileHandle, Layer, LayerStat, LErr, SetAttr, LINUX_O_PATH, MODE_PERMS};
+use crate::layer::{FileHandle, LErr, Layer, LayerStat, SetAttr, LINUX_O_PATH, MODE_PERMS};
 use crate::p9::{self, Msg, Qid, Stat};
 use crate::runtime::{
-    GUEST_PATH_MAX, LINUX_EBADF, LINUX_EINVAL, LINUX_EPERM, LINUX_EPROTO, LINUX_EROFS,
-    LINUX_ENOSYS, LINUX_O_ACCMODE, LINUX_O_CREAT, LINUX_O_NOFOLLOW, LINUX_O_TRUNC,
+    GUEST_PATH_MAX, LINUX_EBADF, LINUX_EINVAL, LINUX_ENOSYS, LINUX_EPERM, LINUX_EPROTO,
+    LINUX_EROFS, LINUX_O_ACCMODE, LINUX_O_CREAT, LINUX_O_NOFOLLOW, LINUX_O_TRUNC,
 };
 use crate::sys;
 
@@ -87,7 +87,11 @@ struct Session {
 
 impl Session {
     fn new() -> Session {
-        Session { fids: HashMap::new(), msize: p9::DEFAULT_MSIZE, versioned: false }
+        Session {
+            fids: HashMap::new(),
+            msize: p9::DEFAULT_MSIZE,
+            versioned: false,
+        }
     }
 
     fn fid(&self, fid: u32) -> Result<&Fid, LErr> {
@@ -101,7 +105,10 @@ impl Session {
 
 /// `Rerror` with a Linux errno (the layer's error channel, passed straight through).
 fn rerr(tag: u16, e: LErr) -> Msg {
-    Msg::Rerror { tag, ecode: e as u32 }
+    Msg::Rerror {
+        tag,
+        ecode: e as u32,
+    }
 }
 
 /// The qid of a layer stat: the type byte from the S_IFMT bits, the path = the inode.
@@ -111,12 +118,18 @@ fn qid_of(st: &LayerStat) -> Qid {
         x if x == u32::from(sys::S_IFLNK) => p9::QTSYMLINK,
         _ => p9::QTFILE,
     };
-    Qid { ty, version: QID_VERSION, path: st.ino }
+    Qid {
+        ty,
+        version: QID_VERSION,
+        path: st.ino,
+    }
 }
 
 /// The last path component (the stat's `name`); empty for the root.
 fn last_component(path: &[u8]) -> &[u8] {
-    path.rsplit(|&b| b == b'/').find(|c| !c.is_empty()).unwrap_or(b"")
+    path.rsplit(|&b| b == b'/')
+        .find(|c| !c.is_empty())
+        .unwrap_or(b"")
 }
 
 /// A layer stat → the wire stat. uid/gid travel as decimal strings (the client parses them).
@@ -215,7 +228,9 @@ impl<L: Layer + 'static> P9Server<L> {
                 }
             };
             let tag = u16::from_le_bytes(
-                frame[p9::OFF_TAG..p9::OFF_TAG + p9::TAG_LEN].try_into().unwrap(),
+                frame[p9::OFF_TAG..p9::OFF_TAG + p9::TAG_LEN]
+                    .try_into()
+                    .unwrap(),
             );
             match Msg::decode(&frame) {
                 Ok((msg, _)) => {
@@ -236,13 +251,21 @@ impl<L: Layer + 'static> P9Server<L> {
 
     fn dispatch(&self, s: &mut Session, msg: Msg) -> Msg {
         match msg {
-            Msg::Tversion { tag, msize, version } => {
+            Msg::Tversion {
+                tag,
+                msize,
+                version,
+            } => {
                 if s.versioned {
                     return rerr(tag, LINUX_EPROTO);
                 }
                 s.versioned = true;
                 if version != p9::VERSION_9P2000L.as_bytes() {
-                    return Msg::Rversion { tag, msize: u32::MAX, version: UNKNOWN_VERSION.to_vec() };
+                    return Msg::Rversion {
+                        tag,
+                        msize: u32::MAX,
+                        version: UNKNOWN_VERSION.to_vec(),
+                    };
                 }
                 s.msize = msize.min(p9::MAX_MSG);
                 Msg::Rversion {
@@ -259,28 +282,48 @@ impl<L: Layer + 'static> P9Server<L> {
                     Ok(st) => {
                         s.fids.insert(
                             fid,
-                            Fid { path: ROOT_PATH.to_vec(), handle: None, symlink: false },
+                            Fid {
+                                path: ROOT_PATH.to_vec(),
+                                handle: None,
+                                symlink: false,
+                            },
                         );
-                        Msg::Rattach { tag, qid: qid_of(&st) }
+                        Msg::Rattach {
+                            tag,
+                            qid: qid_of(&st),
+                        }
                     }
                     Err(e) => rerr(tag, e),
                 }
             }
-            Msg::Twalk { tag, fid, newfid, names } => self.walk(s, tag, fid, newfid, names),
+            Msg::Twalk {
+                tag,
+                fid,
+                newfid,
+                names,
+            } => self.walk(s, tag, fid, newfid, names),
             Msg::Tlstat { tag, fid } => {
                 let path = match s.fid(fid) {
                     Ok(f) => f.path.clone(),
                     Err(e) => return rerr(tag, e),
                 };
                 match self.layer.stat(&path, false) {
-                    Ok(st) => Msg::Rlstat { tag, stat: stat_of(&path, &st) },
+                    Ok(st) => Msg::Rlstat {
+                        tag,
+                        stat: stat_of(&path, &st),
+                    },
                     Err(e) => rerr(tag, e),
                 }
             }
             Msg::Tlopen { tag, fid, flags } => self.lopen(s, tag, fid, flags),
-            Msg::Tlcreate { tag, fid, name, flags, mode, .. } => {
-                self.tlcreate(s, tag, fid, name, flags, mode)
-            }
+            Msg::Tlcreate {
+                tag,
+                fid,
+                name,
+                flags,
+                mode,
+                ..
+            } => self.tlcreate(s, tag, fid, name, flags, mode),
             Msg::Treadlink { tag, fid } => {
                 let path = match s.fid(fid) {
                     Ok(f) => f.path.clone(),
@@ -288,12 +331,25 @@ impl<L: Layer + 'static> P9Server<L> {
                 };
                 let mut buf = vec![0u8; GUEST_PATH_MAX];
                 match self.layer.readlink(&path, &mut buf) {
-                    Ok(n) => Msg::Rreadlink { tag, target: buf[..n].to_vec() },
+                    Ok(n) => Msg::Rreadlink {
+                        tag,
+                        target: buf[..n].to_vec(),
+                    },
                     Err(e) => rerr(tag, e),
                 }
             }
-            Msg::Tread { tag, fid, offset, count } => self.tread(s, tag, fid, offset, count),
-            Msg::Twrite { tag, fid, offset, data } => {
+            Msg::Tread {
+                tag,
+                fid,
+                offset,
+                count,
+            } => self.tread(s, tag, fid, offset, count),
+            Msg::Twrite {
+                tag,
+                fid,
+                offset,
+                data,
+            } => {
                 if let Err(e) = self.require_rw() {
                     return rerr(tag, e);
                 }
@@ -306,7 +362,10 @@ impl<L: Layer + 'static> P9Server<L> {
                                 return rerr(tag, e);
                             }
                             match h.write(&data) {
-                                Ok(n) => Msg::Rwrite { tag, count: n as u32 },
+                                Ok(n) => Msg::Rwrite {
+                                    tag,
+                                    count: n as u32,
+                                },
                                 Err(e) => rerr(tag, e),
                             }
                         }
@@ -376,7 +435,13 @@ impl<L: Layer + 'static> P9Server<L> {
                     Err(e) => rerr(tag, e),
                 }
             }
-            Msg::Tmkdir { tag, dfid, name, mode, .. } => {
+            Msg::Tmkdir {
+                tag,
+                dfid,
+                name,
+                mode,
+                ..
+            } => {
                 if let Err(e) = self.require_rw() {
                     return rerr(tag, e);
                 }
@@ -390,13 +455,22 @@ impl<L: Layer + 'static> P9Server<L> {
                 let path = join_path(&dir, &name);
                 match self.layer.mkdir(&path, mode & MODE_PERMS) {
                     Ok(()) => match self.layer.stat(&path, true) {
-                        Ok(st) => Msg::Rmkdir { tag, qid: qid_of(&st) },
+                        Ok(st) => Msg::Rmkdir {
+                            tag,
+                            qid: qid_of(&st),
+                        },
                         Err(e) => rerr(tag, e),
                     },
                     Err(e) => rerr(tag, e),
                 }
             }
-            Msg::Tsymlink { tag, dfid, name, symtgt, .. } => {
+            Msg::Tsymlink {
+                tag,
+                dfid,
+                name,
+                symtgt,
+                ..
+            } => {
                 if let Err(e) = self.require_rw() {
                     return rerr(tag, e);
                 }
@@ -410,13 +484,21 @@ impl<L: Layer + 'static> P9Server<L> {
                 let path = join_path(&dir, &name);
                 match self.layer.symlink(&symtgt, &path) {
                     Ok(()) => match self.layer.stat(&path, false) {
-                        Ok(st) => Msg::Rsymlink { tag, qid: qid_of(&st) },
+                        Ok(st) => Msg::Rsymlink {
+                            tag,
+                            qid: qid_of(&st),
+                        },
                         Err(e) => rerr(tag, e),
                     },
                     Err(e) => rerr(tag, e),
                 }
             }
-            Msg::Tlink { tag, dfid, fid, name } => {
+            Msg::Tlink {
+                tag,
+                dfid,
+                fid,
+                name,
+            } => {
                 if let Err(e) = self.require_rw() {
                     return rerr(tag, e);
                 }
@@ -432,7 +514,12 @@ impl<L: Layer + 'static> P9Server<L> {
                     Err(e) => rerr(tag, e),
                 }
             }
-            Msg::Trename { tag, fid, dfid, name } => {
+            Msg::Trename {
+                tag,
+                fid,
+                dfid,
+                name,
+            } => {
                 if let Err(e) = self.require_rw() {
                     return rerr(tag, e);
                 }
@@ -448,7 +535,12 @@ impl<L: Layer + 'static> P9Server<L> {
                     Err(e) => rerr(tag, e),
                 }
             }
-            Msg::Treaddir { tag, fid, offset, count } => self.treaddir(s, tag, fid, offset, count),
+            Msg::Treaddir {
+                tag,
+                fid,
+                offset,
+                count,
+            } => self.treaddir(s, tag, fid, offset, count),
             // R* messages are not requests; anything else the codec can produce is a bug.
             other => rerr(other.tag(), LINUX_ENOSYS as LErr),
         }
@@ -487,7 +579,14 @@ impl<L: Layer + 'static> P9Server<L> {
         }
         // newfid == fid moves the fid (dropping any open handle, as a re-walk does); otherwise
         // newfid is a fresh clone of the walked-to path.
-        s.fids.insert(newfid, Fid { path, handle: None, symlink: false });
+        s.fids.insert(
+            newfid,
+            Fid {
+                path,
+                handle: None,
+                symlink: false,
+            },
+        );
         Msg::Rwalk { tag, qids }
     }
 
@@ -515,14 +614,28 @@ impl<L: Layer + 'static> P9Server<L> {
             Err(e) => return rerr(tag, e),
         };
         let path = join_path(&dir, &name);
-        match self.layer.open(&path, flags | LINUX_O_CREAT as u32, mode & MODE_PERMS) {
+        match self
+            .layer
+            .open(&path, flags | LINUX_O_CREAT as u32, mode & MODE_PERMS)
+        {
             Ok(handle) => {
                 let st = match self.layer.stat(&path, false) {
                     Ok(st) => st,
                     Err(e) => return rerr(tag, e),
                 };
-                s.fids.insert(fid, Fid { path, handle: Some(handle), symlink: false });
-                Msg::Rlcreate { tag, qid: qid_of(&st), iounit: IOUNIT }
+                s.fids.insert(
+                    fid,
+                    Fid {
+                        path,
+                        handle: Some(handle),
+                        symlink: false,
+                    },
+                );
+                Msg::Rlcreate {
+                    tag,
+                    qid: qid_of(&st),
+                    iounit: IOUNIT,
+                }
             }
             Err(e) => rerr(tag, e),
         }
@@ -546,7 +659,11 @@ impl<L: Layer + 'static> P9Server<L> {
                         e.handle = Some(handle);
                         e.symlink = false;
                     }
-                    Msg::Rlopen { tag, qid: qid_of(&st), iounit: IOUNIT }
+                    Msg::Rlopen {
+                        tag,
+                        qid: qid_of(&st),
+                        iounit: IOUNIT,
+                    }
                 }
                 Err(e) => rerr(tag, e),
             };
@@ -579,14 +696,22 @@ impl<L: Layer + 'static> P9Server<L> {
             // The §5.2 convention: an opened symlink reads back its target.
             entry.handle = None;
             entry.symlink = true;
-            return Msg::Rlopen { tag, qid: qid_of(&st), iounit: IOUNIT };
+            return Msg::Rlopen {
+                tag,
+                qid: qid_of(&st),
+                iounit: IOUNIT,
+            };
         }
         match self.layer.open(&path, flags, 0) {
             Ok(handle) => {
                 entry.handle = Some(handle);
                 entry.symlink = false;
                 let st = self.layer.stat(&path, true).unwrap_or(st);
-                Msg::Rlopen { tag, qid: qid_of(&st), iounit: IOUNIT }
+                Msg::Rlopen {
+                    tag,
+                    qid: qid_of(&st),
+                    iounit: IOUNIT,
+                }
             }
             Err(e) => rerr(tag, e),
         }
@@ -605,7 +730,10 @@ impl<L: Layer + 'static> P9Server<L> {
                 Ok(n) => {
                     let from = (offset as usize).min(n);
                     let to = (offset as usize + count).min(n);
-                    Msg::Rread { tag, data: tgt[from..to].to_vec() }
+                    Msg::Rread {
+                        tag,
+                        data: tgt[from..to].to_vec(),
+                    }
                 }
                 Err(e) => rerr(tag, e),
             };
@@ -618,7 +746,10 @@ impl<L: Layer + 'static> P9Server<L> {
                     return rerr(tag, e);
                 }
                 match h.read(&mut buf) {
-                    Ok(n) => Msg::Rread { tag, data: buf[..n].to_vec() },
+                    Ok(n) => Msg::Rread {
+                        tag,
+                        data: buf[..n].to_vec(),
+                    },
                     Err(e) => rerr(tag, e),
                 }
             }
@@ -641,7 +772,11 @@ impl<L: Layer + 'static> P9Server<L> {
         let mut data = Vec::new();
         for (i, ent) in ents.iter().enumerate().skip(start) {
             let mut rec = p9::Writer::new();
-            rec.qid(&Qid { ty: qid_ty_of_kind(ent.kind), version: QID_VERSION, path: ent.ino });
+            rec.qid(&Qid {
+                ty: qid_ty_of_kind(ent.kind),
+                version: QID_VERSION,
+                path: ent.ino,
+            });
             rec.u64(i as u64 + 1);
             rec.u8(ent.kind);
             rec.string(&ent.name);
@@ -670,7 +805,9 @@ fn read_frame<S: Read>(s: &mut S) -> io::Result<Option<Vec<u8>>> {
     frame.push(first[0]);
     frame.extend_from_slice(&rest);
     let size = u32::from_le_bytes(
-        frame[p9::OFF_SIZE..p9::OFF_SIZE + p9::SIZE_LEN].try_into().unwrap(),
+        frame[p9::OFF_SIZE..p9::OFF_SIZE + p9::SIZE_LEN]
+            .try_into()
+            .unwrap(),
     );
     p9::check_msg_size(size)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad 9p size field"))?;
@@ -688,7 +825,9 @@ mod tests {
     use super::*;
     use crate::layer::{DiskLayer, LayerStack};
     use crate::p9::{QTDIR, QTFILE};
-    use crate::runtime::{LINUX_EEXIST, LINUX_O_EXCL, LINUX_O_RDONLY, LINUX_O_RDWR, LINUX_O_WRONLY};
+    use crate::runtime::{
+        LINUX_EEXIST, LINUX_O_EXCL, LINUX_O_RDONLY, LINUX_O_RDWR, LINUX_O_WRONLY,
+    };
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
@@ -725,20 +864,34 @@ mod tests {
     }
 
     fn handshake(c: &mut UnixStream) {
-        let r = rpc(c, Msg::Tversion {
-            tag: p9::NOTAG,
-            msize: p9::DEFAULT_MSIZE,
-            version: p9::VERSION_9P2000L.as_bytes().to_vec(),
-        });
-        assert!(matches!(r, Msg::Rversion { msize: p9::DEFAULT_MSIZE, .. }));
-        let r = rpc(c, Msg::Tattach {
-            tag: 1,
-            fid: 0,
-            afid: p9::NOFID,
-            uname: b"cold".to_vec(),
-            aname: Vec::new(),
-        });
-        let Msg::Rattach { qid, .. } = r else { panic!("want Rattach, got {r:?}") };
+        let r = rpc(
+            c,
+            Msg::Tversion {
+                tag: p9::NOTAG,
+                msize: p9::DEFAULT_MSIZE,
+                version: p9::VERSION_9P2000L.as_bytes().to_vec(),
+            },
+        );
+        assert!(matches!(
+            r,
+            Msg::Rversion {
+                msize: p9::DEFAULT_MSIZE,
+                ..
+            }
+        ));
+        let r = rpc(
+            c,
+            Msg::Tattach {
+                tag: 1,
+                fid: 0,
+                afid: p9::NOFID,
+                uname: b"cold".to_vec(),
+                aname: Vec::new(),
+            },
+        );
+        let Msg::Rattach { qid, .. } = r else {
+            panic!("want Rattach, got {r:?}")
+        };
         assert_eq!(qid.ty, QTDIR);
     }
 
@@ -749,35 +902,86 @@ mod tests {
         handshake(&mut c);
 
         // Walk to /hello.txt as fid 1.
-        let r = rpc(&mut c, Msg::Twalk {
-            tag: 2, fid: 0, newfid: 1, names: vec![b"hello.txt".to_vec()],
-        });
-        let Msg::Rwalk { qids, .. } = r else { panic!("want Rwalk, got {r:?}") };
+        let r = rpc(
+            &mut c,
+            Msg::Twalk {
+                tag: 2,
+                fid: 0,
+                newfid: 1,
+                names: vec![b"hello.txt".to_vec()],
+            },
+        );
+        let Msg::Rwalk { qids, .. } = r else {
+            panic!("want Rwalk, got {r:?}")
+        };
         assert_eq!(qids.len(), 1);
         assert_eq!(qids[0].ty, QTFILE);
 
         // Tlstat: a regular file, the served size, the name.
         let r = rpc(&mut c, Msg::Tlstat { tag: 3, fid: 1 });
-        let Msg::Rlstat { stat, .. } = r else { panic!("want Rlstat, got {r:?}") };
+        let Msg::Rlstat { stat, .. } = r else {
+            panic!("want Rlstat, got {r:?}")
+        };
         assert_eq!(stat.mode, 0o100644);
         assert_eq!(stat.length, 10);
         assert_eq!(stat.name, b"hello.txt");
 
         // Open RDWR, read at an offset, write, read back through the handle.
-        let r = rpc(&mut c, Msg::Tlopen { tag: 4, fid: 1, flags: LINUX_O_RDWR as u32 });
+        let r = rpc(
+            &mut c,
+            Msg::Tlopen {
+                tag: 4,
+                fid: 1,
+                flags: LINUX_O_RDWR as u32,
+            },
+        );
         assert!(matches!(r, Msg::Rlopen { iounit: IOUNIT, .. }));
-        let r = rpc(&mut c, Msg::Tread { tag: 5, fid: 1, offset: 4, count: 5 });
-        let Msg::Rread { data, .. } = r else { panic!("want Rread, got {r:?}") };
+        let r = rpc(
+            &mut c,
+            Msg::Tread {
+                tag: 5,
+                fid: 1,
+                offset: 4,
+                count: 5,
+            },
+        );
+        let Msg::Rread { data, .. } = r else {
+            panic!("want Rread, got {r:?}")
+        };
         assert_eq!(data, b"ninep");
-        let r = rpc(&mut c, Msg::Twrite { tag: 6, fid: 1, offset: 0, data: b"NINEP".to_vec() });
+        let r = rpc(
+            &mut c,
+            Msg::Twrite {
+                tag: 6,
+                fid: 1,
+                offset: 0,
+                data: b"NINEP".to_vec(),
+            },
+        );
         assert_eq!(r, Msg::Rwrite { tag: 6, count: 5 });
-        let r = rpc(&mut c, Msg::Tread { tag: 7, fid: 1, offset: 0, count: 5 });
-        let Msg::Rread { data, .. } = r else { panic!("want Rread") };
+        let r = rpc(
+            &mut c,
+            Msg::Tread {
+                tag: 7,
+                fid: 1,
+                offset: 0,
+                count: 5,
+            },
+        );
+        let Msg::Rread { data, .. } = r else {
+            panic!("want Rread")
+        };
         assert_eq!(data, b"NINEP");
-        assert_eq!(std::fs::read(root.join("hello.txt")).unwrap(), b"NINEPinep\n");
+        assert_eq!(
+            std::fs::read(root.join("hello.txt")).unwrap(),
+            b"NINEPinep\n"
+        );
 
         // Clunk and the fid is gone.
-        assert!(matches!(rpc(&mut c, Msg::Tclunk { tag: 8, fid: 1 }), Msg::Rclunk { .. }));
+        assert!(matches!(
+            rpc(&mut c, Msg::Tclunk { tag: 8, fid: 1 }),
+            Msg::Rclunk { .. }
+        ));
         assert!(matches!(
             rpc(&mut c, Msg::Tlstat { tag: 9, fid: 1 }),
             Msg::Rerror { ecode, .. } if ecode == LINUX_EBADF as u32
@@ -791,8 +995,18 @@ mod tests {
         std::fs::write(root.join("a"), b"").unwrap();
         std::fs::create_dir(root.join("sub")).unwrap();
         handshake(&mut c);
-        let r = rpc(&mut c, Msg::Treaddir { tag: 2, fid: 0, offset: 0, count: 4096 });
-        let Msg::Rreaddir { data, .. } = r else { panic!("want Rreaddir, got {r:?}") };
+        let r = rpc(
+            &mut c,
+            Msg::Treaddir {
+                tag: 2,
+                fid: 0,
+                offset: 0,
+                count: 4096,
+            },
+        );
+        let Msg::Rreaddir { data, .. } = r else {
+            panic!("want Rreaddir, got {r:?}")
+        };
         let mut names = Vec::new();
         let mut at = 0usize;
         let mut last_cookie = 0u64;
@@ -814,8 +1028,18 @@ mod tests {
         assert!(names.contains(&(b"a".to_vec(), DT_REG)));
         assert!(names.contains(&(b"sub".to_vec(), DT_DIR)));
         // Past the last cookie: an empty reply.
-        let r = rpc(&mut c, Msg::Treaddir { tag: 3, fid: 0, offset: last_cookie, count: 4096 });
-        let Msg::Rreaddir { data, .. } = r else { panic!("want Rreaddir") };
+        let r = rpc(
+            &mut c,
+            Msg::Treaddir {
+                tag: 3,
+                fid: 0,
+                offset: last_cookie,
+                count: 4096,
+            },
+        );
+        let Msg::Rreaddir { data, .. } = r else {
+            panic!("want Rreaddir")
+        };
         assert!(data.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -825,41 +1049,110 @@ mod tests {
         let (_srv, mut c, root) = loopback("mut", true);
         handshake(&mut c);
         // mkdir /sub
-        let r = rpc(&mut c, Msg::Tmkdir {
-            tag: 2, dfid: 0, name: b"sub".to_vec(), mode: 0o755, gid: u32::MAX,
-        });
+        let r = rpc(
+            &mut c,
+            Msg::Tmkdir {
+                tag: 2,
+                dfid: 0,
+                name: b"sub".to_vec(),
+                mode: 0o755,
+                gid: u32::MAX,
+            },
+        );
         assert!(matches!(r, Msg::Rmkdir { qid, .. } if qid.ty == QTDIR));
         assert!(root.join("sub").is_dir());
         // symlink /l -> /orig
-        let r = rpc(&mut c, Msg::Tsymlink {
-            tag: 3, dfid: 0, name: b"l".to_vec(), symtgt: b"/orig".to_vec(), gid: u32::MAX,
-        });
+        let r = rpc(
+            &mut c,
+            Msg::Tsymlink {
+                tag: 3,
+                dfid: 0,
+                name: b"l".to_vec(),
+                symtgt: b"/orig".to_vec(),
+                gid: u32::MAX,
+            },
+        );
         assert!(matches!(r, Msg::Rsymlink { .. }));
         assert!(root.join("l").symlink_metadata().is_ok());
         // walk to /orig as fid 1, link it as /hard (dfid 0)
         std::fs::write(root.join("orig"), b"x").unwrap();
-        rpc(&mut c, Msg::Twalk { tag: 4, fid: 0, newfid: 1, names: vec![b"orig".to_vec()] });
-        let r = rpc(&mut c, Msg::Tlink { tag: 5, dfid: 0, fid: 1, name: b"hard".to_vec() });
+        rpc(
+            &mut c,
+            Msg::Twalk {
+                tag: 4,
+                fid: 0,
+                newfid: 1,
+                names: vec![b"orig".to_vec()],
+            },
+        );
+        let r = rpc(
+            &mut c,
+            Msg::Tlink {
+                tag: 5,
+                dfid: 0,
+                fid: 1,
+                name: b"hard".to_vec(),
+            },
+        );
         assert!(matches!(r, Msg::Rlink { .. }));
         assert!(root.join("hard").is_file());
         // rename /hard -> /moved (dfid 0)
-        rpc(&mut c, Msg::Twalk { tag: 6, fid: 0, newfid: 2, names: vec![b"hard".to_vec()] });
-        let r = rpc(&mut c, Msg::Trename { tag: 7, fid: 2, dfid: 0, name: b"moved".to_vec() });
+        rpc(
+            &mut c,
+            Msg::Twalk {
+                tag: 6,
+                fid: 0,
+                newfid: 2,
+                names: vec![b"hard".to_vec()],
+            },
+        );
+        let r = rpc(
+            &mut c,
+            Msg::Trename {
+                tag: 7,
+                fid: 2,
+                dfid: 0,
+                name: b"moved".to_vec(),
+            },
+        );
         assert!(matches!(r, Msg::Rrename { .. }));
         assert!(root.join("moved").is_file() && !root.join("hard").exists());
         // Tremove /moved via a fresh fid (fid 2 still points at the pre-rename path)
-        rpc(&mut c, Msg::Twalk { tag: 8, fid: 0, newfid: 3, names: vec![b"moved".to_vec()] });
+        rpc(
+            &mut c,
+            Msg::Twalk {
+                tag: 8,
+                fid: 0,
+                newfid: 3,
+                names: vec![b"moved".to_vec()],
+            },
+        );
         let r = rpc(&mut c, Msg::Tremove { tag: 9, fid: 3 });
         assert!(matches!(r, Msg::Rremove { .. }));
         assert!(!root.join("moved").exists());
         // Twstat: chmod /sub to 0o700
-        rpc(&mut c, Msg::Twalk { tag: 10, fid: 0, newfid: 4, names: vec![b"sub".to_vec()] });
+        rpc(
+            &mut c,
+            Msg::Twalk {
+                tag: 10,
+                fid: 0,
+                newfid: 4,
+                names: vec![b"sub".to_vec()],
+            },
+        );
         let Msg::Rlstat { stat, .. } = rpc(&mut c, Msg::Tlstat { tag: 11, fid: 4 }) else {
             panic!("want Rlstat")
         };
         let mut wstat = stat;
         wstat.mode = (wstat.mode & u32::from(sys::S_IFMT)) | 0o700;
-        let r = rpc(&mut c, Msg::Twstat { tag: 12, fid: 4, stat: wstat });
+        let r = rpc(
+            &mut c,
+            Msg::Twstat {
+                tag: 12,
+                fid: 4,
+                stat: wstat,
+            },
+        );
         assert!(matches!(r, Msg::Rwstat { .. }));
         let mode = std::fs::metadata(root.join("sub")).unwrap().permissions();
         use std::os::unix::fs::PermissionsExt;
@@ -874,15 +1167,50 @@ mod tests {
         std::os::unix::fs::symlink("target.txt", root.join("lnk")).expect("symlink");
         handshake(&mut c);
         // The walk follows the link to the existing target, so the fid lands on /lnk.
-        rpc(&mut c, Msg::Twalk { tag: 2, fid: 0, newfid: 1, names: vec![b"lnk".to_vec()] });
-        let r = rpc(&mut c, Msg::Tlopen { tag: 3, fid: 1, flags: LINUX_O_RDONLY as u32 });
-        let Msg::Rlopen { qid, .. } = r else { panic!("want Rlopen, got {r:?}") };
+        rpc(
+            &mut c,
+            Msg::Twalk {
+                tag: 2,
+                fid: 0,
+                newfid: 1,
+                names: vec![b"lnk".to_vec()],
+            },
+        );
+        let r = rpc(
+            &mut c,
+            Msg::Tlopen {
+                tag: 3,
+                fid: 1,
+                flags: LINUX_O_RDONLY as u32,
+            },
+        );
+        let Msg::Rlopen { qid, .. } = r else {
+            panic!("want Rlopen, got {r:?}")
+        };
         assert_eq!(qid.ty, p9::QTSYMLINK);
-        let r = rpc(&mut c, Msg::Tread { tag: 4, fid: 1, offset: 0, count: 64 });
-        let Msg::Rread { data, .. } = r else { panic!("want Rread") };
+        let r = rpc(
+            &mut c,
+            Msg::Tread {
+                tag: 4,
+                fid: 1,
+                offset: 0,
+                count: 64,
+            },
+        );
+        let Msg::Rread { data, .. } = r else {
+            panic!("want Rread")
+        };
         assert_eq!(data, b"target.txt");
         // A write to the opened symlink is refused.
-        let r = rpc(&mut c, Msg::Twrite { tag: 5, fid: 1, offset: 0, data: b"x".to_vec() });
+        let r = rpc(
+            &mut c,
+            Msg::Twrite {
+                tag: 5,
+                fid: 1,
+                offset: 0,
+                data: b"x".to_vec(),
+            },
+        );
         assert!(matches!(r, Msg::Rerror { ecode, .. } if ecode == LINUX_EPERM as u32));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -892,45 +1220,98 @@ mod tests {
         let (_srv, mut c, root) = loopback("lcreate", true);
         handshake(&mut c);
         // Clone the root fid first: Tlcreate below consumes fid 0.
-        rpc(&mut c, Msg::Twalk { tag: 1, fid: 0, newfid: 1, names: vec![] });
+        rpc(
+            &mut c,
+            Msg::Twalk {
+                tag: 1,
+                fid: 0,
+                newfid: 1,
+                names: vec![],
+            },
+        );
         // Tlcreate "new.txt" in the root fid (0): the fid becomes the new file.
-        let r = rpc(&mut c, Msg::Tlcreate {
-            tag: 2,
-            fid: 0,
-            name: b"new.txt".to_vec(),
-            flags: LINUX_O_RDWR as u32,
-            mode: 0o644,
-            gid: u32::MAX,
-        });
-        let Msg::Rlcreate { qid, iounit, .. } = r else { panic!("want Rlcreate, got {r:?}") };
+        let r = rpc(
+            &mut c,
+            Msg::Tlcreate {
+                tag: 2,
+                fid: 0,
+                name: b"new.txt".to_vec(),
+                flags: LINUX_O_RDWR as u32,
+                mode: 0o644,
+                gid: u32::MAX,
+            },
+        );
+        let Msg::Rlcreate { qid, iounit, .. } = r else {
+            panic!("want Rlcreate, got {r:?}")
+        };
         assert_eq!(qid.ty, QTFILE);
         assert_eq!(iounit, IOUNIT);
-        assert!(root.join("new.txt").is_file(), "the file landed in the served tree");
+        assert!(
+            root.join("new.txt").is_file(),
+            "the file landed in the served tree"
+        );
         // The same fid now writes the new file.
-        let r = rpc(&mut c, Msg::Twrite { tag: 3, fid: 0, offset: 0, data: b"made over 9p".to_vec() });
+        let r = rpc(
+            &mut c,
+            Msg::Twrite {
+                tag: 3,
+                fid: 0,
+                offset: 0,
+                data: b"made over 9p".to_vec(),
+            },
+        );
         assert_eq!(r, Msg::Rwrite { tag: 3, count: 12 });
-        assert_eq!(std::fs::read(root.join("new.txt")).unwrap(), b"made over 9p");
+        assert_eq!(
+            std::fs::read(root.join("new.txt")).unwrap(),
+            b"made over 9p"
+        );
         // Tlcreate with O_EXCL on the existing name is EEXIST (dfid 1 is the cloned root).
-        let r = rpc(&mut c, Msg::Tlcreate {
-            tag: 5,
-            fid: 1,
-            name: b"new.txt".to_vec(),
-            flags: (LINUX_O_WRONLY | LINUX_O_CREAT | LINUX_O_EXCL) as u32,
-            mode: 0o644,
-            gid: u32::MAX,
-        });
+        let r = rpc(
+            &mut c,
+            Msg::Tlcreate {
+                tag: 5,
+                fid: 1,
+                name: b"new.txt".to_vec(),
+                flags: (LINUX_O_WRONLY | LINUX_O_CREAT | LINUX_O_EXCL) as u32,
+                mode: 0o644,
+                gid: u32::MAX,
+            },
+        );
         assert!(
             matches!(r, Msg::Rerror { ecode, .. } if ecode == LINUX_EEXIST as u32),
             "O_EXCL on an existing name: {r:?}"
         );
         // A bad name is EINVAL.
-        let r = rpc(&mut c, Msg::Tlcreate {
-            tag: 6, fid: 1, name: b"..".to_vec(), flags: 0, mode: 0o644, gid: u32::MAX,
-        });
+        let r = rpc(
+            &mut c,
+            Msg::Tlcreate {
+                tag: 6,
+                fid: 1,
+                name: b"..".to_vec(),
+                flags: 0,
+                mode: 0o644,
+                gid: u32::MAX,
+            },
+        );
         assert!(matches!(r, Msg::Rerror { ecode, .. } if ecode == LINUX_EINVAL as u32));
         // O_CREAT in a plain Tlopen is now EINVAL (creation is Tlcreate's job).
-        rpc(&mut c, Msg::Twalk { tag: 7, fid: 1, newfid: 2, names: vec![] });
-        let r = rpc(&mut c, Msg::Tlopen { tag: 8, fid: 2, flags: LINUX_O_CREAT as u32 });
+        rpc(
+            &mut c,
+            Msg::Twalk {
+                tag: 7,
+                fid: 1,
+                newfid: 2,
+                names: vec![],
+            },
+        );
+        let r = rpc(
+            &mut c,
+            Msg::Tlopen {
+                tag: 8,
+                fid: 2,
+                flags: LINUX_O_CREAT as u32,
+            },
+        );
         assert!(matches!(r, Msg::Rerror { ecode, .. } if ecode == LINUX_EINVAL as u32));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -942,10 +1323,32 @@ mod tests {
         std::fs::write(root.join("target.txt"), b"t").unwrap();
         std::fs::write(root.join("plain"), b"p").unwrap();
         handshake(&mut c);
-        rpc(&mut c, Msg::Twalk { tag: 2, fid: 0, newfid: 1, names: vec![b"lnk".to_vec()] });
+        rpc(
+            &mut c,
+            Msg::Twalk {
+                tag: 2,
+                fid: 0,
+                newfid: 1,
+                names: vec![b"lnk".to_vec()],
+            },
+        );
         let r = rpc(&mut c, Msg::Treadlink { tag: 3, fid: 1 });
-        assert_eq!(r, Msg::Rreadlink { tag: 3, target: b"target.txt".to_vec() });
-        rpc(&mut c, Msg::Twalk { tag: 4, fid: 0, newfid: 2, names: vec![b"plain".to_vec()] });
+        assert_eq!(
+            r,
+            Msg::Rreadlink {
+                tag: 3,
+                target: b"target.txt".to_vec()
+            }
+        );
+        rpc(
+            &mut c,
+            Msg::Twalk {
+                tag: 4,
+                fid: 0,
+                newfid: 2,
+                names: vec![b"plain".to_vec()],
+            },
+        );
         let r = rpc(&mut c, Msg::Treadlink { tag: 5, fid: 2 });
         assert!(matches!(r, Msg::Rerror { ecode, .. } if ecode == LINUX_EINVAL as u32));
         let r = rpc(&mut c, Msg::Treadlink { tag: 6, fid: 99 });
@@ -958,17 +1361,50 @@ mod tests {
         let (_srv, mut c, root) = loopback("opath", true);
         std::fs::write(root.join("f"), b"data").unwrap();
         handshake(&mut c);
-        rpc(&mut c, Msg::Twalk { tag: 2, fid: 0, newfid: 1, names: vec![b"f".to_vec()] });
-        let r = rpc(&mut c, Msg::Tlopen { tag: 3, fid: 1, flags: LINUX_O_PATH });
+        rpc(
+            &mut c,
+            Msg::Twalk {
+                tag: 2,
+                fid: 0,
+                newfid: 1,
+                names: vec![b"f".to_vec()],
+            },
+        );
+        let r = rpc(
+            &mut c,
+            Msg::Tlopen {
+                tag: 3,
+                fid: 1,
+                flags: LINUX_O_PATH,
+            },
+        );
         assert!(matches!(r, Msg::Rlopen { .. }), "{r:?}");
         // stat through the path-only fid works.
         let r = rpc(&mut c, Msg::Tlstat { tag: 4, fid: 1 });
-        let Msg::Rlstat { stat, .. } = r else { panic!("want Rlstat") };
+        let Msg::Rlstat { stat, .. } = r else {
+            panic!("want Rlstat")
+        };
         assert_eq!(stat.length, 4);
         // read and write are EBADF, as on Linux for a path-only descriptor.
-        let r = rpc(&mut c, Msg::Tread { tag: 5, fid: 1, offset: 0, count: 4 });
+        let r = rpc(
+            &mut c,
+            Msg::Tread {
+                tag: 5,
+                fid: 1,
+                offset: 0,
+                count: 4,
+            },
+        );
         assert!(matches!(r, Msg::Rerror { ecode, .. } if ecode == LINUX_EBADF as u32));
-        let r = rpc(&mut c, Msg::Twrite { tag: 6, fid: 1, offset: 0, data: b"x".to_vec() });
+        let r = rpc(
+            &mut c,
+            Msg::Twrite {
+                tag: 6,
+                fid: 1,
+                offset: 0,
+                data: b"x".to_vec(),
+            },
+        );
         assert!(matches!(r, Msg::Rerror { ecode, .. } if ecode == LINUX_EBADF as u32));
         assert_eq!(std::fs::read(root.join("f")).unwrap(), b"data", "untouched");
         let _ = std::fs::remove_dir_all(&root);
@@ -980,39 +1416,101 @@ mod tests {
         std::fs::write(root.join("f"), b"x").unwrap();
         handshake(&mut c);
         // Reads still work.
-        let r = rpc(&mut c, Msg::Twalk { tag: 2, fid: 0, newfid: 1, names: vec![b"f".to_vec()] });
+        let r = rpc(
+            &mut c,
+            Msg::Twalk {
+                tag: 2,
+                fid: 0,
+                newfid: 1,
+                names: vec![b"f".to_vec()],
+            },
+        );
         assert!(matches!(r, Msg::Rwalk { qids, .. } if qids.len() == 1));
         assert!(matches!(
-            rpc(&mut c, Msg::Tlopen { tag: 3, fid: 1, flags: LINUX_O_RDONLY as u32 }),
+            rpc(
+                &mut c,
+                Msg::Tlopen {
+                    tag: 3,
+                    fid: 1,
+                    flags: LINUX_O_RDONLY as u32
+                }
+            ),
             Msg::Rlopen { .. }
         ));
         // Every mutating message is EROFS.
         for (tag, msg) in [
-            (4, Msg::Tmkdir { tag: 4, dfid: 0, name: b"d".to_vec(), mode: 0o755, gid: 0 }),
-            (5, Msg::Tremove { tag: 5, fid: 1 }),
-            (6, Msg::Trename { tag: 6, fid: 1, dfid: 0, name: b"g".to_vec() }),
-            (7, Msg::Tlink { tag: 7, dfid: 0, fid: 1, name: b"h".to_vec() }),
-            (8, Msg::Tsymlink {
-                tag: 8, dfid: 0, name: b"s".to_vec(), symtgt: b"t".to_vec(), gid: 0,
-            }),
-            (9, Msg::Twrite { tag: 9, fid: 1, offset: 0, data: b"z".to_vec() }),
-            (10, Msg::Twstat {
-                tag: 10,
-                fid: 1,
-                stat: Stat {
-                    ty: 0,
-                    qid: Qid { ty: QTFILE, version: 0, path: 1 },
-                    mode: 0o100600,
-                    atime: 0,
-                    mtime: 0,
-                    length: 1,
-                    name: b"f".to_vec(),
-                    dev: WIRE_DEV.to_vec(),
-                    uid: b"0".to_vec(),
-                    gid: b"0".to_vec(),
-                    muid: WIRE_MUID.to_vec(),
+            (
+                4,
+                Msg::Tmkdir {
+                    tag: 4,
+                    dfid: 0,
+                    name: b"d".to_vec(),
+                    mode: 0o755,
+                    gid: 0,
                 },
-            }),
+            ),
+            (5, Msg::Tremove { tag: 5, fid: 1 }),
+            (
+                6,
+                Msg::Trename {
+                    tag: 6,
+                    fid: 1,
+                    dfid: 0,
+                    name: b"g".to_vec(),
+                },
+            ),
+            (
+                7,
+                Msg::Tlink {
+                    tag: 7,
+                    dfid: 0,
+                    fid: 1,
+                    name: b"h".to_vec(),
+                },
+            ),
+            (
+                8,
+                Msg::Tsymlink {
+                    tag: 8,
+                    dfid: 0,
+                    name: b"s".to_vec(),
+                    symtgt: b"t".to_vec(),
+                    gid: 0,
+                },
+            ),
+            (
+                9,
+                Msg::Twrite {
+                    tag: 9,
+                    fid: 1,
+                    offset: 0,
+                    data: b"z".to_vec(),
+                },
+            ),
+            (
+                10,
+                Msg::Twstat {
+                    tag: 10,
+                    fid: 1,
+                    stat: Stat {
+                        ty: 0,
+                        qid: Qid {
+                            ty: QTFILE,
+                            version: 0,
+                            path: 1,
+                        },
+                        mode: 0o100600,
+                        atime: 0,
+                        mtime: 0,
+                        length: 1,
+                        name: b"f".to_vec(),
+                        dev: WIRE_DEV.to_vec(),
+                        uid: b"0".to_vec(),
+                        gid: b"0".to_vec(),
+                        muid: WIRE_MUID.to_vec(),
+                    },
+                },
+            ),
         ] {
             assert!(
                 matches!(rpc(&mut c, msg), Msg::Rerror { ecode, .. } if ecode == LINUX_EROFS as u32),
@@ -1044,17 +1542,27 @@ mod tests {
     fn protocol_faults_answer_rerror_and_the_connection_survives() {
         let (_srv, mut c, root) = loopback("faults", true);
         // Attach before version.
-        let r = rpc(&mut c, Msg::Tattach {
-            tag: 0, fid: 0, afid: p9::NOFID, uname: b"c".to_vec(), aname: Vec::new(),
-        });
+        let r = rpc(
+            &mut c,
+            Msg::Tattach {
+                tag: 0,
+                fid: 0,
+                afid: p9::NOFID,
+                uname: b"c".to_vec(),
+                aname: Vec::new(),
+            },
+        );
         assert!(matches!(r, Msg::Rerror { ecode, .. } if ecode == LINUX_EPROTO as u32));
         handshake(&mut c);
         // A second Tversion is refused.
-        let r = rpc(&mut c, Msg::Tversion {
-            tag: p9::NOTAG,
-            msize: p9::DEFAULT_MSIZE,
-            version: p9::VERSION_9P2000L.as_bytes().to_vec(),
-        });
+        let r = rpc(
+            &mut c,
+            Msg::Tversion {
+                tag: p9::NOTAG,
+                msize: p9::DEFAULT_MSIZE,
+                version: p9::VERSION_9P2000L.as_bytes().to_vec(),
+            },
+        );
         assert!(matches!(r, Msg::Rerror { ecode, .. } if ecode == LINUX_EPROTO as u32));
         // A walk with a bad component name, and a walk from an unknown fid.
         assert!(matches!(
@@ -1066,15 +1574,26 @@ mod tests {
             Msg::Rerror { ecode, .. } if ecode == LINUX_EBADF as u32
         ));
         // A partial walk answers Rwalk with fewer qids, not an error.
-        let r = rpc(&mut c, Msg::Twalk {
-            tag: 4, fid: 0, newfid: 1, names: vec![b"nope".to_vec(), b"x".to_vec()],
-        });
+        let r = rpc(
+            &mut c,
+            Msg::Twalk {
+                tag: 4,
+                fid: 0,
+                newfid: 1,
+                names: vec![b"nope".to_vec(), b"x".to_vec()],
+            },
+        );
         assert!(matches!(r, Msg::Rwalk { qids, .. } if qids.is_empty()));
         // A wrong dialect gets the "unknown" version answer.
         let (_srv2, mut c2, root2) = loopback("dialect", true);
-        let r = rpc(&mut c2, Msg::Tversion {
-            tag: p9::NOTAG, msize: 8192, version: b"9P2000.u".to_vec(),
-        });
+        let r = rpc(
+            &mut c2,
+            Msg::Tversion {
+                tag: p9::NOTAG,
+                msize: 8192,
+                version: b"9P2000.u".to_vec(),
+            },
+        );
         assert!(matches!(r, Msg::Rversion { version, .. } if version == UNKNOWN_VERSION));
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&root2);
@@ -1100,15 +1619,47 @@ mod tests {
         let _join = thread::spawn(move || srv.handle_conn(server_end));
         handshake(&mut c);
         // The base file reads through the served stack.
-        rpc(&mut c, Msg::Twalk { tag: 2, fid: 0, newfid: 1, names: vec![b"motd".to_vec()] });
-        rpc(&mut c, Msg::Tlopen { tag: 3, fid: 1, flags: LINUX_O_RDONLY as u32 });
-        let r = rpc(&mut c, Msg::Tread { tag: 4, fid: 1, offset: 0, count: 64 });
-        let Msg::Rread { data, .. } = r else { panic!("want Rread") };
+        rpc(
+            &mut c,
+            Msg::Twalk {
+                tag: 2,
+                fid: 0,
+                newfid: 1,
+                names: vec![b"motd".to_vec()],
+            },
+        );
+        rpc(
+            &mut c,
+            Msg::Tlopen {
+                tag: 3,
+                fid: 1,
+                flags: LINUX_O_RDONLY as u32,
+            },
+        );
+        let r = rpc(
+            &mut c,
+            Msg::Tread {
+                tag: 4,
+                fid: 1,
+                offset: 0,
+                count: 64,
+            },
+        );
+        let Msg::Rread { data, .. } = r else {
+            panic!("want Rread")
+        };
         assert_eq!(data, b"base\n");
         // A mutation through the served stack lands in the RW upper, not the base.
-        let r = rpc(&mut c, Msg::Tmkdir {
-            tag: 7, dfid: 0, name: b"up".to_vec(), mode: 0o755, gid: u32::MAX,
-        });
+        let r = rpc(
+            &mut c,
+            Msg::Tmkdir {
+                tag: 7,
+                dfid: 0,
+                name: b"up".to_vec(),
+                mode: 0o755,
+                gid: u32::MAX,
+            },
+        );
         assert!(matches!(r, Msg::Rmkdir { .. }));
         assert!(rw.join("up").is_dir());
         assert!(!base.join("up").exists());

@@ -27,7 +27,15 @@ pub const ENTRY_DEFAULT: &str = "_start";
 
 /// Output section names, in the order their headers are emitted.
 const OUT_NAMES: [&str; 9] = [
-    ".text", ".rodata", ".data", ".bss", ".rela.dyn", ".dynamic", ".symtab", ".strtab", ".shstrtab",
+    ".text",
+    ".rodata",
+    ".data",
+    ".bss",
+    ".rela.dyn",
+    ".dynamic",
+    ".symtab",
+    ".strtab",
+    ".shstrtab",
 ];
 // Header indices (what `sh_link` wants); `shnames` has no null entry.
 const SH_RELA_DYN: usize = 5;
@@ -146,7 +154,10 @@ pub fn link(arch: ArchKind, inputs: &[Input<'_>], entry: &str) -> Result<Linked,
         .ok_or_else(|| format!("entry symbol '{entry}' not found"))?;
     let symtab = build_symtab(&objects, &placed, &globals)?;
     let image = emit(arch, &*a, image, &layout, &relative, entry_addr, &symtab)?;
-    Ok(Linked { image, entry: entry_addr })
+    Ok(Linked {
+        image,
+        entry: entry_addr,
+    })
 }
 
 fn parse_objects<'a>(arch: ArchKind, inputs: &[Input<'a>]) -> Result<Vec<Object<'a>>, String> {
@@ -200,7 +211,14 @@ fn layout(objects: &[Object<'_>], nrel: usize) -> Result<(Layout, Vec<Vec<u64>>)
     let dynamic = Region::at(&mut cursor, (DYN_COUNT * DYN_SIZE) as u64, TABLE_ALIGN)?;
     let data = Region::at(&mut cursor, sizes[BUCKET_DATA], base_align[BUCKET_DATA])?;
     let bss = Region::at(&mut cursor, sizes[BUCKET_BSS], base_align[BUCKET_BSS])?;
-    let layout = Layout { text, rodata, data, bss, rela, dynamic };
+    let layout = Layout {
+        text,
+        rodata,
+        data,
+        bss,
+        rela,
+        dynamic,
+    };
 
     let mut fill = [text.offset, rodata.offset, data.offset, bss.offset];
     let mut placed: Vec<Vec<u64>> = objects
@@ -315,7 +333,10 @@ fn local_sym_value(placed: &[u64], sym: &Symbol<'_>) -> Result<u64, String> {
     if sym.shndx == SHN_ABS {
         return Ok(sym.value);
     }
-    let base = placed.get(sym.shndx as usize).copied().ok_or_else(|| bad_shndx(sym))?;
+    let base = placed
+        .get(sym.shndx as usize)
+        .copied()
+        .ok_or_else(|| bad_shndx(sym))?;
     if base == u64::MAX {
         return Err(format!("symbol '{}' in non-allocatable section", sym.name));
     }
@@ -464,7 +485,13 @@ fn apply_relocations(
                     }
                     None => None,
                 };
-                let reloc = Reloc { rtype, s, addend, p: place, paired };
+                let reloc = Reloc {
+                    rtype,
+                    s,
+                    addend,
+                    p: place,
+                    paired,
+                };
                 // Name the site: the arch only knows the encoding, so a range error is
                 // otherwise unfindable.
                 a.apply(&reloc, image).map_err(|e| {
@@ -546,7 +573,11 @@ fn build_symtab(
             }
         }
     }
-    Ok(Symtab { entries, strtab: strtab.buf, first_global })
+    Ok(Symtab {
+        entries,
+        strtab: strtab.buf,
+        first_global,
+    })
 }
 
 fn null_shdr() -> Shdr {
@@ -624,7 +655,17 @@ fn emit(
         align,
     };
     // PT_LOAD #1: everything read-only or executable, sealed RX by the loader.
-    serialize_phdr(&mut hdr, &phdr(PT_LOAD, PF_R | PF_X, 0, layout.rx_end(), layout.rx_end(), SEGMENT_ALIGN));
+    serialize_phdr(
+        &mut hdr,
+        &phdr(
+            PT_LOAD,
+            PF_R | PF_X,
+            0,
+            layout.rx_end(),
+            layout.rx_end(),
+            SEGMENT_ALIGN,
+        ),
+    );
     // PT_LOAD #2: .data + .bss, stays writable.
     serialize_phdr(
         &mut hdr,
@@ -687,36 +728,102 @@ fn emit(
     };
     let mut shdrs = Writer::new();
     serialize_shdr(&mut shdrs, &null_shdr());
-    serialize_shdr(&mut shdrs, &alloc_shdr(shnames[0], SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, layout.text));
-    serialize_shdr(&mut shdrs, &alloc_shdr(shnames[1], SHT_PROGBITS, SHF_ALLOC, layout.rodata));
-    serialize_shdr(&mut shdrs, &alloc_shdr(shnames[2], SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, layout.data));
-    serialize_shdr(&mut shdrs, &alloc_shdr(shnames[3], SHT_NOBITS, SHF_ALLOC | SHF_WRITE, layout.bss));
-    serialize_shdr(&mut shdrs, &Shdr {
-        name_off: name_of(SH_RELA_DYN), sh_type: SHT_RELA, flags: SHF_ALLOC,
-        addr: layout.rela.offset, offset: layout.rela.offset, size: relasz,
-        link: SH_SYMTAB as u32, info: 0, addralign: TABLE_ALIGN, entsize: RELA_SIZE as u64,
-    });
-    serialize_shdr(&mut shdrs, &Shdr {
-        name_off: name_of(SH_DYNAMIC), sh_type: SHT_DYNAMIC, flags: SHF_ALLOC,
-        addr: layout.dynamic.offset, offset: layout.dynamic.offset, size: layout.dynamic.size,
-        link: SH_STRTAB as u32, info: 0, addralign: TABLE_ALIGN, entsize: DYN_SIZE as u64,
-    });
-    serialize_shdr(&mut shdrs, &Shdr {
-        name_off: name_of(SH_SYMTAB), sh_type: SHT_SYMTAB, flags: 0, addr: 0,
-        offset: symtab_off, size: (symtab.entries.len() * SYM_SIZE) as u64,
-        link: SH_STRTAB as u32, info: symtab.first_global, addralign: TABLE_ALIGN,
-        entsize: SYM_SIZE as u64,
-    });
-    serialize_shdr(&mut shdrs, &Shdr {
-        name_off: name_of(SH_STRTAB), sh_type: SHT_STRTAB, flags: 0, addr: 0,
-        offset: strtab_off, size: symtab.strtab.len() as u64, link: 0, info: 0,
-        addralign: 1, entsize: 0,
-    });
-    serialize_shdr(&mut shdrs, &Shdr {
-        name_off: name_of(OUT_NAMES.len()), sh_type: SHT_STRTAB, flags: 0, addr: 0,
-        offset: shstrtab_off, size: shstrtab.len() as u64, link: 0, info: 0,
-        addralign: 1, entsize: 0,
-    });
+    serialize_shdr(
+        &mut shdrs,
+        &alloc_shdr(
+            shnames[0],
+            SHT_PROGBITS,
+            SHF_ALLOC | SHF_EXECINSTR,
+            layout.text,
+        ),
+    );
+    serialize_shdr(
+        &mut shdrs,
+        &alloc_shdr(shnames[1], SHT_PROGBITS, SHF_ALLOC, layout.rodata),
+    );
+    serialize_shdr(
+        &mut shdrs,
+        &alloc_shdr(shnames[2], SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, layout.data),
+    );
+    serialize_shdr(
+        &mut shdrs,
+        &alloc_shdr(shnames[3], SHT_NOBITS, SHF_ALLOC | SHF_WRITE, layout.bss),
+    );
+    serialize_shdr(
+        &mut shdrs,
+        &Shdr {
+            name_off: name_of(SH_RELA_DYN),
+            sh_type: SHT_RELA,
+            flags: SHF_ALLOC,
+            addr: layout.rela.offset,
+            offset: layout.rela.offset,
+            size: relasz,
+            link: SH_SYMTAB as u32,
+            info: 0,
+            addralign: TABLE_ALIGN,
+            entsize: RELA_SIZE as u64,
+        },
+    );
+    serialize_shdr(
+        &mut shdrs,
+        &Shdr {
+            name_off: name_of(SH_DYNAMIC),
+            sh_type: SHT_DYNAMIC,
+            flags: SHF_ALLOC,
+            addr: layout.dynamic.offset,
+            offset: layout.dynamic.offset,
+            size: layout.dynamic.size,
+            link: SH_STRTAB as u32,
+            info: 0,
+            addralign: TABLE_ALIGN,
+            entsize: DYN_SIZE as u64,
+        },
+    );
+    serialize_shdr(
+        &mut shdrs,
+        &Shdr {
+            name_off: name_of(SH_SYMTAB),
+            sh_type: SHT_SYMTAB,
+            flags: 0,
+            addr: 0,
+            offset: symtab_off,
+            size: (symtab.entries.len() * SYM_SIZE) as u64,
+            link: SH_STRTAB as u32,
+            info: symtab.first_global,
+            addralign: TABLE_ALIGN,
+            entsize: SYM_SIZE as u64,
+        },
+    );
+    serialize_shdr(
+        &mut shdrs,
+        &Shdr {
+            name_off: name_of(SH_STRTAB),
+            sh_type: SHT_STRTAB,
+            flags: 0,
+            addr: 0,
+            offset: strtab_off,
+            size: symtab.strtab.len() as u64,
+            link: 0,
+            info: 0,
+            addralign: 1,
+            entsize: 0,
+        },
+    );
+    serialize_shdr(
+        &mut shdrs,
+        &Shdr {
+            name_off: name_of(OUT_NAMES.len()),
+            sh_type: SHT_STRTAB,
+            flags: 0,
+            addr: 0,
+            offset: shstrtab_off,
+            size: shstrtab.len() as u64,
+            link: 0,
+            info: 0,
+            addralign: 1,
+            entsize: 0,
+        },
+    );
     w.write_at(shoff as usize, &shdrs.buf);
     Ok(w.buf)
 }
@@ -738,15 +845,32 @@ mod tests {
         } else {
             Box::leak(vec![0u8; size as usize].into_boxed_slice())
         };
-        Section { name, sh_type, flags, addralign, size, data }
+        Section {
+            name,
+            sh_type,
+            flags,
+            addralign,
+            size,
+            data,
+        }
     }
 
     fn object<'a>(sections: Vec<Section<'a>>, symbols: Vec<Symbol<'a>>) -> Object<'a> {
-        Object { machine: EM_AARCH64, sections, symbols, relas: Vec::new() }
+        Object {
+            machine: EM_AARCH64,
+            sections,
+            symbols,
+            relas: Vec::new(),
+        }
     }
 
     fn sym<'a>(name: &'a str, bind: u8, shndx: u16, value: u64) -> Symbol<'a> {
-        Symbol { name, bind, shndx, value }
+        Symbol {
+            name,
+            bind,
+            shndx,
+            value,
+        }
     }
 
     /// `.bss` is NOBITS *and* writable, so the NOBITS test has to come first.
@@ -772,9 +896,15 @@ mod tests {
     #[test]
     fn local_sym_value_adds_the_section_base() {
         let placed = [0x1000, u64::MAX];
-        assert_eq!(local_sym_value(&placed, &sym("f", STB_LOCAL, 0, 0x20)).unwrap(), 0x1020);
+        assert_eq!(
+            local_sym_value(&placed, &sym("f", STB_LOCAL, 0, 0x20)).unwrap(),
+            0x1020
+        );
         // SHN_ABS is the value itself, not an offset into anything.
-        assert_eq!(local_sym_value(&placed, &sym("k", STB_LOCAL, SHN_ABS, 0x99)).unwrap(), 0x99);
+        assert_eq!(
+            local_sym_value(&placed, &sym("k", STB_LOCAL, SHN_ABS, 0x99)).unwrap(),
+            0x99
+        );
     }
 
     /// A symbol in a section that was not placed has no address; 0 would point at the
@@ -853,7 +983,11 @@ mod tests {
             .iter()
             .map(|e| (name(e.0), e.1, e.2, e.3))
             .collect();
-        assert_eq!(locals, ["helper"], "same-named locals collapse to the first");
+        assert_eq!(
+            locals,
+            ["helper"],
+            "same-named locals collapse to the first"
+        );
         assert_eq!(
             globals,
             [("f", STB_GLOBAL, SHN_ABS, 2), ("g", STB_GLOBAL, SHN_ABS, 7)],
@@ -914,7 +1048,10 @@ mod tests {
         let text = || section(".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 4, 0x10);
         let objs = vec![
             object(vec![null_section(), text()], vec![sym("f", STB_WEAK, 1, 0)]),
-            object(vec![null_section(), text()], vec![sym("f", STB_GLOBAL, 1, 0)]),
+            object(
+                vec![null_section(), text()],
+                vec![sym("f", STB_GLOBAL, 1, 0)],
+            ),
         ];
         let (_, placed) = layout(&objs, 0).unwrap();
         let globals = resolve_globals(&objs, &placed).unwrap();
@@ -931,7 +1068,13 @@ mod tests {
     #[test]
     fn tls_sections_are_refused_by_name() {
         let objs = vec![object(
-            vec![section(".tdata", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, 8, 8)],
+            vec![section(
+                ".tdata",
+                SHT_PROGBITS,
+                SHF_ALLOC | SHF_WRITE | SHF_TLS,
+                8,
+                8,
+            )],
             vec![],
         )];
         let err = reject_tls(&objs).unwrap_err();
@@ -947,10 +1090,16 @@ mod tests {
         assert!(Region::at(&mut cursor, 0, 16).is_err());
         // `x + align - 1` overflows from `u64::MAX - 14` up: old `align_up` wrapped to 0.
         let mut cursor = u64::MAX - 14;
-        assert!(Region::at(&mut cursor, 0, 16).is_err(), "align_up would wrap to 0");
+        assert!(
+            Region::at(&mut cursor, 0, 16).is_err(),
+            "align_up would wrap to 0"
+        );
         // The last cursor whose alignment still fits is accepted, pinned at the boundary.
         let mut cursor = u64::MAX - 15;
-        assert_eq!(Region::at(&mut cursor, 0, 16).unwrap().offset, u64::MAX - 15);
+        assert_eq!(
+            Region::at(&mut cursor, 0, 16).unwrap().offset,
+            u64::MAX - 15
+        );
         // A size that does not fit after a valid offset is an error too.
         let mut cursor = 0x1000;
         assert!(Region::at(&mut cursor, u64::MAX, 16).is_err());
@@ -961,7 +1110,13 @@ mod tests {
     #[test]
     fn layout_refuses_a_bss_that_overflows_64_bits() {
         let objs = vec![object(
-            vec![section(".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, 8, u64::MAX)],
+            vec![section(
+                ".bss",
+                SHT_NOBITS,
+                SHF_ALLOC | SHF_WRITE,
+                8,
+                u64::MAX,
+            )],
             vec![],
         )];
         let err = layout(&objs, 0).err().unwrap();

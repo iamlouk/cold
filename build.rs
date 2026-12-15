@@ -59,7 +59,10 @@ fn main() {
     // `--entitlements $OUT_DIR/hv.entitlements` once per build.
     let ent = PathBuf::from(&out_dir).join("hv.entitlements");
     std::fs::write(&ent, ENTITLEMENTS).expect("cannot write hv.entitlements");
-    println!("cargo:rustc-link-arg=-Wl,-sectcreate,__TEXT,__entitlements,{}", ent.display());
+    println!(
+        "cargo:rustc-link-arg=-Wl,-sectcreate,__TEXT,__entitlements,{}",
+        ent.display()
+    );
 }
 
 /// `com.apple.security.hypervisor`, accepted under ad-hoc signing (unlike the

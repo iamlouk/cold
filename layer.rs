@@ -216,7 +216,10 @@ const ROOT_CWD: &[u8] = b"/";
 
 impl LayerStack {
     pub fn new(layers: Vec<Box<dyn Layer>>) -> LayerStack {
-        LayerStack { layers, cwd: ROOT_CWD.to_vec() }
+        LayerStack {
+            layers,
+            cwd: ROOT_CWD.to_vec(),
+        }
     }
 
     /// Build a stack from parsed `--layer` specs, in stack order (first spec = topmost).
@@ -234,7 +237,11 @@ impl LayerStack {
                         .with_writable(*writable);
                     layers.push(Box::new(layer));
                 }
-                LayerSpec::NinePTcp { host, port, writable } => {
+                LayerSpec::NinePTcp {
+                    host,
+                    port,
+                    writable,
+                } => {
                     let host = String::from_utf8_lossy(host).into_owned();
                     let layer = P9ClientLayer::connect_tcp(&host, *port)
                         .map_err(|e| format!("9p:tcp:{host}:{port}: {e}"))?
@@ -251,7 +258,10 @@ impl LayerStack {
                 }
             }
         }
-        Ok(LayerStack { layers, cwd: ROOT_CWD.to_vec() })
+        Ok(LayerStack {
+            layers,
+            cwd: ROOT_CWD.to_vec(),
+        })
     }
 
     pub fn layers(&self) -> &[Box<dyn Layer>] {
@@ -343,7 +353,10 @@ impl LayerStack {
                     found = true;
                     for e in ents {
                         // Hidden when a layer above the provider tombstoned the child.
-                        if self.layers[..i].iter().any(|l| l.tombstoned(&child_path(path, &e.name))) {
+                        if self.layers[..i]
+                            .iter()
+                            .any(|l| l.tombstoned(&child_path(path, &e.name)))
+                        {
                             continue;
                         }
                         merged.entry(e.name.clone()).or_insert(e); // topmost layer wins
@@ -413,7 +426,9 @@ impl LayerStack {
         }
     }
     pub fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), LErr> {
-        self.first_writable().ok_or(LINUX_EROFS)?.symlink(target, path)
+        self.first_writable()
+            .ok_or(LINUX_EROFS)?
+            .symlink(target, path)
     }
     pub fn link(&self, old: &[u8], new: &[u8]) -> Result<(), LErr> {
         let w = self.first_writable().ok_or(LINUX_EROFS)?;
@@ -429,7 +444,9 @@ impl LayerStack {
         }
     }
     pub fn set_attr(&self, path: &[u8], attr: &SetAttr) -> Result<(), LErr> {
-        self.first_writable().ok_or(LINUX_EROFS)?.set_attr(path, attr)
+        self.first_writable()
+            .ok_or(LINUX_EROFS)?
+            .set_attr(path, attr)
     }
 
     fn first_writable(&self) -> Option<&dyn Layer> {
@@ -477,7 +494,13 @@ impl LayerStack {
     /// Copy one entry (a regular file, or a symlink recreated as a link) from wherever the
     /// stack finds it (`src`) to `dst` in the writable layer `w`. A directory tree is not a
     /// cheap copy: `EXDEV`, the honest cross-device answer.
-    fn copy_entry(&self, src: &[u8], dst: &[u8], st: &LayerStat, w: &dyn Layer) -> Result<(), LErr> {
+    fn copy_entry(
+        &self,
+        src: &[u8],
+        dst: &[u8],
+        st: &LayerStat,
+        w: &dyn Layer,
+    ) -> Result<(), LErr> {
         let kind = st.mode & sys::S_IFMT as u32;
         if kind == sys::S_IFLNK as u32 {
             let mut buf = [0u8; GUEST_PATH_MAX];
@@ -508,14 +531,23 @@ impl LayerStack {
         drop(src_h);
         let perms = st.mode & MODE_PERMS;
         {
-            let mut dst_h =
-                w.open(dst, (LINUX_O_CREAT | LINUX_O_WRONLY | LINUX_O_TRUNC) as u32, perms)?;
+            let mut dst_h = w.open(
+                dst,
+                (LINUX_O_CREAT | LINUX_O_WRONLY | LINUX_O_TRUNC) as u32,
+                perms,
+            )?;
             let mut at = 0;
             while at < data.len() {
                 at += dst_h.write(&data[at..])?;
             }
         }
-        w.set_attr(dst, &SetAttr { mode: Some(perms), ..SetAttr::default() })
+        w.set_attr(
+            dst,
+            &SetAttr {
+                mode: Some(perms),
+                ..SetAttr::default()
+            },
+        )
     }
 
     /// Create `path`'s parent directories in the writable layer `w`, when the parent exists
@@ -636,8 +668,16 @@ impl DiskLayer {
                 String::from_utf8_lossy(&base)
             ));
         }
-        let tombstones = if writable { load_tombstones(&base)? } else { BTreeSet::new() };
-        Ok(DiskLayer { base, writable, tombstones: Mutex::new(tombstones) })
+        let tombstones = if writable {
+            load_tombstones(&base)?
+        } else {
+            BTreeSet::new()
+        };
+        Ok(DiskLayer {
+            base,
+            writable,
+            tombstones: Mutex::new(tombstones),
+        })
     }
 
     fn require_writable(&self) -> Result<(), LErr> {
@@ -716,7 +756,11 @@ impl Layer for DiskLayer {
     fn stat(&self, path: &[u8], follow_last: bool) -> Result<LayerStat, LErr> {
         let mut buf = [0u8; HOST_PATH_BUF];
         let n = self.host_path(path, &mut buf)?;
-        let flags = if follow_last { 0 } else { sys::AT_SYMLINK_NOFOLLOW };
+        let flags = if follow_last {
+            0
+        } else {
+            sys::AT_SYMLINK_NOFOLLOW
+        };
         let st = sys::fstatat_path_flags(sys::AT_FDCWD, &buf[..=n], flags).map_err(linux_errno)?;
         Ok(layer_stat(&st))
     }
@@ -730,8 +774,13 @@ impl Layer for DiskLayer {
     fn read_dir(&self, path: &[u8]) -> Result<Vec<DirEnt>, LErr> {
         let mut buf = [0u8; HOST_PATH_BUF];
         let n = self.host_path(path, &mut buf)?;
-        let fd = sys::open_at(sys::AT_FDCWD, &buf[..=n], sys::O_RDONLY | sys::O_DIRECTORY, 0)
-            .map_err(linux_errno)?;
+        let fd = sys::open_at(
+            sys::AT_FDCWD,
+            &buf[..=n],
+            sys::O_RDONLY | sys::O_DIRECTORY,
+            0,
+        )
+        .map_err(linux_errno)?;
         let recs = sys::read_dir(fd).map_err(linux_errno);
         let _ = sys::close_fd(fd);
         let recs = recs?;
@@ -777,8 +826,13 @@ impl Layer for DiskLayer {
         }
         let mut buf = [0u8; HOST_PATH_BUF];
         let n = self.host_path(path, &mut buf)?;
-        let fd = sys::open_at(sys::AT_FDCWD, &buf[..=n], host_open_flags(u64::from(flags)), mode as i32)
-            .map_err(linux_errno)?;
+        let fd = sys::open_at(
+            sys::AT_FDCWD,
+            &buf[..=n],
+            host_open_flags(u64::from(flags)),
+            mode as i32,
+        )
+        .map_err(linux_errno)?;
         if flags & LINUX_O_CREAT as u32 != 0 {
             // Recreating a path removes its tombstone.
             self.clear_tombstone(path)?;
@@ -790,7 +844,10 @@ impl Layer for DiskLayer {
         if !self.writable {
             return false;
         }
-        self.tombstones.lock().unwrap_or_else(|e| e.into_inner()).contains(path)
+        self.tombstones
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(path)
     }
 
     fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), LErr> {
@@ -873,8 +930,14 @@ impl Layer for DiskLayer {
         if attr.atime.is_some() || attr.mtime.is_some() {
             let cur = sys::fstatat_path(sys::AT_FDCWD, host).map_err(linux_errno)?;
             let times = [
-                sys::Timespec { tv_sec: attr.atime.unwrap_or(cur.st_atimespec.tv_sec), tv_nsec: 0 },
-                sys::Timespec { tv_sec: attr.mtime.unwrap_or(cur.st_mtimespec.tv_sec), tv_nsec: 0 },
+                sys::Timespec {
+                    tv_sec: attr.atime.unwrap_or(cur.st_atimespec.tv_sec),
+                    tv_nsec: 0,
+                },
+                sys::Timespec {
+                    tv_sec: attr.mtime.unwrap_or(cur.st_mtimespec.tv_sec),
+                    tv_nsec: 0,
+                },
             ];
             sys::utimensat_path(sys::AT_FDCWD, host, &times, 0).map_err(linux_errno)?;
         }
@@ -896,10 +959,14 @@ impl FileHandle for DiskHandle {
     }
     fn lseek(&mut self, off: i64, whence: i32) -> Result<u64, LErr> {
         // Linux and Darwin number SEEK_SET/CUR/END the same (0/1/2).
-        sys::lseek_fd(self.fd, off, whence).map(|p| p as u64).map_err(linux_errno)
+        sys::lseek_fd(self.fd, off, whence)
+            .map(|p| p as u64)
+            .map_err(linux_errno)
     }
     fn stat(&self) -> Result<LayerStat, LErr> {
-        sys::fstat_fd(self.fd).map(|st| layer_stat(&st)).map_err(linux_errno)
+        sys::fstat_fd(self.fd)
+            .map(|st| layer_stat(&st))
+            .map_err(linux_errno)
     }
 }
 
@@ -961,8 +1028,10 @@ fn load_tombstones(base: &[u8]) -> Result<BTreeSet<Vec<u8>>, String> {
 fn save_tombstones(base: &[u8], set: &BTreeSet<Vec<u8>>) -> Result<(), String> {
     let tmp = meta_path(base, META_TMP_FILE);
     let dst = meta_path(base, META_FILE);
-    std::fs::write(&tmp, meta_to_json(set)).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &dst).map_err(|e| format!("cannot rename {} to {}: {e}", tmp.display(), dst.display()))?;
+    std::fs::write(&tmp, meta_to_json(set))
+        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &dst)
+        .map_err(|e| format!("cannot rename {} to {}: {e}", tmp.display(), dst.display()))?;
     Ok(())
 }
 
@@ -1035,7 +1104,10 @@ fn meta_from_json(bytes: &[u8]) -> Result<BTreeSet<Vec<u8>>, String> {
             } else if key == META_KEY_TOMBSTONES {
                 tombstones = Some(r.parse_string_array()?);
             } else {
-                return Err(format!("unsupported field \"{}\"", String::from_utf8_lossy(&key)));
+                return Err(format!(
+                    "unsupported field \"{}\"",
+                    String::from_utf8_lossy(&key)
+                ));
             }
             r.skip_ws();
             match r.next() {
@@ -1112,8 +1184,12 @@ impl<'a> JsonReader<'a> {
     fn parse_hex4(&mut self) -> Result<u16, String> {
         let mut v: u16 = 0;
         for _ in 0..4 {
-            let d = self.next().ok_or_else(|| format!("truncated \\u at byte {}", self.at))?;
-            let d = (d as char).to_digit(16).ok_or_else(|| format!("bad hex digit at byte {}", self.at))?;
+            let d = self
+                .next()
+                .ok_or_else(|| format!("truncated \\u at byte {}", self.at))?;
+            let d = (d as char)
+                .to_digit(16)
+                .ok_or_else(|| format!("bad hex digit at byte {}", self.at))?;
             v = v * 16 + d as u16;
         }
         Ok(v)
@@ -1202,7 +1278,11 @@ pub enum LayerSpec {
     /// `9p:unix:SOCK[:ro|:rw]` (default rw): a 9P2000.L client layer over a unix socket.
     NinePUnix { socket: Vec<u8>, writable: bool },
     /// `9p:tcp:HOST:PORT[:ro|:rw]` (default rw): the same over TCP.
-    NinePTcp { host: Vec<u8>, port: u16, writable: bool },
+    NinePTcp {
+        host: Vec<u8>,
+        port: u16,
+        writable: bool,
+    },
 }
 
 const SCHEME_PROC: &str = "proc";
@@ -1226,7 +1306,10 @@ pub fn parse_layer_spec(spec: &str) -> Result<LayerSpec, String> {
         if path.is_empty() {
             return Err(format!("dir layer needs a path: {spec:?} ({SPEC_USAGE})"));
         }
-        return Ok(LayerSpec::Dir { path: path.as_bytes().to_vec(), writable });
+        return Ok(LayerSpec::Dir {
+            path: path.as_bytes().to_vec(),
+            writable,
+        });
     }
     if let Some(rest) = spec.strip_prefix(SCHEME_OVERLAY) {
         // The first ':' separates BASE from RW, so BASE may not contain one; RW may.
@@ -1235,7 +1318,9 @@ pub fn parse_layer_spec(spec: &str) -> Result<LayerSpec, String> {
             return Err(format!("overlay needs BASE:RW: {spec:?} ({SPEC_USAGE})"));
         };
         if base.is_empty() || rw.is_empty() {
-            return Err(format!("overlay needs non-empty BASE and RW: {spec:?} ({SPEC_USAGE})"));
+            return Err(format!(
+                "overlay needs non-empty BASE and RW: {spec:?} ({SPEC_USAGE})"
+            ));
         }
         return Ok(LayerSpec::Overlay {
             base: base.as_bytes().to_vec(),
@@ -1245,9 +1330,14 @@ pub fn parse_layer_spec(spec: &str) -> Result<LayerSpec, String> {
     if let Some(rest) = spec.strip_prefix(SCHEME_9P_UNIX) {
         let (socket, writable) = split_access_suffix(rest, true);
         if socket.is_empty() {
-            return Err(format!("9p:unix needs a socket path: {spec:?} ({SPEC_USAGE})"));
+            return Err(format!(
+                "9p:unix needs a socket path: {spec:?} ({SPEC_USAGE})"
+            ));
         }
-        return Ok(LayerSpec::NinePUnix { socket: socket.as_bytes().to_vec(), writable });
+        return Ok(LayerSpec::NinePUnix {
+            socket: socket.as_bytes().to_vec(),
+            writable,
+        });
     }
     if let Some(rest) = spec.strip_prefix(SCHEME_9P_TCP) {
         let (host_port, writable) = split_access_suffix(rest, true);
@@ -1255,12 +1345,17 @@ pub fn parse_layer_spec(spec: &str) -> Result<LayerSpec, String> {
         let (Some(port), Some(host)) = (parts.next(), parts.next()) else {
             return Err(format!("9p:tcp needs HOST:PORT: {spec:?} ({SPEC_USAGE})"));
         };
-        let port: u16 =
-            port.parse().map_err(|_| format!("9p:tcp port is not a u16: {spec:?}"))?;
+        let port: u16 = port
+            .parse()
+            .map_err(|_| format!("9p:tcp port is not a u16: {spec:?}"))?;
         if host.is_empty() {
             return Err(format!("9p:tcp needs a host: {spec:?} ({SPEC_USAGE})"));
         }
-        return Ok(LayerSpec::NinePTcp { host: host.as_bytes().to_vec(), port, writable });
+        return Ok(LayerSpec::NinePTcp {
+            host: host.as_bytes().to_vec(),
+            port,
+            writable,
+        });
     }
     Err(format!("unknown layer spec {spec:?} ({SPEC_USAGE})"))
 }
@@ -1321,7 +1416,12 @@ mod tests {
             std::fs::write(base.join("note"), b"note\n").expect("note");
             let s = format!("overlay:{}:{}", base.display(), rw.display());
             let stack = LayerStack::from_specs(&[spec(&s)]).expect("overlay stack");
-            Overlay { root, base, rw, stack }
+            Overlay {
+                root,
+                base,
+                rw,
+                stack,
+            }
         }
     }
 
@@ -1337,9 +1437,17 @@ mod tests {
     fn tombstone_json_pins_the_documented_shape() {
         let mut set = BTreeSet::new();
         set.insert(b"/a/b".to_vec());
-        assert_eq!(meta_to_json(&set), br#"{"version":1,"tombstones":["/a/b"]}"#.to_vec());
-        assert_eq!(meta_from_json(br#"{"version":1,"tombstones":["/a/b"]}"#).unwrap(), set);
-        assert!(meta_from_json(br#"{"version":1,"tombstones":[]}"#).unwrap().is_empty());
+        assert_eq!(
+            meta_to_json(&set),
+            br#"{"version":1,"tombstones":["/a/b"]}"#.to_vec()
+        );
+        assert_eq!(
+            meta_from_json(br#"{"version":1,"tombstones":["/a/b"]}"#).unwrap(),
+            set
+        );
+        assert!(meta_from_json(br#"{"version":1,"tombstones":[]}"#)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1381,7 +1489,11 @@ mod tests {
             b"{\"version\":1,\"tombstones\":[\"raw\x01\"]}",
         ];
         for bad in bads {
-            assert!(meta_from_json(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+            assert!(
+                meta_from_json(bad).is_err(),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
         }
     }
 
@@ -1390,31 +1502,78 @@ mod tests {
     #[test]
     fn spec_parser_accepts_every_scheme() {
         assert_eq!(spec("proc"), LayerSpec::Proc);
-        assert_eq!(spec("dir:/x"), LayerSpec::Dir { path: b"/x".to_vec(), writable: false });
-        assert_eq!(spec("dir:/x:ro"), LayerSpec::Dir { path: b"/x".to_vec(), writable: false });
-        assert_eq!(spec("dir:/x:rw"), LayerSpec::Dir { path: b"/x".to_vec(), writable: true });
+        assert_eq!(
+            spec("dir:/x"),
+            LayerSpec::Dir {
+                path: b"/x".to_vec(),
+                writable: false
+            }
+        );
+        assert_eq!(
+            spec("dir:/x:ro"),
+            LayerSpec::Dir {
+                path: b"/x".to_vec(),
+                writable: false
+            }
+        );
+        assert_eq!(
+            spec("dir:/x:rw"),
+            LayerSpec::Dir {
+                path: b"/x".to_vec(),
+                writable: true
+            }
+        );
         // A ':' inside the path is not a suffix; only a trailing :ro/:rw is.
-        assert_eq!(spec("dir:/a:b:rw"), LayerSpec::Dir { path: b"/a:b".to_vec(), writable: true });
-        assert_eq!(spec("dir:/a:b"), LayerSpec::Dir { path: b"/a:b".to_vec(), writable: false });
+        assert_eq!(
+            spec("dir:/a:b:rw"),
+            LayerSpec::Dir {
+                path: b"/a:b".to_vec(),
+                writable: true
+            }
+        );
+        assert_eq!(
+            spec("dir:/a:b"),
+            LayerSpec::Dir {
+                path: b"/a:b".to_vec(),
+                writable: false
+            }
+        );
         assert_eq!(
             spec("overlay:/base:/rw"),
-            LayerSpec::Overlay { base: b"/base".to_vec(), rw: b"/rw".to_vec() }
+            LayerSpec::Overlay {
+                base: b"/base".to_vec(),
+                rw: b"/rw".to_vec()
+            }
         );
         assert_eq!(
             spec("9p:unix:/sock"),
-            LayerSpec::NinePUnix { socket: b"/sock".to_vec(), writable: true }
+            LayerSpec::NinePUnix {
+                socket: b"/sock".to_vec(),
+                writable: true
+            }
         );
         assert_eq!(
             spec("9p:unix:/sock:ro"),
-            LayerSpec::NinePUnix { socket: b"/sock".to_vec(), writable: false }
+            LayerSpec::NinePUnix {
+                socket: b"/sock".to_vec(),
+                writable: false
+            }
         );
         assert_eq!(
             spec("9p:tcp:example.com:564"),
-            LayerSpec::NinePTcp { host: b"example.com".to_vec(), port: 564, writable: true }
+            LayerSpec::NinePTcp {
+                host: b"example.com".to_vec(),
+                port: 564,
+                writable: true
+            }
         );
         assert_eq!(
             spec("9p:tcp:example.com:564:rw"),
-            LayerSpec::NinePTcp { host: b"example.com".to_vec(), port: 564, writable: true }
+            LayerSpec::NinePTcp {
+                host: b"example.com".to_vec(),
+                port: 564,
+                writable: true
+            }
         );
     }
 
@@ -1444,8 +1603,8 @@ mod tests {
         let root = temp_root("from-specs");
         let d = root.join("d");
         std::fs::create_dir_all(&d).expect("d");
-        let stack = LayerStack::from_specs(&[spec(&format!("dir:{}:rw", d.display()))])
-            .expect("dir stack");
+        let stack =
+            LayerStack::from_specs(&[spec(&format!("dir:{}:rw", d.display()))]).expect("dir stack");
         assert_eq!(stack.layers().len(), 1);
         assert!(stack.layers()[0].writable());
 
@@ -1453,9 +1612,12 @@ mod tests {
         let rw = root.join("r");
         std::fs::create_dir_all(&base).expect("b");
         std::fs::create_dir_all(&rw).expect("r");
-        let stack =
-            LayerStack::from_specs(&[spec(&format!("overlay:{}:{}", base.display(), rw.display()))])
-                .expect("overlay stack");
+        let stack = LayerStack::from_specs(&[spec(&format!(
+            "overlay:{}:{}",
+            base.display(),
+            rw.display()
+        ))])
+        .expect("overlay stack");
         assert_eq!(stack.layers().len(), 2);
         assert!(stack.layers()[0].writable(), "the RW upper is on top");
         assert!(!stack.layers()[1].writable());
@@ -1467,9 +1629,16 @@ mod tests {
         assert!(!stack.layers()[0].writable());
         assert!(stack.stat(b"/proc/version", true).is_ok());
         // 9p specs are wired: a dead socket fails at connect time with the spec in the error.
-        let e = LayerStack::from_specs(&[spec("9p:unix:/nope")]).err().expect("9p must fail");
-        assert!(e.contains("9p:unix:/nope") && e.contains("cannot connect"), "{e}");
-        let e = LayerStack::from_specs(&[spec("9p:tcp:127.0.0.1:1")]).err().expect("must fail");
+        let e = LayerStack::from_specs(&[spec("9p:unix:/nope")])
+            .err()
+            .expect("9p must fail");
+        assert!(
+            e.contains("9p:unix:/nope") && e.contains("cannot connect"),
+            "{e}"
+        );
+        let e = LayerStack::from_specs(&[spec("9p:tcp:127.0.0.1:1")])
+            .err()
+            .expect("must fail");
         assert!(e.contains("9p:tcp:127.0.0.1:1"), "{e}");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1486,8 +1655,10 @@ mod tests {
 
         // A mutating open lands in the RW layer only.
         {
-            let mut h =
-                ov.stack.open(b"/etc/new", (LINUX_O_CREAT | LINUX_O_WRONLY) as u32, 0o644).unwrap();
+            let mut h = ov
+                .stack
+                .open(b"/etc/new", (LINUX_O_CREAT | LINUX_O_WRONLY) as u32, 0o644)
+                .unwrap();
             h.write(b"hello").expect("write");
         }
         assert!(ov.rw.join("etc/new").exists());
@@ -1499,7 +1670,9 @@ mod tests {
         assert_eq!(ov.stack.stat(b"/etc/motd", true), Err(LINUX_ENOENT));
         assert!(ov.base.join("etc/motd").exists(), "the base file survives");
         let meta = std::fs::read(ov.rw.join(OsStr::from_bytes(META_FILE))).expect("meta file");
-        assert!(meta_from_json(&meta).expect("meta parses").contains(&b"/etc/motd"[..]));
+        assert!(meta_from_json(&meta)
+            .expect("meta parses")
+            .contains(&b"/etc/motd"[..]));
 
         // The tombstone survives a reopen and hides the path from readlink too.
         let reopened = DiskLayer::new(ov.rw.as_os_str().as_bytes(), true).expect("reopen");
@@ -1509,8 +1682,10 @@ mod tests {
 
         // Recreating the path removes the tombstone.
         {
-            let mut h =
-                ov.stack.open(b"/etc/motd", (LINUX_O_CREAT | LINUX_O_WRONLY) as u32, 0o644).unwrap();
+            let mut h = ov
+                .stack
+                .open(b"/etc/motd", (LINUX_O_CREAT | LINUX_O_WRONLY) as u32, 0o644)
+                .unwrap();
             h.write(b"new\n").unwrap();
         }
         assert_eq!(ov.stack.stat(b"/etc/motd", true).unwrap().size, 4);
@@ -1518,7 +1693,9 @@ mod tests {
         assert!(meta_from_json(&meta).unwrap().is_empty());
 
         // Rename tombstones the source and moves within the RW layer.
-        ov.stack.rename(b"/etc/new", b"/etc/renamed").expect("rename");
+        ov.stack
+            .rename(b"/etc/new", b"/etc/renamed")
+            .expect("rename");
         assert!(ov.rw.join("etc/renamed").exists());
         assert!(!ov.rw.join("etc/new").exists());
         assert_eq!(ov.stack.stat(b"/etc/new", true), Err(LINUX_ENOENT));
@@ -1533,8 +1710,10 @@ mod tests {
         assert!(ov.rw.join("var/log").is_dir());
         assert!(!ov.base.join("var/log").exists());
 
-        let mut h =
-            ov.stack.open(b"/var/log/x", (LINUX_O_CREAT | LINUX_O_RDWR) as u32, 0o644).unwrap();
+        let mut h = ov
+            .stack
+            .open(b"/var/log/x", (LINUX_O_CREAT | LINUX_O_RDWR) as u32, 0o644)
+            .unwrap();
         h.write(b"xy").unwrap();
         h.lseek(0, 0).unwrap();
         let mut buf = [0u8; 8];
@@ -1547,19 +1726,36 @@ mod tests {
     fn copy_up_on_mutating_open_of_a_base_only_file() {
         use std::os::unix::fs::PermissionsExt;
         let ov = Overlay::new("copyup");
-        std::fs::set_permissions(ov.base.join("etc/motd"), std::fs::Permissions::from_mode(0o640))
-            .expect("chmod");
+        std::fs::set_permissions(
+            ov.base.join("etc/motd"),
+            std::fs::Permissions::from_mode(0o640),
+        )
+        .expect("chmod");
         // O_RDWR (no O_CREAT/O_TRUNC) on a base-only file: the file is copied up, the base is
         // untouched, and the copy keeps the base's mode.
         {
-            let mut h = ov.stack.open(b"/etc/motd", LINUX_O_RDWR as u32, 0).expect("copy-up open");
+            let mut h = ov
+                .stack
+                .open(b"/etc/motd", LINUX_O_RDWR as u32, 0)
+                .expect("copy-up open");
             assert_eq!(h.write(b"X").unwrap(), 1);
         }
-        assert!(ov.rw.join("etc/motd").exists(), "the copy landed in the upper");
-        assert_eq!(std::fs::read(ov.base.join("etc/motd")).unwrap(), b"base\n", "base untouched");
+        assert!(
+            ov.rw.join("etc/motd").exists(),
+            "the copy landed in the upper"
+        );
+        assert_eq!(
+            std::fs::read(ov.base.join("etc/motd")).unwrap(),
+            b"base\n",
+            "base untouched"
+        );
         assert_eq!(std::fs::read(ov.rw.join("etc/motd")).unwrap(), b"Xase\n");
         let st = ov.stack.stat(b"/etc/motd", true).expect("stat");
-        assert_eq!(st.mode & MODE_PERMS, 0o640, "mode preserved through the copy-up");
+        assert_eq!(
+            st.mode & MODE_PERMS,
+            0o640,
+            "mode preserved through the copy-up"
+        );
         // A read-only open still hits the base (no copy): the upper shadows only after the
         // copy-up, which is exactly overlay semantics.
     }
@@ -1569,12 +1765,18 @@ mod tests {
         let ov = Overlay::new("creat-copyup");
         // O_CREAT on a base-only file must copy the content up, not create an empty upper
         // file that shadows the base.
-        let mut h =
-            ov.stack.open(b"/note", (LINUX_O_CREAT | LINUX_O_RDWR) as u32, 0o644).expect("open");
+        let mut h = ov
+            .stack
+            .open(b"/note", (LINUX_O_CREAT | LINUX_O_RDWR) as u32, 0o644)
+            .expect("open");
         let mut buf = [0u8; 8];
         assert_eq!(h.read(&mut buf).unwrap(), 5);
         assert_eq!(&buf[..5], b"note\n");
-        assert_eq!(std::fs::read(ov.base.join("note")).unwrap(), b"note\n", "base untouched");
+        assert_eq!(
+            std::fs::read(ov.base.join("note")).unwrap(),
+            b"note\n",
+            "base untouched"
+        );
     }
 
     #[test]
@@ -1584,7 +1786,11 @@ mod tests {
         {
             let mut h = ov
                 .stack
-                .open(b"/etc/new", (LINUX_O_CREAT | LINUX_O_WRONLY | LINUX_O_TRUNC) as u32, 0o644)
+                .open(
+                    b"/etc/new",
+                    (LINUX_O_CREAT | LINUX_O_WRONLY | LINUX_O_TRUNC) as u32,
+                    0o644,
+                )
                 .expect("create in a base-only dir");
             h.write(b"hi\n").unwrap();
         }
@@ -1592,7 +1798,9 @@ mod tests {
         assert!(!ov.base.join("etc/new").exists());
         // And a path whose parent exists nowhere is still ENOENT.
         assert_eq!(
-            ov.stack.open(b"/nope/x", (LINUX_O_CREAT | LINUX_O_WRONLY) as u32, 0o644).err(),
+            ov.stack
+                .open(b"/nope/x", (LINUX_O_CREAT | LINUX_O_WRONLY) as u32, 0o644)
+                .err(),
             Some(LINUX_ENOENT)
         );
     }
@@ -1602,15 +1810,28 @@ mod tests {
         let ov = Overlay::new("xrename");
         std::fs::write(ov.base.join("etc/orig"), b"orig\n").expect("orig");
         // Rename of a base-only file: copy to the new path in the upper, tombstone the old.
-        ov.stack.rename(b"/etc/motd", b"/etc/motd2").expect("rename");
+        ov.stack
+            .rename(b"/etc/motd", b"/etc/motd2")
+            .expect("rename");
         assert_eq!(std::fs::read(ov.rw.join("etc/motd2")).unwrap(), b"base\n");
         assert!(!ov.rw.join("etc/motd").exists());
-        assert_eq!(ov.stack.stat(b"/etc/motd", true), Err(LINUX_ENOENT), "old is tombstoned");
-        assert_eq!(std::fs::read(ov.base.join("etc/motd")).unwrap(), b"base\n", "base untouched");
+        assert_eq!(
+            ov.stack.stat(b"/etc/motd", true),
+            Err(LINUX_ENOENT),
+            "old is tombstoned"
+        );
+        assert_eq!(
+            std::fs::read(ov.base.join("etc/motd")).unwrap(),
+            b"base\n",
+            "base untouched"
+        );
         // Link of a base-only file is a copy; the source stays visible.
         ov.stack.link(b"/etc/orig", b"/etc/hard").expect("link");
         assert_eq!(std::fs::read(ov.rw.join("etc/hard")).unwrap(), b"orig\n");
-        assert!(ov.stack.stat(b"/etc/orig", true).is_ok(), "the link source survives");
+        assert!(
+            ov.stack.stat(b"/etc/orig", true).is_ok(),
+            "the link source survives"
+        );
         // Renaming a path that exists nowhere is still ENOENT, and a base-only directory is
         // not a cheap copy (EXDEV), not a propagated host error.
         std::fs::create_dir_all(ov.base.join("only")).expect("base/only");
@@ -1631,9 +1852,13 @@ mod tests {
         assert_eq!(ro.rename(b"/a", b"/b"), Err(LINUX_EROFS));
         assert_eq!(ro.symlink(b"/t", b"/l"), Err(LINUX_EROFS));
         assert_eq!(ro.link(b"/a", b"/b"), Err(LINUX_EROFS));
-        assert_eq!(ro.set_attr(b"/etc/motd", &SetAttr::default()), Err(LINUX_EROFS));
         assert_eq!(
-            ro.open(b"/etc/new", (LINUX_O_CREAT | LINUX_O_WRONLY) as u32, 0o644).err(),
+            ro.set_attr(b"/etc/motd", &SetAttr::default()),
+            Err(LINUX_EROFS)
+        );
+        assert_eq!(
+            ro.open(b"/etc/new", (LINUX_O_CREAT | LINUX_O_WRONLY) as u32, 0o644)
+                .err(),
             Some(LINUX_EROFS)
         );
 
@@ -1644,7 +1869,9 @@ mod tests {
         assert_eq!(stack.mkdir(b"/x", 0o755), Err(LINUX_EROFS));
         assert_eq!(stack.unlink(b"/etc/motd", false), Err(LINUX_EROFS));
         assert_eq!(
-            stack.open(b"/n", (LINUX_O_CREAT | LINUX_O_WRONLY) as u32, 0o644).err(),
+            stack
+                .open(b"/n", (LINUX_O_CREAT | LINUX_O_WRONLY) as u32, 0o644)
+                .err(),
             Some(LINUX_EROFS)
         );
         assert!(stack.stat(b"/etc/motd", true).is_ok());
@@ -1681,10 +1908,16 @@ mod tests {
         ov.stack.unlink(b"/etc/motd", false).unwrap();
         assert!(ov.rw.join(OsStr::from_bytes(META_FILE)).exists());
         let ents = ov.stack.read_dir(b"/").unwrap();
-        assert!(!ents.iter().any(|e| e.name == META_FILE), "meta filtered: {ents:?}");
+        assert!(
+            !ents.iter().any(|e| e.name == META_FILE),
+            "meta filtered: {ents:?}"
+        );
         // The tombstoned name is hidden from the merged view, the rest still lists.
         let ents = ov.stack.read_dir(b"/etc").unwrap();
-        assert!(!ents.iter().any(|e| e.name == b"motd"), "tombstone hides: {ents:?}");
+        assert!(
+            !ents.iter().any(|e| e.name == b"motd"),
+            "tombstone hides: {ents:?}"
+        );
         assert!(ents.iter().any(|e| e.name == b"zzbase"), "{ents:?}");
 
         // A tombstoned directory is ENOENT even though the base has it.
@@ -1704,7 +1937,13 @@ mod tests {
         let names: Vec<&[u8]> = ents.iter().map(|e| &e.name[..]).collect();
         assert_eq!(
             names,
-            [&b"."[..], &b".."[..], &b"motd"[..], &b"onlybase"[..], &b"onlyupper"[..]]
+            [
+                &b"."[..],
+                &b".."[..],
+                &b"motd"[..],
+                &b"onlybase"[..],
+                &b"onlyupper"[..]
+            ]
         );
         let st = ov.stack.stat(b"/etc/motd", true).unwrap();
         assert_eq!(st.size, 6, "the upper's motd shadows the base's");
@@ -1712,7 +1951,10 @@ mod tests {
         // lacks it — and one that exists nowhere is ENOENT.
         std::fs::create_dir_all(ov.base.join("baseonly")).unwrap();
         let ents = ov.stack.read_dir(b"/baseonly").unwrap();
-        assert!(ents.iter().all(|e| e.name == b"." || e.name == b".."), "{ents:?}");
+        assert!(
+            ents.iter().all(|e| e.name == b"." || e.name == b".."),
+            "{ents:?}"
+        );
         assert_eq!(ov.stack.read_dir(b"/nope"), Err(LINUX_ENOENT));
         // A file where a directory would be shadows lower layers with ENOTDIR.
         std::fs::write(ov.base.join("adir_file"), b"").unwrap();
@@ -1728,7 +1970,10 @@ mod tests {
         let ov = Overlay::new("opath");
         // stat/lseek work, read/write are EBADF, and no copy-up happens: the base file is
         // untouched and nothing lands in the upper.
-        let mut h = ov.stack.open(b"/etc/motd", LINUX_O_PATH, 0).expect("O_PATH open");
+        let mut h = ov
+            .stack
+            .open(b"/etc/motd", LINUX_O_PATH, 0)
+            .expect("O_PATH open");
         let st = h.stat().unwrap();
         assert_eq!(st.size, 5);
         assert_eq!(h.lseek(0, SEEK_END), Ok(5));
@@ -1741,24 +1986,41 @@ mod tests {
         assert_eq!(std::fs::read(ov.base.join("etc/motd")).unwrap(), b"base\n");
 
         // O_CREAT is ignored under O_PATH: nothing is created.
-        let h = ov.stack.open(b"/etc/brandnew", LINUX_O_PATH | LINUX_O_CREAT as u32, 0o644);
-        assert_eq!(h.err().map(|_| ()), Some(()), "O_PATH on a missing path is ENOENT");
         let h = ov
             .stack
-            .open(b"/etc/motd", LINUX_O_PATH | LINUX_O_CREAT as u32 | LINUX_O_TRUNC as u32, 0o644)
+            .open(b"/etc/brandnew", LINUX_O_PATH | LINUX_O_CREAT as u32, 0o644);
+        assert_eq!(
+            h.err().map(|_| ()),
+            Some(()),
+            "O_PATH on a missing path is ENOENT"
+        );
+        let h = ov
+            .stack
+            .open(
+                b"/etc/motd",
+                LINUX_O_PATH | LINUX_O_CREAT as u32 | LINUX_O_TRUNC as u32,
+                0o644,
+            )
             .expect("O_CREAT|O_TRUNC ignored under O_PATH");
         assert_eq!(h.stat().unwrap().size, 5);
         assert!(!ov.rw.join("etc/motd").exists());
 
         // O_DIRECTORY on a non-directory is ENOTDIR; a tombstoned path is ENOENT.
         assert_eq!(
-            ov.stack.open(b"/etc/motd", LINUX_O_PATH | LINUX_O_DIRECTORY as u32, 0).err(),
+            ov.stack
+                .open(b"/etc/motd", LINUX_O_PATH | LINUX_O_DIRECTORY as u32, 0)
+                .err(),
             Some(LINUX_ENOTDIR)
         );
         ov.stack.unlink(b"/etc/motd", false).unwrap();
-        assert_eq!(ov.stack.open(b"/etc/motd", LINUX_O_PATH, 0).err(), Some(LINUX_ENOENT));
+        assert_eq!(
+            ov.stack.open(b"/etc/motd", LINUX_O_PATH, 0).err(),
+            Some(LINUX_ENOENT)
+        );
         // O_PATH|O_DIRECTORY on a real directory works.
-        ov.stack.open(b"/etc", LINUX_O_PATH | LINUX_O_DIRECTORY as u32, 0).unwrap();
+        ov.stack
+            .open(b"/etc", LINUX_O_PATH | LINUX_O_DIRECTORY as u32, 0)
+            .unwrap();
     }
 
     #[test]
@@ -1767,7 +2029,9 @@ mod tests {
         let rw = root.join("rw");
         std::fs::create_dir_all(&rw).expect("rw");
         std::fs::write(rw.join(OsStr::from_bytes(META_FILE)), b"not json").expect("write garbage");
-        let e = DiskLayer::new(rw.as_os_str().as_bytes(), true).err().expect("corrupt must fail");
+        let e = DiskLayer::new(rw.as_os_str().as_bytes(), true)
+            .err()
+            .expect("corrupt must fail");
         assert!(e.contains(".cold.meta.json"), "{e}");
 
         // A missing meta file is an empty set, and a missing root is an error.
@@ -1775,8 +2039,9 @@ mod tests {
         std::fs::create_dir_all(&rw2).expect("rw2");
         let layer = DiskLayer::new(rw2.as_os_str().as_bytes(), true).unwrap();
         assert!(!layer.tombstoned(b"/anything"));
-        let e =
-            DiskLayer::new(b"/definitely/not/here-cold", true).err().expect("missing root fails");
+        let e = DiskLayer::new(b"/definitely/not/here-cold", true)
+            .err()
+            .expect("missing root fails");
         assert!(e.contains("not a directory"), "{e}");
         let _ = std::fs::remove_dir_all(&root);
     }

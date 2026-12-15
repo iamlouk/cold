@@ -338,9 +338,7 @@ impl Process {
         // altstack's). The frame is guest memory, so `copy_to` below still validates the range.
         let base = if action.flags & LINUX_SA_ONSTACK != 0 {
             match thread.sig_altstack {
-                Some(ss)
-                    if ss.len >= LINUX_MINSIGSTKSZ && !ss.contains(sp) =>
-                {
+                Some(ss) if ss.len >= LINUX_MINSIGSTKSZ && !ss.contains(sp) => {
                     ss.sp.saturating_add(ss.len)
                 }
                 _ => sp,

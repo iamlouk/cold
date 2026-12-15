@@ -146,7 +146,8 @@ fn sigprocmask_arithmetic_keeps_the_trap_unblockable() {
     assert_eq!(thread.sig_blocked, 0);
 
     // `SIG_SETMASK` replaces, and the trap is dropped from what it asked for.
-    mem.write_u64(set, (1 << 12) | (1 << LINUX_SIGTRAP)).unwrap();
+    mem.write_u64(set, (1 << 12) | (1 << LINUX_SIGTRAP))
+        .unwrap();
     assert!(matches!(
         rt.sigprocmask(&mut thread, LINUX_SIG_SETMASK, set, 0, 8, &mut mem),
         SysResult::Value(0)
@@ -195,7 +196,10 @@ fn a_handler_frame_round_trips_through_sigreturn() {
     // `rt_sigreturn` puts every register back, condition flags included.
     assert!(rt.sigreturn(&mut thread, &mut UcontextRegs::new(ucp), &mut mem));
     for i in 0..31 {
-        assert_eq!(sys::uc_get(ucp, sys::ucontext::UC_X0 + 8 * i), 0x1000 + i as u64);
+        assert_eq!(
+            sys::uc_get(ucp, sys::ucontext::UC_X0 + 8 * i),
+            0x1000 + i as u64
+        );
     }
     assert_eq!(sys::uc_get(ucp, sys::ucontext::UC_SP), sp);
     assert_eq!(sys::uc_get(ucp, sys::ucontext::UC_PC), 0xdead_0000);
@@ -232,7 +236,10 @@ fn a_nested_handler_returns_to_the_outer_one() {
 
     assert!(rt.deliver(&mut thread, 12, &mut UcontextRegs::new(ucp), &mut mem));
     let inner = sys::uc_get(ucp, sys::ucontext::UC_SP);
-    assert!(inner < outer, "the inner frame must sit below the outer one");
+    assert!(
+        inner < outer,
+        "the inner frame must sit below the outer one"
+    );
     assert_eq!(sys::uc_get(ucp, sys::ucontext::UC_PC), 0xbeef_1000);
 
     // The inner handler returns to the outer one, not to the interrupted guest.
@@ -265,7 +272,10 @@ fn a_siginfo_handler_gets_the_signal_in_x1() {
     let info = sys::uc_get(ucp, sys::ucontext::UC_X0 + 8);
     let ucontext = sys::uc_get(ucp, sys::ucontext::UC_X0 + 16);
     assert_eq!(info, sys::uc_get(ucp, sys::ucontext::UC_SP) + SIGFRAME_INFO);
-    assert_eq!(ucontext, sys::uc_get(ucp, sys::ucontext::UC_SP) + SIGFRAME_UCONTEXT);
+    assert_eq!(
+        ucontext,
+        sys::uc_get(ucp, sys::ucontext::UC_SP) + SIGFRAME_UCONTEXT
+    );
     assert_eq!(mem.read_u32(info).unwrap(), 12);
     assert_eq!(mem.read_u32(info + SIGINFO_CODE).unwrap(), LINUX_SI_USER);
 }
@@ -377,7 +387,12 @@ fn a_blocking_syscall_hands_back_an_op_instead_of_performing_it() {
     let op = with_thread(|thread| {
         runtime().translate(thread, LINUX_SYS_READ, [0, buf, 16, 0, 0, 0], &mut mem)
     });
-    let SysResult::Blocking(BlockingOp::Read { host, buf: got, len }) = op else {
+    let SysResult::Blocking(BlockingOp::Read {
+        host,
+        buf: got,
+        len,
+    }) = op
+    else {
         panic!("read did not hand back a blocking op");
     };
     assert_eq!(got, buf, "the op names the guest buffer");
@@ -547,7 +562,8 @@ fn clone3_refuses_a_stack_that_wraps() {
     let args = mem.alloc(CLONE_ARGS_SIZE as usize).unwrap();
     mem.write_u64(args + CLONE_ARGS_FLAGS, LINUX_CLONE_VM | LINUX_CLONE_THREAD)
         .unwrap();
-    mem.write_u64(args + CLONE_ARGS_STACK, u64::MAX - 8).unwrap();
+    mem.write_u64(args + CLONE_ARGS_STACK, u64::MAX - 8)
+        .unwrap();
     mem.write_u64(args + CLONE_ARGS_STACK_SIZE, 0x1000).unwrap();
     assert!(matches!(
         rt.clone3_thread(&thread, args, CLONE_ARGS_SIZE, &mut mem),
@@ -732,7 +748,11 @@ fn the_at_flag_translation_is_per_syscall() {
         Ok(sys::AT_REMOVEDIR)
     );
     assert_eq!(
-        host_at_flag(LINUX_AT_SYMLINK_NOFOLLOW, LINUX_AT_SYMLINK_NOFOLLOW, sys::AT_SYMLINK_NOFOLLOW),
+        host_at_flag(
+            LINUX_AT_SYMLINK_NOFOLLOW,
+            LINUX_AT_SYMLINK_NOFOLLOW,
+            sys::AT_SYMLINK_NOFOLLOW
+        ),
         Ok(sys::AT_SYMLINK_NOFOLLOW)
     );
     // No flag at all is zero, not an error.
@@ -742,7 +762,11 @@ fn the_at_flag_translation_is_per_syscall() {
     );
     // A bit the syscall does not take is `EINVAL`.
     assert_eq!(
-        host_at_flag(LINUX_AT_SYMLINK_NOFOLLOW, LINUX_AT_REMOVEDIR, sys::AT_REMOVEDIR),
+        host_at_flag(
+            LINUX_AT_SYMLINK_NOFOLLOW,
+            LINUX_AT_REMOVEDIR,
+            sys::AT_REMOVEDIR
+        ),
         Err(LINUX_EINVAL)
     );
     // The two Linux constants really do collide, which is why the caller names
@@ -773,7 +797,10 @@ fn a_nanosecond_field_past_a_second_is_refused() {
 
     ts[8..].copy_from_slice(&999_999_999u64.to_le_bytes());
     mem.copy_to(page, &ts).expect("write");
-    assert_eq!(guest_duration(&mem, page), Ok(Duration::from_nanos(999_999_999)));
+    assert_eq!(
+        guest_duration(&mem, page),
+        Ok(Duration::from_nanos(999_999_999))
+    );
 }
 
 /// Linux's `struct statfs` is 120 bytes with `f_type` first; Darwin's is 2168
@@ -793,7 +820,10 @@ fn the_statfs_layout_is_linuxs() {
         fsid: [7, 8],
         namelen: 255,
     };
-    assert!(matches!(write_statfs(&mut mem, page, &st), SysResult::Value(0)));
+    assert!(matches!(
+        write_statfs(&mut mem, page, &st),
+        SysResult::Value(0)
+    ));
     let out = mem.bytes(page, STATFS_SIZE).expect("read");
     let at = |o: usize| i64::from_le_bytes(out[o..o + 8].try_into().unwrap());
     assert_eq!(at(0), 0, "f_type is unknown");
@@ -823,10 +853,22 @@ fn the_statx_layout_is_linuxs() {
         st_uid: 501,
         st_gid: 20,
         st_rdev: 0x5_0607,
-        st_atimespec: sys::Timespec { tv_sec: 11, tv_nsec: 12 },
-        st_mtimespec: sys::Timespec { tv_sec: 21, tv_nsec: 22 },
-        st_ctimespec: sys::Timespec { tv_sec: 31, tv_nsec: 32 },
-        st_birthtimespec: sys::Timespec { tv_sec: 41, tv_nsec: 42 },
+        st_atimespec: sys::Timespec {
+            tv_sec: 11,
+            tv_nsec: 12,
+        },
+        st_mtimespec: sys::Timespec {
+            tv_sec: 21,
+            tv_nsec: 22,
+        },
+        st_ctimespec: sys::Timespec {
+            tv_sec: 31,
+            tv_nsec: 32,
+        },
+        st_birthtimespec: sys::Timespec {
+            tv_sec: 41,
+            tv_nsec: 42,
+        },
         st_size: 4096,
         st_blocks: 8,
         st_blksize: 4096,
@@ -835,7 +877,10 @@ fn the_statx_layout_is_linuxs() {
         st_lspare: 0,
         st_qspare: [0; 2],
     };
-    assert!(matches!(write_statx(&mut mem, page, &st), SysResult::Value(0)));
+    assert!(matches!(
+        write_statx(&mut mem, page, &st),
+        SysResult::Value(0)
+    ));
     let out = mem.bytes(page, STATX_SIZE).expect("read");
     let u32at = |o: usize| u32::from_le_bytes(out[o..o + 4].try_into().unwrap());
     let u64at = |o: usize| u64::from_le_bytes(out[o..o + 8].try_into().unwrap());
@@ -844,7 +889,12 @@ fn the_statx_layout_is_linuxs() {
     assert_eq!(u32at(STATX_OFF_NLINK), 2);
     assert_eq!(u32at(STATX_OFF_UID), 501);
     assert_eq!(u32at(STATX_OFF_GID), 20);
-    assert_eq!(u32::from(u16::from_le_bytes(out[STATX_OFF_MODE..STATX_OFF_MODE + 2].try_into().unwrap())), u32::from(sys::S_IFREG | 0o644));
+    assert_eq!(
+        u32::from(u16::from_le_bytes(
+            out[STATX_OFF_MODE..STATX_OFF_MODE + 2].try_into().unwrap()
+        )),
+        u32::from(sys::S_IFREG | 0o644)
+    );
     assert_eq!(u64at(STATX_OFF_INO), 0x1122_3344_5566_7788);
     assert_eq!(u64at(STATX_OFF_SIZE), 4096);
     assert_eq!(u64at(STATX_OFF_BLOCKS), 8);
@@ -864,7 +914,10 @@ fn the_statx_layout_is_linuxs() {
 /// other unknown bit is still `EINVAL`.
 #[test]
 fn at_no_automount_is_accepted_and_dropped() {
-    assert_eq!(host_at_flag(LINUX_AT_NO_AUTOMOUNT, LINUX_AT_SYMLINK_NOFOLLOW, 1), Ok(0));
+    assert_eq!(
+        host_at_flag(LINUX_AT_NO_AUTOMOUNT, LINUX_AT_SYMLINK_NOFOLLOW, 1),
+        Ok(0)
+    );
     assert_eq!(
         host_at_flag(
             LINUX_AT_NO_AUTOMOUNT | LINUX_AT_SYMLINK_NOFOLLOW,
@@ -873,7 +926,10 @@ fn at_no_automount_is_accepted_and_dropped() {
         ),
         Ok(sys::AT_SYMLINK_NOFOLLOW)
     );
-    assert_eq!(host_at_flag(0x10000, LINUX_AT_SYMLINK_NOFOLLOW, 1), Err(LINUX_EINVAL));
+    assert_eq!(
+        host_at_flag(0x10000, LINUX_AT_SYMLINK_NOFOLLOW, 1),
+        Err(LINUX_EINVAL)
+    );
 }
 
 /// The flag bits, the `c_cc` indices and the baud rate all live at different places on the
@@ -882,10 +938,10 @@ fn at_no_automount_is_accepted_and_dropped() {
 #[test]
 fn the_termios_translation_maps_flags_cc_and_baud() {
     let mut t = sys::DarwinTermios {
-        c_iflag: 0x100 | 0x200 | 0x4000, // ICRNL | IXON | IUTF8
-        c_oflag: 0x1 | 0x2,              // OPOST | ONLCR
+        c_iflag: 0x100 | 0x200 | 0x4000,  // ICRNL | IXON | IUTF8
+        c_oflag: 0x1 | 0x2,               // OPOST | ONLCR
         c_cflag: 0x300 | 0x800 | 0x30000, // CS8 | CREAD | CRTSCTS
-        c_lflag: 0x80 | 0x100 | 0x8,    // ISIG | ICANON | ECHO
+        c_lflag: 0x80 | 0x100 | 0x8,      // ISIG | ICANON | ECHO
         c_cc: [0; sys::DARWIN_NCCS],
         c_ispeed: 9600,
         c_ospeed: 9600,
@@ -894,10 +950,22 @@ fn the_termios_translation_maps_flags_cc_and_baud() {
     t.c_cc[16] = 1; // VMIN
     let out = linux_termios_bytes(&t);
     let u32at = |o: usize| u32::from_le_bytes(out[o..o + 4].try_into().unwrap());
-    assert_eq!(u32at(TERMIOS_OFF_IFLAG), 0x100 | 0x400 | 0x4000, "ICRNL IXON IUTF8");
+    assert_eq!(
+        u32at(TERMIOS_OFF_IFLAG),
+        0x100 | 0x400 | 0x4000,
+        "ICRNL IXON IUTF8"
+    );
     assert_eq!(u32at(TERMIOS_OFF_OFLAG), 0x1 | 0x4, "OPOST ONLCR");
-    assert_eq!(u32at(TERMIOS_OFF_CFLAG), 0x30 | 0x80 | 0x8000_0000 | 0xd, "CS8 CREAD CRTSCTS B9600");
-    assert_eq!(u32at(TERMIOS_OFF_LFLAG), 0x1 | 0x2 | 0x8, "ISIG ICANON ECHO");
+    assert_eq!(
+        u32at(TERMIOS_OFF_CFLAG),
+        0x30 | 0x80 | 0x8000_0000 | 0xd,
+        "CS8 CREAD CRTSCTS B9600"
+    );
+    assert_eq!(
+        u32at(TERMIOS_OFF_LFLAG),
+        0x1 | 0x2 | 0x8,
+        "ISIG ICANON ECHO"
+    );
     assert_eq!(out[16], 0, "c_line: Darwin has none, so it stays zero");
     assert_eq!(out[TERMIOS_OFF_CC], 3, "VINTR");
     assert_eq!(out[TERMIOS_OFF_CC + 6], 1, "VMIN");
@@ -923,7 +991,10 @@ fn the_termios_write_is_exactly_the_kernel_struct() {
         c_ispeed: 9600,
         c_ospeed: 9600,
     };
-    assert_eq!(LINUX_TERMIOS_SIZE, 36, "asm-generic: 4 flags + c_line + NCCS=19");
+    assert_eq!(
+        LINUX_TERMIOS_SIZE, 36,
+        "asm-generic: 4 flags + c_line + NCCS=19"
+    );
     let out = linux_termios_bytes(&t);
     assert_eq!(out.len(), LINUX_TERMIOS_SIZE);
     let out2 = linux_termios2_bytes(&t);
@@ -949,10 +1020,7 @@ fn the_unsupported_table_is_disjoint_from_the_implemented_ones() {
         // stay ascending either way, so this is the only check that sees it.
         assert!(names.insert(name), "{name} is listed at two numbers");
         // Ascending, so a number typed wrong is visible in the diff.
-        assert!(
-            last.is_none_or(|l| l < nr),
-            "{name} ({nr}) is out of order"
-        );
+        assert!(last.is_none_or(|l| l < nr), "{name} ({nr}) is out of order");
         last = Some(nr);
     }
     // The ones cold does implement must not be in it.
@@ -1035,7 +1103,10 @@ fn the_syscall_name_table_is_sorted_and_complete() {
 #[test]
 fn every_unsupported_syscall_is_a_real_kernel_number() {
     for &nr in UNSUPPORTED_SYSCALLS {
-        assert!(syscall_name(nr).is_some(), "syscall {nr} is not in the kernel table");
+        assert!(
+            syscall_name(nr).is_some(),
+            "syscall {nr} is not in the kernel table"
+        );
     }
 }
 
@@ -1054,7 +1125,10 @@ fn the_open_flags_are_aarch64s_not_asm_generics() {
     let host = host_open_flags(LINUX_O_NOFOLLOW);
     assert_eq!(host & sys::O_NOFOLLOW, sys::O_NOFOLLOW);
     assert_eq!(host & sys::O_DIRECTORY, 0);
-    assert_eq!(host_open_flags(LINUX_O_DIRECTORY) & sys::O_DIRECTORY, sys::O_DIRECTORY);
+    assert_eq!(
+        host_open_flags(LINUX_O_DIRECTORY) & sys::O_DIRECTORY,
+        sys::O_DIRECTORY
+    );
 }
 
 /// `writev` stops at the first short write and reports what it wrote. Skipping
@@ -1091,14 +1165,23 @@ fn a_short_writev_reports_what_it_wrote_and_stops() {
     let Outcome::Value(written) = op.perform() else {
         panic!("a short writev must report a count, not an error");
     };
-    assert_eq!(written, ROOM as u64, "the count is what actually reached the pipe");
+    assert_eq!(
+        written, ROOM as u64,
+        "the count is what actually reached the pipe"
+    );
 
     // The filler is still ahead of it in the pipe; past that, only the first chunk.
     let mut rest = vec![0u8; filled - ROOM];
-    assert_eq!(sys::read_fd(read, &mut rest).expect("drain the filler"), rest.len());
+    assert_eq!(
+        sys::read_fd(read, &mut rest).expect("drain the filler"),
+        rest.len()
+    );
     let mut got = [0u8; ROOM];
     assert_eq!(sys::read_fd(read, &mut got).expect("read back"), ROOM);
-    assert!(got.iter().all(|&b| b == b'a'), "the second iovec was written");
+    assert!(
+        got.iter().all(|&b| b == b'a'),
+        "the second iovec was written"
+    );
 
     let _ = sys::close_fd(read);
     let _ = sys::close_fd(write);
@@ -1130,17 +1213,34 @@ fn ppoll_perform_fills_revents_and_marks_missing_descriptors() {
         buf,
         guest_fds: vec![3, 4, 5],
         host_fds: vec![
-            sys::DarwinPollFd { fd: read, events: POLLIN, revents: 0 },
+            sys::DarwinPollFd {
+                fd: read,
+                events: POLLIN,
+                revents: 0,
+            },
             // A guest number with no host descriptor behind it.
-            sys::DarwinPollFd { fd: -1, events: POLLIN, revents: 0 },
+            sys::DarwinPollFd {
+                fd: -1,
+                events: POLLIN,
+                revents: 0,
+            },
             // A layer fd: no host number, answered as ready from its requested events.
-            sys::DarwinPollFd { fd: -1, events: POLLIN | POLLOUT, revents: 0 },
+            sys::DarwinPollFd {
+                fd: -1,
+                events: POLLIN | POLLOUT,
+                revents: 0,
+            },
         ],
         layer: vec![false, false, true],
         // Infinite: returns at once only if the layer fd keeps the wait from blocking.
         timeout_ms: -1,
     };
-    let Outcome::Copy { buf: got_buf, data, value } = op.perform() else {
+    let Outcome::Copy {
+        buf: got_buf,
+        data,
+        value,
+    } = op.perform()
+    else {
         panic!("ppoll did not copy the array back");
     };
     assert_eq!(got_buf, buf);
@@ -1148,7 +1248,11 @@ fn ppoll_perform_fills_revents_and_marks_missing_descriptors() {
     assert_eq!(data.len(), 3 * POLLFD_SIZE);
     let revents = |i: usize| i16::from_ne_bytes([data[i + 6], data[i + 7]]);
     assert_eq!(revents(0), POLLIN, "the readable pipe reports POLLIN");
-    assert_eq!(revents(POLLFD_SIZE), POLLNVAL, "a missing descriptor reports POLLNVAL");
+    assert_eq!(
+        revents(POLLFD_SIZE),
+        POLLNVAL,
+        "a missing descriptor reports POLLNVAL"
+    );
     assert_eq!(
         revents(2 * POLLFD_SIZE),
         POLLIN | POLLOUT,
@@ -1195,8 +1299,16 @@ fn interp_call_runs_a_function_until_its_ret() {
     let mut cpu = CPU::with_memory(mem);
     let mut host = InterpHost;
     call_interp_fn(&mut cpu, &mut host, FN, 0x8_0000, [41, 0, 0]).unwrap();
-    assert_eq!(cpu.pc(), INTERP_CALL_SENTINEL, "the ret landed on the sentinel");
-    assert_eq!(cpu.reg(REG_A0), 42, "the callee ran with a0 = its first argument");
+    assert_eq!(
+        cpu.pc(),
+        INTERP_CALL_SENTINEL,
+        "the ret landed on the sentinel"
+    );
+    assert_eq!(
+        cpu.reg(REG_A0),
+        42,
+        "the callee ran with a0 = its first argument"
+    );
     assert_eq!(cpu.reg(REG_SP), 0x8_0000, "sp was installed for the call");
 }
 

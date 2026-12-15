@@ -163,7 +163,13 @@ pub fn vm_protect(ipa: u64, len: usize, flags: hv_memory_flags_t) -> HvResult {
 pub fn vcpu_create() -> HvResult<(hv_vcpu_t, *mut hv_vcpu_exit_t)> {
     let mut vcpu: hv_vcpu_t = 0;
     let mut exit: *mut hv_vcpu_exit_t = std::ptr::null_mut();
-    unsafe { check(hv_vcpu_create(&mut vcpu, &mut exit, hv_vcpu_config_create()))? };
+    unsafe {
+        check(hv_vcpu_create(
+            &mut vcpu,
+            &mut exit,
+            hv_vcpu_config_create(),
+        ))?
+    };
     Ok((vcpu, exit))
 }
 

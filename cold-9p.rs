@@ -73,8 +73,10 @@ fn run(cli: Cli) -> Result<(), String> {
         let cwd = std::env::current_dir().map_err(|e| format!("cannot read cwd: {e}"))?;
         vec![format!("dir:{}:rw", cwd.display())]
     };
-    let parsed: Vec<LayerSpec> =
-        specs.iter().map(|s| parse_layer_spec(s)).collect::<Result<_, _>>()?;
+    let parsed: Vec<LayerSpec> = specs
+        .iter()
+        .map(|s| parse_layer_spec(s))
+        .collect::<Result<_, _>>()?;
     let stack = LayerStack::from_specs(&parsed)?;
     if cli.unix.is_none() && cli.tcp.is_none() {
         return Err("nothing to listen on: pass --unix PATH and/or --tcp HOST:PORT".into());
@@ -137,7 +139,9 @@ fn bind_tcp(spec: &str) -> Result<TcpListener, String> {
     let (Some(port), Some(host)) = (parts.next(), parts.next()) else {
         return Err(format!("--tcp wants HOST:PORT: {spec:?}"));
     };
-    let port: u16 = port.parse().map_err(|_| format!("--tcp port is not a u16: {spec:?}"))?;
+    let port: u16 = port
+        .parse()
+        .map_err(|_| format!("--tcp port is not a u16: {spec:?}"))?;
     if host.is_empty() {
         return Err(format!("--tcp wants a host: {spec:?}"));
     }

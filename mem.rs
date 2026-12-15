@@ -184,7 +184,12 @@ fn mappings_mut() -> RwLockWriteGuard<'static, Vec<Mapping>> {
 ///
 /// Dropping a whole entry on a partial overlap would make `contains` deny memory that is still
 /// mapped, turning a working guest pointer into a spurious `EFAULT`.
-fn replace_range_in(maps: &mut Vec<Mapping>, start: u64, end: u64, replacement: Option<(u64, u64)>) {
+fn replace_range_in(
+    maps: &mut Vec<Mapping>,
+    start: u64,
+    end: u64,
+    replacement: Option<(u64, u64)>,
+) {
     let old = std::mem::take(maps);
     let mut kept = Vec::with_capacity(old.len() + 2);
     for m in old {
@@ -193,10 +198,16 @@ fn replace_range_in(maps: &mut Vec<Mapping>, start: u64, end: u64, replacement: 
             continue;
         }
         if m.start < start {
-            kept.push(Mapping { start: m.start, end: start });
+            kept.push(Mapping {
+                start: m.start,
+                end: start,
+            });
         }
         if m.end > end {
-            kept.push(Mapping { start: end, end: m.end });
+            kept.push(Mapping {
+                start: end,
+                end: m.end,
+            });
         }
     }
     if let Some((s, e)) = replacement {
@@ -283,8 +294,13 @@ fn map_fixed(addr: u64, len: u64, prot: u64, host_flags: i32, page: u64) -> Resu
             p += page;
             continue;
         }
-        sys::mmap_at(p, page as usize, host_prot(prot), host_flags | sys::MAP_FIXED)
-            .map_err(|e| format!("mmap({p:#x}, {page:#x}, prot {prot:#x}) failed: errno {e}"))?;
+        sys::mmap_at(
+            p,
+            page as usize,
+            host_prot(prot),
+            host_flags | sys::MAP_FIXED,
+        )
+        .map_err(|e| format!("mmap({p:#x}, {page:#x}, prot {prot:#x}) failed: errno {e}"))?;
         register_mapping(covered.start, covered.end - covered.start)?;
         p += page;
     }
@@ -406,11 +422,10 @@ impl MemMap for HostMem {
         if flags & MAP_FIXED != 0 || addr != 0 {
             host_flags |= sys::MAP_FIXED;
         }
-        let base = sys::mmap_file_at(addr, len, host_prot(prot), host_flags, fd, off).map_err(|e| {
-            format!(
-                "file mmap({addr:#x}, {len:#x}, fd {fd}, off {off:#x}) failed: errno {e}"
-            )
-        })?;
+        let base =
+            sys::mmap_file_at(addr, len, host_prot(prot), host_flags, fd, off).map_err(|e| {
+                format!("file mmap({addr:#x}, {len:#x}, fd {fd}, off {off:#x}) failed: errno {e}")
+            })?;
         register_mapping(base, len as u64)?;
         Ok(base)
     }
@@ -445,7 +460,9 @@ impl MemMap for HostMem {
         }
         // This host accepts `mprotect(RWX)` on JIT memory but does not honour the X bit, so a
         // guest asking for write+exec on code would get an unexecutable page: drop the W.
-        let prot = if any_code(start, end) && prot & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC) {
+        let prot = if any_code(start, end)
+            && prot & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC)
+        {
             prot & !PROT_WRITE
         } else {
             prot
@@ -455,7 +472,6 @@ impl MemMap for HostMem {
         let host_prot = host_prot(prot);
         let res = if any_code(start, end) && prot & (PROT_WRITE | PROT_EXEC) != 0 {
             sys::mprotect_jit(start as usize, (end - start) as usize, host_prot)
-                .map_err(|e| e)
         } else {
             sys::mprotect_range(start, (end - start) as usize, host_prot)
                 .map_err(|e| format!("errno {e}"))
@@ -466,11 +482,13 @@ impl MemMap for HostMem {
 
 impl MemAccess for HostMem {
     fn read_u32(&self, addr: u64) -> Result<u32, String> {
-        self.bytes(addr, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        self.bytes(addr, 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
     }
 
     fn read_u64(&self, addr: u64) -> Result<u64, String> {
-        self.bytes(addr, 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+        self.bytes(addr, 8)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
     }
 
     fn write_u64(&mut self, addr: u64, v: u64) -> Result<(), String> {
@@ -566,9 +584,8 @@ impl MemMap for Memory {
     }
 
     fn alloc(&mut self, len: usize) -> Result<u64, String> {
-        Memory::alloc(self, len, PAGE_SIZE).ok_or_else(|| {
-            format!("guest memory exhausted: no room for {len:#x} more bytes")
-        })
+        Memory::alloc(self, len, PAGE_SIZE)
+            .ok_or_else(|| format!("guest memory exhausted: no room for {len:#x} more bytes"))
     }
 
     fn alloc_code(&mut self, len: usize) -> Result<u64, String> {
@@ -577,7 +594,9 @@ impl MemMap for Memory {
 
     fn reserve(&mut self, addr: u64, len: usize) -> Result<u64, String> {
         Memory::reserve(self, addr, len).ok_or_else(|| {
-            format!("cannot place {len:#x} bytes at {addr:#x}: outside guest memory or already used")
+            format!(
+                "cannot place {len:#x} bytes at {addr:#x}: outside guest memory or already used"
+            )
         })
     }
 
@@ -585,7 +604,13 @@ impl MemMap for Memory {
         Ok(())
     }
 
-    fn map_guest(&mut self, _addr: u64, len: usize, _prot: u64, _flags: u64) -> Result<u64, String> {
+    fn map_guest(
+        &mut self,
+        _addr: u64,
+        len: usize,
+        _prot: u64,
+        _flags: u64,
+    ) -> Result<u64, String> {
         // The flat space is a bump allocator: a guest `mmap` is just an allocation.
         MemMap::alloc(self, len)
     }
@@ -652,7 +677,9 @@ impl MemAccess for Memory {
         // the access is what rejects a bad pointer.
         len == 0
             || (addr >= MEMORY_BASE
-                && addr.checked_add(len).is_some_and(|end| end <= self.size() as u64))
+                && addr
+                    .checked_add(len)
+                    .is_some_and(|end| end <= self.size() as u64))
     }
 }
 
@@ -696,10 +723,17 @@ mod tests {
         assert!(mapped_range_ok(base, 0x1000), "the head");
         assert!(!mapped_range_ok(base + 0x1000, 0x1000), "the hole");
         assert!(mapped_range_ok(base + 0x2000, 0x1000), "the tail");
-        assert!(!mapped_range_ok(base, 0x3000), "the whole range is not one mapping");
+        assert!(
+            !mapped_range_ok(base, 0x3000),
+            "the whole range is not one mapping"
+        );
 
         // A MAP_FIXED mapping over the hole fills it back in.
-        replace_range(base + 0x1000, base + 0x2000, Some((base + 0x1000, base + 0x2000)));
+        replace_range(
+            base + 0x1000,
+            base + 0x2000,
+            Some((base + 0x1000, base + 0x2000)),
+        );
         assert!(mapped_range_ok(base, 0x3000), "the range is whole again");
 
         // Unmapping everything leaves nothing behind.
@@ -716,7 +750,11 @@ mod tests {
         let host = HostMem;
         let page = host.page_size();
         assert!(page.is_power_of_two(), "a page size must be a power of two");
-        assert_eq!(page, sys::host_page_size() as u64, "the host's own page size");
+        assert_eq!(
+            page,
+            sys::host_page_size() as u64,
+            "the host's own page size"
+        );
 
         // A range inside one page rounds out to that whole page.
         assert_eq!(host.page_range(page + 1, 1), (page, 2 * page));
@@ -757,23 +795,49 @@ mod tests {
         assert_eq!(mem.bytes(base + 0x3000, n).unwrap(), &pattern[..]);
         // Overlap with dst > src by less than a chunk: must copy backwards.
         mem.copy_within(base, base + 4, n).unwrap();
-        assert_eq!(mem.bytes(base + 4, n).unwrap(), &pattern[..], "dst > src overlap");
+        assert_eq!(
+            mem.bytes(base + 4, n).unwrap(),
+            &pattern[..],
+            "dst > src overlap"
+        );
         // Overlap with dst < src.
-        mem.copy_within(base + 0x3000, base + 0x3000 - 4, n).unwrap();
-        assert_eq!(mem.bytes(base + 0x3000 - 4, n).unwrap(), &pattern[..], "dst < src overlap");
+        mem.copy_within(base + 0x3000, base + 0x3000 - 4, n)
+            .unwrap();
+        assert_eq!(
+            mem.bytes(base + 0x3000 - 4, n).unwrap(),
+            &pattern[..],
+            "dst < src overlap"
+        );
         // A range past the end of the address space fails, and fails before writing.
         let past_end = mem.size() as u64;
         let mut before = [0u8; 8];
         before.copy_from_slice(mem.bytes(base + 0x400, 8).unwrap());
-        assert!(mem.copy_within(base + 0x400, past_end, 8).is_err(), "dst is out of range");
-        assert!(mem.copy_within(past_end, base + 0x400, 8).is_err(), "src is out of range");
-        assert_eq!(mem.bytes(base + 0x400, 8).unwrap(), &before, "a refused copy wrote");
+        assert!(
+            mem.copy_within(base + 0x400, past_end, 8).is_err(),
+            "dst is out of range"
+        );
+        assert!(
+            mem.copy_within(past_end, base + 0x400, 8).is_err(),
+            "src is out of range"
+        );
+        assert_eq!(
+            mem.bytes(base + 0x400, 8).unwrap(),
+            &before,
+            "a refused copy wrote"
+        );
         // A long copy whose dst runs off the end halfway must not write the first half either.
         let dst_tail = past_end - COPY_WITHIN_CHUNK as u64;
         let mut before_tail = [0u8; 8];
         before_tail.copy_from_slice(mem.bytes(dst_tail, 8).unwrap());
-        assert!(mem.copy_within(base, dst_tail, n).is_err(), "dst runs off the end halfway");
-        assert_eq!(mem.bytes(dst_tail, 8).unwrap(), &before_tail, "a half-valid dst was written");
+        assert!(
+            mem.copy_within(base, dst_tail, n).is_err(),
+            "dst runs off the end halfway"
+        );
+        assert_eq!(
+            mem.bytes(dst_tail, 8).unwrap(),
+            &before_tail,
+            "a half-valid dst was written"
+        );
     }
 
     /// A zero-length access does not validate the pointer: musl's `__stdio_write` passes a `{NULL,

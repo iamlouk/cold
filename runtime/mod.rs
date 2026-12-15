@@ -22,10 +22,10 @@ use crate::load::{
     load_needed, patch_and_seal, read_leaked, relocate, EnvSpec, ExecSpec, Image, PendingIfunc,
     RelocCtx, Scope, STACK_SIZE,
 };
-use crate::rtld::{build_link_map, global, linkmap, setup_rtld_global, RtldGlobal};
 use crate::mem::{
     HostMem, Mem, MemAccess, MemMap, MAP_ANONYMOUS, MAP_SHARED, PROT_EXEC, PROT_WRITE,
 };
+use crate::rtld::{build_link_map, global, linkmap, setup_rtld_global, RtldGlobal};
 use crate::sys;
 use crate::sys::HostThread;
 
@@ -578,7 +578,12 @@ impl Fd {
     /// shared, the listing cache and cloexec are not — as on Linux for a plain `dup`.
     fn dup_layer(&self) -> Option<Fd> {
         match self {
-            Fd::Layer { handle, path, flags, .. } => Some(Fd::Layer {
+            Fd::Layer {
+                handle,
+                path,
+                flags,
+                ..
+            } => Some(Fd::Layer {
                 handle: Arc::clone(handle),
                 dir: None,
                 path: path.clone(),
@@ -602,7 +607,11 @@ pub(crate) struct HostFd {
 
 impl HostFd {
     pub(crate) fn new(fd: i32, owned: bool) -> HostFd {
-        HostFd { fd, owned, dir: None }
+        HostFd {
+            fd,
+            owned,
+            dir: None,
+        }
     }
 }
 
@@ -667,7 +676,9 @@ impl FutexTable {
         let Some(list) = self.waiters.get_mut(&from) else {
             return 0;
         };
-        let moved: Vec<Arc<FutexWaiter>> = list.drain(..count.min(list.len() as u32) as usize).collect();
+        let moved: Vec<Arc<FutexWaiter>> = list
+            .drain(..count.min(list.len() as u32) as usize)
+            .collect();
         if list.is_empty() {
             self.waiters.remove(&from);
         }
@@ -1045,11 +1056,21 @@ pub(crate) fn install_start_regs(thread: &mut Thread, uc: *mut c_void) {
 /// `read` that held it would stall every other guest thread.
 pub(crate) enum BlockingOp {
     /// `read`: the bytes land in a bounce buffer and `commit` copies them back.
-    Read { host: i32, buf: u64, len: usize },
+    Read {
+        host: i32,
+        buf: u64,
+        len: usize,
+    },
     /// `write`: the bytes were copied out of the guest in `translate`.
-    Write { host: i32, data: Vec<u8> },
+    Write {
+        host: i32,
+        data: Vec<u8>,
+    },
     /// `writev`: one `write` per iovec, in order.
-    Writev { host: i32, chunks: Vec<Vec<u8>> },
+    Writev {
+        host: i32,
+        chunks: Vec<Vec<u8>>,
+    },
     /// `openat`: the path was copied out of the guest in `translate`.
     OpenAt {
         dir: i32,
@@ -1058,10 +1079,15 @@ pub(crate) enum BlockingOp {
         mode: i32,
     },
     /// `close`: the entry was already taken out of the table, so no other thread can reach it.
-    Close { host: i32 },
+    Close {
+        host: i32,
+    },
     /// `tgkill` for another thread. It must not run under the runtime lock: the
     /// target's `guest_signal_handler` needs that lock to build the frame.
-    Signal { handle: HostThread, sig: i32 },
+    Signal {
+        handle: HostThread,
+        sig: i32,
+    },
     /// `futex`: the waiter is already in the table, so a `FUTEX_WAKE` landing in between cannot be lost.
     FutexWait {
         addr: u64,
@@ -1082,12 +1108,23 @@ pub(crate) enum BlockingOp {
         off: i64,
     },
     /// `fsync`/`fdatasync`: Darwin has no separate data-only flush.
-    Fsync { host: i32 },
-    Ftruncate { host: i32, len: i64 },
+    Fsync {
+        host: i32,
+    },
+    Ftruncate {
+        host: i32,
+        len: i64,
+    },
     /// `pipe2`: the flags are applied to both ends once the host pipe exists; `buf` is the guest's `int[2]`.
-    Pipe2 { buf: u64, flags: i32 },
+    Pipe2 {
+        buf: u64,
+        flags: i32,
+    },
     /// `nanosleep`: a duration already resolved from the guest's `timespec`, and where the remainder goes.
-    Sleep { dur: Duration, rem: u64 },
+    Sleep {
+        dur: Duration,
+        rem: u64,
+    },
     /// `wait4`: blocks until a child changes state. `status` and `rusage` are the guest's buffers,
     /// either may be 0.
     Wait4 {
@@ -1180,14 +1217,23 @@ pub(crate) enum BlockingOp {
     /// Stack-mode path resolution, done here rather than in `translate`: a layer's walk
     /// (a 9p walk is a network round trip per component) allocates and blocks, so it must
     /// never run in the handler. The resolved paths are staged for the next `translate` pass.
-    LayerResolve { raws: Vec<ResolveReq> },
+    LayerResolve {
+        raws: Vec<ResolveReq>,
+    },
     /// `stat` by resolved path in Stack mode, off the handler for the same reason.
-    LayerStatPath { path: Vec<u8>, follow_last: bool },
+    LayerStatPath {
+        path: Vec<u8>,
+        follow_last: bool,
+    },
     /// `readlinkat` by resolved path in Stack mode, off the handler.
-    LayerReadlink { path: Vec<u8> },
+    LayerReadlink {
+        path: Vec<u8>,
+    },
     /// `execve`'s image check/read in Stack mode: resolve happened, now stat, read and
     /// spool to a temp file — all of which allocate.
-    LayerExecImage { path: Vec<u8> },
+    LayerExecImage {
+        path: Vec<u8>,
+    },
 }
 
 /// One path a [`BlockingOp::LayerResolve`] resolves: the raw guest path (NUL-terminated),
@@ -1200,14 +1246,35 @@ pub(crate) struct ResolveReq {
 
 /// One mutating operation on the layer stack, performed off the SIGTRAP handler.
 pub(crate) enum LayerOp {
-    Mkdir { path: Vec<u8>, mode: u32 },
-    Unlink { path: Vec<u8>, dir: bool },
-    Rename { old: Vec<u8>, new: Vec<u8>, noreplace: bool },
-    Symlink { target: Vec<u8>, path: Vec<u8> },
-    Link { old: Vec<u8>, new: Vec<u8> },
-    SetAttr { path: Vec<u8>, attr: SetAttr },
+    Mkdir {
+        path: Vec<u8>,
+        mode: u32,
+    },
+    Unlink {
+        path: Vec<u8>,
+        dir: bool,
+    },
+    Rename {
+        old: Vec<u8>,
+        new: Vec<u8>,
+        noreplace: bool,
+    },
+    Symlink {
+        target: Vec<u8>,
+        path: Vec<u8>,
+    },
+    Link {
+        old: Vec<u8>,
+        new: Vec<u8>,
+    },
+    SetAttr {
+        path: Vec<u8>,
+        attr: SetAttr,
+    },
     /// `chdir` by resolved path: stat, require a directory, set the tracked cwd.
-    Chdir { path: Vec<u8> },
+    Chdir {
+        path: Vec<u8>,
+    },
 }
 
 /// The staged result of one Stack-mode layer call, carried to the next `translate` pass of
@@ -1556,7 +1623,12 @@ impl BlockingOp {
                     Err(e) => Outcome::Err(errno(e)),
                 }
             }
-            BlockingOp::LayerReadDir { guest, path, buf, count } => {
+            BlockingOp::LayerReadDir {
+                guest,
+                path,
+                buf,
+                count,
+            } => {
                 let rt = runtime();
                 let Some(stack) = rt.stack() else {
                     return Outcome::Err(errno(LINUX_EBADF));
@@ -1586,7 +1658,11 @@ impl BlockingOp {
                             Ok(_) => stack.unlink(path, *dir),
                         }
                     }
-                    LayerOp::Rename { old, new, noreplace } => {
+                    LayerOp::Rename {
+                        old,
+                        new,
+                        noreplace,
+                    } => {
                         // `RENAME_NOREPLACE` is a check followed by a plain rename: the window
                         // between them is not atomic, but nothing else in cold is either.
                         if *noreplace && stack.stat(new, false).is_ok() {
@@ -1697,7 +1773,11 @@ impl BlockingOp {
                 }
                 Outcome::Value(total)
             }
-            BlockingOp::LayerLseek { handle, off, whence } => {
+            BlockingOp::LayerLseek {
+                handle,
+                off,
+                whence,
+            } => {
                 let mut h = handle.lock().unwrap_or_else(|e| e.into_inner());
                 match h.lseek(*off, *whence) {
                     Ok(pos) => Outcome::Value(pos),
@@ -1711,7 +1791,12 @@ impl BlockingOp {
                     Err(e) => Outcome::Err(errno(e)),
                 }
             }
-            BlockingOp::LayerPread { handle, buf, len, off } => {
+            BlockingOp::LayerPread {
+                handle,
+                buf,
+                len,
+                off,
+            } => {
                 let mut h = handle.lock().unwrap_or_else(|e| e.into_inner());
                 // `pread64` does not move the descriptor's offset, so save and restore it.
                 let saved = h.lseek(0, SEEK_CUR).ok();
@@ -1741,7 +1826,13 @@ impl BlockingOp {
                     Err(e) => Outcome::Err(errno(e)),
                 }
             }
-            BlockingOp::LayerFill { handle, base, len, off, prot } => {
+            BlockingOp::LayerFill {
+                handle,
+                base,
+                len,
+                off,
+                prot,
+            } => {
                 let mut h = handle.lock().unwrap_or_else(|e| e.into_inner());
                 let saved = h.lseek(0, SEEK_CUR).ok();
                 let r = h.lseek(*off as i64, SEEK_SET).and_then(|_| {
@@ -1894,7 +1985,11 @@ pub(crate) fn commit(out: Outcome, mem: &mut dyn Mem) -> u64 {
             }
             dir_records_out(&mut rt, guest, mem, buf, count)
         }
-        Outcome::LayerFd { handle, path, flags } => {
+        Outcome::LayerFd {
+            handle,
+            path,
+            flags,
+        } => {
             match runtime().insert_fd(Fd::layer(handle, path, flags)) {
                 Some(guest) => guest,
                 None => {
@@ -1911,13 +2006,19 @@ pub(crate) fn commit(out: Outcome, mem: &mut dyn Mem) -> u64 {
         }
         // `drive` intercepts `Stage` and re-enters `translate`, so this never reaches `commit`.
         Outcome::Stage(_) => errno(LINUX_EINVAL),
-        Outcome::MmapFill { base, len, prot, data } => {
+        Outcome::MmapFill {
+            base,
+            len,
+            prot,
+            data,
+        } => {
             // A short file leaves the rest of the mapping zeroed, as the kernel does.
             let copy = data.len().min(len);
             let filled = (|| {
                 let dst = mem.bytes_mut(base, len).map_err(|_| errno(LINUX_EFAULT))?;
                 dst[..copy].copy_from_slice(&data[..copy]);
-                mem.protect_guest(base, len, prot).map_err(|_| errno(LINUX_ENOMEM))
+                mem.protect_guest(base, len, prot)
+                    .map_err(|_| errno(LINUX_ENOMEM))
             })();
             match filled {
                 Ok(()) => base,
@@ -2048,7 +2149,11 @@ fn prepare_guest(
     // glibc's startup reads the main image's link map out of ld.so's `_rtld_global`.
     // A musl handoff has no `_rtld_global`: the guest's ld.so builds its own state.
     let rtld = if rt.musl {
-        RtldGlobal { addr: 0, maps: vec![0; rt.images.len()], slots: 0 }
+        RtldGlobal {
+            addr: 0,
+            maps: vec![0; rt.images.len()],
+            slots: 0,
+        }
     } else {
         setup_rtld_global(&rt.images, &rt.global, stack_top, auxv, mem)?
     };
@@ -2074,7 +2179,11 @@ pub(crate) fn run_guest(
     let (stack_top, rtld) = prepare_guest(&mut rt, guest_args, env, mem)?;
     // libc's `dlopen` and friends call through `_rtld_global_ro`. A musl guest runs its
     // own ld.so, which answers `dlopen` itself, so the hook must not fire.
-    let hook = if rt.musl { 0 } else { install_dlfcn_hook(&rt.images, &rt.global, mem)? };
+    let hook = if rt.musl {
+        0
+    } else {
+        install_dlfcn_hook(&rt.images, &rt.global, mem)?
+    };
 
     // The stub gets its own JIT page: XNU allows only one non-contiguous RX seal per JIT mapping.
     let stub_addr = emit_code(mem, &aarch64::entry_stub(entry, stack_top, inits, None))?;
@@ -2132,14 +2241,21 @@ pub(crate) fn run_guest_hvf(
     // `brk`s, which the vCPU loop dispatches as EC_BRK_LOWER exits; the deferred guest
     // code (resolvers, initialisers) runs on the vCPU before the `brk` resumes. A musl
     // guest's own ld.so answers `dlopen`, so the hook must not fire there either.
-    let _hook = if rt.musl { 0 } else { install_dlfcn_hook(&rt.images, &rt.global, mem)? };
+    let _hook = if rt.musl {
+        0
+    } else {
+        install_dlfcn_hook(&rt.images, &rt.global, mem)?
+    };
 
     // The stub sets SP, runs the initialisers and branches to the entry, so the vCPU can
     // start at it directly.
     // Under HVF cold cannot call `__libc_early_init` on the host (it is guest
     // code), so the entry stub calls it in the VM instead.
     let early_init = crate::rtld::sym_addr(&rt.images, &rt.global, "__libc_early_init");
-    let stub = emit_code(mem, &aarch64::entry_stub(entry, stack_top, inits, early_init))?;
+    let stub = emit_code(
+        mem,
+        &aarch64::entry_stub(entry, stack_top, inits, early_init),
+    )?;
     let vectors = crate::hvf::install_vector_page(mem)?;
     // Only the vector page is EL1-only at map-build time; each vCPU's SP_EL1 scratch page is
     // marked EL1-only separately (children allocate theirs later, at clone time). HVF faults
@@ -2161,7 +2277,9 @@ pub(crate) fn run_guest_hvf(
     // the global slot every guest thread's host thread reads it through.
     crate::hvf::vm_create()?;
     mem.publish_all()?;
-    *crate::hvf::HVF_MEM.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::mem::take(mem));
+    *crate::hvf::HVF_MEM
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(std::mem::take(mem));
     if crate::hvf::HVF_START.set(start).is_err() {
         return Err("HVF_START already set: two HVF runs in one process".into());
     }
@@ -2359,7 +2477,8 @@ pub(crate) fn run_guest_interp(
         let argv = stack_top + 8;
         let envp = argv + (argc + 1) * 8;
         for &init in inits {
-            if let Err(e) = call_interp_fn(&mut cpu, &mut host, init, stack_top, [argc, argv, envp]) {
+            if let Err(e) = call_interp_fn(&mut cpu, &mut host, init, stack_top, [argc, argv, envp])
+            {
                 return interp_code(&cpu, Err(e)).map(|code| (code, rtld.slots));
             }
         }
@@ -2801,4 +2920,3 @@ impl Process {
 
 #[cfg(test)]
 mod tests;
-

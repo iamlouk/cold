@@ -192,19 +192,19 @@ fn main() -> ExitCode {
 /// The process's exit status: the guest's, when one ran.
 fn run(cli: &Cli) -> Result<u8, String> {
     match &cli.cmd {
-        Cmd::Link { arch, output, entry, objects } => cmd_link(*arch, output, entry, objects),
+        Cmd::Link {
+            arch,
+            output,
+            entry,
+            objects,
+        } => cmd_link(*arch, output, entry, objects),
         Cmd::Load { arch, run, guest } => cmd_load(&LoadOpts::new(*arch, *run, guest)),
         Cmd::Run { guest } => cmd_load(&LoadOpts::new(None, true, guest)),
         Cmd::Inspect { file } => cmd_inspect(file),
     }
 }
 
-fn cmd_link(
-    arch: ArchKind,
-    output: &Path,
-    entry: &str,
-    objects: &[PathBuf],
-) -> Result<u8, String> {
+fn cmd_link(arch: ArchKind, output: &Path, entry: &str, objects: &[PathBuf]) -> Result<u8, String> {
     // Read every object up front: the linker borrows from these buffers.
     let files: Vec<(String, Vec<u8>)> = objects
         .iter()
@@ -249,7 +249,14 @@ impl<'a> LoadOpts<'a> {
             guest_cwd: guest.guest_cwd.clone(),
             layers: guest.layer.clone(),
         };
-        Self { arch, run, guest, search, fs, backend: guest.backend.into() }
+        Self {
+            arch,
+            run,
+            guest,
+            search,
+            fs,
+            backend: guest.backend.into(),
+        }
     }
 }
 
@@ -257,16 +264,25 @@ fn cmd_load(opts: &LoadOpts<'_>) -> Result<u8, String> {
     let g = opts.guest;
     let mut vars = Vec::with_capacity(g.env.len());
     for kv in &g.env {
-        let (k, v) = kv.split_once('=').ok_or_else(|| format!("--env {kv}: want KEY=VAL"))?;
+        let (k, v) = kv
+            .split_once('=')
+            .ok_or_else(|| format!("--env {kv}: want KEY=VAL"))?;
         vars.push((k.to_string(), v.to_string()));
     }
     // The ELF path is the guest's argv[0] unless `--argv0` says otherwise.
     let mut guest_args = Vec::with_capacity(1 + g.args.len());
-    guest_args.push(g.argv0.clone().unwrap_or_else(|| g.file.to_string_lossy().into_owned()));
+    guest_args.push(
+        g.argv0
+            .clone()
+            .unwrap_or_else(|| g.file.to_string_lossy().into_owned()),
+    );
     guest_args.extend(g.args.iter().cloned());
     // The report is the whole output of a load that does not run, so it is on by default.
     let verbose = g.verbose.unwrap_or(if opts.run { 0 } else { 1 });
-    let env_spec = EnvSpec { clear: g.clear_env, vars };
+    let env_spec = EnvSpec {
+        clear: g.clear_env,
+        vars,
+    };
     let inherit = parse_inherit_fds(&g.inherit_fd)?;
     let exec = exec_spec(opts);
     let cfg = LoadConfig {
@@ -456,9 +472,7 @@ fn vaddr_to_offset(phdrs: &[Phdr], vaddr: u64) -> Option<u64> {
         .find(|p| {
             p.p_type == PT_LOAD
                 && vaddr >= p.vaddr
-                && p.vaddr
-                    .checked_add(p.filesz)
-                    .is_some_and(|end| vaddr < end)
+                && p.vaddr.checked_add(p.filesz).is_some_and(|end| vaddr < end)
         })
         .and_then(|p| p.offset.checked_add(vaddr - p.vaddr))
 }
@@ -674,7 +688,10 @@ mod tests {
         assert!(status.success(), "the aarch64-only build must compile");
 
         let cold = target.join("debug").join("cold");
-        let _ = Command::new("codesign").args(["-s", "-"]).arg(&cold).status();
+        let _ = Command::new("codesign")
+            .args(["-s", "-"])
+            .arg(&cold)
+            .status();
 
         // It still runs an aarch64 guest.
         let out = Command::new(&cold)
@@ -693,7 +710,13 @@ mod tests {
             .output()
             .expect("run an rv64 guest");
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success(), "an rv64 guest must not run: {stderr}");
-        assert!(stderr.contains("built without the rv64 feature"), "{stderr}");
+        assert!(
+            !out.status.success(),
+            "an rv64 guest must not run: {stderr}"
+        );
+        assert!(
+            stderr.contains("built without the rv64 feature"),
+            "{stderr}"
+        );
     }
 }

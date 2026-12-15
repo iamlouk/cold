@@ -42,7 +42,9 @@ impl DlCall {
     }
 
     pub(crate) fn from_imm(imm: u16) -> Option<DlCall> {
-        DlCall::ALL.get(imm.checked_sub(aarch64::BRK_LOADER)? as usize).copied()
+        DlCall::ALL
+            .get(imm.checked_sub(aarch64::BRK_LOADER)? as usize)
+            .copied()
     }
 }
 
@@ -65,7 +67,11 @@ pub(crate) const DLERROR_BUF_LEN: u64 = 4096;
 /// Install cold's `struct dlfcn_hook` in ld.so's `_rtld_global_ro`. The entries are stubs, not
 /// functions: each traps back into the loader, which does the work. Returns how many entries were
 /// installed, or 0 for a guest with no ld.so.
-pub(crate) fn install_dlfcn_hook(images: &[Image], scope: &Scope, mem: &mut dyn Mem) -> Result<usize, String> {
+pub(crate) fn install_dlfcn_hook(
+    images: &[Image],
+    scope: &Scope,
+    mem: &mut dyn Mem,
+) -> Result<usize, String> {
     // The same offset check every other `_rtld_global_ro` write gets: this is the
     // furthest field cold touches, so a glibc bump has to fail here too.
     let Some(ro) = rtld_global_ro(images, scope)? else {
@@ -75,7 +81,9 @@ pub(crate) fn install_dlfcn_hook(images: &[Image], scope: &Scope, mem: &mut dyn 
     let table_at = DlCall::ALL.len() as u64 * stub_size;
     let page = sys::host_page_size() as u64;
     if table_at + DlCall::ALL.len() as u64 * 8 > page {
-        return Err(format!("the dlfcn hook does not fit in one host page ({page:#x})"));
+        return Err(format!(
+            "the dlfcn hook does not fit in one host page ({page:#x})"
+        ));
     }
     let base = mem.alloc_code(page as usize)?;
     for (i, call) in DlCall::ALL.iter().enumerate() {
@@ -112,7 +120,9 @@ pub(crate) fn guest_str(mem: &dyn Mem, addr: u64) -> Result<String, String> {
         }
         out.push(b);
     }
-    Err(format!("the string at {addr:#x} is longer than {MAX_GUEST_STRING} bytes"))
+    Err(format!(
+        "the string at {addr:#x} is longer than {MAX_GUEST_STRING} bytes"
+    ))
 }
 
 /// Record a `dlerror` message and return the value the call fails with.
@@ -150,11 +160,20 @@ pub(crate) fn dispatch(call: DlCall, args: &[u64; 6], mem: &mut dyn Mem) -> u64 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum PendingStep {
     /// Store the resolver's x0 (+ `addend`) into `target`, a GOT slot.
-    Resolve { target: u64, resolver: u64, addend: i64 },
+    Resolve {
+        target: u64,
+        resolver: u64,
+        addend: i64,
+    },
     /// The resolver's x0 is the `dlsym` result, not a stored address.
     Sym { resolver: u64 },
     /// An initialiser, called with `(argc, argv, envp)`.
-    Init { addr: u64, argc: i32, argv: u64, envp: u64 },
+    Init {
+        addr: u64,
+        argc: i32,
+        argv: u64,
+        envp: u64,
+    },
 }
 
 /// Like [`dispatch`], but for the HVF backend. `dlopen` and an ifunc `dlsym` return
@@ -391,11 +410,18 @@ pub(crate) struct Opened {
 
 impl Process {
     /// `dlopen`: load `name` and return what the guest still has to run, plus the images.
-    pub(crate) fn open(&mut self, name: &str, mode: i32, mem: &mut dyn Mem) -> Result<Opened, String> {
+    pub(crate) fn open(
+        &mut self,
+        name: &str,
+        mode: i32,
+        mem: &mut dyn Mem,
+    ) -> Result<Opened, String> {
         let arch = self.arch().ok_or("dlopen: no guest is running")?;
         let mark = self.images.len();
         if mode & RTLD_GLOBAL != 0 {
-            return Err(format!("dlopen({name}): RTLD_GLOBAL is not supported, only RTLD_LOCAL"));
+            return Err(format!(
+                "dlopen({name}): RTLD_GLOBAL is not supported, only RTLD_LOCAL"
+            ));
         }
         if mode & RTLD_NOLOAD != 0 {
             return Err(format!("dlopen({name}): RTLD_NOLOAD is not supported"));
@@ -453,8 +479,11 @@ impl Process {
         if head == 0 {
             return Ok(());
         }
-        let maps: Vec<u64> =
-            self.images[group.start..group.end].iter().map(|i| i.map).filter(|&m| m != 0).collect();
+        let maps: Vec<u64> = self.images[group.start..group.end]
+            .iter()
+            .map(|i| i.map)
+            .filter(|&m| m != 0)
+            .collect();
         if maps.is_empty() {
             return Ok(());
         }
@@ -485,7 +514,14 @@ impl Process {
     ) -> Result<Opened, String> {
         let start = self.images.len();
         self.images.push(Image::load(name, file, arch, mem)?);
-        load_needed(&mut self.images, start..start + 1, &self.dirs, &self.root, arch, mem)?;
+        load_needed(
+            &mut self.images,
+            start..start + 1,
+            &self.dirs,
+            &self.root,
+            arch,
+            mem,
+        )?;
         let end = self.images.len();
         let group = start..end;
         let a = arch.make();
@@ -513,7 +549,9 @@ impl Process {
         };
         let (_, ifuncs) = relocate(&ctx, start..end, mem, &mut skipped)?;
         if !skipped.is_empty() {
-            return Err(format!("{name}: unsupported relocation type(s) {skipped:?}"));
+            return Err(format!(
+                "{name}: unsupported relocation type(s) {skipped:?}"
+            ));
         }
         // The dlopen hook is the in-process engine's, so its images get the trap patches.
         // Under HVF there is no host trap handler: the vCPU takes `svc` and `mrs
@@ -552,7 +590,11 @@ impl Process {
 
     /// Append `maps` to `_dl_ns[0]`'s list, in order, so the namespace describes what is loaded.
     /// `_dl_nns` stays 0, so `_dl_fini` still walks nothing.
-    pub(crate) fn link_into_namespace(&self, maps: &[u64], mem: &mut dyn Mem) -> Result<(), String> {
+    pub(crate) fn link_into_namespace(
+        &self,
+        maps: &[u64],
+        mem: &mut dyn Mem,
+    ) -> Result<(), String> {
         if self.rtld_global == 0 {
             return Ok(());
         }
@@ -585,7 +627,12 @@ impl Process {
     /// The two non-`RTLD_DEFAULT` arms would rebuild a `Scope` from every dynsym of every
     /// image in it (~3700 hash inserts per `dlsym` against glibc), so each is cached —
     /// per handle, per `RTLD_NEXT` caller — and the caches are cleared by `dlopen`.
-    pub(crate) fn sym(&mut self, handle: u64, name: &str, caller: u64) -> Result<(u64, u8), String> {
+    pub(crate) fn sym(
+        &mut self,
+        handle: u64,
+        name: &str,
+        caller: u64,
+    ) -> Result<(u64, u8), String> {
         let found = match handle {
             RTLD_DEFAULT => self.global.lookup(&self.images, None, name, None),
             RTLD_NEXT => {
@@ -651,10 +698,14 @@ impl Process {
                 Err(_) => return 0,
             }
         }
-        let Some(msg) = self.error.take() else { return 0 };
+        let Some(msg) = self.error.take() else {
+            return 0;
+        };
         let bytes = &msg.as_bytes()[..msg.len().min(DLERROR_BUF_LEN as usize - 1)];
         if mem.copy_to(self.error_buf, bytes).is_err()
-            || mem.write_u8(self.error_buf + bytes.len() as u64, 0).is_err()
+            || mem
+                .write_u8(self.error_buf + bytes.len() as u64, 0)
+                .is_err()
         {
             return 0;
         }
