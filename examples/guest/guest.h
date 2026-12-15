@@ -63,6 +63,8 @@ typedef unsigned char u8;
 #define SYS_EXIT_GROUP 94
 #define SYS_SET_TID_ADDRESS 96
 #define SYS_FUTEX 98
+#define SYS_SET_ROBUST_LIST 99
+#define SYS_GET_ROBUST_LIST 100
 #define SYS_NANOSLEEP 101
 #define SYS_CLOCK_GETTIME 113
 #define SYS_CLOCK_GETRES 114
@@ -79,6 +81,7 @@ typedef unsigned char u8;
 #define SYS_GETPGID 155
 #define SYS_GETSID 156
 #define SYS_SETSID 157
+#define SYS_GETGROUPS 158
 #define SYS_UNAME 160
 #define SYS_GETRUSAGE 165
 #define SYS_UMASK 166
@@ -185,6 +188,15 @@ typedef unsigned char u8;
 #define FUTEX_WAKE_OP 5
 #define FUTEX_WAIT_BITSET 9
 #define FUTEX_WAKE_BITSET 10
+// The priority-inheritance ops, which cold runs as their non-PI equivalents.
+#define FUTEX_LOCK_PI 6
+#define FUTEX_UNLOCK_PI 7
+#define FUTEX_TRYLOCK_PI 8
+#define FUTEX_WAIT_REQUEUE_PI 11
+#define FUTEX_CMP_REQUEUE_PI 12
+// Orthogonal flag bits in the op word.
+#define FUTEX_PRIVATE_FLAG 128
+#define FUTEX_CLOCK_REALTIME 256
 // The bitset that matches every waiter, which is what a plain `FUTEX_WAIT`
 // implies.
 #define FUTEX_BITSET_MATCH_ANY 0xffffffff

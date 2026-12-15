@@ -115,6 +115,7 @@ pub(crate) const LINUX_SYS_EXIT_GROUP: u64 = 94;
 pub(crate) const LINUX_SYS_SET_TID_ADDRESS: u64 = 96;
 pub(crate) const LINUX_SYS_FUTEX: u64 = 98;
 pub(crate) const LINUX_SYS_SET_ROBUST_LIST: u64 = 99;
+pub(crate) const LINUX_SYS_GET_ROBUST_LIST: u64 = 100;
 pub(crate) const LINUX_SYS_NANOSLEEP: u64 = 101;
 pub(crate) const LINUX_SYS_CLOCK_GETTIME: u64 = 113;
 pub(crate) const LINUX_SYS_CLOCK_GETRES: u64 = 114;
@@ -132,6 +133,7 @@ pub(crate) const LINUX_SYS_SETPGID: u64 = 154;
 pub(crate) const LINUX_SYS_GETPGID: u64 = 155;
 pub(crate) const LINUX_SYS_GETSID: u64 = 156;
 pub(crate) const LINUX_SYS_SETSID: u64 = 157;
+pub(crate) const LINUX_SYS_GETGROUPS: u64 = 158;
 pub(crate) const LINUX_SYS_UNAME: u64 = 160;
 pub(crate) const LINUX_SYS_GETRUSAGE: u64 = 165;
 pub(crate) const LINUX_SYS_UMASK: u64 = 166;
@@ -170,6 +172,8 @@ pub(crate) const LINUX_SYS_RSEQ: u64 = 293;
 pub(crate) const RSEQ_SIZE: u64 = 32;
 /// `RSEQ_FLAG_UNREGISTER`: the only flag Linux defines.
 pub(crate) const RSEQ_FLAG_UNREGISTER: u64 = 1;
+/// `struct robust_list_head`'s size, which `set_robust_list` insists on: `list`, `futex_offset`, `list_op_pending`.
+pub(crate) const ROBUST_LIST_HEAD_SIZE: u64 = 24;
 pub(crate) const LINUX_SYS_CLONE3: u64 = 435;
 
 // Linux `madvise` advice numbers; `MADV_FREE` is 8 here and 5 on Darwin, so they are mapped by name.
@@ -220,6 +224,14 @@ pub(crate) const FUTEX_CMP_REQUEUE: u32 = 4;
 pub(crate) const FUTEX_WAKE_OP: u32 = 5;
 pub(crate) const FUTEX_WAIT_BITSET: u32 = 9;
 pub(crate) const FUTEX_WAKE_BITSET: u32 = 10;
+/// The priority-inheritance ops. cold has no kernel-side lock to inherit through, so they run
+/// as their non-PI equivalents — see `syscall::Process::futex`.
+pub(crate) const FUTEX_LOCK_PI: u32 = 6;
+pub(crate) const FUTEX_UNLOCK_PI: u32 = 7;
+pub(crate) const FUTEX_TRYLOCK_PI: u32 = 8;
+pub(crate) const FUTEX_WAIT_REQUEUE_PI: u32 = 11;
+pub(crate) const FUTEX_CMP_REQUEUE_PI: u32 = 12;
+pub(crate) const FUTEX_LOCK_PI2: u32 = 13;
 pub(crate) const FUTEX_CMD_MASK: u64 = 0x7f;
 pub(crate) const FUTEX_CLOCK_REALTIME: u64 = 256;
 /// `FUTEX_WAIT` and `FUTEX_WAKE` are the bitset forms with every bit set.
@@ -800,6 +812,9 @@ pub(crate) struct Thread {
     /// child the parent's registers, and glibc's wrapper passes the start routine and its argument
     /// in x0/x1 across the `svc`.
     start_regs: u64,
+    /// This thread's robust-list head, as `set_robust_list` gave it. Recorded so `get_robust_list`
+    /// round-trips; never walked at exit. A `clone` child starts with none, as Linux does.
+    robust_list: u64,
 }
 
 impl Thread {
@@ -814,6 +829,7 @@ impl Thread {
             sig_frame: 0,
             tp: None,
             start_regs: 0,
+            robust_list: 0,
         }
     }
 
@@ -849,6 +865,16 @@ impl Thread {
     /// Set the word to clear when this thread exits (`set_tid_address`).
     pub(crate) fn set_clear_tid(&mut self, addr: u64) {
         self.clear_tid = addr;
+    }
+
+    /// This thread's robust-list head, or 0 before `set_robust_list`.
+    pub(crate) fn robust_list(&self) -> u64 {
+        self.robust_list
+    }
+
+    /// Record this thread's robust-list head (`set_robust_list`).
+    pub(crate) fn set_robust_list(&mut self, head: u64) {
+        self.robust_list = head;
     }
 
     /// Merge parked host signals into this thread's pending set.
