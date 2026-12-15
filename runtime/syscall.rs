@@ -351,6 +351,12 @@ pub(crate) fn host_at_flag(flags: u64, linux: u64, darwin: i32) -> Result<i32, u
     Ok(if flags & linux != 0 { darwin } else { 0 })
 }
 
+/// `poll`'s timeout is a plain `int` of milliseconds, not a `timespec` pointer like `ppoll`'s:
+/// negative waits forever (`-1` for the host `poll`), zero is a single non-blocking check.
+pub(crate) fn poll_timeout_ms(timeout: i32) -> i32 {
+    if timeout < 0 { -1 } else { timeout }
+}
+
 /// Read a guest `struct timespec` as a duration from now.
 pub(crate) fn guest_duration(mem: &dyn Mem, addr: u64) -> Result<Duration, u64> {
     let Ok(sec) = mem.read_u64(addr) else {
@@ -393,7 +399,7 @@ pub(crate) const UNSUPPORTED_SYSCALLS: &[(u64, &str)] = &[
     (4, "io_getevents"),
     (5, "setxattr"),
     (6, "lsetxattr"),
-    (7, "fsetxattr"),
+    // nr 7 is `fsetxattr` in asm-generic, but cold answers it as `poll` — see LINUX_SYS_POLL.
     (8, "getxattr"),
     (9, "lgetxattr"),
     (10, "fgetxattr"),
@@ -1325,6 +1331,63 @@ impl Process {
             Some(Fd::Host(h)) => Some(h.fd),
             _ => None,
         }
+    }
+
+    /// The shared body of `poll` and `ppoll`: copy the guest's `pollfd` array out under the
+    /// lock (so `perform` needs no guest memory), splitting each entry into a host descriptor
+    /// to wait on, a layer fd that `perform` answers as ready, or a missing one (`POLLNVAL`).
+    fn translate_poll(
+        &mut self,
+        mem: &dyn Mem,
+        nr: u64,
+        fds: u64,
+        nfds: u64,
+        timeout_ms: i32,
+    ) -> SysResult {
+        if nfds > MAX_IOV_COUNT {
+            return SysResult::Value(errno(LINUX_EINVAL));
+        }
+        let mut guest_fds = Vec::with_capacity(nfds as usize);
+        let mut host_fds = Vec::with_capacity(nfds as usize);
+        let mut layer = Vec::with_capacity(nfds as usize);
+        let mut any_layer = false;
+        for i in 0..nfds {
+            // Checked: `fds` is the guest's, and an array near the top would wrap.
+            let Some(at) = fds.checked_add(i * POLLFD_SIZE as u64) else {
+                return SysResult::Value(errno(LINUX_EFAULT));
+            };
+            let Ok(raw) = mem.bytes(at, POLLFD_SIZE) else {
+                return SysResult::Value(errno(LINUX_EFAULT));
+            };
+            let guest = i32::from_ne_bytes(raw[POLLFD_FD..POLLFD_FD + 4].try_into().unwrap());
+            let events =
+                i16::from_ne_bytes(raw[POLLFD_EVENTS..POLLFD_EVENTS + 2].try_into().unwrap());
+            // A layer fd (9p/proc) has no host number; `perform` answers it as always ready.
+            let is_layer = matches!(self.fd_entry(guest as u64), Some(Fd::Layer { .. }));
+            any_layer |= is_layer;
+            guest_fds.push(guest);
+            host_fds.push(sys::DarwinPollFd {
+                // A guest number with no host descriptor stays `-1`, which `poll` skips;
+                // `perform` turns it into `POLLNVAL`.
+                fd: self.host_fd(guest as u64).unwrap_or(-1),
+                events,
+                revents: 0,
+            });
+            layer.push(is_layer);
+        }
+        if any_layer {
+            self.warn_once(
+                nr,
+                "poll: layer (9p/proc) fds have no host descriptor; answered as always ready",
+            );
+        }
+        SysResult::Blocking(BlockingOp::Ppoll {
+            buf: fds,
+            guest_fds,
+            host_fds,
+            layer,
+            timeout_ms,
+        })
     }
 
     /// The layer stack when the view is `FsView::Stack`; `None` means the legacy arms run.
@@ -2878,39 +2941,21 @@ impl Process {
                     flags: host_open_flags(flags),
                 })
             }
+            LINUX_SYS_POLL => {
+                // asm-generic has no `poll` — nr 7 is `fsetxattr` there, and only `ppoll`
+                // exists — but cold answers nr 7 as `poll` anyway: x86-numbered userspace
+                // (some libc shims) issues it, and sharing ppoll's machinery makes it free.
+                // `sysnames` keeps the kernel-truthful name; this deviation is deliberate.
+                let (fds, nfds, timeout) = (a[0], a[1], a[2] as i32);
+                self.translate_poll(mem, nr, fds, nfds, poll_timeout_ms(timeout))
+            }
             LINUX_SYS_PPOLL => {
                 let (fds, nfds, timeout, sigmask) = (a[0], a[1], a[2], a[3]);
-                if nfds > MAX_IOV_COUNT {
-                    return SysResult::Value(errno(LINUX_EINVAL));
-                }
                 if sigmask != 0 {
                     // Setting the mask atomically with the wait needs a primitive Darwin lacks.
                     self.warn_once(nr, "ppoll: the signal mask argument is ignored");
                 }
-                let mut guest_fds = Vec::with_capacity(nfds as usize);
-                let mut host_fds = Vec::with_capacity(nfds as usize);
-                for i in 0..nfds {
-                    // Checked: `fds` is the guest's, and an array near the top would wrap.
-                    let Some(at) = fds.checked_add(i * POLLFD_SIZE as u64) else {
-                        return SysResult::Value(errno(LINUX_EFAULT));
-                    };
-                    let Ok(raw) = mem.bytes(at, POLLFD_SIZE) else {
-                        return SysResult::Value(errno(LINUX_EFAULT));
-                    };
-                    let guest = i32::from_ne_bytes(
-                        raw[POLLFD_FD..POLLFD_FD + 4].try_into().unwrap(),
-                    );
-                    guest_fds.push(guest);
-                    host_fds.push(sys::DarwinPollFd {
-                        // A guest number with no host descriptor stays `-1`, which `poll` skips;
-                        // `perform` turns it into `POLLNVAL`.
-                        fd: self.host_fd(guest as u64).unwrap_or(-1),
-                        events: i16::from_ne_bytes(
-                            raw[POLLFD_EVENTS..POLLFD_EVENTS + 2].try_into().unwrap(),
-                        ),
-                        revents: 0,
-                    });
-                }
+                // A null timeout pointer means "wait forever"; a zero `timespec` is "check once".
                 let timeout_ms = if timeout == 0 {
                     -1
                 } else {
@@ -2922,12 +2967,7 @@ impl Process {
                     let ms = d.as_millis().max(1);
                     ms.min(i32::MAX as u128) as i32
                 };
-                SysResult::Blocking(BlockingOp::Ppoll {
-                    buf: fds,
-                    guest_fds,
-                    host_fds,
-                    timeout_ms,
-                })
+                self.translate_poll(mem, nr, fds, nfds, timeout_ms)
             }
             // ---- time ----
             LINUX_SYS_WAIT4 => {
