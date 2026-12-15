@@ -35,6 +35,12 @@ pub(crate) trait Engine {
 
 /// Translate one syscall and do whatever it needs. No lock is held across a blocking host call.
 pub(crate) fn drive<E: Engine>(engine: &mut E, nr: u64, a: [u64; 6]) -> Resume {
+    // Host-mapped backends skip the bounce buffer: `write`/`pwrite64` on a host fd read the
+    // guest's memory directly, and `perform_io` does the same for `read`/`pread64`.
+    let host_mapped = engine.with_mem(|mem| mem.host_mapped());
+    if let Some(r) = zero_copy_write(nr, a, host_mapped) {
+        return r;
+    }
     loop {
         // Bound first: a temporary in a `match` scrutinee lives for the whole match, which would hold
         // the lock across the `Sigreturn` arm.
@@ -45,7 +51,7 @@ pub(crate) fn drive<E: Engine>(engine: &mut E, nr: u64, a: [u64; 6]) -> Resume {
             // The borrow from `translate` is gone and `perform` runs without it: a blocking
             // op must not hold guest memory, or no other guest thread can make progress.
             SysResult::Blocking(mut op) => {
-                let out = op.perform();
+                let out = op.perform_io(host_mapped);
                 // A Stack-mode layer call (resolve/stat/readlink/exec-image) stages its result
                 // instead of answering: re-enter `translate`, which consumes the stage. The
                 // layer work itself ran in `perform`, with no lock held.

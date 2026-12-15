@@ -1,0 +1,60 @@
+; The r12-perf fast paths, pinned by their observable behavior (no timing assertions):
+;  1. the pure-Value syscalls answered inline in the trap handler return the same values
+;     `translate` produced, and touch nothing but x0 (register preservation);
+;  2. zero-copy read/write on the host-mapped backend round-trips a file correctly.
+;
+; The guest source is written one printf per line because lit parses each RUN line as
+; its own shell command, so a heredoc body would be parsed too — and C is full of `;`.
+;
+; RUN: mkdir -p %t.d
+; RUN: printf '%%s\n' '#include "guest.h"' > %t.d/perf.c
+; RUN: printf '%%s\n' '#define O_RDWR 2' >> %t.d/perf.c
+; RUN: printf '%%s\n' '#define O_CREAT 0x40' >> %t.d/perf.c
+; RUN: printf '%%s\n' '#define O_TRUNC 0x200' >> %t.d/perf.c
+; RUN: printf '%%s\n' 'static i64 strlen_(const char *s) { i64 n = 0; while (s[n]) n++; return n; }' >> %t.d/perf.c
+; RUN: printf '%%s\n' 'static void puts_(const char *s) { sys3(SYS_WRITE, 1, (i64)s, strlen_(s)); }' >> %t.d/perf.c
+; RUN: printf '%%s\n' 'static char iobuf[4096];' >> %t.d/perf.c
+; RUN: printf '%%s\n' 'static char check[4096];' >> %t.d/perf.c
+; RUN: printf '%%s\n' '/* One whitelisted syscall with sentinels in x1/x2/x9: the inline answer must come' >> %t.d/perf.c
+; RUN: printf '%%s\n' '   back in x0 and leave every other register alone. */' >> %t.d/perf.c
+; RUN: printf '%%s\n' 'static i64 svc0_preserving(u64 nr, u64 *ok) {' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    register u64 x8 __asm__("x8") = nr;' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    register u64 x0 __asm__("x0");' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    register u64 x1 __asm__("x1") = 0x1111111111111111ull;' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    register u64 x2 __asm__("x2") = 0x2222222222222222ull;' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    register u64 x9 __asm__("x9") = 0x9999999999999999ull;' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x9) : "memory");' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    *ok = x1 == 0x1111111111111111ull && x2 == 0x2222222222222222ull' >> %t.d/perf.c
+; RUN: printf '%%s\n' '        && x9 == 0x9999999999999999ull;' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    return x0;' >> %t.d/perf.c
+; RUN: printf '%%s\n' '}' >> %t.d/perf.c
+; RUN: printf '%%s\n' 'int guest_main(u64 *stack) {' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    u64 argc = stack[0];' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    char **argv = (char **)&stack[1];' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    const char *path = argc >= 2 ? argv[1] : "/tmp/cold-perf-io.bin";' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    u64 ok;' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    i64 pid = svc0_preserving(SYS_GETPID, &ok);' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    i64 tid = svc0_preserving(SYS_GETTID, &ok);' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    if (pid <= 0 || pid != tid || !ok) { puts_("bad identity\n"); exit_group(1); }' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    if (sys0(SYS_GETUID) != sys0(SYS_GETEUID)) { puts_("bad uid\n"); exit_group(1); }' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    if (sys0(SYS_GETGID) != sys0(SYS_GETEGID)) { puts_("bad gid\n"); exit_group(1); }' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    if (sys2(SYS_GETGROUPS, 0, 0) != 0) { puts_("bad groups\n"); exit_group(1); }' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    if (sys0(SYS_SCHED_YIELD) != 0) { puts_("bad yield\n"); exit_group(1); }' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    if (sys1(SYS_MEMBARRIER, 0) != 0) { puts_("bad membarrier\n"); exit_group(1); }' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    for (int i = 0; i < 4096; i++) iobuf[i] = (char)(i * 31 + 7);' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    i64 fd = sys4(SYS_OPENAT, AT_FDCWD, (i64)path, O_RDWR | O_CREAT | O_TRUNC, 0600);' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    if (fd < 0) { puts_("bad open\n"); exit_group(1); }' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    if (sys3(SYS_WRITE, fd, (i64)iobuf, 4096) != 4096) { puts_("bad write\n"); exit_group(1); }' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    sys3(SYS_LSEEK, fd, 0, 0);' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    if (sys3(SYS_READ, fd, (i64)check, 4096) != 4096) { puts_("bad read\n"); exit_group(1); }' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    for (int i = 0; i < 4096; i++)' >> %t.d/perf.c
+; RUN: printf '%%s\n' '        if (check[i] != (char)(i * 31 + 7)) { puts_("bad data\n"); exit_group(1); }' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    sys1(SYS_CLOSE, fd);' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    puts_("perf ok\n");' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    exit_group(0);' >> %t.d/perf.c
+; RUN: printf '%%s\n' '    return 0;' >> %t.d/perf.c
+; RUN: printf '%%s\n' '}' >> %t.d/perf.c
+; RUN: %clang --target=aarch64-linux-gnu -nostdlib -ffreestanding -fno-stack-protector -fno-asynchronous-unwind-tables -O1 -I %examples/guest -c %t.d/perf.c -o %t.d/perf.o
+; RUN: %cold link --arch aarch64 -o %t.d/perf.elf %t.d/perf.o %fixtures/shims.o
+; RUN: %coldok run %t.d/perf.elf %t.d/io.bin 2>&1 | %FileCheck %s
+; CHECK: perf ok

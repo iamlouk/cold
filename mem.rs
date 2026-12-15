@@ -141,6 +141,13 @@ pub trait Mem: MemAccess + MemMap {
     fn madvise(&self, addr: u64, len: usize, advice: i32) -> Result<(), i32> {
         sys::madvise_range(addr, len, advice)
     }
+
+    /// Whether this backend's guest memory *is* host memory. When true, a host `read`/`write`
+    /// can target the guest's buffer directly (pinned by [`HostMem::with_pinned`]); the
+    /// interpreter's flat array is a separate allocation, so it keeps the bounce path.
+    fn host_mapped(&self) -> bool {
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -310,7 +317,9 @@ fn map_fixed(addr: u64, len: u64, prot: u64, host_flags: i32, page: u64) -> Resu
     Ok(addr)
 }
 
-fn mapped_range_ok(addr: u64, len: u64) -> bool {
+/// [`mapped_range_ok`], against a registry borrow the caller already holds, so a pinned
+/// access can validate without re-taking the lock.
+fn mapped_range_ok_in(maps: &[Mapping], addr: u64, len: u64) -> bool {
     // Linux does not validate the pointer for a zero-length access, and musl's `__stdio_write`
     // passes a `{NULL, 0}` iovec on every flush.
     if len == 0 {
@@ -322,7 +331,6 @@ fn mapped_range_ok(addr: u64, len: u64) -> bool {
     // A run of adjacent entries covers the range too: unmapping the middle of a mapping leaves a
     // head and a tail, and a later `mmap` can fill the hole. The list is sorted and disjoint, so
     // the run starts at the first entry with `end > addr`, not at the head of the list.
-    let maps = mappings();
     let start_at = maps.partition_point(|m| m.end <= addr);
     let mut covered = addr;
     for m in &maps[start_at..] {
@@ -335,6 +343,10 @@ fn mapped_range_ok(addr: u64, len: u64) -> bool {
         }
     }
     covered >= end
+}
+
+fn mapped_range_ok(addr: u64, len: u64) -> bool {
+    mapped_range_ok_in(&mappings(), addr, len)
 }
 
 /// The guest's `PROT_*` bits are the host's, so this is a cast with a name.
@@ -546,7 +558,56 @@ impl MemAccess for HostMem {
     }
 }
 
-impl Mem for HostMem {}
+impl HostMem {
+    /// Run `f` with `addr..addr+len` as a host slice, pinned against a concurrent guest
+    /// `munmap`/`mmap`: the registry's read guard is held for the whole call, and those take
+    /// the write guard, so the pages cannot be taken back (or reused) mid-call. `None` when
+    /// the range is not guest memory.
+    pub(crate) fn with_pinned<R>(
+        &self,
+        addr: u64,
+        len: usize,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
+        // As `bytes`: a zero-length access needs no mapping and must not build a null slice.
+        if len == 0 {
+            return Some(f(&[]));
+        }
+        let maps = mappings();
+        if !mapped_range_ok_in(&maps, addr, len as u64) {
+            return None;
+        }
+        // SAFETY: the guard pins the mapping the range was found in, so the pages stay
+        // mapped for the duration of `f`.
+        let src = unsafe { std::slice::from_raw_parts(addr as *const u8, len) };
+        Some(f(src))
+    }
+
+    /// [`HostMem::with_pinned`], mutably, for a host `read` straight into the guest's buffer.
+    pub(crate) fn with_pinned_mut<R>(
+        &self,
+        addr: u64,
+        len: usize,
+        f: impl FnOnce(&mut [u8]) -> R,
+    ) -> Option<R> {
+        if len == 0 {
+            return Some(f(&mut []));
+        }
+        let maps = mappings();
+        if !mapped_range_ok_in(&maps, addr, len as u64) {
+            return None;
+        }
+        // SAFETY: as `with_pinned`; as `bytes_mut`, the loader is the only writer.
+        let dst = unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, len) };
+        Some(f(dst))
+    }
+}
+
+impl Mem for HostMem {
+    fn host_mapped(&self) -> bool {
+        true
+    }
+}
 
 /// Say that a `MAP_FIXED` request was not honoured for part of its range. Async-signal-safe.
 fn warn_partial_fixed(addr: u64, len: u64) {
