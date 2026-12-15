@@ -275,7 +275,9 @@ pub(crate) const LINUX_F_DUPFD_CLOEXEC: u64 = 1030;
 
 // Linux aarch64 `ioctl` requests. asm-generic spells these as literals, so aarch64 and riscv64 share them.
 pub(crate) const LINUX_TCGETS: u64 = 0x5401;
-pub(crate) const LINUX_TCGETS2: u64 = 0x802A;
+/// `_IOR('T', 0x2A, struct termios2)`: direction, the 44-byte size and the 'T' type are all
+/// part of the request, not just the number.
+pub(crate) const LINUX_TCGETS2: u64 = 0x802C_542A;
 pub(crate) const LINUX_TIOCGWINSZ: u64 = 0x5413;
 pub(crate) const LINUX_FIONREAD: u64 = 0x541B;
 pub(crate) const LINUX_FIONBIO: u64 = 0x5421;

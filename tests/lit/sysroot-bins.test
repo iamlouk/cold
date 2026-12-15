@@ -16,6 +16,10 @@
 ;    carries AT_MINSIGSTKSZ and _rtld_global_ro has dl_auxv/dl_minsigstacksize
 ;    (r11-e10: its -es surface — edit+write, multi -c prints, search, --version,
 ;    nonexistent/new files — is pinned below, natively and under hvf).
+;  * under a real pty (`script -q /dev/null`), a dynamic glibc guest survives the
+;    successful TCGETS on fd 1 (r11-ptybug: cold writes the kernel's 36-byte
+;    struct termios, not glibc's 60-byte userspace one — the overrun clobbered
+;    the caller's saved x30 and SIGSEGV'd).
 ;  * under hvf, wc/cat/ls/grep/sed/sort/tar/vim.tiny run to completion: the VM runs
 ;    the ifunc resolvers (glibc's memcpy/memmove/strlen/memset JUMP_SLOTs) on the
 ;    vCPU before the entry stub, so no GOT slot keeps its link-time lazy-stub value.
@@ -83,6 +87,18 @@
 ; LSTRACE: [svc] brk ioctl(0x1, 0x5401
 ; LSTRACE: [svc] brk statx({{.*}}, 0x800
 ; LSTRACE-NOT: warning: statx: no Darwin equivalent, returning ENOSYS
+
+; ---- under a real pty (r11-ptybug): a successful TCGETS must not corrupt the guest ----
+; Under `script`'s pty fd 1 is a terminal, so the TCGETS these dynamic glibc guests
+; issue succeeds and cold translates the host termios into the kernel's 36-byte
+; struct termios. Writing glibc's 60-byte userspace layout instead overran the
+; caller's stack buffer and clobbered its saved x30 — SIGSEGV (exit 139) right
+; after the ioctl. (The pty turns \n into \r\n, hence no end-of-line anchors.)
+; RUN: script -q /dev/null %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --verbose 1 %t.root/usr/bin/echo hi 2>&1 | %FileCheck %s --check-prefix=PTYECHO
+; PTYECHO: {{^}}hi
+; PTYECHO: guest exit code: 0
+; RUN: script -q /dev/null %coldok run --sysroot %t.root --fs-mode chroot --fs-root %t.root --clear-env --env TERM=dumb --verbose 1 %t.root/usr/bin/vim.tiny -es -c q! 2>&1 | %FileCheck %s --check-prefix=PTYVIM
+; PTYVIM: guest exit code: 0
 
 ; ---- the rest of the 19, all running to completion on the native backend ----
 
