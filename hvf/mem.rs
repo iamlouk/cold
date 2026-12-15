@@ -398,8 +398,17 @@ impl MemMap for HvfMem {
     }
 
     fn alloc_code(&mut self, len: usize) -> Result<u64, String> {
-        // No W^X dance: stage-2 permissions are cold's to set, so code is just memory.
-        self.alloc(len)
+        // No W^X dance: stage-2 permissions are cold's to set, so code is just memory —
+        // but it still counts as cold-managed code memory for `is_code`, which is what
+        // lets a guest re-map/mprotect a segment of it executable later.
+        let ipa = self.alloc(len)?;
+        crate::mem::register_code(ipa, len as u64)?;
+        Ok(ipa)
+    }
+
+    fn is_code(&self, addr: u64, len: u64) -> bool {
+        addr.checked_add(len)
+            .is_some_and(|end| crate::mem::any_code(addr, end))
     }
 
     fn reserve(&mut self, addr: u64, len: usize) -> Result<u64, String> {
@@ -476,13 +485,28 @@ impl MemMap for HvfMem {
             return Err(format!("munmap({addr:#x}, {len:#x}) wraps"));
         };
         self.unregister_guest_range(addr, end);
-        let len = round_up(len as u64, self.page());
-        if self.live {
-            // Like the native `munmap` of a hole: not an error, so the host failure is
-            // ignored; the registry and the region table are updated either way.
-            let _ = vm_unmap(addr, len as usize);
+        crate::mem::unregister_code(addr, end);
+        // Only host pages the request fully covers are taken back, as on the native
+        // backend: a partially covered one may hold a neighbouring guest mapping, and
+        // punching the whole host page would destroy it (and make `locate` deny it).
+        let page = self.page();
+        let (start, stop) = self.page_range(addr, len as u64);
+        let mut p = start;
+        while p < stop {
+            let whole = p >= addr && p + page <= end;
+            let shared = !whole
+                && (self.any_mapped(p, addr.max(p))
+                    || self.any_mapped(end.min(p + page), p + page));
+            if !shared {
+                if self.live {
+                    // Like the native `munmap` of a hole: not an error, so the host
+                    // failure is ignored; the region table is updated either way.
+                    let _ = vm_unmap(p, page as usize);
+                }
+                self.punch(p, p + page);
+            }
+            p += page;
         }
-        self.punch(addr, addr + len);
         Ok(())
     }
 
@@ -538,53 +562,73 @@ impl MemMap for HvfMem {
     }
 
     fn protect_guest(&mut self, addr: u64, len: usize, prot: u64) -> Result<(), String> {
+        let Some(req_end) = addr.checked_add(len as u64) else {
+            return Err(format!("mprotect({addr:#x}, {len:#x}) wraps"));
+        };
+        // Host page by host page, with the same rule as the native backend and `map_guest`:
+        // a partially covered page is left alone when the uncovered part belongs to a mapping
+        // and the request would strip all write/exec from the page (granting is always safe).
         let (start, end) = self.page_range(addr, len as u64);
-        if self.live {
-            vm_protect(start, (end - start) as usize, memory_flags(prot)).map_err(|e| {
-                format!("hv_vm_protect({start:#x}, {:#x}) failed: {e}", end - start)
-            })?;
-        }
-        // Split every overlapped region so only the covered pages change prot: an image is
-        // one region spanning all its segments, and sealing the text segment must not make
-        // the data segment read-only at stage 2.
-        let mut kept = Vec::with_capacity(self.regions.len() + 2);
-        for r in std::mem::take(&mut self.regions) {
-            if r.ipa + r.len <= start || r.ipa >= end {
-                kept.push(r);
+        let page = self.page();
+        let deperms = prot & (PROT_WRITE | PROT_EXEC) == 0;
+        let mut p = start;
+        while p < end {
+            let whole = p >= addr && p + page <= req_end;
+            if !whole
+                && deperms
+                && (self.any_mapped(p, addr.max(p))
+                    || self.any_mapped(req_end.min(p + page), p + page))
+            {
+                p += page;
                 continue;
             }
-            let mid_start = r.ipa.max(start);
-            let mid_end = (r.ipa + r.len).min(end);
-            if r.ipa < mid_start {
+            if self.live {
+                vm_protect(p, page as usize, memory_flags(prot))
+                    .map_err(|e| format!("hv_vm_protect({p:#x}, {page:#x}) failed: {e}"))?;
+            }
+            // Split every overlapped region so only this page changes prot: an image is
+            // one region spanning all its segments, and sealing the text segment must not
+            // make the data segment read-only at stage 2.
+            let mut kept = Vec::with_capacity(self.regions.len() + 2);
+            for r in std::mem::take(&mut self.regions) {
+                if r.ipa + r.len <= p || r.ipa >= p + page {
+                    kept.push(r);
+                    continue;
+                }
+                let mid_start = r.ipa.max(p);
+                let mid_end = (r.ipa + r.len).min(p + page);
+                if r.ipa < mid_start {
+                    kept.push(Region {
+                        ipa: r.ipa,
+                        host: r.host,
+                        len: mid_start - r.ipa,
+                        prot: r.prot,
+                        file_backed: r.file_backed,
+                    });
+                }
                 kept.push(Region {
-                    ipa: r.ipa,
-                    host: r.host,
-                    len: mid_start - r.ipa,
-                    prot: r.prot,
+                    ipa: mid_start,
+                    // SAFETY: `mid_start` is inside the allocation this region owns.
+                    host: unsafe { r.host.add((mid_start - r.ipa) as usize) },
+                    len: mid_end - mid_start,
+                    prot,
                     file_backed: r.file_backed,
                 });
+                if r.ipa + r.len > mid_end {
+                    kept.push(Region {
+                        ipa: mid_end,
+                        // SAFETY: as above.
+                        host: unsafe { r.host.add((mid_end - r.ipa) as usize) },
+                        len: r.ipa + r.len - mid_end,
+                        prot: r.prot,
+                        file_backed: r.file_backed,
+                    });
+                }
             }
-            kept.push(Region {
-                ipa: mid_start,
-                // SAFETY: `mid_start` is inside the allocation this region owns.
-                host: unsafe { r.host.add((mid_start - r.ipa) as usize) },
-                len: mid_end - mid_start,
-                prot,
-                file_backed: r.file_backed,
-            });
-            if r.ipa + r.len > mid_end {
-                kept.push(Region {
-                    ipa: mid_end,
-                    // SAFETY: as above.
-                    host: unsafe { r.host.add((mid_end - r.ipa) as usize) },
-                    len: r.ipa + r.len - mid_end,
-                    prot: r.prot,
-                    file_backed: r.file_backed,
-                });
-            }
+            kept.sort_unstable_by_key(|r| r.ipa);
+            self.regions = kept;
+            p += page;
         }
-        kept.sort_unstable_by_key(|r| r.ipa);
-        self.regions = kept;
         Ok(())
     }
 }
@@ -663,6 +707,9 @@ impl MemMap for HvfMemGuard<'_> {
     fn seal_exec(&mut self, addr: u64, len: u64) -> Result<(), String> {
         (**self).seal_exec(addr, len)
     }
+    fn is_code(&self, addr: u64, len: u64) -> bool {
+        (**self).is_code(addr, len)
+    }
     fn map_guest(&mut self, addr: u64, len: usize, prot: u64, flags: u64) -> Result<u64, String> {
         (**self).map_guest(addr, len, prot, flags)
     }
@@ -701,7 +748,7 @@ impl Mem for HvfMem {
 }
 
 fn round_up(v: u64, page: u64) -> u64 {
-    v.saturating_add(page - 1) & !(page - 1)
+    crate::elf::checked_align_up(v, page).unwrap_or(!(page - 1))
 }
 
 #[cfg(test)]

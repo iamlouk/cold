@@ -14,15 +14,15 @@
 //
 // `mprotect` is where the two page sizes meet. The guest's page is 4 KiB and
 // this host's is 16 KiB, and Darwin's `mprotect` refuses a range that is not a
-// whole number of host pages starting on one. A guest that protects a single
-// 4 KiB page — which is exactly what a libc does for a thread's guard page —
-// would get `EINVAL` from a pass-through. cold rounds out to host pages, so the
-// sub-host-page range below has to succeed.
+// whole number of host pages starting on one, so cold works host page by host
+// page. A guest that protects a single 4 KiB page — which is exactly what a
+// libc does for a thread's guard page — would get `EINVAL` from a pass-through.
 //
 // The length is rounded up to whole guest pages first, which is Linux's own
-// order, so the range cold compares against the host's is the range Linux would
-// have protected. That is what decides whether the round-out is announced: a
-// 16383-byte range at a host-page boundary is exactly one host page and must not
+// order. A 16383-byte range at a host-page boundary is exactly one host page,
+// so nothing is shared and it must not be announced: a partially covered host
+// page is only skipped (and warned about) when the request would strip all
+// write/exec from a neighbouring mapping.
 // warn. A zero length is a no-op and a wrapping one is `ENOMEM`, both as Linux
 // has them.
 #include "guest.h"
@@ -130,13 +130,13 @@ int guest_main(u64 *stack) {
     }
 
     // `mprotect` on one 4 KiB page that is not on a 16 KiB boundary. The host
-    // page is the smallest unit it will protect, so cold rounds the range out;
-    // forwarding it unchanged is `EINVAL` from Darwin and this is the check that
-    // notices. `page` itself is host-page-aligned, so `page + 4096` is the
-    // smallest misaligned-but-valid range there is. Rounding out means guest
-    // pages the guest did not name take the protection too, which is a real
-    // difference from Linux, so cold warns about it — the test asserts the
-    // warning, and this is the call that produces it.
+    // page is the smallest unit it will protect, so cold works page by page;
+    // forwarding the range unchanged is `EINVAL` from Darwin and this is the
+    // check that notices. `page` itself is host-page-aligned, so `page + 4096`
+    // is the smallest misaligned-but-valid range there is. A de-permissioning
+    // request (no W, no X) on a partially covered host page is refused for that
+    // page — the neighbour keeps its permissions — and warns once; this call
+    // produces the warning the test asserts.
     char *half = (char *)page + 4096;
     if (sys3(SYS_MPROTECT, half, 4096, PROT_READ) != 0) {
         fail("mprotect read\n", 9);

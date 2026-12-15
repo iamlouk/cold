@@ -10,6 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -754,8 +755,6 @@ pub(crate) struct Process {
     main_handle: HostThread,
     /// Set by `exit_group`, which ends the process rather than one thread.
     exit_group: bool,
-    /// Set by `exit_group` so every other thread ends at its next trap.
-    exiting: bool,
     /// The stub a new guest thread starts on, allocated on the first `clone`. One serves every thread.
     thread_stub: u64,
     /// The page holding cold's own implementations of guest symbols, or 0. See [`NATIVE_SYMBOLS`].
@@ -1275,6 +1274,35 @@ pub(crate) enum LayerOp {
     Chdir {
         path: Vec<u8>,
     },
+    /// `mknodat`: create the node in the stack's first writable layer.
+    Mknod {
+        path: Vec<u8>,
+        mode: u32,
+        dev: u64,
+    },
+    /// `getxattr` on a resolved path: `size` 0 is the size probe, a smaller buffer is ERANGE.
+    XattrGet {
+        path: Vec<u8>,
+        name: Vec<u8>,
+        buf: u64,
+        size: usize,
+    },
+    XattrList {
+        path: Vec<u8>,
+        buf: u64,
+        size: usize,
+    },
+    /// `setxattr`; `options` are Darwin's, translated in `translate`.
+    XattrSet {
+        path: Vec<u8>,
+        name: Vec<u8>,
+        value: Vec<u8>,
+        options: i32,
+    },
+    XattrRemove {
+        path: Vec<u8>,
+        name: Vec<u8>,
+    },
 }
 
 /// The staged result of one Stack-mode layer call, carried to the next `translate` pass of
@@ -1712,6 +1740,56 @@ impl BlockingOp {
                         Ok(_) => Err(LINUX_ENOTDIR),
                         Err(e) => Err(e),
                     },
+                    LayerOp::Mknod { path, mode, dev } => stack.mknod(path, *mode, *dev),
+                    LayerOp::XattrSet {
+                        path,
+                        name,
+                        value,
+                        options,
+                    } => {
+                        return match stack.setxattr(path, name, value, *options) {
+                            Ok(()) => Outcome::Value(0),
+                            Err(e) => Outcome::Err(errno(e)),
+                        }
+                    }
+                    LayerOp::XattrRemove { path, name } => {
+                        return match stack.removexattr(path, name) {
+                            Ok(()) => Outcome::Value(0),
+                            Err(e) => Outcome::Err(errno(e)),
+                        }
+                    }
+                    LayerOp::XattrGet {
+                        path,
+                        name,
+                        buf,
+                        size,
+                    } => {
+                        let mut out = vec![0u8; (*size).min(XATTR_SIZE_MAX)];
+                        return match stack.getxattr(path, name, &mut out) {
+                            // A zero guest size is the probe: return the needed length.
+                            Ok(n) if *size == 0 => Outcome::Value(n as u64),
+                            Ok(n) if n > *size => Outcome::Err(errno(LINUX_ERANGE)),
+                            Ok(n) => Outcome::Copy {
+                                buf: *buf,
+                                data: out[..n].to_vec(),
+                                value: n as u64,
+                            },
+                            Err(e) => Outcome::Err(errno(e)),
+                        };
+                    }
+                    LayerOp::XattrList { path, buf, size } => {
+                        let mut out = vec![0u8; (*size).min(XATTR_SIZE_MAX)];
+                        return match stack.listxattr(path, &mut out) {
+                            Ok(n) if *size == 0 => Outcome::Value(n as u64),
+                            Ok(n) if n > *size => Outcome::Err(errno(LINUX_ERANGE)),
+                            Ok(n) => Outcome::Copy {
+                                buf: *buf,
+                                data: out[..n].to_vec(),
+                                value: n as u64,
+                            },
+                            Err(e) => Outcome::Err(errno(e)),
+                        };
+                    }
                 };
                 match r {
                     Ok(()) => Outcome::Value(0),
@@ -1897,9 +1975,9 @@ impl BlockingOp {
 
 /// `write`/`pwrite64` on a host fd, answered without copying the guest's buffer out first:
 /// the host call reads the guest memory directly, pinned by [`HostMem::with_pinned`] so a
-/// concurrent `munmap` cannot take the pages mid-call (r10 perf report #3). Only for
-/// host-mapped backends and host fds. `None` when `nr` is neither of these or the fd is not a
-/// host fd — a layer fd keeps the bounce path — and the caller falls through to `translate`.
+/// concurrent `munmap` cannot take the pages mid-call. Only for host-mapped backends and
+/// host fds. `None` when `nr` is neither of these or the fd is not a host fd — a layer fd
+/// keeps the bounce path — and the caller falls through to `translate`.
 pub(crate) fn zero_copy_write(nr: u64, a: [u64; 6], host_mapped: bool) -> Option<Resume> {
     if !host_mapped || !matches!(nr, LINUX_SYS_WRITE | LINUX_SYS_PWRITE64) {
         return None;
@@ -1907,14 +1985,6 @@ pub(crate) fn zero_copy_write(nr: u64, a: [u64; 6], host_mapped: bool) -> Option
     let (fd, buf, count, off) = (a[0], a[1], a[2], a[3]);
     let host = {
         let mut rt = runtime();
-        // `translate`'s first act: once `exit_group` ran, a worker thread dies at its next
-        // trap rather than making the call. If the thread-local is borrowed, let
-        // `translate` make the call instead.
-        match try_with_thread(|thread| thread.is_main()) {
-            Some(is_main) if rt.exiting && !is_main => return Some(Resume::Exit(0)),
-            Some(_) => {}
-            None => return None,
-        }
         match rt.fd_entry(fd) {
             // A layer fd has no host descriptor to write to.
             Some(Fd::Layer { .. }) => return None,
@@ -2109,6 +2179,20 @@ pub(crate) fn commit(out: Outcome, mem: &mut dyn Mem) -> u64 {
 /// The loader's state while the guest runs, created empty on first use.
 pub(crate) static RUNTIME: OnceLock<Mutex<Process>> = OnceLock::new();
 
+/// Set by `exit_group`: the whole process is ending, so every other thread dies at its next
+/// trap — including a trap answered inline, which is why this is checked in `trap_handler`
+/// and not only in `translate`. Process-global rather than a `Process` field so there is one
+/// source of truth, readable from the signal handler where the runtime lock cannot be taken.
+static EXITING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn exiting() -> bool {
+    EXITING.load(Ordering::Acquire)
+}
+
+pub(crate) fn set_exiting() {
+    EXITING.store(true, Ordering::Release);
+}
+
 /// The runtime, created empty on first use. It has to exist before the guest starts:
 /// `apply_irelative` runs ifunc resolvers, which are guest code and may syscall.
 ///
@@ -2294,13 +2378,9 @@ pub(crate) fn run_guest(
     Ok((code, rtld.slots))
 }
 
-/// Run a loaded guest under HVF. This mirrors [`run_guest`] minus the trap machinery: the
-/// entry stub is guest code the vCPU starts at, not a host function, and there is no SIGTRAP
-/// handler to install.
-///
-/// The `dlfcn` hook is installed like the native path's, but its `brk` stubs arrive as
-/// EC_BRK_LOWER exits the vCPU loop dispatches, and the guest code they defer runs on
-/// the vCPU rather than on the host.
+/// Run a loaded guest under HVF: like [`run_guest`] minus the trap machinery (the vCPU starts
+/// at guest code; `dlfcn` `brk` stubs arrive as EC_BRK_LOWER exits and deferred guest code
+/// runs on the vCPU).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn run_guest_hvf(
     mut rt: Process,
@@ -2634,16 +2714,11 @@ pub(crate) fn decode_trap(imm: u16) -> Trap {
     }
 }
 
-/// SIGTRAP handler: every `svc #0` in the guest was rewritten to `brk #BRK_SYSCALL`, so this is
-/// where Linux syscalls get emulated.
-///
-/// The immediate in the instruction at the trap pc distinguishes our syscall traps from a guest's
-/// own `brk` (musl's `a_crash()` is literally `brk #0`), so a crash is reported as a crash.
-///
-/// None of the branches is async-signal-safe in the strict sense, which is sound only because guest
-/// code runs from the entry stub, `apply_irelative` and `run_pending`, none inside `malloc`.
-///
-/// `pthread_create` is not safe here, which is why `clone` leaves the handler first.
+/// SIGTRAP handler: every guest `svc #0` was rewritten to `brk #BRK_SYSCALL`, so this is where
+/// syscalls are emulated; the immediate distinguishes them from a guest's own `brk`. Not
+/// strictly async-signal-safe, which is sound only because guest code runs from the entry
+/// stub, `apply_irelative` and `run_pending` — never inside `malloc` — and `clone` leaves
+/// the handler first because `pthread_create` is not safe here.
 pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_void) {
     let pc = sys::uc_get(uc, sys::ucontext::UC_PC);
     let imm = insn_at(pc).and_then(aarch64::brk_imm);
@@ -2679,9 +2754,12 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
             with_thread(|thread| install_start_regs(thread, uc));
         }
         Some(Trap::Syscall) => {
-            // A syscall. The pure-`Value` ones are answered inline, like the Dlfcn/TpRead
-            // arms; everything else is translated in ordinary context, on a cold stack,
-            // so `fork` and `pthread_create` are legal there.
+            // A syscall. Pure-`Value` ones are answered inline; the rest are translated in
+            // ordinary context, so `fork`/`pthread_create` are legal there. If `exit_group`
+            // ran on another thread, this worker dies here even for an inline-answered one.
+            if exiting() && try_with_thread(|thread| !thread.is_main()).unwrap_or(false) {
+                sys::jump_out(0);
+            }
             let mut regs = UcontextRegs::new(uc);
             let nr = regs.nr();
             let a = regs.args();
@@ -2718,15 +2796,13 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
     deliver_or_die(uc);
 }
 
-/// The syscalls [`trap_handler`] answers inline, without the trampoline round trip (r10 perf
-/// report #1: native getpid 3.2 µs through the signal round trip vs ~1.6 µs inline).
+/// The syscalls [`trap_handler`] answers inline, without the trampoline round trip (measured:
+/// native getpid 3.2 µs through the signal round trip vs ~1.6 µs inline).
 ///
 /// Every entry must stay lock-free, allocation-free, non-blocking, and free of guest-memory
-/// writes and of any side effect another thread could observe: only x0 and pc in the kernel's
-/// trap frame change, so the answer is atomic as far as the guest is concerned. Anything else
-/// keeps the trampoline. Deliberately absent: `clock_gettime`/`gettimeofday` (they write a
-/// guest buffer a concurrent `munmap` could take), `futex` (the waiter table needs the runtime
-/// lock and wakes other threads), `umask`/`brk` (they mutate shared state).
+/// writes and observable side effects: only x0 and pc in the trap frame change. Deliberately
+/// absent: `clock_gettime`/`gettimeofday` (guest buffer a `munmap` could take), `futex`
+/// (needs the runtime lock), `umask`/`brk` (mutate shared state).
 fn inline_value_syscall(nr: u64, a: [u64; 6]) -> Option<u64> {
     let v = match nr {
         // The host's identity, which is the guest's: process-wide constants, each a raw
@@ -2835,7 +2911,6 @@ impl Process {
             threads: HashMap::new(),
             main_handle: sys::current_host_thread(),
             exit_group: false,
-            exiting: false,
             thread_stub: 0,
             native_base: 0,
             futex: FutexTable::default(),

@@ -1,13 +1,7 @@
-//! The HVF backend: the loaded ELF runs at guest EL0 inside a cold-managed VM.
-//!
-//! There is no Linux kernel and no guest OS. A guest `svc` is taken to EL1, whose vector
-//! page cold fills with `hvc #0`, so the syscall reaches cold as an HVC64 exit. That
-//! removes the whole in-process trap machinery: no `svc` patching, no `tpidr_el0`
-//! patching, no SIGTRAP handler, and x18 survives because it is vCPU state.
-//!
-//! The VM (`hv_vm_create`) is process-global; every guest thread is one host thread
-//! owning one vCPU, so guest memory lives in the global [`HVF_MEM`] behind a mutex and
-//! the vector/trampoline/page-table addresses in [`HVF_START`].
+//! The HVF backend: the guest runs at EL0 in a cold-managed VM. A guest `svc` traps to EL1,
+//! whose vector page cold fills with `hvc #0`, so syscalls arrive as HVC64 exits — no `svc`
+//! patching, no SIGTRAP handler, and x18 survives because it is vCPU state. The VM is
+//! process-global; each guest thread owns one vCPU, and guest memory lives in [`HVF_MEM`].
 
 mod api;
 mod mem;
@@ -856,20 +850,11 @@ pub(crate) fn run_child(start_regs: u64, tls: Option<u64>) -> Result<i32, String
     code
 }
 
-// ---------------------------------------------------------------------------
-// HACK: post-fork os_log repair.
-//
-// `hv_vcpu_create` calls `os_log_create`, and libsystem_trace caches that in a hash table.
-// In a process forked after HVF used os_log, a bucket can hold a node whose key string page
-// was already unmapped in the parent at fork time, so the child's first `hv_vcpu_create`
-// dies in `_os_log_find` reading that key (verified with vm_region_64; the registry cannot
-// be cleaned up before fork — even the parent's own `os_log_release` on the key segfaults).
-// The handler below skips exactly that node. Recognition is cheap and conservative: the
-// faulting instruction must be exactly `ldrh w9, [x8, #2]` inside libsystem_trace (image
-// base cached at install time; resume targets are pc-relative, no function offsets). If
-// Apple's codegen changes the instruction the handler simply does not fire — never worse
-// than the status quo.
-// ---------------------------------------------------------------------------
+// HACK: post-fork os_log repair. `hv_vcpu_create` calls `os_log_create`; in a forked
+// process libsystem_trace's cache can hold a key whose page was unmapped at fork time, so
+// the child's first `hv_vcpu_create` faults in `_os_log_find`. The handler skips exactly
+// that node — recognized by the faulting instruction being `ldrh w9, [x8, #2]` inside
+// libsystem_trace — and simply does not fire if Apple's codegen changes.
 
 /// `ldrh w9, [x8, #2]` — the one instruction that faults on the dangling key.
 const LDRH_W9_X8_2: u32 = 0x7940_0509;

@@ -106,14 +106,9 @@ const DARWIN_CLOCK_THREAD_CPUTIME_ID: i32 = 16;
 const HOST_MONOTONIC: i32 = sys::CLOCK_MONOTONIC;
 const HOST_REALTIME: i32 = sys::CLOCK_REALTIME;
 
-/// Linux's `clockid` numbers are not Darwin's: `CLOCK_MONOTONIC` is 1 on Linux and 6 here. Passing
-/// the guest's number through turns a monotonic deadline into a realtime one, so a timed wait never
-/// expires.
-///
-/// The index is the guest's id, in `asm-generic`'s order. Darwin has no coarse clock, so the
-/// `_COARSE` entries get the precise clock of the same name, and both `CLOCK_BOOTTIME` and
-/// `CLOCK_MONOTONIC` collapse onto Darwin's `CLOCK_MONOTONIC`, which keeps `BOOTTIME >= MONOTONIC`
-/// true. `None` means no host equivalent.
+/// Guest clockid -> Darwin's: `CLOCK_MONOTONIC` is 1 on Linux and 6 here, so a pass-through
+/// would turn a monotonic deadline into a realtime one. `_COARSE` maps to the precise clock;
+/// `None` means no host equivalent.
 const CLOCK_MAP: [Option<i32>; 10] = [
     Some(HOST_REALTIME),                   // CLOCK_REALTIME
     Some(HOST_MONOTONIC),                  // CLOCK_MONOTONIC
@@ -482,13 +477,10 @@ pub(crate) fn guest_timespec(mem: &dyn Mem, addr: u64) -> Result<sys::Timespec, 
     })
 }
 
-/// The Linux syscalls cold does not implement. Two kinds: the ones Darwin has no equivalent for at
-/// all (`epoll`, `eventfd`, sockets, `io_uring`), and the ones whose signature differs enough that
-/// translating them is real work (the `xattr` family, `readv`/`preadv`).
-///
-/// They answer `ENOSYS` with a warning rather than aborting: a guest that probes for one is asking
-/// a question. A number that is neither here nor implemented aborts. Numbers only: the name is
-/// looked up in the kernel table (`syscall_name`), so the two can never disagree.
+/// The Linux syscalls cold does not implement (no Darwin equivalent, or a signature that needs
+/// real translation). They answer `ENOSYS` with a warning — a guest probing one is asking a
+/// question; a number neither here nor implemented aborts. Numbers only, so `syscall_name`
+/// can never disagree.
 pub(crate) const UNSUPPORTED_SYSCALLS: &[u64] = &[
     0,
     1,
@@ -1263,6 +1255,29 @@ pub(crate) fn darwin_dev(major: u32, minor: u32) -> i32 {
         | (minor as u64 & DARWIN_DEV_MINOR_MASK)) as i32
 }
 
+/// `mknod` on a host path at `dirfd`. Linux allows `S_IFREG` as "create a file"; Darwin's
+/// mknod refuses it (EPERM), so that type goes through `openat(O_CREAT|O_EXCL)`, which has
+/// the same EEXIST semantics. FIFO/char/block go to the host's `mknodat` with `dev`
+/// re-encoded (the `S_IF*` bits and 0o777 agree on both systems). Host errno in, Linux
+/// errno out, so layer and non-layer callers share the answer.
+pub(crate) fn mknod_host(dirfd: i32, path: &[u8], mode: u64, dev: u64) -> Result<(), u64> {
+    let ftype = (mode & u64::from(sys::S_IFMT)) as u16;
+    if ftype == sys::S_IFREG {
+        let flags = sys::O_WRONLY | sys::O_CREAT | sys::O_EXCL;
+        let fd = sys::open_at(dirfd, path, flags, (mode & 0o777) as i32).map_err(linux_errno)?;
+        let _ = sys::close_fd(fd);
+        return Ok(());
+    }
+    match ftype {
+        sys::S_IFIFO | sys::S_IFCHR | sys::S_IFBLK => {
+            let dev = darwin_dev(gnu_dev_major(dev), gnu_dev_minor(dev));
+            sys::mknod_at(dirfd, path, mode as u16, dev).map_err(linux_errno)?;
+            Ok(())
+        }
+        _ => Err(LINUX_EINVAL),
+    }
+}
+
 /// What an exec target is, from its first bytes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ImageKind {
@@ -1452,13 +1467,9 @@ impl Process {
         // lock is released, so the exe path is the one thing copied out of it.
         let spec = self.exec.as_ref().expect("checked above");
         let exe = spec.exe.clone();
-        // A real `execve` reports a missing or unexecutable image to the guest, which then carries
-        // on — `sh` prints "not found" and keeps going. Cold re-execs itself instead, so without
-        // this check the whole process would end with a loader error. The new cold is given the
-        // *host* path, which is what `load` reads.
-        // In Stack mode the image is read through the stack, which allocates, so the path is
-        // resolved and spooled to a temp file in `BlockingOp` passes before the `ExecOp` is
-        // built here; the staged temp path arrives as `LayerStage::Image`.
+        // A real `execve` reports a missing image to the guest and carries on; cold re-execs
+        // itself, so without this check a bad image would end the process in a loader error.
+        // Stack mode resolves/spools the image in `BlockingOp` passes (`LayerStage::Image`).
         let image = if self.stack().is_some() {
             match take_layer_stage_if(|s| matches!(s, LayerStage::Image(_))) {
                 Some(LayerStage::Image(img)) => img,
@@ -1949,16 +1960,10 @@ impl Process {
         }
     }
 
-    /// A guest `mmap` with `PROT_EXEC`. A dynamic loader (musl's ld.so on a handoff, or
-    /// `dlopen`) maps shared libraries this way at runtime, after the loader has finished, so
-    /// the blanket refusal would make every `DT_NEEDED` library unloadable. Instead cold maps
-    /// the file into JIT memory, rewrites the trap instructions in its code segments — the
-    /// same patch the loader applies to images — and then seals it executable.
-    ///
-    /// Two shapes reach here: musl's whole-file first pass (`addr == 0`, no `MAP_FIXED`) and
-    /// its per-segment `MAP_FIXED` re-maps over the range the first pass already mapped.
-    /// Anonymous executable memory from scratch stays refused: its traps could never be
-    /// rewritten, because cold is not told when the guest writes code into it.
+    /// A guest `mmap` with `PROT_EXEC`: file-backed mappings of libraries (musl's whole-file
+    /// pass, then per-segment `MAP_FIXED` re-maps) are filled, trap-rewritten and sealed —
+    /// only cold-managed code memory may go executable. Anonymous exec stays refused: cold
+    /// is not told when the guest writes code into it, so its traps could never be rewritten.
     fn mmap_exec(&mut self, mem: &mut dyn Mem, a: MmapArgs) -> SysResult {
         let MmapArgs {
             addr,
@@ -2051,16 +2056,9 @@ impl Process {
         Ok(())
     }
 
-    /// `ioctl`: forward the requests whose argument means the same thing on both systems, and
-    /// refuse the rest. The five below take a plain `int`, a `struct winsize` (four `unsigned
-    /// short`s on both), or nothing at all, so only the request number has to be translated.
-    ///
-    /// `TCGETS`/`TCGETS2` are forwarded read-only, with the host's `struct termios` translated
-    /// into the guest's kernel-layout one (see `linux_termios_bytes`); `TCSETS`/`TCSETSW`/
-    /// `TCSETSF` (and the `*2` spellings) are translated back (see `darwin_termios_from_linux`)
-    /// and applied with the matching `TIOCSETA*`. On a non-terminal the host itself refuses
-    /// with `ENOTTY`, which is passed through. `ENOTTY` is the fallback for the rest, as on
-    /// Linux.
+    /// `ioctl`: forward the requests whose argument means the same on both systems and
+    /// refuse the rest with `ENOTTY`, as on Linux. `TCGETS*` translate the host termios into
+    /// the guest's kernel layout; `TCSETS*` translate back and apply with `TIOCSETA*`.
     pub(crate) fn ioctl(
         &mut self,
         fd: u64,
@@ -2234,11 +2232,51 @@ impl Process {
             return self.xattr_fd(nr, host, name, a, mem);
         }
         if self.stack().is_some() {
-            self.warn_once(
-                nr,
-                "xattr: not supported on a layer stack, returning ENOTSUP",
-            );
-            return SysResult::Value(errno(LINUX_ENOTSUP));
+            // Path-based xattr on a stack: resolved and performed off the handler, like the
+            // other layer mutations. (fd-based variants already returned ENOTSUP above.)
+            return match self.stack_resolve_pass(mem, AT_FDCWD as u64, a[0], !nofollow, 1) {
+                Ok(mut ps) => {
+                    let path = ps.pop().unwrap();
+                    let op = match nr {
+                        LINUX_SYS_GETXATTR | LINUX_SYS_LGETXATTR => {
+                            BlockingOp::LayerOp(LayerOp::XattrGet {
+                                path,
+                                name: name.to_vec(),
+                                buf: a[2],
+                                size: a[3] as usize,
+                            })
+                        }
+                        LINUX_SYS_LISTXATTR | LINUX_SYS_LLISTXATTR => {
+                            BlockingOp::LayerOp(LayerOp::XattrList {
+                                path,
+                                buf: a[1],
+                                size: a[2] as usize,
+                            })
+                        }
+                        LINUX_SYS_SETXATTR | LINUX_SYS_LSETXATTR => {
+                            let size = a[3] as usize;
+                            if size > XATTR_SIZE_MAX {
+                                return SysResult::Value(errno(LINUX_E2BIG));
+                            }
+                            let Ok(v) = mem.bytes(a[2], size) else {
+                                return SysResult::Value(errno(LINUX_EFAULT));
+                            };
+                            BlockingOp::LayerOp(LayerOp::XattrSet {
+                                path,
+                                name: name.to_vec(),
+                                value: v.to_vec(),
+                                options,
+                            })
+                        }
+                        _ => BlockingOp::LayerOp(LayerOp::XattrRemove {
+                            path,
+                            name: name.to_vec(),
+                        }),
+                    };
+                    SysResult::Blocking(op)
+                }
+                Err(r) => r,
+            };
         }
         let mut pbuf = [0u8; PATH_BUF];
         // `l*` does not follow a symlink in the final component.
@@ -2262,16 +2300,9 @@ impl Process {
         match nr {
             LINUX_SYS_GETXATTR | LINUX_SYS_LGETXATTR => {
                 let (value, size) = (a[2], a[3] as usize);
-                let mut buf = vec![0u8; size.min(XATTR_SIZE_MAX)];
-                match sys::getxattr_path(path, name, &mut buf, options) {
-                    Ok(n) => {
-                        if mem.copy_to(value, &buf[..n]).is_err() {
-                            return SysResult::Value(errno(LINUX_EFAULT));
-                        }
-                        SysResult::Value(n as u64)
-                    }
-                    Err(e) => SysResult::Value(guest_errno(e)),
-                }
+                Self::xattr_out(mem, value, size, |buf| {
+                    sys::getxattr_path(path, name, buf, options)
+                })
             }
             LINUX_SYS_SETXATTR | LINUX_SYS_LSETXATTR => {
                 let (value, size) = (a[2], a[3] as usize);
@@ -2288,16 +2319,9 @@ impl Process {
             }
             LINUX_SYS_LISTXATTR | LINUX_SYS_LLISTXATTR => {
                 let (list, size) = (a[1], a[2] as usize);
-                let mut buf = vec![0u8; size.min(XATTR_SIZE_MAX)];
-                match sys::listxattr_path(path, &mut buf, options) {
-                    Ok(n) => {
-                        if mem.copy_to(list, &buf[..n]).is_err() {
-                            return SysResult::Value(errno(LINUX_EFAULT));
-                        }
-                        SysResult::Value(n as u64)
-                    }
-                    Err(e) => SysResult::Value(guest_errno(e)),
-                }
+                Self::xattr_out(mem, list, size, |buf| {
+                    sys::listxattr_path(path, buf, options)
+                })
             }
             LINUX_SYS_REMOVEXATTR | LINUX_SYS_LREMOVEXATTR => {
                 match sys::removexattr_path(path, name, options) {
@@ -2321,35 +2345,41 @@ impl Process {
         match nr {
             LINUX_SYS_FGETXATTR => {
                 let (value, size) = (a[2], a[3] as usize);
-                let mut buf = vec![0u8; size.min(XATTR_SIZE_MAX)];
-                match sys::fgetxattr_fd(host, name, &mut buf, 0) {
-                    Ok(n) => {
-                        if mem.copy_to(value, &buf[..n]).is_err() {
-                            return SysResult::Value(errno(LINUX_EFAULT));
-                        }
-                        SysResult::Value(n as u64)
-                    }
-                    Err(e) => SysResult::Value(guest_errno(e)),
-                }
+                Self::xattr_out(mem, value, size, |buf| {
+                    sys::fgetxattr_fd(host, name, buf, 0)
+                })
             }
             LINUX_SYS_FLISTXATTR => {
                 let (list, size) = (a[1], a[2] as usize);
-                let mut buf = vec![0u8; size.min(XATTR_SIZE_MAX)];
-                match sys::flistxattr_fd(host, &mut buf, 0) {
-                    Ok(n) => {
-                        if mem.copy_to(list, &buf[..n]).is_err() {
-                            return SysResult::Value(errno(LINUX_EFAULT));
-                        }
-                        SysResult::Value(n as u64)
-                    }
-                    Err(e) => SysResult::Value(guest_errno(e)),
-                }
+                Self::xattr_out(mem, list, size, |buf| sys::flistxattr_fd(host, buf, 0))
             }
             LINUX_SYS_FREMOVEXATTR => match sys::fremovexattr_fd(host, name, 0) {
                 Ok(()) => SysResult::Value(0),
                 Err(e) => SysResult::Value(guest_errno(e)),
             },
             _ => SysResult::Value(errno(LINUX_ENOSYS)),
+        }
+    }
+
+    /// The four xattr read arms' shared shape: call the host with a buffer capped at
+    /// `XATTR_SIZE_MAX`, then — a guest size of 0 is the size probe and returns the needed
+    /// length, a too-small buffer is `ERANGE`, and only then is `n` used to index the
+    /// buffer for the copy out.
+    fn xattr_out(
+        mem: &mut dyn Mem,
+        dst: u64,
+        size: usize,
+        call: impl FnOnce(&mut [u8]) -> Result<usize, i32>,
+    ) -> SysResult {
+        let mut buf = vec![0u8; size.min(XATTR_SIZE_MAX)];
+        match call(&mut buf) {
+            Ok(n) if size == 0 => SysResult::Value(n as u64),
+            Ok(n) if n > size => SysResult::Value(errno(LINUX_ERANGE)),
+            Ok(n) => match mem.copy_to(dst, &buf[..n]) {
+                Ok(()) => SysResult::Value(n as u64),
+                Err(_) => SysResult::Value(errno(LINUX_EFAULT)),
+            },
+            Err(e) => SysResult::Value(guest_errno(e)),
         }
     }
 
@@ -2402,19 +2432,11 @@ impl Process {
         }
     }
 
-    /// `futex`: the guest's half of every blocking primitive it has.
-    ///
-    /// The word is checked and the waiter enqueued under the runtime lock, so a `FUTEX_WAKE` cannot
-    /// slip between the two and be lost. The sleep itself is a [`BlockingOp`], because holding the
-    /// lock across it would stall every thread.
-    ///
-    /// `FUTEX_PRIVATE_FLAG` is accepted and ignored: cold has one address space.
-    ///
-    /// The PI ops run as their non-PI equivalents with a `warn_once` per op: cold has no kernel-side
-    /// lock, so there is no priority inheritance to do. `LOCK_PI` acquires a free word (glibc's own
-    /// fast path CASes before the syscall, so this is the case that matters) and answers ENOSYS on
-    /// contention — what a kernel without PI support returns — never a lock the caller does not
-    /// hold.
+    /// `futex`: the word is checked and the waiter enqueued under the runtime lock (a
+    /// `FUTEX_WAKE` cannot slip between), but the sleep is a [`BlockingOp`] — holding the
+    /// lock across it would stall every thread. `FUTEX_PRIVATE_FLAG` is ignored (one
+    /// address space). PI ops run as non-PI with a `warn_once` per op; `LOCK_PI` on a free
+    /// word succeeds, on contention answers ENOSYS, never a lock the caller does not hold.
     pub(crate) fn futex(&mut self, thread: &Thread, a: [u64; 6], mem: &mut dyn Mem) -> SysResult {
         let (uaddr, op, val, timeout_ptr, uaddr2, val3) = (a[0], a[1], a[2], a[3], a[4], a[5]);
         let cmd = (op & FUTEX_CMD_MASK) as u32;
@@ -2609,13 +2631,9 @@ impl Process {
         Ok(Some(rel.saturating_sub(now)))
     }
 
-    /// Linux -> Darwin syscall translation, shared by both execution engines: the SIGTRAP handler
-    /// calls it for a native guest, the interpreter's `SyscallHandler` for an interpreted one.
-    ///
-    /// The native path runs inside a signal handler, so this must stay async-signal-safe: raw
-    /// writes and `_exit`, no allocation. `mem` is what makes that possible — it is the guest's
-    /// address space, not the host's. What still allocates is what a [`BlockingOp`] has to own, the
-    /// descriptor table's first use and the mapping registry's `Vec`; all are safe for the reason
+    /// Linux -> Darwin syscall translation, shared by both engines. The native path runs inside
+    /// a signal handler, so it must stay async-signal-safe: no allocation except what a
+    /// [`BlockingOp`] owns (descriptor table, mapping registry) — safe for the reason
     /// `trap_handler` explains.
     pub(crate) fn translate(
         &mut self,
@@ -2624,14 +2642,8 @@ impl Process {
         a: [u64; 6],
         mem: &mut dyn Mem,
     ) -> SysResult {
-        // `exit_group` ended the process; every other thread dies at its next trap, as the kernel
-        // does.
-        //
-        // `Exit`, not `ExitProcess`: this thread ends, the process does not. `ExitProcess` is
-        // `_exit`, which would kill the main thread before it prints the report.
-        if self.exiting && !thread.is_main() {
-            return SysResult::Exit(0);
-        }
+        // `exit_group` ended the process; every other thread dies at its next trap (checked in
+        // `trap_handler`, which also covers the inline-answered syscalls), as the kernel does.
         match nr {
             LINUX_SYS_WRITE => {
                 let (fd, buf, count) = (a[0], a[1], a[2]);
@@ -2647,11 +2659,8 @@ impl Process {
                     return SysResult::Value(errno(LINUX_EBADF));
                 };
                 // Copied out here, under the lock, so `perform` needs no guest memory: holding the
-                // registry across a write to a full pipe would stall others.
-                // TODO(perf): on host-mapped backends (HostMem, HVF's identity window) the guest
-                // buffer *is* host memory, so the copy could be skipped with pinning against a
-                // concurrent munmap — measured 1 MiB write at 17.6 µs/call vs 0.59 µs host
-                // (r10 perf report #3).
+                // registry across a write to a full pipe would stall others. (Host-mapped backends
+                // skip this copy via `zero_copy_write`; layer fds still bounce.)
                 let data = match mem.bytes(buf, count as usize) {
                     Ok(src) => src.to_vec(),
                     Err(_) => return SysResult::Value(errno(LINUX_EFAULT)),
@@ -2699,10 +2708,8 @@ impl Process {
             LINUX_SYS_READ => {
                 let (fd, buf, count) = (a[0], a[1], a[2]);
                 // Validated now, so a bad pointer is `EFAULT` *before* the host call: consuming
-                // bytes and then failing to deliver them would lose them.
-                // TODO(perf): the read still bounces through a `vec![0; len]` in `perform` +
-                // copy-back in `commit`; zero-copy on host-mapped backends would roughly double
-                // read throughput (r10 perf report #3: 14.5 vs 29.1 GB/s host).
+                // bytes and then failing to deliver them would lose them. (Host-mapped backends
+                // skip the bounce via `perform_io`; layer fds still copy.)
                 if mem.bytes(buf, count as usize).is_err() {
                     return SysResult::Value(errno(LINUX_EFAULT));
                 }
@@ -3063,12 +3070,15 @@ impl Process {
             LINUX_SYS_MKNODAT => {
                 let (dirfd, path, mode, dev) = (a[0], a[1], a[2], a[3]);
                 if self.stack().is_some() {
-                    // The layer stack has no mknod op yet; a clean refusal, not a wrong node.
-                    self.warn_once(
-                        LINUX_SYS_MKNODAT,
-                        "mknodat: not supported on a layer stack, returning ENOSYS",
-                    );
-                    return SysResult::Value(errno(LINUX_ENOSYS));
+                    // The stack creates the node in its first writable layer.
+                    return match self.stack_resolve_pass(mem, dirfd, path, false, 1) {
+                        Ok(mut ps) => SysResult::Blocking(BlockingOp::LayerOp(LayerOp::Mknod {
+                            path: ps.pop().unwrap(),
+                            mode: mode as u32,
+                            dev,
+                        })),
+                        Err(r) => r,
+                    };
                 }
                 let Some(dir) = self.host_dirfd(dirfd) else {
                     return SysResult::Value(errno(LINUX_EBADF));
@@ -3078,35 +3088,9 @@ impl Process {
                     Ok(p) => p,
                     Err(e) => return SysResult::Value(errno(e)),
                 };
-                // Linux allows `mknod(S_IFREG)` as "create a file"; Darwin's mknod
-                // refuses it (EPERM), so that type goes through `openat(O_CREAT|
-                // O_EXCL)`, which has the same EEXIST semantics. The other types
-                // (FIFO, char/block devices) go to the host's `mknodat`; the `S_IF*`
-                // bits and 0o777 agree on both systems, only `dev_t` is re-encoded.
-                const LINUX_S_IFMT: u64 = 0xf000;
-                const LINUX_S_IFREG: u64 = 0x8000;
-                const LINUX_S_IFIFO: u64 = 0x1000;
-                const LINUX_S_IFCHR: u64 = 0x2000;
-                const LINUX_S_IFBLK: u64 = 0x6000;
-                match mode & LINUX_S_IFMT {
-                    LINUX_S_IFREG => {
-                        let flags = sys::O_WRONLY | sys::O_CREAT | sys::O_EXCL;
-                        match sys::open_at(dir, path, flags, (mode & 0o777) as i32) {
-                            Ok(host_fd) => {
-                                let _ = sys::close_fd(host_fd);
-                                SysResult::Value(0)
-                            }
-                            Err(e) => SysResult::Value(guest_errno(e)),
-                        }
-                    }
-                    LINUX_S_IFIFO | LINUX_S_IFCHR | LINUX_S_IFBLK => {
-                        let dev = darwin_dev(gnu_dev_major(dev), gnu_dev_minor(dev));
-                        match sys::mknod_at(dir, path, mode as u16, dev) {
-                            Ok(()) => SysResult::Value(0),
-                            Err(e) => SysResult::Value(guest_errno(e)),
-                        }
-                    }
-                    _ => SysResult::Value(errno(LINUX_EINVAL)),
+                match mknod_host(dir, path, mode, dev) {
+                    Ok(()) => SysResult::Value(0),
+                    Err(e) => SysResult::Value(errno(e)),
                 }
             }
             LINUX_SYS_SETXATTR
@@ -4024,7 +4008,7 @@ impl Process {
             LINUX_SYS_EXIT => SysResult::Exit(a[0] as i32),
             LINUX_SYS_EXIT_GROUP => {
                 self.exit_group = true;
-                self.exiting = true;
+                crate::runtime::set_exiting();
                 if thread.is_main() {
                     SysResult::Exit(a[0] as i32)
                 } else {
@@ -4066,13 +4050,9 @@ impl Process {
                 }
                 SysResult::Value(0)
             }
-            // Restartable sequences. The kernel's half is writing `cpu_id` on every context switch,
-            // which cold cannot do, so the area stays as glibc initialised it: `cpu_id` is -1,
-            // which makes glibc take its non-rseq paths. Accepting the registration is required —
-            // glibc treats a failure as fatal.
-            //
-            // The argument checks are Linux's, because a guest uses them to decide whether the
-            // kernel really has rseq.
+            // rseq: cold cannot write `cpu_id` on context switch, so the area stays as glibc
+            // initialised it (`cpu_id` -1, non-rseq paths); registration must still succeed —
+            // glibc treats a failure as fatal. Argument checks are Linux's.
             LINUX_SYS_RSEQ => {
                 let (area, len, flags) = (a[0], a[1], a[2]);
                 if flags & !RSEQ_FLAG_UNREGISTER != 0 {
@@ -4261,12 +4241,10 @@ impl Process {
                 if len == 0 {
                     return SysResult::Value(0);
                 }
-                // Rounded up to whole guest pages, as Linux does: the host unmaps whole pages
-                // either way, and a registry that kept the tail of one would hand out a slice of
-                // memory the host has already taken back.
-                let len = match len.checked_add(PAGE_SIZE - 1) {
-                    Some(l) => l & !(PAGE_SIZE - 1),
-                    None => return SysResult::Value(errno(LINUX_ENOMEM)),
+                // Rounded up to whole guest pages, as Linux does: the registry is punched at
+                // guest granularity, and `unmap_guest` only takes back fully covered host pages.
+                let Some(len) = crate::elf::checked_align_up(len, PAGE_SIZE) else {
+                    return SysResult::Value(errno(LINUX_ENOMEM));
                 };
                 match mem.unmap_guest(addr, len as usize) {
                     Ok(()) => SysResult::Value(0),
@@ -4316,9 +4294,8 @@ impl Process {
                 if len == 0 {
                     return SysResult::Value(0);
                 }
-                let len = match len.checked_add(PAGE_SIZE - 1) {
-                    Some(l) => l & !(PAGE_SIZE - 1),
-                    None => return SysResult::Value(errno(LINUX_ENOMEM)),
+                let Some(len) = crate::elf::checked_align_up(len, PAGE_SIZE) else {
+                    return SysResult::Value(errno(LINUX_ENOMEM));
                 };
                 if addr.checked_add(len).is_none() {
                     return SysResult::Value(errno(LINUX_ENOMEM));

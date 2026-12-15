@@ -1,16 +1,5 @@
-//! The linker: relocatable objects (ET_REL) in, one static-PIE executable
-//! (ET_DYN, linked at base 0) out.
-//!
-//! Image layout, in file order (`vaddr == file offset` throughout):
-//!
-//! ```text
-//!   0x0000  ehdr + 3 phdrs, .text, .rodata, .rela.dyn, .dynamic   PT_LOAD #1 R-X
-//!   page    .data, .bss                                           PT_LOAD #2 RW-
-//!           .symtab, .strtab, .shstrtab, shdrs                    not loaded
-//! ```
-//!
-//! Two segments rather than one RWX segment because the loader seals every
-//! `PF_X` segment to RX, which would make the guest's own `.data` read-only.
+//! The linker: relocatable objects (ET_REL) in, one static-PIE executable (ET_DYN, base 0)
+//! out. Two PT_LOADs (R-X then RW-), because the loader seals every `PF_X` segment to RX.
 
 use std::collections::HashMap;
 

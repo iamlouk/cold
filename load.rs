@@ -1,19 +1,8 @@
-//! The loader: the kernel-side half of "how a program starts".
-//!
-//! Everything here writes through [`Mem`], the only thing that differs between
-//! running a guest natively and interpreting it, so the pipeline is shared.
-//!
-//! 1. Parse the ELF and place the image: `alloc_code` for a PIE, `reserve` for
-//!    an `ET_EXEC` (only the flat address space can honour a fixed address).
-//! 2. Play ld.so: load each `DT_NEEDED`, build the symbol scope, apply
-//!    RELA/JMPREL, then call the deferred `R_*_IRELATIVE` resolvers.
-//! 3. Lay every module's `PT_TLS` block out in one region and pick the TP.
-//! 4. Build the guest stack and, on the native path, rewrite every `svc #0` and
-//!    `mrs tpidr_el0` before sealing the executable segments RX.
-//!
-//! Then [`runtime`] takes over. Invariant: `bias = base - min_vaddr`, so the
-//! runtime address of link-time vaddr `v` is `bias + v`; every address
-//! computation goes through `Image::addr` / `Image::entry`.
+//! The loader: the kernel-side half of "how a program starts". Everything here writes
+//! through [`Mem`], so the pipeline is shared between native and interpreted guests:
+//! parse and place the image, play ld.so (DT_NEEDED, scope, relocations, ifuncs), lay out
+//! PT_TLS, build the guest stack, rewrite `svc`/`mrs tpidr_el0`, seal RX. Invariant:
+//! `bias = base - min_vaddr`, so the runtime address of link-time vaddr `v` is `bias + v`.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -244,15 +233,9 @@ impl Image {
         self.loads().map(|p| p.vaddr + p.memsz).max().unwrap_or(0) - self.min_vaddr()
     }
 
-    /// How many entries the dynsym table has. `DT_HASH`'s `nchain` is exact, but
-    /// `DT_GNU_HASH` only indexes *defined* symbols, so its bucket walk undershoots
-    /// when the last entries are undefined imports — which every PIE has. The table
-    /// itself is bounded by the next dynamic table after it: linkers place `.dynstr`
-    /// (GNU ld) or `.gnu.version` (lld) immediately after `.dynsym`, so the smallest
-    /// `(DT_* - DT_SYMTAB) / SYM_SIZE` over the address-valued dynamic entries is a
-    /// tight upper bound (the strtab-adjacency technique). Assumes the usual layout:
-    /// the DT_* values are file offsets (vaddr == offset in the first `PT_LOAD`) and
-    /// no dynamic table overlaps `.dynsym`.
+    /// Dynsym entry count. `DT_GNU_HASH` undershoots (only defined symbols are indexed), so
+    /// bound the table by the next dynamic entry after `.dynsym` — linkers place `.dynstr`
+    /// or `.gnu.version` immediately after it.
     fn dynsym_count(&self, d: &DynInfo) -> Result<u64, String> {
         let hash_count = if d.hash != 0 {
             // SysV hash: nbucket, nchain, then the tables. nchain is the count.
@@ -1197,15 +1180,10 @@ pub(crate) fn load_needed(
     Ok(())
 }
 
-/// The global symbol scope: every defined dynsym across all images.
-///
-/// A symbol is stored as the index of the image that defines it plus its index in
-/// that image's `.dynsym`, not as a finished address: a TLS symbol's `st_value`
-/// is an offset inside that image's block, so only the owner can resolve it.
-///
-/// A name can have several definitions, so each keeps every candidate in
-/// precedence order and [`Scope::lookup`] picks between them by version.
-/// Precedence is ld.so's: strong beats weak, then the first image wins.
+/// The global symbol scope: every defined dynsym across all images, stored as (defining
+/// image, index in its .dynsym) — a TLS symbol's `st_value` is an offset inside that
+/// image's block, so only the owner can resolve it. `Scope::lookup` picks between
+/// candidates by version; precedence is ld.so's: strong beats weak, then first image wins.
 #[derive(Default)]
 pub(crate) struct Scope {
     syms: HashMap<&'static str, Vec<(usize, usize)>>,
@@ -1247,22 +1225,11 @@ impl Scope {
         Scope { syms }
     }
 
-    /// Resolve `name` as seen from image `from`, which wants `version` if any.
-    /// `from` is `None` when the reference is cold's own, and no image is then
-    /// entitled to the same-image exemption below.
-    ///
-    /// The rules are ld.so's, and the asymmetry between them is the point:
-    ///
-    /// - A versioned reference takes the definition that names that version, or
-    ///   else an unversioned one — which is what lets a binary linked against a
-    ///   versioned library still run against an older unversioned one.
-    /// - An unversioned reference takes the first definition that is not hidden:
-    ///   the default version (`foo@@V2`) answers, a non-default (`foo@V1`) does not.
-    /// - Hidden means "not offered to *other* images", not "invisible": libc
-    ///   exports `_res` only as the hidden `_res@GLIBC_2.17` and still relocates
-    ///   against it from inside itself.
-    ///
-    /// A versioned definition is never a fallback for a versioned reference.
+    /// Resolve `name` as seen from image `from` (`None` = cold's own reference), wanting
+    /// `version` if any. ld.so's rules: a versioned reference takes the matching version or
+    /// an unversioned definition; an unversioned reference takes the first non-hidden one
+    /// (default `foo@@V2` answers, `foo@V1` does not). Hidden means "not offered to other
+    /// images", not invisible — libc relocates against its own hidden `_res@GLIBC_2.17`.
     pub(crate) fn lookup(
         &self,
         images: &[Image],
@@ -1321,15 +1288,9 @@ pub(crate) struct RelocCtx<'a> {
     pub(crate) tp: u64,
 }
 
-/// Apply RELA + JMPREL for the images in `group`, returning the count and the
-/// IRELATIVE (ifunc) relocations that still need a resolver call.
-///
-/// IRELATIVE cannot be applied here: its addend is a *function to call*, and the
-/// call has to wait until every other relocation is done (a resolver may read
-/// relocated data) and until the `svc` rewrite is in place (a resolver may
-/// syscall). `apply_ifuncs` does it afterwards.
-///
-/// `group` is a range because `dlopen` relocates only what it just loaded.
+/// Apply RELA + JMPREL for the images in `group` (a range because `dlopen` relocates only
+/// what it loaded), returning the count and the IRELATIVE relocs that still need a resolver
+/// call — those wait until all other relocations and the `svc` rewrite are done.
 pub(crate) fn relocate(
     ctx: &RelocCtx,
     group: Range<usize>,
@@ -1608,17 +1569,11 @@ fn dynsym(img: &Image, sym_idx: u32) -> Result<&DynSym, String> {
         .ok_or_else(|| format!("{}: dynsym index {sym_idx} is out of range", img.name))
 }
 
-/// Lay every module's TLS block out in one region and return the thread pointer.
-///
-/// There is only one `TPIDR_EL0`, so all modules share it. The main executable
-/// uses local-exec, so the linker baked `st_value + gap` into its instructions
-/// and its block must sit at exactly `gap`. A shared library reaches its block
-/// through an `R_*_TLS_TPREL64` relocation that *we* fill in, so any offset
-/// congruent to its gap modulo its alignment is correct and it packs after.
-///
-/// A region is allocated even when no module has a `PT_TLS`: libc reaches `errno`
-/// at a *negative* offset (`TP - 0xa4` in musl), so `TP = 0` faults on the first
-/// failed syscall.
+/// Lay every module's TLS block out in one region and return the thread pointer. There is
+/// one `TPIDR_EL0`: the main executable's block must sit at exactly its baked-in `gap`
+/// (local-exec), shared libraries pack after via the TPREL64 relocation we fill in. A
+/// region is allocated even with no `PT_TLS`: libc reaches `errno` at a negative TP
+/// offset, so `TP = 0` would fault on the first failed syscall.
 fn setup_tls_region(images: &mut [Image], a: &dyn Arch, mem: &mut dyn Mem) -> Result<u64, String> {
     // The TCB lives at TP itself, so a packed block starts after it.
     let mut cursor = a.tls_tcb_size();
@@ -1641,14 +1596,8 @@ fn setup_tls_region(images: &mut [Image], a: &dyn Arch, mem: &mut dyn Mem) -> Re
         let src = &img.file[tls.offset as usize..(tls.offset + tls.filesz) as usize];
         mem.copy_to(base + tls.tp_offset, src)?;
     }
-    // The TCB. aarch64 glibc uses `TLS_DTV_AT_TP`, so `tcbhead_t` is
-    // `{ dtv, private }`: `TP[0]` is the dynamic thread vector and `TP[8]` is
-    // `private`, not the self-pointer the name suggests.
-    //
-    // `TP[0] = TP` is a placeholder, not a real dtv. `run_guest` calls ld.so's
-    // `_dl_allocate_tls(tp)` after `setup_rtld_global`, which overwrites `TP[0]`
-    // with a real dtv — this write only covers the window before that call, where
-    // nothing reads `TP[0]` as a dtv (all TLS access is local-exec, rewritten to traps).
+    // aarch64 glibc uses `TLS_DTV_AT_TP`: `TP[0]` is the dtv, `TP[8]` is `private`. The
+    // `TP[0] = TP` write is a placeholder until `run_guest` calls `_dl_allocate_tls`.
     if a.tls_tcb_size() > 0 {
         mem.write_u64(base, base)?;
         mem.write_u64(base + 8, 0)?;

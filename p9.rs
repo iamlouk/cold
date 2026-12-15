@@ -1,13 +1,6 @@
-//! The pure 9P2000.L wire codec: message encode/decode only, no I/O and no client or
-//! server logic (those live in `p9client.rs`/`p9server.rs`).
-//!
-//! Every message is `[size:4][type:1][tag:2][payload]`, little-endian, and `size` counts
-//! the whole message including its own four bytes — so [`Msg::decode`] returns the consumed
-//! length and a transport can frame a stream. Every wire size, offset and type byte is a
-//! named constant below; nothing is a literal number. The one non-obvious rule: inside an
-//! `Rlstat`/`Twstat` payload the embedded `stat` has its own `size:2` field, which counts
-//! the bytes *after* it, not the whole stat. `Rerror` carries a bare Linux errno in
-//! `ecode`; mapping it to a local errno is the caller's job.
+//! The pure 9P2000.L wire codec: encode/decode only. Frames are `[size:4][type:1][tag:2][payload]`
+//! little-endian, `size` counting the whole message; inside `Rlstat`/`Twstat` the embedded stat's
+//! own `size:2` counts the bytes after it. `Rerror.ecode` is a bare Linux errno.
 
 /// The tag for messages outside a request/response pair (`Tversion`).
 pub const NOTAG: u16 = 0xFFFF;

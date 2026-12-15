@@ -78,15 +78,9 @@ pub(crate) fn deliver_or_die(uc: *mut c_void) {
     }
 }
 
-/// The host handler for a signal the guest asked to catch. It does not call the guest's handler:
-/// it parks the signal, and the next trap folds it in via `deliver_or_die`. Only signals from
-/// outside reach here; one the guest sends itself goes through `tgkill`, which `trap_handler`
-/// delivers directly.
-///
-/// Parking is not just an optimization: the handler can interrupt cold while it holds the
-/// mapping registry's `RwLock` (mid-`mmap`) or the runtime `Mutex` (mid-trap), and any lock or
-/// `HostMem` access from here would recursively take an `os_unfair_lock`, which libplatform
-/// punishes with an abort that surfaces as SIGKILL.
+/// Host handler for a guest-caught external signal: it parks the signal for the next trap
+/// (`deliver_or_die` folds it in); it must not touch any lock or `HostMem`, because it can
+/// interrupt cold mid-`mmap`/mid-trap and a recursive `os_unfair_lock` aborts as SIGKILL.
 extern "C" fn guest_signal_handler(sig: i32, _info: *mut c_void, _uc: *mut c_void) {
     if let Some(linux) = sys::darwin_to_linux_signal(sig) {
         hold_signal(linux);
@@ -302,14 +296,9 @@ impl Process {
         Some(sig)
     }
 
-    /// Build the frame a guest handler will run on, and point the interrupted context at it. Called
-    /// from a signal handler, so it allocates nothing.
-    ///
-    /// The frame goes just below the *interrupted* sp — or below the top of the guest's
-    /// alternate stack for an `SA_ONSTACK` handler, which is only safe because every caller runs
-    /// on cold's own alternate stack, never the guest's.
-    ///
-    /// `false` means there is nothing to run, and the caller's only recourse is to die.
+    /// Build the frame a guest handler runs on, just below the interrupted sp (or the guest's
+    /// altstack top for `SA_ONSTACK`). Called from a signal handler, so it allocates nothing;
+    /// `false` means there is nothing to run and the caller must die.
     pub(crate) fn deliver(
         &mut self,
         thread: &mut Thread,

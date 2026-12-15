@@ -1,0 +1,20 @@
+; File-backed PROT_EXEC mmap + MAP_FIXED re-map + exec mprotect — the musl
+; per-segment pass — on both backends. Under hvf this was refused with
+; "cold refuses to make guest memory executable" because `HvfMem::is_code` was
+; never true, so the first per-segment re-map got ENOSYS.
+;
+; REQUIRES: macos-aarch64
+
+; RUN: mkdir -p %t.d
+; RUN: cp %cold %t.d/cold-hvf
+; RUN: codesign -s - -f --entitlements %S/../hv.entitlements %t.d/cold-hvf
+; RUN: %t.d/cold-hvf run --backend hvf --verbose 1 %fixtures/exmap.elf %fixtures/exmap.elf 2>&1 | %FileCheck %s --check-prefix=HVF_EXEC
+; RUN: %coldok run --backend native --verbose 1 %fixtures/exmap.elf %fixtures/exmap.elf 2>&1 | %FileCheck %s --check-prefix=NATIVE_EXEC
+
+; HVF_EXEC-NOT: refuses to make guest memory executable
+; HVF_EXEC: {{^}}fixed_remap=1{{$}}
+; HVF_EXEC: {{^}}exec_mprotect=1{{$}}
+; HVF_EXEC: guest exit code: 0
+; NATIVE_EXEC: {{^}}fixed_remap=1{{$}}
+; NATIVE_EXEC: {{^}}exec_mprotect=1{{$}}
+; NATIVE_EXEC: guest exit code: 0

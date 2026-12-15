@@ -144,3 +144,28 @@
 ; CONFLICT2: cannot be used with
 ; RUN: %not %cold run --layer bogus %fixtures/fsops.elf -- / 2>&1 | %FileCheck %s --check-prefix=BADSPEC
 ; BADSPEC: unknown layer spec
+
+; ---- overlay-xattr-mknod: xattr and mknodat route through the stack ----
+; The xattr family resolves the path through the stack and runs off the handler:
+; reads use the first-hit layer, writes land in the upper (copying up a base-only
+; file). mknodat creates the node in the upper. The base is never touched.
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --layer overlay:%t.base:%t.rw --run --verbose 1 %fixtures/xattr.elf -- / 2>&1 | %FileCheck %s --check-prefix=OVL_XATTR
+; OVL_XATTR: {{^}}set=1{{$}}
+; OVL_XATTR: {{^}}get=1{{$}}
+; OVL_XATTR: {{^}}list=1{{$}}
+; OVL_XATTR: {{^}}list_probe=1{{$}}
+; OVL_XATTR: {{^}}get_probe=1{{$}}
+; OVL_XATTR: {{^}}get_erange=1{{$}}
+; OVL_XATTR: {{^}}remove=1{{$}}
+; OVL_XATTR: guest exit code: 0
+; The xattr landed in the upper layer, not the base.
+; RUN: test -f %t.rw/xattr-target.txt
+; RUN: test ! -e %t.base/xattr-target.txt
+; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --layer overlay:%t.base:%t.rw --run --verbose 1 %fixtures/mknod.elf -- / 2>&1 | %FileCheck %s --check-prefix=OVL_MKNOD
+; OVL_MKNOD: {{^}}reg=1{{$}}
+; OVL_MKNOD: {{^}}fifo=1{{$}}
+; OVL_MKNOD: {{^}}eexist=1{{$}}
+; OVL_MKNOD: guest exit code: 0
+; RUN: test -f %t.rw/reg-node
+; RUN: test -p %t.rw/fifo-node
+; RUN: test ! -e %t.base/reg-node

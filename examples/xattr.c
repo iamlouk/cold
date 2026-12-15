@@ -26,6 +26,7 @@
 #define ENODATA 61
 #define EEXIST 17
 #define ENOENT 2
+#define ERANGE 34
 
 #define AT_FDCWD (-100)
 
@@ -109,6 +110,18 @@ int main(int argc, char **argv) {
     char flist[128];
     long fn = flistxattr(fd, flist, sizeof flist);
     CHECK("flist", fn == n && memcmp(flist, list, n) == 0);
+
+    // The standard size probes: size 0 (NULL buffer) returns the needed length on
+    // Linux, and a too-small buffer is ERANGE, never a partial copy.
+    CHECK("list_probe", listxattr(path, (char *)0, 0) == n);
+    CHECK("flist_probe", flistxattr(fd, (char *)0, 0) == n);
+    CHECK("get_probe", getxattr(path, name, (char *)0, 0) == 4);
+    *__errno_location() = 0;
+    CHECK("get_erange", getxattr(path, name, buf, 1) == -1 && *__errno_location() == ERANGE);
+    *__errno_location() = 0;
+    CHECK("fget_erange", fgetxattr(fd, name, buf, 1) == -1 && *__errno_location() == ERANGE);
+    *__errno_location() = 0;
+    CHECK("list_erange", listxattr(path, list, 1) == -1 && *__errno_location() == ERANGE);
 
     CHECK("remove", removexattr(path, name) == 0);
     *__errno_location() = 0;

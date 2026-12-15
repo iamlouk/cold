@@ -700,14 +700,8 @@ fn madvise_only_reaches_the_guests_own_mappings() {
     ));
 }
 
-/// The lock depth follows the guard, which is what the crash path reads to
-/// decide whether a report is possible at all.
-///
-/// A fault inside cold's own code while the lock is held `siglongjmp`s out of
-/// the frame that owns the guard, so the guard is never dropped. If the counter
-/// did not say so, `segv_handler` would jump out and the report would block on a
-/// lock that can never be released — a crash with no output instead of a crash
-/// with a code.
+/// The lock depth follows the guard: a fault while the lock is held `siglongjmp`s past the
+/// guard's drop, so the crash path reads the counter to know a report would deadlock.
 #[test]
 fn the_lock_depth_follows_the_guard() {
     assert!(!lock_held(), "nothing is held before the first guard");
@@ -715,19 +709,13 @@ fn the_lock_depth_follows_the_guard() {
         let rt = runtime();
         assert!(lock_held(), "the guard is held");
         // Deref reaches the process, which is the point of the newtype.
-        let _ = rt.exiting;
+        let _ = rt.exit_group;
     }
     assert!(!lock_held(), "and released with it");
 }
 
-/// The crash policy's lock-held branch, which no guest can provoke: it needs a
-/// fault in cold's own code while the runtime lock is held.
-///
-/// Testing the decision rather than the handler is the honest way in. The
-/// handler's other two branches are covered end to end — `crash-thread-aarch64`
-/// for a worker, every other fixture for the report — but this one has no guest
-/// that can reach it, and a debug-only injection point would put a fault path
-/// into the production binary to test it.
+/// The crash policy's lock-held branch has no guest that can reach it, so the test checks
+/// the decision (the counter) rather than the handler.
 #[test]
 fn a_fault_while_holding_the_lock_is_not_reportable() {
     assert_eq!(sys::crash_exit(), sys::CrashExit::Report);
@@ -1131,14 +1119,8 @@ fn the_open_flags_are_aarch64s_not_asm_generics() {
     );
 }
 
-/// `writev` stops at the first short write and reports what it wrote. Skipping
-/// ahead to the next iovec would drop the tail of the one that did not fit and
-/// then report the *next* write's failure, so the guest would lose bytes it was
-/// told were never written.
-///
-/// A pipe is the only place a short write is reachable: a regular file takes
-/// everything. Filling it and draining less than one iovec makes the first write
-/// short and the second fail, which is exactly the case the loop has to stop on.
+/// `writev` stops at the first short write and reports what it wrote; a pipe filled past
+/// one iovec makes the first write short and the second fail — the case to stop on.
 #[test]
 fn a_short_writev_reports_what_it_wrote_and_stops() {
     /// More than `PIPE_BUF`, so a partial write is allowed rather than `EAGAIN`.

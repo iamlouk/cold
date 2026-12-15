@@ -1,12 +1,7 @@
-// The shared-library half of the rv64 TLS test. A shared library cannot use the
-// local-exec model — its offset from the thread pointer is unknown at link time
-// — so it reaches its block through a GOT slot that an R_RISCV_TLS_TPREL64
-// dynamic relocation fills in.
-//
-// Two variables, and the guest reads the second one: rv64 has no thread control
-// block, so the first variable sits at TP+0 and a loader that never applied the
-// TPREL relocation would still read it correctly. Reading the variable at TP+4
-// is what makes the relocation observable.
+// The shared-library half of the rv64 TLS test: a shared library reaches its TLS block
+// through a GOT slot filled by R_RISCV_TLS_TPREL64 (no local-exec at link time). The
+// guest reads the variable at TP+4, which a loader that skipped the relocation would
+// read wrong (rv64 has no TCB gap, so the first variable sits at TP+0).
 //   rustc --target riscv64gc-unknown-none-elf --crate-type lib --emit=obj -O \
 //         tlslib_riscv64.rs -o tlslib_riscv64.o
 //   ld.lld -shared -soname libtls.so -o libtls.so tlslib_riscv64.o

@@ -10,7 +10,7 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 #[cfg(feature = "rv64")]
 use simrv64i::{Memory, MEMORY_BASE};
 
-use crate::elf::PAGE_SIZE;
+use crate::elf::{checked_align_up, PAGE_SIZE};
 use crate::sys;
 
 /// How much [`MemAccess::copy_within`] moves per step: one guest page.
@@ -97,8 +97,9 @@ pub trait MemMap {
     /// Make `addr..addr+len` executable and no longer writable. May be a no-op; nothing above the
     /// seam may rely on a write to sealed memory failing.
     fn seal_exec(&mut self, addr: u64, len: u64) -> Result<(), String>;
-    /// Is any of `addr..addr+len` JIT code memory that cold has patched and can re-protect?
-    /// The default says no: only the native host backend has JIT pages.
+    /// Is any of `addr..addr+len` cold-managed code memory — a range cold has filled and patched
+    /// (or could), so it may be (re-)sealed executable at runtime? Backend-independent even
+    /// where no JIT dance is involved (hvf sets stage-2 permissions itself). The default says no.
     fn is_code(&self, _addr: u64, _len: u64) -> bool {
         false
     }
@@ -131,7 +132,7 @@ pub trait Mem: MemAccess + MemMap {
     /// an unmap actually touches. Saturating, because `len` can come from the guest.
     fn page_range(&self, addr: u64, len: u64) -> (u64, u64) {
         let page = self.page_size();
-        let end = addr.saturating_add(len).saturating_add(page - 1) & !(page - 1);
+        let end = checked_align_up(addr.saturating_add(len), page).unwrap_or(!(page - 1));
         (addr & !(page - 1), end)
     }
 
@@ -164,15 +165,9 @@ struct Mapping {
     end: u64,
 }
 
-/// The guest's mappings, so syscall emulation can reject a bad pointer with `EFAULT` instead of
-/// faulting inside the signal handler.
-///
-/// A `Vec` because `munmap` has to take entries back out. The lock is never held across guest code
-/// and never nested inside another lock. `RwLock` because every guest memory access reads it and
-/// only `mmap`/`munmap` write it.
-///
-/// Kept sorted by start and disjoint (see [`replace_range`]), so lookups binary-search it:
-/// the number of mappings only costs the insert, not every syscall.
+/// The guest's mappings, so a bad pointer is `EFAULT` instead of a fault in the signal handler.
+/// A sorted, disjoint `Vec` (see [`replace_range`]) under an `RwLock` that is never held across
+/// guest code or nested inside another lock — binary-searched on every access.
 static MAPPINGS: RwLock<Vec<Mapping>> = RwLock::new(Vec::new());
 
 /// The registry for reading, recovering from a poisoned lock: aborting inside a signal handler is
@@ -262,7 +257,7 @@ fn code_mappings() -> RwLockReadGuard<'static, Vec<Mapping>> {
     CODE_MAPPINGS.read().unwrap_or_else(|e| e.into_inner())
 }
 
-fn register_code(start: u64, len: u64) -> Result<(), String> {
+pub(crate) fn register_code(start: u64, len: u64) -> Result<(), String> {
     let end = start
         .checked_add(len)
         .ok_or_else(|| format!("code mapping at {start:#x} of {len:#x} bytes wraps"))?;
@@ -271,7 +266,13 @@ fn register_code(start: u64, len: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn any_code(start: u64, end: u64) -> bool {
+/// Take `start..end` back out of the code registry, as `munmap` does.
+pub(crate) fn unregister_code(start: u64, end: u64) {
+    let mut maps = CODE_MAPPINGS.write().unwrap_or_else(|e| e.into_inner());
+    replace_range_in(&mut maps, start, end, None);
+}
+
+pub(crate) fn any_code(start: u64, end: u64) -> bool {
     any_in(&code_mappings(), start, end)
 }
 
@@ -312,7 +313,7 @@ fn map_fixed(addr: u64, len: u64, prot: u64, host_flags: i32, page: u64) -> Resu
         p += page;
     }
     if skipped {
-        warn_partial_fixed(addr, len);
+        warn_partial_page("mmap(MAP_FIXED)", addr, len);
     }
     Ok(addr)
 }
@@ -444,51 +445,79 @@ impl MemMap for HostMem {
 
     fn unmap_guest(&mut self, addr: u64, len: usize) -> Result<(), String> {
         // Checked: both come from the guest, and a wrap would panic rather than fail.
-        if addr.checked_add(len as u64).is_none() {
+        let Some(req_end) = addr.checked_add(len as u64) else {
             return Err(format!("munmap({addr:#x}, {len:#x}) wraps"));
-        }
-        // The registry is whole host pages, so round out exactly as the host's munmap does —
-        // a non-rounded length would leave a slice of a page registered that the host has
-        // already taken back.
+        };
+        // Only host pages the request *fully* covers are taken back: a partially covered one
+        // may hold a neighbouring guest mapping (`map_fixed` creates those at 4 KiB), and
+        // unmapping the whole host page would destroy it. The guest's own range is still
+        // unregistered either way, so `contains` answers as Linux does.
         let (start, end) = self.page_range(addr, len as u64);
-        // `munmap` of a hole is a no-op on Linux, so the registry is updated even when the host
-        // refuses.
-        let _ = sys::munmap_range(start, (end - start) as usize);
-        replace_range(start, end, None);
-        let mut code = CODE_MAPPINGS.write().unwrap_or_else(|e| e.into_inner());
-        replace_range_in(&mut code, start, end, None);
+        let page = self.page_size();
+        let mut p = start;
+        while p < end {
+            let whole = p >= addr && p + page <= req_end;
+            let shared = !whole
+                && (any_mapped(p, addr.max(p)) || any_mapped(req_end.min(p + page), p + page));
+            if !shared {
+                // `munmap` of a hole is a no-op on Linux, so a host failure is not an error.
+                let _ = sys::munmap_range(p, page as usize);
+            }
+            p += page;
+        }
+        replace_range(addr, req_end, None);
+        unregister_code(addr, req_end);
         Ok(())
     }
 
     fn protect_guest(&mut self, addr: u64, len: usize, prot: u64) -> Result<(), String> {
-        // Darwin's `mprotect` refuses a range that is not whole host pages (`ENOMEM`) or a start
-        // that is not host-page-aligned (`EINVAL`).
+        // Checked: both come from the guest, and a wrap would panic rather than fail.
+        let Some(req_end) = addr.checked_add(len as u64) else {
+            return Err(format!("mprotect({addr:#x}, {len:#x}) wraps"));
+        };
+        // Darwin's `mprotect` only accepts whole host pages, so work host page by host page.
+        // A partially covered page is left alone when the uncovered part belongs to a mapping
+        // and the request would strip all W/X from it (a 4 KiB `PROT_READ` inside a 16 KiB
+        // page must not make the rest read-only); granting permissions may always widen.
         let (start, end) = self.page_range(addr, len as u64);
-        // Rounding out protects guest pages the guest did not name. Darwin's `mmap` is
-        // host-page-aligned, so the extra range can only be the guest's own mapping or a hole,
-        // never a different mapping — but say so.
-        if start < addr || end > addr.saturating_add(len as u64) {
-            warn_round_out(addr, len as u64, start, end);
+        let page = self.page_size();
+        let deperms = prot & (PROT_WRITE | PROT_EXEC) == 0;
+        let mut skipped = false;
+        let mut p = start;
+        while p < end {
+            let whole = p >= addr && p + page <= req_end;
+            if !whole
+                && deperms
+                && (any_mapped(p, addr.max(p)) || any_mapped(req_end.min(p + page), p + page))
+            {
+                skipped = true;
+                p += page;
+                continue;
+            }
+            // This host accepts `mprotect(RWX)` on JIT memory but does not honour the X bit, so a
+            // guest asking for write+exec on code would get an unexecutable page: drop the W.
+            let prot = if any_code(p, p + page)
+                && prot & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC)
+            {
+                prot & !PROT_WRITE
+            } else {
+                prot
+            };
+            // A JIT page only gains write or exec through the write-protect dance; a plain
+            // `mprotect` would fail with `EPERM` for the dynamic loader's re-protections.
+            let host_prot = host_prot(prot);
+            let res = if any_code(p, p + page) && prot & (PROT_WRITE | PROT_EXEC) != 0 {
+                sys::mprotect_jit(p as usize, page as usize, host_prot)
+            } else {
+                sys::mprotect_range(p, page as usize, host_prot).map_err(|e| format!("errno {e}"))
+            };
+            res.map_err(|e| format!("mprotect({addr:#x}, {len:#x}, {prot:#x}) failed: {e}"))?;
+            p += page;
         }
-        // This host accepts `mprotect(RWX)` on JIT memory but does not honour the X bit, so a
-        // guest asking for write+exec on code would get an unexecutable page: drop the W.
-        let prot = if any_code(start, end)
-            && prot & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC)
-        {
-            prot & !PROT_WRITE
-        } else {
-            prot
-        };
-        // A JIT page only gains write or exec through the write-protect dance; a plain `mprotect`
-        // would fail with `EPERM` for exactly the re-protections a dynamic loader issues.
-        let host_prot = host_prot(prot);
-        let res = if any_code(start, end) && prot & (PROT_WRITE | PROT_EXEC) != 0 {
-            sys::mprotect_jit(start as usize, (end - start) as usize, host_prot)
-        } else {
-            sys::mprotect_range(start, (end - start) as usize, host_prot)
-                .map_err(|e| format!("errno {e}"))
-        };
-        res.map_err(|e| format!("mprotect({addr:#x}, {len:#x}, {prot:#x}) failed: {e}"))
+        if skipped {
+            warn_partial_page("mprotect", addr, len as u64);
+        }
+        Ok(())
     }
 }
 
@@ -609,27 +638,28 @@ impl Mem for HostMem {
     }
 }
 
-/// Say that a `MAP_FIXED` request was not honoured for part of its range. Async-signal-safe.
-fn warn_partial_fixed(addr: u64, len: u64) {
-    sys::write_str(2, "warning: guest mmap(");
-    sys::write_hex(2, addr);
-    sys::write_str(2, ", ");
-    sys::write_hex(2, len);
-    sys::write_str(2, ", MAP_FIXED) does not cover whole host pages: the pages it shares with an existing mapping keep that mapping\n");
-}
+/// Warn-once flag for the partial-host-page warnings: they run inside the SIGTRAP handler,
+/// so a `Mutex` is not available, but an atomic is. Async-signal-safe.
+static WARNED_PARTIAL_PAGE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
-/// Say that `mprotect` had to be widened past the range the guest named. Async-signal-safe: this
-/// runs inside the SIGTRAP handler, so no allocation.
-fn warn_round_out(addr: u64, len: u64, start: u64, end: u64) {
-    sys::write_str(2, "warning: guest mprotect(");
+/// Say that `op` left a partially covered host page alone, because another mapping owns the
+/// rest of it. Once per process: a dynamic loader emits dozens of these.
+fn warn_partial_page(op: &str, addr: u64, len: u64) {
+    use std::sync::atomic::Ordering;
+    if WARNED_PARTIAL_PAGE.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    sys::write_str(2, "warning: guest ");
+    sys::write_str(2, op);
+    sys::write_str(2, "(");
     sys::write_hex(2, addr);
     sys::write_str(2, ", ");
     sys::write_hex(2, len);
-    sys::write_str(2, ") widened to the host page [");
-    sys::write_hex(2, start);
-    sys::write_str(2, ", ");
-    sys::write_hex(2, end);
-    sys::write_str(2, "): guest pages in that range take this protection too\n");
+    sys::write_str(
+        2,
+        ") shares a host page with another mapping; the shared page is left alone\n",
+    );
 }
 
 // ---------------------------------------------------------------------------

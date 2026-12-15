@@ -1,10 +1,6 @@
-// Thread-local storage on rv64: the local-exec model, where the linker bakes
-// TP-relative offsets into the guest's instructions. rv64 has no TCB gap, so
-// the block starts at TP itself.
-//
-// `cold link` refuses TLS sections (it has no TLS model), so this fixture is
-// linked by lld. That is the point: a guest linked by lld and loaded by cold
-// must agree with a guest linked and loaded by glibc.
+// rv64 TLS, local-exec model (linker-baked TP-relative offsets; no TCB gap, so the block
+// starts at TP). `cold link` refuses TLS sections, so this fixture is lld-linked — the
+// point is that an lld-linked guest loaded by cold agrees with a glibc-linked one.
 //   rustc --target riscv64gc-unknown-none-elf --crate-type bin --emit=obj -O \
 //         tls_riscv64.rs -o tls_riscv64.o
 //   ld.lld -static -o tls_riscv64.elf tls_riscv64.o

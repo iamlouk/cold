@@ -1,24 +1,6 @@
-//! The 9P2000.L **client** layer: a [`Layer`] backed by a 9p server over a unix socket or
-//! TCP. Sync core, std-only (clap is the only dependency), matching the ninep.md locks.
-//!
-//! Shape: [`Transport`] is the framed byte stream (`send`/`recv_exact`); [`Conn`] does
-//! request/response over it with one outstanding request at a time, serialized by a
-//! `Mutex` — 9p tags are per-connection, so one lock is simple and correct
-//! (TODO(perf): pipelining). [`P9ClientLayer`] speaks `Tversion` (9P2000.L) + `Tattach`
-//! (fid 0 = root, afid `NOFID`) on connect, then implements [`Layer`] with whole-path
-//! `Twalk`s from the root fid; every helper allocates a fresh fid and `Tclunk`s it when
-//! done, and open handles clunk on drop. `Rerror.ecode` is already a Linux errno in
-//! 9P2000.L, so it passes straight through as the layer's `LErr`.
-//!
-//! `readlink` is a real `Treadlink` (any 9P2000.L server answers it; a non-link is EINVAL,
-//! which is what the resolve walk's symlink probe expects); `open` with `O_CREAT` is a
-//! `Tlcreate` in the parent directory, and the fid it takes becomes the new file's handle.
-//! `O_PATH` passes through `Tlopen` flags — the server's layer answers EBADF on
-//! read/write of the path-only fid. `read_dir` is a `Treaddir` loop over dirent records.
-//! `lseek` is emulated client-side: 9P2000.L has no `Tlseek`, so the handle tracks the offset
-//! and issues `Tread`/`Twrite` at it. Every call allocates and blocks on the socket (the reply
-//! is heap-decoded), which is why the runtime reaches this layer only from a `BlockingOp`'s
-//! `perform`, never inline in the SIGTRAP handler (see `layer.rs`'s module doc).
+//! The 9P2000.L client layer: a [`Layer`] backed by a 9p server over unix socket or TCP.
+//! One outstanding request per connection, serialized by a `Mutex` (TODO(perf): pipelining).
+//! Reached only from a `BlockingOp`'s `perform`, never inline in the SIGTRAP handler.
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};

@@ -32,10 +32,12 @@
 ; check that tells a real `munmap`/`mprotect` from a pair of no-ops.
 ; GUEST_MMAP: {{^}}protect_after_unmap=1{{$}}
 
-; `munmap` rounds its length up to whole pages, so a one-byte `munmap` takes the
-; whole page. The second byte is gone, and the loader says `EFAULT` rather than
-; reading memory the host has taken back.
+; `munmap` rounds its length up to whole guest pages, so a one-byte `munmap`
+; takes the whole first guest page: the second byte is gone, and the loader
+; says `EFAULT` rather than reading memory the host has taken back. The second
+; guest page shares the 16 KiB host page on this host and must survive.
 ; GUEST_MMAP: {{^}}munmap_rounded=1{{$}}
+; GUEST_MMAP: {{^}}munmap_neighbour=1{{$}}
 
 ; A file-backed mapping: cold maps anonymous memory and fills it from the
 ; descriptor, because a flat address space has no way to map a file.
@@ -59,6 +61,7 @@
 ; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --run --verbose 1 %fixtures/guestmmap.elf 2>&1 | %FileCheck %s --check-prefix=GUEST_MMAP_NOFILE
 ; GUEST_MMAP_NOFILE: {{^}}protect_after_unmap=1{{$}}
 ; GUEST_MMAP_NOFILE: {{^}}munmap_rounded=1{{$}}
+; GUEST_MMAP_NOFILE: {{^}}munmap_neighbour=1{{$}}
 ; GUEST_MMAP_NOFILE-NOT: {{^}}file=
 ; GUEST_MMAP_NOFILE: guest exit code: 0
 
@@ -79,3 +82,12 @@
 ; WX_AARCH64: warning: guest mprotect asked for PROT_EXEC
 ; WX_AARCH64: {{^}}refused{{$}}
 ; WX_AARCH64: guest exit code: 0
+
+; ---- pageshare.test ----
+; A 4 KiB `mprotect`/`munmap` inside a 16 KiB host page must leave the
+; neighbouring guest pages alone: before the partial-host-page rule the
+; mprotect stripped the neighbour's write bit (write SIGBUS, exit 138) and the
+; munmap unmapped the live neighbour (exit 139).
+; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/pageshare.elf 2>/dev/null | %FileCheck %s --check-prefix=PAGESHARE
+; PAGESHARE: {{^}}pageshare{{$}}
+; PAGESHARE: guest exit code: 0

@@ -1,13 +1,6 @@
-//!
-//! glibc's internal layout, in one place.
-//!
-//! cold plays ld.so: it never runs `_dl_start` or `dl_main`, so everything those
-//! would have written into ld.so's own data is cold's job — hardcoded offsets into
-//! `_rtld_global`, `_rtld_global_ro`, `struct link_map`, the DTV slotinfo table and
-//! the `dlfcn_hook` table. All glibc 2.36 aarch64, read off the code that reads them.
-//!
-//! They live here because they are the part of the loader with an expiry date: a
-//! glibc bump moves them, and finding them should be one file's work.
+//! glibc's internal layout in one place: cold plays ld.so, so every offset into
+//! `_rtld_global`, `link_map`, the DTV slotinfo and the `dlfcn_hook` table (glibc 2.36
+//! aarch64) lives here — the part of the loader with an expiry date.
 
 use crate::arch::Arch;
 use crate::elf::*;
@@ -16,14 +9,9 @@ use crate::mem::Mem;
 use crate::runtime;
 use crate::sys;
 
-/// `struct dlfcn_hook`: the table libc's `dlopen`/`dlsym`/`dlclose`/`dlerror`
-/// call through. ld.so's `_dl_start` fills the field in, and cold replaces that
-/// startup, so it fills it in itself.
-///
-/// The offsets are libc's, read off the code that indexes the table: `dlopen`
-/// `[hook]`, `dlclose` `[hook+8]`, `dlsym` `[hook+0x10]`, `dlvsym` `[hook+0x18]`,
-/// `dlerror` `[hook+0x20]`, `dladdr` `[hook+0x28]`, `dladdr1` `[hook+0x30]`,
-/// `dlinfo` `[hook+0x38]`, `dlmopen` `[hook+0x40]`.
+/// `struct dlfcn_hook`: the table libc's `dlopen`/`dlsym`/... call through — ld.so's
+/// `_dl_start` fills it in, and cold replaces that startup, so it fills it in itself.
+/// Offsets are libc's: `dlopen` `[hook]`, `dlclose` `[hook+8]`, `dlsym` `[hook+0x10]`, etc.
 pub(crate) mod dlfcn {
     /// `_rtld_global_ro._dlfcn_hook`, glibc 2.36 aarch64.
     pub const HOOK_IN_RTLD_GLOBAL_RO: u64 = 0x288;
@@ -266,14 +254,9 @@ pub(crate) fn rtld_global_ro(images: &[Image], scope: &Scope) -> Result<Option<u
     Ok(Some(ro))
 }
 
-/// Call libc's `__libc_early_init`, which ld.so calls from `_dl_start`.
-///
-/// It is the only thing that fills in `__default_pthread_attr`, the default stack size
-/// and guard size `pthread_create` reads; without it `allocate_stack` computes a
-/// zero-sized stack and trips its own `assert (size != 0)`.
-///
-/// It reads `GLRO(dl_pagesize)` and the two TLS fields, so it has to run after
-/// [`install_tls_geometry`], and it is guest code, so the trap handler must be live.
+/// Call libc's `__libc_early_init` (which ld.so calls from `_dl_start`): it fills in
+/// `__default_pthread_attr`, without which `pthread_create` computes a zero-sized stack.
+/// It reads `GLRO(dl_pagesize)` and the TLS fields, so run it after [`install_tls_geometry`].
 pub(crate) fn call_libc_early_init(images: &[Image], scope: &Scope) -> Result<bool, String> {
     let Some(f) = sym_addr(images, scope, "__libc_early_init") else {
         return Ok(false);
