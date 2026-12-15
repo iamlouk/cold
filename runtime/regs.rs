@@ -56,53 +56,53 @@ impl UcontextRegs {
 
 impl RegFile for UcontextRegs {
     fn nr(&self) -> u64 {
-        sys::uc_get(self.uc, sys::UC_X8)
+        sys::uc_get(self.uc, sys::ucontext::UC_X8)
     }
 
     fn args(&self) -> [u64; 6] {
         let mut a = [0u64; 6];
         for (i, slot) in a.iter_mut().enumerate() {
-            *slot = sys::uc_get(self.uc, sys::UC_X0 + 8 * i);
+            *slot = sys::uc_get(self.uc, sys::ucontext::UC_X0 + 8 * i);
         }
         a
     }
 
     fn set_ret(&mut self, v: u64) {
-        sys::uc_set(self.uc, sys::UC_X0, v);
+        sys::uc_set(self.uc, sys::ucontext::UC_X0, v);
     }
 
     fn pc(&self) -> u64 {
-        sys::uc_get(self.uc, sys::UC_PC)
+        sys::uc_get(self.uc, sys::ucontext::UC_PC)
     }
 
     fn set_pc(&mut self, v: u64) {
-        sys::uc_set(self.uc, sys::UC_PC, v);
+        sys::uc_set(self.uc, sys::ucontext::UC_PC, v);
     }
 
     fn sp(&self) -> u64 {
-        sys::uc_get(self.uc, sys::UC_SP)
+        sys::uc_get(self.uc, sys::ucontext::UC_SP)
     }
 
     fn set_sp(&mut self, v: u64) {
-        sys::uc_set(self.uc, sys::UC_SP, v);
+        sys::uc_set(self.uc, sys::ucontext::UC_SP, v);
     }
 
     fn pstate(&self) -> u64 {
-        sys::uc_get(self.uc, sys::UC_CPSR)
+        sys::uc_get(self.uc, sys::ucontext::UC_CPSR)
     }
 
     fn set_pstate(&mut self, v: u64) {
-        sys::uc_set(self.uc, sys::UC_CPSR, v);
+        sys::uc_set(self.uc, sys::ucontext::UC_CPSR, v);
     }
 
     fn get(&self, i: usize) -> u64 {
         assert!(i < NREGS, "x{i} is not a general-purpose register");
-        sys::uc_get(self.uc, sys::UC_X0 + 8 * i)
+        sys::uc_get(self.uc, sys::ucontext::UC_X0 + 8 * i)
     }
 
     fn set(&mut self, i: usize, v: u64) {
         assert!(i < NREGS, "x{i} is not a general-purpose register");
-        sys::uc_set(self.uc, sys::UC_X0 + 8 * i, v);
+        sys::uc_set(self.uc, sys::ucontext::UC_X0 + 8 * i, v);
     }
 }
 

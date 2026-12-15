@@ -193,39 +193,49 @@ fn page_delta(pc: u64, target: u64) -> Option<i64> {
         .map(|d| d / ADRP_PAGE as i64)
 }
 
-/// Rewrite every `mrs x<rt>, tpidr_el0` into `brk #(BRK_TPIDR + rt)` and every
-/// `msr tpidr_el0, x<rt>` into `brk #(BRK_TPIDR_SET + rt)`. macOS reserves
-/// `TPIDR_EL0` (the kernel restores its own value on reschedule), so the pointer
-/// is per thread and the trap carries the register in its immediate; the trap
-/// reads the thread-local slot, not the runtime lock.
-pub fn patch_thread_pointer(code: &mut [u8]) -> usize {
-    patch_words(code, |word| {
-        let rt = word & 0x1f;
-        match word & 0xffff_ffe0 {
-            // `rt == 31` is `xzr`: there is no slot to fill, so both become a `nop`.
-            AARCH64_MRS_TPIDR_EL0 => Some(if rt == 31 { AARCH64_NOP } else { brk(BRK_TPIDR + rt as u16) }),
-            AARCH64_MSR_TPIDR_EL0 => {
-                Some(if rt == 31 { AARCH64_NOP } else { brk(BRK_TPIDR_SET + rt as u16) })
-            }
-            _ => None,
+/// What one instruction word rewrites to: the replacement word, and whether the site
+/// was a thread-pointer access. macOS reserves `TPIDR_EL0` (the kernel restores its
+/// own value on reschedule), so `mrs`/`msr` on it become `brk`s carrying the register
+/// in the immediate — the trap reads the per-thread slot, not the runtime lock.
+fn patch_word(word: u32) -> Option<(u32, bool)> {
+    if word == AARCH64_SVC0 {
+        return Some((brk(BRK_SYSCALL), false));
+    }
+    let rt = word & 0x1f;
+    match word & 0xffff_ffe0 {
+        // `rt == 31` is `xzr`: there is no slot to fill, so both become a `nop`.
+        AARCH64_MRS_TPIDR_EL0 => {
+            Some((if rt == 31 { AARCH64_NOP } else { brk(BRK_TPIDR + rt as u16) }, true))
         }
-    })
+        AARCH64_MSR_TPIDR_EL0 => {
+            Some((if rt == 31 { AARCH64_NOP } else { brk(BRK_TPIDR_SET + rt as u16) }, true))
+        }
+        _ => None,
+    }
 }
 
-/// Rewrite every 4-byte word `f` maps to a replacement; returns the count. A
-/// trailing partial word is left alone.
-fn patch_words(code: &mut [u8], mut f: impl FnMut(u32) -> Option<u32>) -> usize {
-    let mut patched = 0;
+/// Rewrite every `svc #0` to `brk #BRK_SYSCALL` and every `mrs`/`msr tpidr_el0` in one
+/// walk, returning (svc count, thread-pointer count). One pass rather than two scans:
+/// the rewrites never match the same word. A trailing partial word is left alone.
+///
+/// TODO: this scans every 4-byte word, so a literal pool or jump table that happens
+/// to encode `svc #0` is rewritten too.
+pub fn patch_code(code: &mut [u8]) -> (usize, usize) {
+    let mut counts = (0, 0);
     let mut off = 0usize;
     while off + INSN_SIZE <= code.len() {
         let word = u32::from_le_bytes(code[off..off + INSN_SIZE].try_into().unwrap());
-        if let Some(new) = f(word) {
+        if let Some((new, tp)) = patch_word(word) {
             code[off..off + INSN_SIZE].copy_from_slice(&new.to_le_bytes());
-            patched += 1;
+            if tp {
+                counts.1 += 1;
+            } else {
+                counts.0 += 1;
+            }
         }
         off += INSN_SIZE;
     }
-    patched
+    counts
 }
 
 /// `brk #<imm16>`.
@@ -266,14 +276,6 @@ pub fn native_stub(shim: u64) -> [u32; NATIVE_STUB_WORDS] {
         shim as u32,
         (shim >> 32) as u32,
     ]
-}
-
-/// Rewrite every `svc #0` in `code` to `brk #BRK_SYSCALL`, returning the count.
-///
-/// TODO: this scans every 4-byte word, so a literal pool or jump table that happens
-/// to encode `svc #0` is rewritten too.
-pub fn patch_syscalls(code: &mut [u8]) -> usize {
-    patch_words(code, |word| (word == AARCH64_SVC0).then(|| brk(BRK_SYSCALL)))
 }
 
 /// Under HVF cold cannot intercept the `pthread_self` symbol, so glibc's own
@@ -501,16 +503,29 @@ mod tests {
     }
 
     #[test]
-    fn patch_syscalls_rewrites_only_svc() {
+    fn patch_code_rewrites_only_svc() {
         let mut code = Vec::new();
         for w in [AARCH64_SVC0, 0xd503_201f, AARCH64_SVC0, 0xd65f_03c0] {
             code.extend_from_slice(&w.to_le_bytes());
         }
-        assert_eq!(patch_syscalls(&mut code), 2);
+        assert_eq!(patch_code(&mut code), (2, 0));
         assert_eq!(word(&code, 0), brk(BRK_SYSCALL));
         assert_eq!(word(&code, 1), 0xd503_201f, "nop must survive");
         assert_eq!(word(&code, 2), brk(BRK_SYSCALL));
         assert_eq!(word(&code, 3), 0xd65f_03c0, "ret must survive");
+    }
+
+    /// Both rewrites apply in the single walk: an `svc` and an `mrs` in one buffer
+    /// count once each.
+    #[test]
+    fn patch_code_rewrites_both_kinds_in_one_pass() {
+        let mut code = Vec::new();
+        for w in [AARCH64_SVC0, AARCH64_MRS_TPIDR_EL0 | 5] {
+            code.extend_from_slice(&w.to_le_bytes());
+        }
+        assert_eq!(patch_code(&mut code), (1, 1));
+        assert_eq!(brk_imm(word(&code, 0)), Some(BRK_SYSCALL));
+        assert_eq!(brk_imm(word(&code, 1)), Some(BRK_TPIDR + 5));
     }
 
     /// The trap handler tells our traps apart from a guest's own `brk` by the
@@ -526,12 +541,12 @@ mod tests {
     }
 
     #[test]
-    fn patch_thread_pointer_rewrites_mrs_into_a_trap() {
+    fn patch_code_rewrites_mrs_msr_into_traps() {
         let mut code = Vec::new();
         for w in [AARCH64_MRS_TPIDR_EL0 | 8, AARCH64_MSR_TPIDR_EL0 | 9, 0xd65f_03c0] {
             code.extend_from_slice(&w.to_le_bytes());
         }
-        assert_eq!(patch_thread_pointer(&mut code), 2);
+        assert_eq!(patch_code(&mut code), (0, 2));
         // The `mrs x8` became a trap naming x8, so the handler knows which slot to
         // fill.
         assert_eq!(brk_imm(word(&code, 0)), Some(BRK_TPIDR + 8));
@@ -546,7 +561,7 @@ mod tests {
     #[test]
     fn patch_thread_pointer_turns_a_read_into_xzr_into_a_nop() {
         let mut code = (AARCH64_MRS_TPIDR_EL0 | 31).to_le_bytes();
-        assert_eq!(patch_thread_pointer(&mut code), 1);
+        assert_eq!(patch_code(&mut code), (0, 1));
         assert_eq!(word(&code, 0), AARCH64_NOP);
     }
 
@@ -555,7 +570,7 @@ mod tests {
     #[test]
     fn patch_thread_pointer_turns_a_write_of_xzr_into_a_nop() {
         let mut code = (AARCH64_MSR_TPIDR_EL0 | 31).to_le_bytes();
-        assert_eq!(patch_thread_pointer(&mut code), 1);
+        assert_eq!(patch_code(&mut code), (0, 1));
         assert_eq!(word(&code, 0), AARCH64_NOP);
     }
 
@@ -570,7 +585,7 @@ mod tests {
         for w in [MRS_TPIDRRO_EL0, MSR_TPIDRRO_EL0, MRS_CNTVCT_EL0] {
             code.extend_from_slice(&w.to_le_bytes());
         }
-        assert_eq!(patch_thread_pointer(&mut code), 0);
+        assert_eq!(patch_code(&mut code), (0, 0));
         assert_eq!(word(&code, 0), MRS_TPIDRRO_EL0);
         assert_eq!(word(&code, 1), MSR_TPIDRRO_EL0);
         assert_eq!(word(&code, 2), MRS_CNTVCT_EL0);
@@ -676,10 +691,10 @@ mod tests {
 
     /// A trailing partial word is not an instruction and must be left alone.
     #[test]
-    fn patch_syscalls_leaves_a_trailing_partial_word_alone() {
+    fn patch_code_leaves_a_trailing_partial_word_alone() {
         let mut code = AARCH64_SVC0.to_le_bytes().to_vec();
         code.push(0xAB); // half an instruction
-        assert_eq!(patch_syscalls(&mut code), 1);
+        assert_eq!(patch_code(&mut code), (1, 0));
         assert_eq!(word(&code, 0), brk(BRK_SYSCALL));
         assert_eq!(&code[4..], &[0xAB]);
     }

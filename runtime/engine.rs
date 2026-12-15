@@ -84,7 +84,7 @@ impl NativeEngine {
     pub(crate) fn new(uc: *mut c_void) -> Self {
         Self {
             uc,
-            pc: sys::uc_get(uc, sys::UC_PC),
+            pc: sys::uc_get(uc, sys::ucontext::UC_PC),
             mem: HostMem,
         }
     }

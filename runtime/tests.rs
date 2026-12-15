@@ -77,8 +77,8 @@ fn starting_the_runtime_keeps_the_state_the_guest_already_had() {
 /// A zeroed buffer stands in for the interrupted context: `uc_get` and
 /// `uc_set` are plain pointer arithmetic, so nothing here needs a real
 /// signal to have arrived.
-fn fake_context() -> [u8; sys::UC_CPSR + 8] {
-    [0u8; sys::UC_CPSR + 8]
+fn fake_context() -> [u8; sys::ucontext::UC_CPSR + 8] {
+    [0u8; sys::ucontext::UC_CPSR + 8]
 }
 
 /// A runtime with a handler installed for `sig`, and a restorer stub.
@@ -174,20 +174,20 @@ fn a_handler_frame_round_trips_through_sigreturn() {
     let mut uc = fake_context();
     let ucp = uc.as_mut_ptr() as *mut c_void;
     for i in 0..31 {
-        sys::uc_set(ucp, sys::UC_X0 + 8 * i, 0x1000 + i as u64);
+        sys::uc_set(ucp, sys::ucontext::UC_X0 + 8 * i, 0x1000 + i as u64);
     }
-    sys::uc_set(ucp, sys::UC_SP, sp);
-    sys::uc_set(ucp, sys::UC_PC, 0xdead_0000);
-    sys::uc_set(ucp, sys::UC_CPSR, 0x4000_0000);
+    sys::uc_set(ucp, sys::ucontext::UC_SP, sp);
+    sys::uc_set(ucp, sys::ucontext::UC_PC, 0xdead_0000);
+    sys::uc_set(ucp, sys::ucontext::UC_CPSR, 0x4000_0000);
 
     assert!(rt.deliver(&mut thread, 10, &mut UcontextRegs::new(ucp), &mut mem));
 
     // The guest resumes *at* the handler, with the signal in x0 and the
     // restorer in lr, on a frame below the interrupted sp.
-    assert_eq!(sys::uc_get(ucp, sys::UC_PC), 0xbeef_0000);
-    assert_eq!(sys::uc_get(ucp, sys::UC_X0), 10);
-    assert_eq!(sys::uc_get(ucp, sys::UC_LR), 0x1234);
-    let frame = sys::uc_get(ucp, sys::UC_SP);
+    assert_eq!(sys::uc_get(ucp, sys::ucontext::UC_PC), 0xbeef_0000);
+    assert_eq!(sys::uc_get(ucp, sys::ucontext::UC_X0), 10);
+    assert_eq!(sys::uc_get(ucp, sys::ucontext::UC_LR), 0x1234);
+    let frame = sys::uc_get(ucp, sys::ucontext::UC_SP);
     assert_eq!(frame, (sp - SIGFRAME_SIZE) & !(SIGFRAME_ALIGN - 1));
     // The signal is blocked for the handler's duration.
     assert_eq!(thread.sig_blocked, 1 << 10);
@@ -195,11 +195,11 @@ fn a_handler_frame_round_trips_through_sigreturn() {
     // `rt_sigreturn` puts every register back, condition flags included.
     assert!(rt.sigreturn(&mut thread, &mut UcontextRegs::new(ucp), &mut mem));
     for i in 0..31 {
-        assert_eq!(sys::uc_get(ucp, sys::UC_X0 + 8 * i), 0x1000 + i as u64);
+        assert_eq!(sys::uc_get(ucp, sys::ucontext::UC_X0 + 8 * i), 0x1000 + i as u64);
     }
-    assert_eq!(sys::uc_get(ucp, sys::UC_SP), sp);
-    assert_eq!(sys::uc_get(ucp, sys::UC_PC), 0xdead_0000);
-    assert_eq!(sys::uc_get(ucp, sys::UC_CPSR), 0x4000_0000);
+    assert_eq!(sys::uc_get(ucp, sys::ucontext::UC_SP), sp);
+    assert_eq!(sys::uc_get(ucp, sys::ucontext::UC_PC), 0xdead_0000);
+    assert_eq!(sys::uc_get(ucp, sys::ucontext::UC_CPSR), 0x4000_0000);
     assert_eq!(thread.sig_blocked, 0);
     assert_eq!(thread.sig_frame, 0);
 }
@@ -222,29 +222,29 @@ fn a_nested_handler_returns_to_the_outer_one() {
     let stack = mem.alloc(4096).unwrap();
     let mut uc = fake_context();
     let ucp = uc.as_mut_ptr() as *mut c_void;
-    sys::uc_set(ucp, sys::UC_SP, stack + 4096);
-    sys::uc_set(ucp, sys::UC_PC, 0xdead_0000);
+    sys::uc_set(ucp, sys::ucontext::UC_SP, stack + 4096);
+    sys::uc_set(ucp, sys::ucontext::UC_PC, 0xdead_0000);
 
     assert!(rt.deliver(&mut thread, 10, &mut UcontextRegs::new(ucp), &mut mem));
-    let outer = sys::uc_get(ucp, sys::UC_SP);
+    let outer = sys::uc_get(ucp, sys::ucontext::UC_SP);
     // The guest is now running the outer handler, on its own frame.
-    assert_eq!(sys::uc_get(ucp, sys::UC_PC), 0xbeef_0000);
+    assert_eq!(sys::uc_get(ucp, sys::ucontext::UC_PC), 0xbeef_0000);
 
     assert!(rt.deliver(&mut thread, 12, &mut UcontextRegs::new(ucp), &mut mem));
-    let inner = sys::uc_get(ucp, sys::UC_SP);
+    let inner = sys::uc_get(ucp, sys::ucontext::UC_SP);
     assert!(inner < outer, "the inner frame must sit below the outer one");
-    assert_eq!(sys::uc_get(ucp, sys::UC_PC), 0xbeef_1000);
+    assert_eq!(sys::uc_get(ucp, sys::ucontext::UC_PC), 0xbeef_1000);
 
     // The inner handler returns to the outer one, not to the interrupted guest.
     assert!(rt.sigreturn(&mut thread, &mut UcontextRegs::new(ucp), &mut mem));
-    assert_eq!(sys::uc_get(ucp, sys::UC_PC), 0xbeef_0000);
-    assert_eq!(sys::uc_get(ucp, sys::UC_SP), outer);
+    assert_eq!(sys::uc_get(ucp, sys::ucontext::UC_PC), 0xbeef_0000);
+    assert_eq!(sys::uc_get(ucp, sys::ucontext::UC_SP), outer);
     assert_eq!(thread.sig_frame, outer);
 
     // And the outer one returns to the guest.
     assert!(rt.sigreturn(&mut thread, &mut UcontextRegs::new(ucp), &mut mem));
-    assert_eq!(sys::uc_get(ucp, sys::UC_PC), 0xdead_0000);
-    assert_eq!(sys::uc_get(ucp, sys::UC_SP), stack + 4096);
+    assert_eq!(sys::uc_get(ucp, sys::ucontext::UC_PC), 0xdead_0000);
+    assert_eq!(sys::uc_get(ucp, sys::ucontext::UC_SP), stack + 4096);
     assert_eq!(thread.sig_frame, 0);
 }
 
@@ -258,14 +258,14 @@ fn a_siginfo_handler_gets_the_signal_in_x1() {
     let stack = mem.alloc(4096).unwrap();
     let mut uc = fake_context();
     let ucp = uc.as_mut_ptr() as *mut c_void;
-    sys::uc_set(ucp, sys::UC_SP, stack + 4096);
+    sys::uc_set(ucp, sys::ucontext::UC_SP, stack + 4096);
 
     assert!(rt.deliver(&mut thread, 12, &mut UcontextRegs::new(ucp), &mut mem));
 
-    let info = sys::uc_get(ucp, sys::UC_X0 + 8);
-    let ucontext = sys::uc_get(ucp, sys::UC_X0 + 16);
-    assert_eq!(info, sys::uc_get(ucp, sys::UC_SP) + SIGFRAME_INFO);
-    assert_eq!(ucontext, sys::uc_get(ucp, sys::UC_SP) + SIGFRAME_UCONTEXT);
+    let info = sys::uc_get(ucp, sys::ucontext::UC_X0 + 8);
+    let ucontext = sys::uc_get(ucp, sys::ucontext::UC_X0 + 16);
+    assert_eq!(info, sys::uc_get(ucp, sys::ucontext::UC_SP) + SIGFRAME_INFO);
+    assert_eq!(ucontext, sys::uc_get(ucp, sys::ucontext::UC_SP) + SIGFRAME_UCONTEXT);
     assert_eq!(mem.read_u32(info).unwrap(), 12);
     assert_eq!(mem.read_u32(info + SIGINFO_CODE).unwrap(), LINUX_SI_USER);
 }
@@ -291,7 +291,7 @@ fn sa_nodefer_leaves_the_signal_unblocked_inside_the_handler() {
     let stack = mem.alloc(4096).unwrap();
     let mut uc = fake_context();
     let ucp = uc.as_mut_ptr() as *mut c_void;
-    sys::uc_set(ucp, sys::UC_SP, stack + 4096);
+    sys::uc_set(ucp, sys::ucontext::UC_SP, stack + 4096);
 
     assert!(rt.deliver(&mut thread, 10, &mut UcontextRegs::new(ucp), &mut mem));
     assert_eq!(thread.sig_blocked, 0);
@@ -306,7 +306,7 @@ fn a_frame_below_a_low_stack_pointer_fails_rather_than_panicking() {
     let mut mem = HostMem;
     let mut uc = fake_context();
     let ucp = uc.as_mut_ptr() as *mut c_void;
-    sys::uc_set(ucp, sys::UC_SP, 0x100);
+    sys::uc_set(ucp, sys::ucontext::UC_SP, 0x100);
 
     assert!(!rt.deliver(&mut thread, 10, &mut UcontextRegs::new(ucp), &mut mem));
 }
@@ -556,7 +556,7 @@ fn clone3_refuses_a_stack_that_wraps() {
 }
 
 /// The trap immediate names the destination register, so the decoder has to
-/// agree with `patch_thread_pointer` about which immediates exist, and none
+/// agree with `patch_code` about which immediates exist, and none
 /// of them may collide with another trap's range.
 ///
 /// `rt == 31` is `xzr`, which the patcher turns into a `nop` instead of a
@@ -942,18 +942,18 @@ fn the_unsupported_table_is_disjoint_from_the_implemented_ones() {
     let mut seen = std::collections::HashSet::new();
     let mut names = std::collections::HashSet::new();
     let mut last = None;
-    for (nr, name) in UNSUPPORTED_SYSCALLS {
-        assert!(seen.insert(*nr), "{name} ({nr}) is listed twice");
+    for &nr in UNSUPPORTED_SYSCALLS {
+        let name = syscall_name(nr).unwrap_or("<not a kernel syscall>");
+        assert!(seen.insert(nr), "{name} ({nr}) is listed twice");
         // A name at two numbers means one of them is wrong, and the numbers
         // stay ascending either way, so this is the only check that sees it.
-        assert!(names.insert(*name), "{name} is listed at two numbers");
-        assert!(!name.is_empty(), "{nr} has no name");
+        assert!(names.insert(name), "{name} is listed at two numbers");
         // Ascending, so a number typed wrong is visible in the diff.
         assert!(
-            last.is_none_or(|l| l < *nr),
+            last.is_none_or(|l| l < nr),
             "{name} ({nr}) is out of order"
         );
-        last = Some(*nr);
+        last = Some(nr);
     }
     // The ones cold does implement must not be in it.
     for nr in [
@@ -1029,13 +1029,13 @@ fn the_syscall_name_table_is_sorted_and_complete() {
     assert_eq!(syscall_name(9999), None);
 }
 
-/// `UNSUPPORTED_SYSCALLS` carries its own names, and a wrong number there is
-/// invisible: the table stays sorted and the name still reads right. The kernel
-/// table is the authority, so every entry has to agree with it.
+/// `UNSUPPORTED_SYSCALLS` is numbers only — the name comes from the kernel table at the
+/// warn site — so the invariant left to pin is that every entry is a real kernel
+/// syscall number (a typo there would silently turn into an abort instead of ENOSYS).
 #[test]
-fn every_unsupported_syscall_is_named_the_kernels_way() {
-    for (nr, name) in UNSUPPORTED_SYSCALLS {
-        assert_eq!(syscall_name(*nr), Some(*name), "syscall {nr}");
+fn every_unsupported_syscall_is_a_real_kernel_number() {
+    for &nr in UNSUPPORTED_SYSCALLS {
+        assert!(syscall_name(nr).is_some(), "syscall {nr} is not in the kernel table");
     }
 }
 

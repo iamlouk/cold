@@ -174,26 +174,56 @@ pub(crate) fn dispatch_hvf(
     }
 }
 
+/// `dlopen(NULL, ..)` names no library: a handle on everything loaded, or the `dlerror`
+/// value when no guest is running. Shared by both backends' `dlopen`.
+fn dlopen_null_handle() -> Result<u64, u64> {
+    // Bound first: the guard is a temporary of its own statement, and `fail` takes the
+    // lock again — a guard held across the `match` would deadlock on it.
+    let handle = runtime().images.first().map_or(0, |i| i.map);
+    match handle {
+        0 => Err(fail("dlopen(NULL): no guest is running".into(), 0)),
+        handle => Ok(handle),
+    }
+}
+
+/// Read a guest string argument, mapping a bad address to the `dlerror` return value.
+/// `guest_str` holds no runtime lock, so `fail` is safe inside the closure.
+fn guest_str_arg(mem: &mut dyn Mem, addr: u64) -> Result<String, u64> {
+    guest_str(mem, addr).map_err(|e| fail(e, 0))
+}
+
+/// Load `name` through the runtime, mapping an error to the `dlerror` return value. The
+/// guard is a temporary of its own statement, so the lock is released before `fail`
+/// (which re-locks) and before anything guest-shaped runs (a resolver or an initialiser
+/// may itself call `dlopen`).
+fn open_mapped(name: &str, mode: i32, mem: &mut dyn Mem) -> Result<Opened, u64> {
+    let loaded = runtime().open(name, mode, mem);
+    loaded.map_err(|e| fail(e, 0))
+}
+
+/// Resolve `name` in `handle`'s scope, mapping an error to the `dlerror` return value.
+/// Same lock discipline as `open_mapped`.
+fn sym_mapped(handle: u64, name: &str, caller: u64) -> Result<(u64, u8), u64> {
+    let found = runtime().sym(handle, name, caller);
+    found.map_err(|e| fail(e, 0))
+}
+
 /// `dlopen` under HVF: load host-side, defer the guest code to the vCPU.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn dl_open_hvf(file: u64, mode: i32, mem: &mut dyn Mem) -> (u64, Vec<PendingStep>) {
     if file == 0 {
-        let handle = runtime().images.first().map_or(0, |i| i.map);
-        return match handle {
-            0 => (fail("dlopen(NULL): no guest is running".into(), 0), Vec::new()),
-            handle => (handle, Vec::new()),
+        return match dlopen_null_handle() {
+            Ok(h) => (h, Vec::new()),
+            Err(v) => (v, Vec::new()),
         };
     }
-    let name = match guest_str(mem, file) {
+    let name = match guest_str_arg(mem, file) {
         Ok(n) => n,
-        Err(e) => return (fail(e, 0), Vec::new()),
+        Err(v) => return (v, Vec::new()),
     };
-    // Its own statement, for the same reason as in `dl_open`: the lock is released
-    // before anything guest-shaped runs.
-    let loaded = runtime().open(&name, mode, mem);
-    let opened = match loaded {
+    let opened = match open_mapped(&name, mode, mem) {
         Ok(v) => v,
-        Err(e) => return (fail(e, 0), Vec::new()),
+        Err(v) => return (v, Vec::new()),
     };
     let mut steps = Vec::new();
     for p in &opened.pending.ifuncs {
@@ -229,14 +259,13 @@ fn dl_open_hvf(file: u64, mode: i32, mem: &mut dyn Mem) -> (u64, Vec<PendingStep
 /// result as the return value.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn dl_sym_hvf(handle: u64, name: u64, caller: u64, mem: &mut dyn Mem) -> (u64, Vec<PendingStep>) {
-    let name = match guest_str(mem, name) {
+    let name = match guest_str_arg(mem, name) {
         Ok(n) => n,
-        Err(e) => return (fail(e, 0), Vec::new()),
+        Err(v) => return (v, Vec::new()),
     };
-    let found = runtime().sym(handle, &name, caller);
-    let (addr, stype) = match found {
+    let (addr, stype) = match sym_mapped(handle, &name, caller) {
         Ok(v) => v,
-        Err(e) => return (fail(e, 0), Vec::new()),
+        Err(v) => return (v, Vec::new()),
     };
     if stype != STT_GNU_IFUNC {
         return (addr, Vec::new());
@@ -248,23 +277,20 @@ fn dl_sym_hvf(handle: u64, name: u64, caller: u64, mem: &mut dyn Mem) -> (u64, V
 pub(crate) fn dl_open(file: u64, mode: i32, mem: &mut dyn Mem) -> u64 {
     // `dlopen(NULL, ...)` names no library: it asks for a handle on everything loaded.
     if file == 0 {
-        let handle = runtime().images.first().map_or(0, |i| i.map);
-        return match handle {
-            0 => fail("dlopen(NULL): no guest is running".into(), 0),
-            handle => handle,
+        return match dlopen_null_handle() {
+            Ok(h) => h,
+            Err(v) => v,
         };
     }
-    let name = match guest_str(mem, file) {
+    let name = match guest_str_arg(mem, file) {
         Ok(n) => n,
-        Err(e) => return fail(e, 0),
+        Err(v) => return v,
     };
-    // The guard is a temporary of its own statement, so the lock is released before the guest code
-    // below: a resolver or an initialiser may itself call `dlopen`. It must not be a `match
-    // runtime().open(..)` scrutinee.
-    let loaded = runtime().open(&name, mode, mem);
-    let opened = match loaded {
+    // `open_mapped`'s guard is a temporary of its own statement, so the lock is released
+    // before the guest code below: a resolver or an initialiser may itself call `dlopen`.
+    let opened = match open_mapped(&name, mode, mem) {
         Ok(v) => v,
-        Err(e) => return fail(e, 0),
+        Err(v) => return v,
     };
     if let Err(e) = run_pending(&opened.pending, mem) {
         // The initialisers never ran, so mark them as not loaded: a second `dlopen` reports it.
@@ -276,15 +302,13 @@ pub(crate) fn dl_open(file: u64, mode: i32, mem: &mut dyn Mem) -> u64 {
 
 /// `dlsym(handle, name, caller)`: the address of `name` in `handle`'s scope.
 pub(crate) fn dl_sym(handle: u64, name: u64, caller: u64, mem: &mut dyn Mem) -> u64 {
-    let name = match guest_str(mem, name) {
+    let name = match guest_str_arg(mem, name) {
         Ok(n) => n,
-        Err(e) => return fail(e, 0),
+        Err(v) => return v,
     };
-    // Its own statement, for the same reason as `dl_open`: a resolver may call back in.
-    let found = runtime().sym(handle, &name, caller);
-    let (addr, stype) = match found {
+    let (addr, stype) = match sym_mapped(handle, &name, caller) {
         Ok(v) => v,
-        Err(e) => return fail(e, 0),
+        Err(v) => return v,
     };
     if stype != STT_GNU_IFUNC {
         return addr;
