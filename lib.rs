@@ -17,6 +17,7 @@ pub mod load;
 pub mod mem;
 pub mod p9;
 pub mod p9client;
+pub mod procfs;
 pub mod rtld;
 pub mod runtime;
 pub mod sys;

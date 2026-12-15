@@ -3,3 +3,6 @@ examples/*.o
 tests/lit/Output/
 tests/lit/.lit_test_times.txt
 tests/build/
+
+# planning-agent scratch (git-ignored)
+scratch/
