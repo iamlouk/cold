@@ -24,6 +24,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use crate::procfs::ProcLayer;
 use crate::runtime::{
     canonical, host_open_flags, linux_errno, next_component, strip_nul, walk, GUEST_PATH_MAX,
     LINUX_EIO, LINUX_ENAMETOOLONG, LINUX_ENOENT, LINUX_EROFS, LINUX_O_ACCMODE, LINUX_O_CREAT,
@@ -138,8 +139,8 @@ pub trait Layer: Send + Sync {
 }
 
 /// `flags` bits that make an `open` a mutation: a non-`O_RDONLY` access mode (O_RDONLY is 0)
-/// plus `O_CREAT`/`O_TRUNC`.
-const MUTATING_OPEN_MASK: u64 = LINUX_O_ACCMODE | LINUX_O_CREAT | LINUX_O_TRUNC;
+/// plus `O_CREAT`/`O_TRUNC`. Shared with the non-disk layers (proc), which refuse them.
+pub(crate) const MUTATING_OPEN_MASK: u64 = LINUX_O_ACCMODE | LINUX_O_CREAT | LINUX_O_TRUNC;
 
 /// A stack of layers, index 0 = top: the first layer whose `stat` succeeds provides the entry,
 /// and every mutation is routed to the first layer with `writable() == true`.
@@ -159,15 +160,15 @@ impl LayerStack {
         LayerStack { layers, cwd: ROOT_CWD.to_vec() }
     }
 
-    /// Build a stack from parsed `--layer` specs, in stack order (first spec = topmost). `proc`
-    /// and `9p:*` parse but their layer impls land in waves 3/5, so constructing them fails with
-    /// a "not wired yet" error for now.
+    /// Build a stack from parsed `--layer` specs, in stack order (first spec = topmost). `9p:*`
+    /// parses but its layer impl lands in wave 5, so constructing it fails with a "not wired
+    /// yet" error for now.
     pub fn from_specs(specs: &[LayerSpec]) -> Result<LayerStack, String> {
         let mut layers: Vec<Box<dyn Layer>> = Vec::with_capacity(specs.len());
         for spec in specs {
             match spec {
                 LayerSpec::Proc => {
-                    return Err("the proc layer lands in wave 3 (procfs.rs); not wired yet".into())
+                    layers.push(Box::new(ProcLayer::new()));
                 }
                 LayerSpec::NinePUnix { .. } | LayerSpec::NinePTcp { .. } => {
                     return Err(
@@ -883,7 +884,7 @@ impl<'a> JsonReader<'a> {
 /// One `--layer SPEC`, parsed by [`parse_layer_spec`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LayerSpec {
-    /// `proc`: the synthetic /proc layer (wave 3).
+    /// `proc`: the synthetic /proc layer (procfs.rs).
     Proc,
     /// `dir:PATH[:ro|:rw]` (default ro): a host directory layer.
     Dir { path: Vec<u8>, writable: bool },
@@ -1129,7 +1130,7 @@ mod tests {
     }
 
     #[test]
-    fn from_specs_builds_disk_stacks_and_defers_proc_and_9p() {
+    fn from_specs_builds_disk_and_proc_stacks_and_defers_9p() {
         let root = temp_root("from-specs");
         let d = root.join("d");
         std::fs::create_dir_all(&d).expect("d");
@@ -1149,8 +1150,12 @@ mod tests {
         assert!(stack.layers()[0].writable(), "the RW upper is on top");
         assert!(!stack.layers()[1].writable());
 
-        let e = LayerStack::from_specs(&[LayerSpec::Proc]).err().expect("proc must fail");
-        assert!(e.contains("wave 3"), "{e}");
+        // proc is wired: the stack gets a read-only ProcLayer.
+        let stack = LayerStack::from_specs(&[LayerSpec::Proc]).expect("proc stack");
+        assert_eq!(stack.layers().len(), 1);
+        assert_eq!(stack.layers()[0].name(), "proc");
+        assert!(!stack.layers()[0].writable());
+        assert!(stack.stat(b"/proc/version", true).is_ok());
         let e = LayerStack::from_specs(&[spec("9p:unix:/nope")]).err().expect("9p must fail");
         assert!(e.contains("wave 5"), "{e}");
         let _ = std::fs::remove_dir_all(&root);
