@@ -26,7 +26,9 @@
 ; UPTIME: guest exit code: 0
 
 ; ---- proc-cmdline: NUL-separated argv, so the printed read stops at the first NUL ----
-; RUN: %coldok load --arch aarch64 --sysroot %examples/sysroot --layer proc --layer dir:%t.root:rw --run --verbose 1 %fixtures/fileio.elf -- /proc/self/cmdline 2>&1 | %FileCheck %s --check-prefix=CMDLINE
+; The guest reads at most 63 bytes of cmdline, so argv[0] is passed relative to the test
+; dir: the check must not depend on the checkout's absolute path being short enough to fit.
+; RUN: cd %S && %coldok load --arch aarch64 --sysroot %examples/sysroot --layer proc --layer dir:%t.root:rw --run --verbose 1 ../build/fileio.elf -- /proc/self/cmdline 2>&1 | %FileCheck %s --check-prefix=CMDLINE
 ; CMDLINE: {{^}}read={{.*fileio\.elf}}{{$}}
 ; CMDLINE: guest exit code: 0
 
