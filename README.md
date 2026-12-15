@@ -260,14 +260,16 @@ would see a mismatch that is not there.
 systems are forwarded — `TIOCGWINSZ` (a `struct winsize`, four `unsigned short`s
 either way), `FIONREAD` and `FIONBIO` (a plain `int`), and `FIOCLEX`/`FIONCLEX`
 (no argument at all). For those the request number is the only thing that needs
-translating. `TCGETS`/`TCSETS` are deliberately refused: `struct termios` is 60
+translating. `TCGETS`/`TCGETS2` are forwarded read-only: `struct termios` is 60
 bytes on Linux and 72 on Darwin, the flag bits disagree (`ONLCR` 0x4 vs 0x2,
 `IXON` 0x400 vs 0x200, `CS8` 0x30 vs 0x300), the baud rates are indices on one
-side and rates on the other, and `c_cc`'s indices are in a different order. A
-half-translated termios is worse than a refusal, because a guest that
-round-trips it would silently change the terminal — so `isatty()` reports "not a
-tty" even on one. Everything else is `ENOTTY`, which is what Linux returns for a
-request the device does not support: a real answer, not a placeholder.
+side and rates on the other, and `c_cc`'s indices are in a different order, so
+cold translates field by field into the guest's layout — which is what makes
+`isatty()` work on a real tty. `TCSETS`/`TCSETSW`/`TCSETSF` stay refused: a
+translated *write* could silently change the host terminal, and a half-translated
+termios is worse than a refusal. Everything else is `ENOTTY`, which is what
+Linux returns for a request the device does not support: a real answer, not a
+placeholder.
 
 **Guest mappings**: `mmap` honours `PROT_*`, `MAP_FIXED` and `MAP_ANONYMOUS`, and
 `munmap`/`mprotect` are real. The registry in `mem.rs` follows them, so `contains`
@@ -540,9 +542,11 @@ instructions out of a ~10 ms slice, so roughly 1e-5 per second of guest runtime.
 That is why the test suite and busybox pass. It is latent, not absent, and a
 long-running guest will eventually hit it.
 
-The planned fix is a Hypervisor.framework backend (`hvf/`), which runs the guest
-in a cold-managed VM at EL0 where `x18` is an ordinary register again. Until that
-exists, treat the in-process aarch64 path as a development tool.
+The fix that exists is the Hypervisor.framework backend (`--backend hvf`, `hvf/`),
+which runs the guest at EL0 in a cold-managed VM where `x18` is an ordinary
+register again; it needs the hypervisor entitlement (see "Build and test"). The
+in-process path is still the default, and without the x18 entitlement it is
+unsound — treat it as a development tool.
 
 ## The 16 KiB page trap
 
@@ -659,6 +663,10 @@ link.rs       the linker
 load.rs       the loader: ELF in, image mapped and relocated
 rtld.rs       glibc's internal layout: _rtld_global(_ro), link_map, slotinfo,
               dlfcn_hook — every hardcoded offset in one file
+layer.rs      the layer-based filesystem: the Layer trait, LayerStack, disk
+              layers, .cold.meta.json tombstones, the --layer spec parser
+p9.rs         the pure 9P2000.L wire codec (encode/decode, no I/O)
+hvf/          the Hypervisor.framework backend: VM, vCPU, guest memory, regs
 runtime/      what runs after: the trap handler and the two halves of the state
               (mod.rs), the syscall table (syscall.rs), signal delivery
               (signal.rs), clone and the thread handover (thread.rs), dlopen
@@ -758,7 +766,9 @@ its own FileCheck prefix, so its RUN lines stay independent.
 | `verbose` | silent by default, the guest's status as cold's, and the two trace levels |
 | `args` | the initial stack: `argc`/`argv`/`envp`/auxv, a huge environment refused, and the host's pid and ids reported to the guest |
 | `syscalls` | `rseq` and `madvise` (what glibc's startup needs), the `mprotect` widening, the clock ids, `poll`, `ioctl` (forwarded requests, `ENOTTY` for the rest), an unknown number, a bad pointer, and a guest `brk` reported as a trap |
-| `fs` | the descriptor table on real files: `openat`/`read`/`write`/`lseek`/`fstat`/`dup`/`close`, and the path syscalls |
+| `fs` | the descriptor table on real files: `openat`/`read`/`write`/`lseek`/`fstat`/`dup`/`close`, the path syscalls, `statx`/`AT_NO_AUTOMOUNT`, and read-only `TCGETS` off a tty and under a pty |
+| `overlay` | the `--layer` stack: `overlay:BASE:RW` mutations routed to the upper, tombstones in `.cold.meta.json`, first-hit `getdents64`, confinement, EROFS on a read-only stack, the CLI conflicts |
+| `sysroot-bins` | the real Debian arm64 binaries chrooted into a copy of the sysroot: the PIEs load past the dynsym gap, the coreutils run to completion natively, the statx/TCGETS trace, and hvf's wc/cat plus the ls instruction abort |
 | `mmap` | `mmap`/`mprotect`/`MAP_FIXED`/`munmap`, and `PROT_EXEC` refused with `EPERM` and a warning |
 | `signals` | a handler runs and the guest carries on; `oldact`; `kill(getpid())`; `SA_RESETHAND`; the action's own `sa_mask`; `SA_SIGINFO`; `SIG_IGN`/`SIG_DFL`; block and unblock; the signals cold refuses; a signal from outside the process, both in guest code and mid-syscall; `sigaltstack`; a signal with no handler taking its default action (`128 + the Darwin number`); a faulting guest |
 | `threads` | `clone` and `clone3`, the child's `x0 == 0` and inherited registers, `CLONE_CHILD_CLEARTID`, `CLONE_CHILD_SETTID`, `CLONE_DETACHED`, `CLONE_SETTLS`, `set_tid_address`, `tgkill`, a thread cloning a thread, every shape cold refuses, and a fault on a worker killing the process |

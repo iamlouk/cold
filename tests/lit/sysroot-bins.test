@@ -5,10 +5,10 @@
 ; written. Run from a fresh checkout with `tests/fetch-real-binaries.sh` first.
 ;
 ; What this pins today (r11-b1 + r11-b2 + r11-b3 merged):
-;  * every Debian PIE loads: Image::dynsym_count (load.rs) takes the max of the
+;  * the Debian PIEs below load: Image::dynsym_count (load.rs) takes the max of the
 ;    .gnu.hash walk and the nearest dynamic table after .dynsym, so the trailing
 ;    undefined imports the hash never indexes are covered too.
-;  * all 19 binaries run to completion on the native backend: statx (291) is
+;  * the binaries below run to completion on the native backend: statx (291) is
 ;    answered from the host fstatat, AT_NO_AUTOMOUNT is accepted and dropped
 ;    (macOS has no automounts), TCGETS (0x5401) is forwarded read-only, cp/mv/rm
 ;    work (fd arguments are read as 32-bit ints, and AT_EMPTY_PATH is checked on
