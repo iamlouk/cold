@@ -7,9 +7,6 @@
 use super::*;
 use crate::rtld::dlfcn;
 
-/// `POLLIN`: readable. The same value on both systems; only this file's ppoll test needs it.
-const POLLIN: i16 = 0x001;
-
 /// The trap immediate *is* the `dlfcn` table index, so the enum, `ALL` and
 /// the decoder have to agree. An entry added to the enum but not to `ALL`
 /// would make that hook call unreachable, and the guest would trap into the
@@ -939,6 +936,7 @@ fn the_unsupported_table_is_disjoint_from_the_implemented_ones() {
         LINUX_SYS_READ,
         LINUX_SYS_WRITE,
         LINUX_SYS_OPENAT,
+        LINUX_SYS_POLL,
         LINUX_SYS_PPOLL,
         LINUX_SYS_PIPE2,
         LINUX_SYS_PRCTL,
@@ -1060,34 +1058,56 @@ fn a_short_writev_reports_what_it_wrote_and_stops() {
     let _ = sys::close_fd(write);
 }
 
+/// `poll`'s int timeout maps straight to host milliseconds: negative is "forever" (`-1`),
+/// zero is a non-blocking check — unlike `ppoll`, whose null timeout *pointer* is "forever".
+#[test]
+fn poll_timeout_ms_maps_int_milliseconds_exactly() {
+    assert_eq!(poll_timeout_ms(-1), -1);
+    assert_eq!(poll_timeout_ms(i32::MIN), -1);
+    assert_eq!(poll_timeout_ms(0), 0, "zero is a check, not forever");
+    assert_eq!(poll_timeout_ms(1), 1);
+    assert_eq!(poll_timeout_ms(100), 100);
+    assert_eq!(poll_timeout_ms(i32::MAX), i32::MAX);
+}
+
 /// `ppoll`'s `perform` polls the op's own host array in place — the op is `&mut self` for
 /// exactly this — and a guest descriptor with no host fd answers `POLLNVAL`, which `poll`
-/// itself cannot say.
+/// itself cannot say. A layer fd has no host fd either, but is answered as always ready, so
+/// it counts as ready and must not make the wait block even with an infinite timeout.
 #[test]
 fn ppoll_perform_fills_revents_and_marks_missing_descriptors() {
     let (read, write) = sys::pipe_pair().expect("pipe");
     sys::write_fd(write, b"x").expect("write a byte");
     let mut mem = HostMem;
-    let buf = mem.alloc(2 * POLLFD_SIZE).expect("alloc");
+    let buf = mem.alloc(3 * POLLFD_SIZE).expect("alloc");
     let mut op = BlockingOp::Ppoll {
         buf,
-        guest_fds: vec![3, 4],
+        guest_fds: vec![3, 4, 5],
         host_fds: vec![
             sys::DarwinPollFd { fd: read, events: POLLIN, revents: 0 },
             // A guest number with no host descriptor behind it.
             sys::DarwinPollFd { fd: -1, events: POLLIN, revents: 0 },
+            // A layer fd: no host number, answered as ready from its requested events.
+            sys::DarwinPollFd { fd: -1, events: POLLIN | POLLOUT, revents: 0 },
         ],
-        timeout_ms: 0,
+        layer: vec![false, false, true],
+        // Infinite: returns at once only if the layer fd keeps the wait from blocking.
+        timeout_ms: -1,
     };
     let Outcome::Copy { buf: got_buf, data, value } = op.perform() else {
         panic!("ppoll did not copy the array back");
     };
     assert_eq!(got_buf, buf);
-    assert_eq!(value, 1, "only the readable descriptor is ready");
-    assert_eq!(data.len(), 2 * POLLFD_SIZE);
+    assert_eq!(value, 2, "the readable pipe and the layer fd are ready");
+    assert_eq!(data.len(), 3 * POLLFD_SIZE);
     let revents = |i: usize| i16::from_ne_bytes([data[i + 6], data[i + 7]]);
     assert_eq!(revents(0), POLLIN, "the readable pipe reports POLLIN");
     assert_eq!(revents(POLLFD_SIZE), POLLNVAL, "a missing descriptor reports POLLNVAL");
+    assert_eq!(
+        revents(2 * POLLFD_SIZE),
+        POLLIN | POLLOUT,
+        "a layer fd reports the readiness it was asked for"
+    );
 
     let _ = sys::close_fd(read);
     let _ = sys::close_fd(write);

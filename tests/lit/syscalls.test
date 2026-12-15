@@ -107,7 +107,7 @@
 ; SYSINFO: guest exit code: 0
 
 ; ---- poll.test ----
-; `pipe2` and `ppoll`:
+; `pipe2`, `ppoll` and `poll`:
 ;
 ;   pipe2   both ends exist, O_CLOEXEC lands on both, O_NONBLOCK makes a read
 ;           on an empty pipe EAGAIN, and an unknown flag is EINVAL
@@ -115,11 +115,33 @@
 ;           POLLIN, the write end always reports POLLOUT, a timeout with nothing
 ;           ready returns 0, and a null timeout still returns at once when the
 ;           descriptor is ready
+;   poll    asm-generic has no `poll` (nr 7 is `fsetxattr` there), but cold answers
+;           nr 7 as an alias of `ppoll`: an empty pipe with timeout 0 returns 0, a
+;           readable fd reports POLLIN, a negative timeout still returns at once on
+;           a ready fd, a 100 ms timeout on an empty pipe returns 0 after roughly
+;           100 ms (measured with the guest's monotonic clock, slack at both ends),
+;           and a bad fd is POLLNVAL
 ;
 ; RUN: %coldok load --arch aarch64 --run --verbose 1 %fixtures/poll.elf | %FileCheck %s --check-prefix=POLL
 
+; POLL: {{^}}poll timeout ok{{$}}
 ; POLL: {{^}}poll{{$}}
 ; POLL: guest exit code: 0
+
+; ---- poll-layer.test ----
+; `poll` on a layer fd (`--layer dir:...`): the fd has no host descriptor, so cold
+; answers it as always ready — a regular file is always ready on Linux — warns once,
+; and does not block even with a huge timeout.
+;
+; RUN: mkdir -p %t.d
+; RUN: printf 'layerdata\n' > %t.d/file.txt
+; RUN: %coldok run --layer dir:%t.d:ro --verbose 1 %fixtures/poll.elf -- /file.txt 2>&1 | %FileCheck %s --check-prefix=POLL_LAYER
+
+; POLL_LAYER: {{^}}poll timeout ok{{$}}
+; POLL_LAYER: warning: poll: layer (9p/proc) fds have no host descriptor; answered as always ready
+; POLL_LAYER: {{^}}poll layer ok{{$}}
+; POLL_LAYER: {{^}}poll{{$}}
+; POLL_LAYER: guest exit code: 0
 
 ; ---- ioctl.test ----
 ; The guest's ioctl: the requests whose argument means the same thing on both

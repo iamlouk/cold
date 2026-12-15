@@ -63,6 +63,10 @@ pub(crate) use sysnames::*;
 pub(crate) use thread::*;
 
 // Linux aarch64 syscall numbers (asm-generic table, shared with riscv64).
+/// `poll`: asm-generic defines no `poll` — nr 7 is `fsetxattr` there, only `ppoll` (73)
+/// exists — but cold answers nr 7 as `poll` anyway for x86-numbered userspace; see the
+/// `LINUX_SYS_POLL` arm in syscall.rs.
+pub(crate) const LINUX_SYS_POLL: u64 = 7;
 pub(crate) const LINUX_SYS_GETCWD: u64 = 17;
 pub(crate) const LINUX_SYS_EVENTFD2: u64 = 19;
 pub(crate) const LINUX_SYS_EPOLL_CREATE1: u64 = 20;
@@ -344,6 +348,10 @@ pub(crate) const POLLFD_FD: usize = 0;
 pub(crate) const POLLFD_EVENTS: usize = 4;
 /// `POLLNVAL`: the descriptor is not open. The same value on both systems.
 pub(crate) const POLLNVAL: i16 = 0x020;
+/// `POLLIN`/`POLLOUT`: readable/writable. The same values on both systems, and all a layer
+/// fd (a regular file on Linux) can honestly report.
+pub(crate) const POLLIN: i16 = 0x001;
+pub(crate) const POLLOUT: i16 = 0x004;
 
 // Linux aarch64 signal numbers cold can deliver; the rest are cold's own or uncatchable.
 pub(crate) const LINUX_SIGTRAP: u64 = 5;
@@ -1056,13 +1064,16 @@ pub(crate) enum BlockingOp {
         options: i32,
         rusage: u64,
     },
-    /// `ppoll`: the guest's `pollfd` array was copied out in `translate`, and `buf` is where the
-    /// `revents` words go back. `guest_fds` and `host_fds` are parallel; a guest number with no host
-    /// descriptor is `-1` here, which `poll` ignores, and `POLLNVAL` in the answer.
+    /// `poll`/`ppoll`: the guest's `pollfd` array was copied out in `translate`, and `buf` is
+    /// where the `revents` words go back. `guest_fds` and `host_fds` are parallel; a guest number
+    /// with no host descriptor is `-1` here, which `poll` ignores, and `POLLNVAL` in the answer.
+    /// `layer` marks the entries that are layer fds (9p/proc): they have no host descriptor, so
+    /// `perform` answers them as always ready instead of waiting on them.
     Ppoll {
         buf: u64,
         guest_fds: Vec<i32>,
         host_fds: Vec<sys::DarwinPollFd>,
+        layer: Vec<bool>,
         timeout_ms: i32,
     },
     /// `getdents64` with no cached listing for `guest`: `fdopendir`/`readdir` do host I/O and
@@ -1373,15 +1384,31 @@ impl BlockingOp {
                 buf,
                 guest_fds,
                 host_fds,
+                layer,
                 timeout_ms,
             } => {
+                // A layer fd has no host descriptor to wait on. On Linux a regular file is
+                // always ready, so one that asks for events makes the call as a whole ready
+                // now, and the host wait must not block.
+                let layer_ready = host_fds
+                    .iter()
+                    .zip(layer.iter())
+                    .filter(|(host, &is_layer)| is_layer && host.events & (POLLIN | POLLOUT) != 0)
+                    .count();
+                let wait_ms = if layer_ready > 0 { 0 } else { *timeout_ms };
                 // Polled in place: the op is `&mut` here, so the array is not copied first.
-                match sys::poll_fds(host_fds, *timeout_ms) {
+                match sys::poll_fds(host_fds, wait_ms) {
                     Ok(n) => {
                         let mut data = Vec::with_capacity(host_fds.len() * POLLFD_SIZE);
-                        for (guest, host) in guest_fds.iter().zip(host_fds.iter()) {
-                            // A descriptor the guest does not have is `POLLNVAL`, which `poll` cannot say.
-                            let revents = if host.fd < 0 {
+                        for ((guest, host), &is_layer) in
+                            guest_fds.iter().zip(host_fds.iter()).zip(layer.iter())
+                        {
+                            // A descriptor the guest does not have is `POLLNVAL`, which `poll`
+                            // cannot say; a layer fd is a regular file, so it reports the
+                            // readiness it was asked for.
+                            let revents = if is_layer {
+                                host.events & (POLLIN | POLLOUT)
+                            } else if host.fd < 0 {
                                 POLLNVAL
                             } else {
                                 host.revents
@@ -1393,7 +1420,7 @@ impl BlockingOp {
                         Outcome::Copy {
                             buf: *buf,
                             data,
-                            value: n as u64,
+                            value: (n + layer_ready) as u64,
                         }
                     }
                     Err(e) => Outcome::Err(guest_errno(e)),
