@@ -1,9 +1,4 @@
-//! The guest address space under HVF: host pages published at guest IPAs.
-//!
-//! `host == ipa` is not available (XNU refuses `mmap(MAP_FIXED)` at the addresses cold
-//! wants), so every access translates through the region table. The host pages are
-//! allocated once and only *published* to the VM, which is what lets a `fork` rebuild the
-//! VM from the inherited pages without copying them.
+//! Guest address space under HVF: host pages published at guest IPAs. `host == ipa` is unavailable (XNU refuses `MAP_FIXED` there), so accesses translate through the region table; pages are allocated once and only published, letting `fork` rebuild the VM without copying.
 
 use super::api::*;
 use crate::elf::PAGE_SIZE;
@@ -18,11 +13,7 @@ pub const IPA_BASE: u64 = 0x1_0000_0000;
 /// How much of the guest address space the stage-1 identity map covers.
 pub const IDENTITY_WINDOW: u64 = 16 << 30;
 
-/// The pin lock for zero-copy host IO: a pinned guest range (see [`Mem::pin`]) holds the read
-/// guard, and every guest `mmap`/`munmap`/file-map that can free or reuse host pages takes the
-/// write guard first, so the pages stay alive for the pin's lifetime. Process-global because
-/// the VM (and so the region table) is. Lock order: `HVF_MEM` -> `HVF_PIN`, never the reverse —
-/// pins are resolved under `HVF_MEM` and the host IO runs after it is dropped.
+/// Pin lock for zero-copy host IO: pins hold the read guard, page-freeing ops take the write guard. Lock order `HVF_MEM` -> `HVF_PIN`, never the reverse.
 pub(crate) static HVF_PIN: RwLock<()> = RwLock::new(());
 
 /// One published range: guest IPAs `ipa..ipa+len` are the host bytes at `host`.
@@ -142,12 +133,7 @@ impl HvfMem {
         }
         let host = vm_allocate(len as usize)
             .map_err(|e| format!("hv_vm_allocate({len:#x}) failed: {e}"))?;
-        // Linux hands out zeroed pages for anonymous mappings and `.bss` tails, and the
-        // native backend gets that from the kernel's `mmap` for free — but
-        // `hv_vm_allocate` does not guarantee zeroed memory (its pages can be recycled
-        // host memory holding e.g. a freed phdr table), so zero explicitly. A guest
-        // reading an unzeroed `.bss` word gets a wild pointer, not a crash it can survive.
-        // SAFETY: `host` is the `len`-byte allocation `vm_allocate` just returned.
+        // `hv_vm_allocate` does not zero (recycled host pages), but Linux hands out zeroed anon/bss pages — an unzeroed `.bss` word is a wild pointer. SAFETY: `host` is `vm_allocate`'s own `len`-byte allocation.
         unsafe { std::slice::from_raw_parts_mut(host, len as usize) }.fill(0);
         self.regions.push(Region {
             ipa,
@@ -168,10 +154,7 @@ impl HvfMem {
         Ok(())
     }
 
-    /// Record a file-backed host range at `ipa` and publish it. The range is a host
-    /// `mmap(MAP_SHARED)` of the file, so guest writes reach the file — which is what
-    /// `MAP_SHARED` means. `hv_vm_map` accepts such pages (probed), not just
-    /// `hv_vm_allocate` memory.
+    /// Record + publish a file-backed host range: a host `MAP_SHARED` of the file, so guest writes reach it (`hv_vm_map` accepts such pages, probed).
     fn carve_file(&mut self, ipa: u64, host: *mut u8, len: u64, prot: u64) -> Result<(), String> {
         let Some(end) = ipa.checked_add(len) else {
             return Err(format!("file region {ipa:#x}+{len:#x} wraps"));
@@ -263,11 +246,7 @@ impl HvfMem {
         self.live = false;
     }
 
-    /// The region holding `addr..addr+len`, and the host offset into it. Regions split
-    /// from one allocation (a `MAP_FIXED` re-map or an `mprotect` over part of a mapping)
-    /// stay contiguous in both IPA and host space, so they merge into one host slice; a
-    /// punched hole or a freshly carved page ends the span, and a range reaching past it
-    /// is not guest memory.
+    /// Region + host offset for `addr..addr+len`; split regions stay contiguous in IPA and host space and merge into one slice, a hole or past-the-end range is not guest memory.
     fn locate(&self, addr: u64, len: u64) -> Option<(*mut u8, u64)> {
         let end = addr.checked_add(len)?;
         let mut i = self
@@ -352,11 +331,7 @@ impl HvfMem {
         unsafe { std::slice::from_raw_parts_mut(host, len as usize) }.fill(0);
     }
 
-    /// Pin `addr..addr+len` as a host slice: the pin's read guard on [`HVF_PIN`] plus the host
-    /// pointer `locate` found. The caller must hold `HVF_MEM` (every call site goes through
-    /// `Engine::with_mem`), which is what makes reading the region table here safe; the host IO
-    /// then runs after that lock is dropped, with only the pin held. `None` when the range is
-    /// not guest memory.
+    /// Pin `addr..addr+len`: the `HVF_PIN` read guard plus the host pointer `locate` found. The caller must hold `HVF_MEM` (all call sites go through `Engine::with_mem`); host IO runs after it drops. `None` = not guest memory.
     fn pin_impl(&self, addr: u64, len: usize) -> Option<Pinned> {
         // As `bytes`: a zero-length access needs no region and must not build a null slice.
         if len == 0 {
@@ -578,12 +553,7 @@ impl MemMap for HvfMem {
                         && (self.any_mapped(p, p.max(addr))
                             || self.any_mapped(covered_end, p + page));
                     if shared {
-                        // The page stays as the old mapping's, but the part this request
-                        // covers belongs to the NEW mapping now: an anonymous mapping's
-                        // pages are zeroed (Linux semantics), so the covered sub-range must
-                        // not keep the old content — e.g. musl's anonymous `MAP_FIXED` over
-                        // a `.bss` tail page that a file re-map filled with file bytes past
-                        // `p_filesz`. File-backed requests refill the range themselves.
+                        // The covered sub-range belongs to the NEW mapping now: anonymous pages are zeroed (Linux semantics), so it must not keep old content — e.g. musl's anon `MAP_FIXED` over a file-filled `.bss`-tail page past `p_filesz`.
                         if flags & crate::mem::MAP_ANONYMOUS != 0 {
                             if let Some(ri) = self.region_at(p, page) {
                                 let r = &self.regions[ri];
@@ -603,12 +573,7 @@ impl MemMap for HvfMem {
                         }
                     } else {
                         if self.region_at(p, page).is_some() {
-                            // The page is already published in a region: keep its host
-                            // pages and only change the protection. Punching and
-                            // re-carving would fragment the region into one-page
-                            // allocations, and a bulk access spanning the fragments
-                            // (the file fill or code patch right after this re-map)
-                            // would no longer find one region for the whole range.
+                            // Already-published page: keep its host pages, only change protection — punching/re-carving would fragment into one-page regions and the bulk access right after (file fill, code patch) would find no single region.
                             if self.live {
                                 vm_protect(p, page as usize, memory_flags(prot)).map_err(|e| {
                                     format!("hv_vm_protect({p:#x}, {page:#x}) failed: {e}")
@@ -994,10 +959,7 @@ mod tests {
     fn map_fixed_anonymous_over_shared_page_zeroes_only_the_covered_part() {
         let (host, mut m) = region_with_buffer(0x100000, 0x10000);
         m.register_guest_range(0x100000, 0x110000);
-        // musl's `.bss` tail: an anonymous MAP_FIXED over the last 4 KiB of a host
-        // page that still belongs to the file mapping. The covered sub-range must
-        // become zeros (Linux hands out zeroed anonymous pages); the rest of the
-        // shared host page keeps the old mapping's contents and protection.
+        // musl's `.bss` tail: an anon `MAP_FIXED` over the last 4 KiB of a host page still owned by the file mapping — the covered sub-range zeroes, the rest keeps old contents/protection.
         let addr = 0x100000 + 0x4000;
         m.map_guest(
             addr,

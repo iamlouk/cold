@@ -255,11 +255,7 @@ fn guest_exe_from_env() -> Option<Vec<u8>> {
         })
 }
 
-/// The guest's argv, NUL-separated, recovered from cold's own command line: the guest argv
-/// is the ELF path plus everything after it, minus a `--` separator (which is exactly how
-/// `cli.rs` builds it). HACK: the guest argv is known in `cli.rs`/`load.rs` and should travel
-/// down through `FsSpec` into the stack; reading it back out of `env::args` matches every
-/// invocation shape the CLI accepts today, but a `--argv0` override would not be reflected.
+/// Guest argv recovered from cold's own command line. HACK: it should travel via `FsSpec` into the stack — a `--argv0` override would not be reflected here.
 fn guest_argv_from_env() -> Vec<u8> {
     use std::os::unix::ffi::OsStrExt;
     let args: Vec<_> = std::env::args_os().collect();

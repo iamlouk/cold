@@ -1,8 +1,4 @@
-//! A thin wrapper over the generated Hypervisor.framework bindings.
-//!
-//! bindgen emits prefixed names (`hv_reg_t_HV_REG_X18`) and an anonymous enum for the
-//! error codes, so this module aliases them to the plain names and turns `hv_return_t`
-//! into a `Result`.
+//! Thin wrapper over the generated Hypervisor.framework bindings: plain name aliases for bindgen's prefixed ones, `hv_return_t` → `Result`.
 
 #![allow(
     non_camel_case_types,
@@ -114,14 +110,6 @@ pub const INSN_HVC_0: u32 = 0xD400_0002;
 /// `eret`: return to the EL and pc in `SPSR_EL1`/`ELR_EL1`.
 pub const INSN_ERET: u32 = 0xD69F_03E0;
 
-// ---------------------------------------------------------------------------
-// Safe wrappers.
-//
-// The framework is process-global and every call is sound as long as the caller passes a
-// vCPU or VM it owns and a host pointer it allocated. Wrapping them here keeps the
-// `unsafe` in one place instead of at every call site.
-// ---------------------------------------------------------------------------
-
 pub fn vm_create() -> HvResult {
     unsafe { check(hv_vm_create(std::ptr::null_mut())) }
 }
@@ -138,10 +126,8 @@ pub fn vm_allocate(len: usize) -> HvResult<*mut u8> {
 }
 
 /// Map `len` host pages at `ipa` into the VM.
-///
 /// # Safety
-/// `host` must point to `len` bytes from [`vm_allocate`] (or a page-aligned sub-range of
-/// one) that is not already mapped into any VM at `ipa`.
+/// `host` must be `len` bytes from [`vm_allocate`] (or a page-aligned sub-range), not already mapped at `ipa`.
 pub unsafe fn vm_map(host: *mut u8, ipa: u64, len: usize, flags: hv_memory_flags_t) -> HvResult {
     unsafe { check(hv_vm_map(host as *mut std::ffi::c_void, ipa, len, flags)) }
 }

@@ -1,8 +1,5 @@
-//! cold — educational multi-arch (aarch64/rv64) ELF linker and loader.
-//! Layout: lib.rs (this crate) + cli.rs (the `cold` binary) + cold-9p.rs (the 9P
-//! server binary) at the root, no `src/`. The one subdirectory is `runtime/`,
-//! which holds the code that runs the guest; everything the loader and linker
-//! do stays flat.
+//! cold — multi-arch (aarch64/rv64) ELF linker and loader. Flat root (no `src/`); the one
+//! subdirectory is `runtime/`, which holds what runs the guest.
 
 pub mod aarch64;
 pub mod arch;

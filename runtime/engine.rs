@@ -1,8 +1,5 @@
-//! The seam between the syscall policy and the engine that runs the guest.
-//!
-//! `drive` is the point of it: the `match SysResult` policy used to be inline in the SIGTRAP
-//! trampoline, with a degenerate copy in the interpreter. It is engine-agnostic, so it lives here
-//! and each engine supplies only what it alone can do.
+//! Seam between syscall policy and the engine running the guest: `drive` (the `match SysResult`
+//! policy) is engine-agnostic, so it lives here and each engine supplies only what it alone can do.
 
 use super::*;
 
@@ -110,12 +107,8 @@ pub(crate) fn drive<E: Engine>(engine: &mut E, nr: u64, a: [u64; 6]) -> Resume {
     }
 }
 
-/// The plain IO syscalls on a host-mapped backend, answered without copying the guest's
-/// buffers: `write`/`pwrite64`/`writev`/`readv` read/write the guest memory directly, pinned
-/// so a concurrent `munmap` cannot take the pages mid-call. `None` when `nr` is not one of
-/// these, the backend is not host-mapped, or the fd is a layer fd — the caller falls through
-/// to `translate` (which bounces, or answers `readv` on non-host-mapped backends with
-/// `ENOSYS`).
+/// Plain IO syscalls answered without copying guest buffers, pinned against concurrent `munmap`.
+/// `None` when `nr` is not one, the backend is not host-mapped, or the fd is a layer fd — the caller falls through to `translate`.
 fn zero_copy_io<E: Engine>(engine: &mut E, nr: u64, a: [u64; 6]) -> Option<Resume> {
     if !matches!(
         nr,

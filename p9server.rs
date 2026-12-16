@@ -1,7 +1,5 @@
-//! The 9P2000.L server core: sync, std-only (clap is cold's only dependency), generic over
-//! [`Layer`]; unix socket or TCP, one thread per connection. [`P9Server::handle_conn`] is one
-//! connection's loop: frame, decode, dispatch, reply. Mutating messages get `Rerror(EROFS)`
-//! unless the served layer is writable; `Rerror.ecode` is a Linux errno, as [`Layer`] returns.
+//! 9P2000.L server core: sync, std-only, generic over [`Layer`], one thread per connection
+//! (`handle_conn` = frame, decode, dispatch, reply). Mutating messages get `Rerror(EROFS)` unless the layer is writable; `Rerror.ecode` is a Linux errno.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -642,10 +640,7 @@ impl<L: Layer + 'static> P9Server<L> {
         Msg::Rwalk { tag, qids }
     }
 
-    /// `Tlcreate`: create `name` in the directory `fid` and turn `fid` into the new file,
-    /// opened with `flags`. `O_CREAT` is implicit here, so the open is mutating; on a served
-    /// stack that routes through the stack's copy-up. `O_CREAT` in a plain `Tlopen` is a
-    /// protocol error (EINVAL) — creation is this message's job.
+    /// `Tlcreate` = create + open (`O_CREAT` implicit, so mutating, with stack copy-up); `O_CREAT` in a plain `Tlopen` is EINVAL — creation is this message's job.
     fn tlcreate(
         &self,
         s: &mut Session,

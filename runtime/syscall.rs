@@ -171,10 +171,7 @@ fn patch_mapped_elf(mem: &mut dyn Mem, base: u64, len: usize) -> Result<(), u64>
     Ok(())
 }
 
-/// Apply protections to a freshly mapped ELF at `base`: each `PT_LOAD` gets its own header
-/// protection (executable ones are sealed, i.e. flipped to RX through the JIT dance), and the
-/// rest of the range keeps the requested protection without `PROT_EXEC`. `prot` is the protection
-/// the guest's whole-file `mmap` asked for.
+/// Per-`PT_LOAD` protections on a freshly mapped ELF: exec segments sealed RX via the JIT dance, the rest keep the requested prot without `PROT_EXEC`.
 fn protect_mapped_elf(mem: &mut dyn Mem, base: u64, len: usize, prot: u64) -> Result<(), u64> {
     use crate::elf::{parse_ehdr, parse_phdrs, PF_X, PT_LOAD};
     let head = mem.bytes(base, len).map_err(|_| errno(LINUX_EFAULT))?;
@@ -185,10 +182,7 @@ fn protect_mapped_elf(mem: &mut dyn Mem, base: u64, len: usize, prot: u64) -> Re
     for p in phdrs.iter().filter(|p| p.p_type == PT_LOAD) {
         let start = base + p.vaddr;
         let seg_len = p.memsz as usize;
-        // Data segments stay writable: the guest's loader applies relocations right after
-        // mapping. A segment that is both writable and executable (an `-N` link) gets R|X:
-        // this host accepts `mprotect(RWX)` on JIT memory but does not honour the X bit, so
-        // asking for W and X together would leave the segment unexecutable.
+        // A W+X segment (`-N` link) gets R|X: this host accepts `mprotect(RWX)` on JIT memory but does not honour the X bit.
         let seg_prot = if p.flags & PF_X != 0 {
             crate::mem::PROT_READ | PROT_EXEC
         } else {
@@ -201,10 +195,7 @@ fn protect_mapped_elf(mem: &mut dyn Mem, base: u64, len: usize, prot: u64) -> Re
     Ok(())
 }
 
-/// Refuse a guest request to make memory executable, and say so. cold rewrites guest instructions
-/// at load time, and the `brk` immediate is the only thing that tells a syscall trap from a guest's
-/// own `brk`, so code that appears after the loader has run would escape both rewrites — which is
-/// why only file-backed mappings cold has itself filled and patched may go executable at runtime.
+/// Guest `PROT_EXEC` refused: cold rewrites instructions at load time and the `brk` immediate distinguishes syscall traps from guest `brk`s, so later code would escape both. Only cold-filled, patched, file-backed mappings may go exec.
 pub(crate) fn refuse_exec(what: &str) -> u64 {
     sys::write_str(2, "warning: guest ");
     sys::write_str(2, what);
@@ -303,11 +294,7 @@ pub(crate) fn guest_string_array(mem: &dyn Mem, addr: u64) -> Result<Vec<String>
     Err(LINUX_E2BIG)
 }
 
-/// The same, then rewritten into the path the guest's filesystem view calls for. `buf` has to
-/// hold the guest path plus the `--fs-root` prefix, in the legacy view. `follow_last` is whether
-/// the syscall follows a symlink in the final component. Legacy view only: every Stack-mode arm
-/// resolves through `BlockingOp::LayerResolve` (see [`Process::stack_resolve_pass`]), because a
-/// layer walk allocates and must not run in the handler.
+/// The guest path rewritten into the fs view's path. Legacy view only — Stack mode resolves via `BlockingOp::LayerResolve` (a layer walk allocates, must not run in the handler).
 pub(crate) fn guest_path<'b>(
     fs: &FsView,
     mem: &dyn Mem,
@@ -411,12 +398,7 @@ fn darwin_rlimit(resource: u64) -> Option<i32> {
     })
 }
 
-/// Translate the one Linux `AT_*` flag a syscall takes into Darwin's. One flag, named by the
-/// caller, rather than a table keyed on the value: `AT_EACCESS` and `AT_REMOVEDIR` are both `0x200`
-/// on Linux. Any other bit is `EINVAL` — except `AT_NO_AUTOMOUNT`, which is accepted and dropped:
-/// macOS has no automounts, so the flag cannot change what the host does.
-/// Whether a `dirfd` argument is Linux's `AT_FDCWD`. The kernel reads it as a 32-bit int,
-/// so a guest may pass -100 zero-extended; compare the low 32 bits, sign-extended.
+/// `AT_EACCESS` and `AT_REMOVEDIR` are both `0x200`, so the flag is named by the caller, not value-keyed; `AT_NO_AUTOMOUNT` is dropped (no automounts on macOS). `AT_FDCWD` compare: the kernel reads a 32-bit int, so -100 may arrive zero-extended — compare the low 32 bits sign-extended.
 pub(crate) fn is_at_fdcwd(dirfd: u64) -> bool {
     dirfd as u32 as i32 as i64 == AT_FDCWD
 }
@@ -477,10 +459,7 @@ pub(crate) fn guest_timespec(mem: &dyn Mem, addr: u64) -> Result<sys::Timespec, 
     })
 }
 
-/// The Linux syscalls cold does not implement (no Darwin equivalent, or a signature that needs
-/// real translation). They answer `ENOSYS` with a warning — a guest probing one is asking a
-/// question; a number neither here nor implemented aborts. Numbers only, so `syscall_name`
-/// can never disagree.
+/// Unimplemented syscalls → `ENOSYS` + `warn_once` (a probe is a question); an unknown number aborts. Numbers only, so `syscall_name` cannot disagree.
 pub(crate) const UNSUPPORTED_SYSCALLS: &[u64] = &[
     0,
     1,
@@ -724,10 +703,7 @@ pub(crate) const TIMESPEC_SIZE: usize = 16;
 /// `struct utsname`: six 65-byte fields.
 const UTSNAME_SIZE: usize = UTSNAME_FIELD_LEN * UTSNAME_FIELDS;
 
-/// `sched_getaffinity`'s mask: Linux refuses less than one word (`EINVAL` below 8) and its
-/// real cap is `nr_cpu_ids`-based, not a fixed constant. cold caps at 128 bytes = 1024 CPUs
-/// (userspace `CPU_SETSIZE`): accepted, because no reachable host has more CPUs than that, so
-/// the cap is indistinguishable from Linux's own `min(len, cpumask_bytes)` for any real guest.
+/// `sched_getaffinity` mask: Linux's cap is `nr_cpu_ids`-based; cold caps at 128 B = 1024 CPUs (`CPU_SETSIZE`) — indistinguishable from Linux's `min(len, cpumask_bytes)` on any real host.
 const AFFINITY_MIN_LEN: u64 = 8;
 const AFFINITY_MAX_LEN: u64 = 128;
 
@@ -1152,10 +1128,7 @@ pub(crate) const LINUX_TCSETSF2: u64 = 0x402C_542D;
 /// Linux's `CBAUD` field of `c_cflag`: the baud *index* the `B*` constants number.
 pub(crate) const LINUX_CBAUD_MASK: u32 = 0x100f;
 
-/// Translate the guest's kernel-layout `struct termios` (what `TCSETS` passes) into Darwin's
-/// 72-byte one. The reverse of [`linux_termios_bytes`]: same maps, other direction, and the baud
-/// index becomes the rate Darwin stores in `c_ispeed`/`c_ospeed` (Darwin has no `CBAUD`
-/// field, so `c_cflag` carries none).
+/// Kernel-layout → Darwin termios (reverse of [`linux_termios_bytes`]); the baud index becomes the rate in `c_ispeed`/`c_ospeed` (Darwin has no `CBAUD`).
 pub(crate) fn darwin_termios_from_linux(raw: &[u8; LINUX_TERMIOS_SIZE]) -> sys::DarwinTermios {
     fn map_flags(map: &[(u32, u64)], linux: u32) -> u64 {
         let mut out = 0;
@@ -1255,11 +1228,7 @@ pub(crate) fn darwin_dev(major: u32, minor: u32) -> i32 {
         | (minor as u64 & DARWIN_DEV_MINOR_MASK)) as i32
 }
 
-/// `mknod` on a host path at `dirfd`. Linux allows `S_IFREG` as "create a file"; Darwin's
-/// mknod refuses it (EPERM), so that type goes through `openat(O_CREAT|O_EXCL)`, which has
-/// the same EEXIST semantics. FIFO/char/block go to the host's `mknodat` with `dev`
-/// re-encoded (the `S_IF*` bits and 0o777 agree on both systems). Host errno in, Linux
-/// errno out, so layer and non-layer callers share the answer.
+/// `mknod` on a host path: Linux allows `S_IFREG` as "create a file" but Darwin's mknod refuses it (EPERM), so that type goes through `openat(O_CREAT|O_EXCL)`; the rest re-encode `dev` (`S_IF*` and 0o777 agree on both systems).
 pub(crate) fn mknod_host(dirfd: i32, path: &[u8], mode: u64, dev: u64) -> Result<(), u64> {
     let ftype = (mode & u64::from(sys::S_IFMT)) as u16;
     if ftype == sys::S_IFREG {
@@ -1379,10 +1348,7 @@ struct MmapArgs {
 }
 
 impl Process {
-    /// `newfstatat`/`statx` in Stack mode. `statx` selects the 256-byte layout via `statx`.
-    /// Three passes over `drive`: resolve the path, `stat` it, then write the staged stat into
-    /// the guest — writing a fixed struct allocates nothing, so only the layer calls leave
-    /// the handler. The `AT_EMPTY_PATH` fd case dispatches on the fd variant like `fstat`.
+    /// `newfstatat`/`statx` in Stack mode: resolve, stat, write the staged stat — only the layer calls leave the handler (writing the fixed struct allocates nothing).
     fn stack_stat(
         &mut self,
         mem: &mut dyn Mem,
@@ -1872,7 +1838,7 @@ impl Process {
     }
 
     /// Print `msg` to stderr once per `key`, and never again. A guest can call a partly-implemented
-    /// syscall in a loop, so the warning is keyed.
+    /// syscall in a loop, so the warning is keyed; packed keys go through [`warn_key`].
     pub(crate) fn warn_once(&mut self, key: u64, msg: &str) {
         if !self.warned.insert(key) {
             return;
@@ -1960,10 +1926,7 @@ impl Process {
         }
     }
 
-    /// A guest `mmap` with `PROT_EXEC`: file-backed mappings of libraries (musl's whole-file
-    /// pass, then per-segment `MAP_FIXED` re-maps) are filled, trap-rewritten and sealed —
-    /// only cold-managed code memory may go executable. Anonymous exec stays refused: cold
-    /// is not told when the guest writes code into it, so its traps could never be rewritten.
+    /// Guest `PROT_EXEC` mmap: file-backed library mappings (musl's whole-file pass + per-segment `MAP_FIXED` re-maps) are filled, rewritten, sealed; anonymous exec stays refused — cold would never learn its traps need rewriting.
     fn mmap_exec(&mut self, mem: &mut dyn Mem, a: MmapArgs) -> SysResult {
         let MmapArgs {
             addr,
@@ -1996,10 +1959,7 @@ impl Process {
             }
             return SysResult::Value(base);
         }
-        // musl's per-segment pass re-maps with `MAP_FIXED` over the whole-file mapping. The
-        // re-map places the segment's file page at its vaddr, so the range is refilled from
-        // the file (or zeroed, for an anonymous bss tail), the traps are rewritten, and the
-        // requested protection is applied. Only cold-managed code memory may go executable.
+        // musl's per-segment `MAP_FIXED` re-map over the whole-file mapping: refill from the file (or zero a bss tail), rewrite traps, apply prot.
         if flags & crate::mem::MAP_FIXED != 0 && mem.is_code(addr, len) {
             if mem
                 .protect_guest(addr, len as usize, crate::mem::PROT_READ | PROT_WRITE)
@@ -2123,11 +2083,7 @@ impl Process {
         }
     }
 
-    /// `TCSETS`/`TCSETSW`/`TCSETSF` (and the `*2` spellings): translate the guest's kernel-layout
-    /// termios into Darwin's and apply it with the matching `TIOCSETA*` request. The flag, c_cc
-    /// and CSIZE maps are the same tables `TCGETS` uses, in reverse, so a read-write round
-    /// trip is pinned by a unit test; the baud index becomes the rate in `c_ospeed`/`c_ispeed`.
-    /// On a non-terminal the host refuses with `ENOTTY`, passed through.
+    /// `TCSETS`/`TCSETSW`/`TCSETSF` (`*2` spellings): kernel-layout termios → Darwin, applied with the matching `TIOCSETA*`; same tables as `TCGETS` in reverse (round trip pinned by a unit test). Non-terminal → `ENOTTY`.
     fn tcsets(&mut self, host: i32, request: u64, arg: u64, mem: &mut dyn Mem) -> SysResult {
         let host_request = match request {
             LINUX_TCSETS | LINUX_TCSETS2 => sys::TIOCSETA,
@@ -2156,10 +2112,7 @@ impl Process {
         }
     }
 
-    /// `TCGETS`/`TCGETS2`: the host's terminal attributes, translated into the guest's
-    /// `struct termios`. Read-only, so this is what makes `isatty()` able to return true.
-    /// The buffer is the kernel's struct (36 bytes, `TCGETS`) or `struct termios2`
-    /// (44 bytes, `TCGETS2`) — not glibc's 60-byte userspace one.
+    /// `TCGETS`/`TCGETS2`: host attributes → guest termios (kernel's 36-byte struct / 44-byte termios2, not glibc's 60-byte one); read-only, so `isatty()` can return true.
     fn tcgets(&mut self, host: i32, request: u64, arg: u64, mem: &mut dyn Mem) -> SysResult {
         let tio = match sys::tcgeta_fd(host) {
             Ok(t) => t,
@@ -2176,11 +2129,7 @@ impl Process {
         }
     }
 
-    /// The xattr family (Linux nrs 5..=16 except 7, which is `poll`). The `l*` variants mean
-    /// `XATTR_NOFOLLOW` on Darwin; `setxattr`'s `flags` translate by name. Layer fds and the
-    /// layer stack have no xattr support, so they get `ENOTSUP` — the answer Linux gives on a
-    /// filesystem without xattrs, not a made-up one. `fsetxattr` (nr 7) is not here: cold
-    /// answers 7 as `poll`.
+    /// The xattr family (nrs 5..=16 except 7 = `poll`): `l*` = `XATTR_NOFOLLOW`, `setxattr` flags by name; layer fds/stack get `ENOTSUP` (Linux's answer on a filesystem without xattrs).
     fn xattr(&mut self, nr: u64, a: [u64; 6], mem: &mut dyn Mem) -> SysResult {
         let nofollow = matches!(
             nr,
@@ -2361,10 +2310,7 @@ impl Process {
         }
     }
 
-    /// The four xattr read arms' shared shape: call the host with a buffer capped at
-    /// `XATTR_SIZE_MAX`, then — a guest size of 0 is the size probe and returns the needed
-    /// length, a too-small buffer is `ERANGE`, and only then is `n` used to index the
-    /// buffer for the copy out.
+    /// Shared xattr read-arm shape: guest size 0 = probe (return the needed length), too small = `ERANGE`, only then index `buf[..n]` for the copy out.
     fn xattr_out(
         mem: &mut dyn Mem,
         dst: u64,
@@ -2432,11 +2378,7 @@ impl Process {
         }
     }
 
-    /// `futex`: the word is checked and the waiter enqueued under the runtime lock (a
-    /// `FUTEX_WAKE` cannot slip between), but the sleep is a [`BlockingOp`] — holding the
-    /// lock across it would stall every thread. `FUTEX_PRIVATE_FLAG` is ignored (one
-    /// address space). PI ops run as non-PI with a `warn_once` per op; `LOCK_PI` on a free
-    /// word succeeds, on contention answers ENOSYS, never a lock the caller does not hold.
+    /// `futex`: check + enqueue under the runtime lock (a `WAKE` cannot slip between), sleep as a [`BlockingOp`]. `PRIVATE_FLAG` ignored; PI ops approximated as non-PI (`warn_once`); `LOCK_PI` on a free word locks, contended → `ENOSYS`.
     pub(crate) fn futex(&mut self, thread: &Thread, a: [u64; 6], mem: &mut dyn Mem) -> SysResult {
         let (uaddr, op, val, timeout_ptr, uaddr2, val3) = (a[0], a[1], a[2], a[3], a[4], a[5]);
         let cmd = (op & FUTEX_CMD_MASK) as u32;
@@ -2538,7 +2480,7 @@ impl Process {
                 SysResult::Value((woken + woken2) as u64)
             }
             FUTEX_LOCK_PI | FUTEX_LOCK_PI2 => {
-                let key = (LINUX_SYS_FUTEX << 32) | cmd as u64;
+                let key = warn_key(LINUX_SYS_FUTEX, cmd as u64);
                 self.warn_once(
                     key,
                     "futex FUTEX_LOCK_PI: no priority inheritance in-process; a free word is locked, a contended one returns ENOSYS",
@@ -2556,7 +2498,7 @@ impl Process {
                 }
             }
             FUTEX_TRYLOCK_PI => {
-                let key = (LINUX_SYS_FUTEX << 32) | cmd as u64;
+                let key = warn_key(LINUX_SYS_FUTEX, cmd as u64);
                 self.warn_once(
                     key,
                     "futex FUTEX_TRYLOCK_PI: treated as a non-PI trylock (0 on acquire, EAGAIN when held)",
@@ -2571,7 +2513,7 @@ impl Process {
                 }
             }
             FUTEX_UNLOCK_PI => {
-                let key = (LINUX_SYS_FUTEX << 32) | cmd as u64;
+                let key = warn_key(LINUX_SYS_FUTEX, cmd as u64);
                 self.warn_once(
                     key,
                     "futex FUTEX_UNLOCK_PI: treated as a non-PI unlock (clear the word, wake one)",
@@ -2585,7 +2527,7 @@ impl Process {
             }
             FUTEX_WAIT_REQUEUE_PI | FUTEX_CMP_REQUEUE_PI => {
                 // The non-PI WAIT_REQUEUE is not implemented either; both get ENOSYS.
-                let key = (LINUX_SYS_FUTEX << 32) | cmd as u64;
+                let key = warn_key(LINUX_SYS_FUTEX, cmd as u64);
                 self.warn_once(
                     key,
                     "futex FUTEX_WAIT_REQUEUE_PI/FUTEX_CMP_REQUEUE_PI: not implemented, returning ENOSYS",
@@ -2631,10 +2573,7 @@ impl Process {
         Ok(Some(rel.saturating_sub(now)))
     }
 
-    /// Linux -> Darwin syscall translation, shared by both engines. The native path runs inside
-    /// a signal handler, so it must stay async-signal-safe: no allocation except what a
-    /// [`BlockingOp`] owns (descriptor table, mapping registry) — safe for the reason
-    /// `trap_handler` explains.
+    /// Linux → Darwin translation, shared by both engines; the native path runs in a signal handler, so no allocation except `BlockingOp`-owned data.
     pub(crate) fn translate(
         &mut self,
         thread: &mut Thread,
@@ -2796,12 +2735,7 @@ impl Process {
                 }
             }
             LINUX_SYS_LSEEK => {
-                // A cached listing is served from the stream, so `lseek` moves its cursor the
-                // way the kernel moves a directory's: `SEEK_SET` names a `d_off` cookie
-                // `read_dir` wrote (the byte offset of a record boundary — what `seekdir`
-                // passes back; 0 is `rewinddir`), `SEEK_CUR` is relative to the cursor, and
-                // `SEEK_END` to the end of the listing. The result is the new cursor, which
-                // is also what a raw `lseek(fd, 0, SEEK_CUR)` — some libcs' `telldir` — reads.
+                // Cached-listing `lseek`: `SEEK_SET` names a `d_off` cookie (record-boundary offset; 0 = `rewinddir`), `SEEK_CUR` relative, `SEEK_END` to the end; a raw `lseek(fd, 0, SEEK_CUR)` (`telldir`) reads the cursor.
                 if let Some(d) = self.dir_cache(a[0]) {
                     let len = d.stream.len() as i64;
                     let new = match a[2] as i32 {
@@ -3039,9 +2973,7 @@ impl Process {
                     }
                 }
             }
-            // `exit` ends one thread; `exit_group` ends the process. Only the main
-            // thread has a frame that leads back to the report, so `exit_group` from a
-            // worker ends the process outright.
+            // `exit` ends one thread, `exit_group` the process; only the main thread's frame leads back to the report, so a worker's `exit_group` ends the process outright.
             // ---- file metadata and mutation ----
             LINUX_SYS_MKDIRAT => {
                 let (dirfd, path, mode) = (a[0], a[1], a[2]);
@@ -3606,10 +3538,7 @@ impl Process {
             LINUX_SYS_STATFS => {
                 let (path, buf) = (a[0], a[1]);
                 if self.stack().is_some() {
-                    // The stack has no host path; the layers expose no fs geometry, so the
-                    // answer is the synthetic one (see `write_layer_statfs`) — but the path is
-                    // still resolved+stat'd through the staged passes first, so a missing path
-                    // is ENOENT rather than a synthetic answer.
+                    // The stack has no fs geometry, so the answer is synthetic (`write_layer_statfs`) — but the path is still resolve+stat'd first, so a missing path is ENOENT.
                     if take_layer_stage_if(|s| matches!(s, LayerStage::Stat(_))).is_some() {
                         return write_layer_statfs(mem, buf);
                     }
@@ -3748,10 +3677,7 @@ impl Process {
                 })
             }
             LINUX_SYS_POLL => {
-                // asm-generic has no `poll` — nr 7 is `fsetxattr` there, and only `ppoll`
-                // exists — but cold answers nr 7 as `poll` anyway: x86-numbered userspace
-                // (some libc shims) issues it, and sharing ppoll's machinery makes it free.
-                // `sysnames` keeps the kernel-truthful name; this deviation is deliberate.
+                // asm-generic nr 7 is `fsetxattr`, but cold answers it as `poll` for x86-numbered userspace, sharing ppoll's machinery; `sysnames` keeps the kernel-truthful name — a deliberate deviation.
                 let (fds, nfds, timeout) = (a[0], a[1], a[2] as i32);
                 self.translate_poll(mem, nr, fds, nfds, poll_timeout_ms(timeout))
             }
@@ -4000,7 +3926,10 @@ impl Process {
                         }
                     }
                     _ => {
-                        self.warn_once(nr | (op << 32), "prctl: this operation is not implemented");
+                        self.warn_once(
+                            warn_key(nr, op),
+                            "prctl: this operation is not implemented",
+                        );
                         SysResult::Value(errno(LINUX_EINVAL))
                     }
                 }
@@ -4086,11 +4015,7 @@ impl Process {
             LINUX_SYS_GETEUID => SysResult::Value(sys::euid()),
             LINUX_SYS_GETGID => SysResult::Value(sys::gid()),
             LINUX_SYS_GETEGID => SysResult::Value(sys::egid()),
-            // cold has no group database, so the supplementary list is empty — the same answer
-            // Linux gives a process with zero supplementary groups. The size-0 form is the
-            // count query and just returns 0; with zero groups nothing is ever written, so a
-            // bad `grouplist` is not EFAULT (the kernel does not touch it either). `getegid`
-            // above still reports the host's; the syscall's list never contains it.
+            // No group database: the list is empty (Linux's answer for zero groups); size-0 is the count query, and with zero groups a bad `grouplist` is not EFAULT (the kernel does not touch it either).
             LINUX_SYS_GETGROUPS => {
                 if (a[0] as i64) < 0 {
                     return SysResult::Value(errno(LINUX_EINVAL));
@@ -4170,11 +4095,7 @@ impl Process {
                         },
                     );
                 }
-                // A file-backed MAP_SHARED mapping is a real host mmap of the file, so writes
-                // reach it. MAP_PRIVATE (and backends without file mmap) use the anonymous
-                // copy-in path: map anonymous, read the file in, then set the real protection.
-                // Filling means reading into the mapping, so it has to be writable while that
-                // happens even when the guest asked for `PROT_READ`.
+                // File-backed MAP_SHARED is a real host mmap of the file (writes reach it); MAP_PRIVATE maps anonymous + copy-in, so it must be writable during the fill even when `PROT_READ` was asked.
                 if file_backed && flags & MAP_SHARED != 0 {
                     if let Some(host_fd) = self.host_fd(fd) {
                         match mem.map_guest_shared_file(addr, len, prot, flags, host_fd, off) {
@@ -4186,10 +4107,7 @@ impl Process {
                     }
                 }
                 let map_prot = if file_backed { prot | PROT_WRITE } else { prot };
-                // A file-backed mapping of an ELF shared object gets JIT backing even when the
-                // first `mmap` is not executable: a dynamic loader re-maps its code segments
-                // `MAP_FIXED` with `PROT_EXEC` afterwards, and only JIT memory can go
-                // executable (and be patched) on this host.
+                // A file-backed ELF mapping gets JIT backing even when not exec: a dynamic loader re-maps code segments `MAP_FIXED`+`PROT_EXEC` later, and only JIT memory can go exec/patched on this host.
                 let elf_backed =
                     file_backed && flags & crate::mem::MAP_FIXED == 0 && self.peek_is_elf(fd, off);
                 let base = match if elf_backed {
@@ -4286,11 +4204,7 @@ impl Process {
                 if addr % PAGE_SIZE != 0 {
                     return SysResult::Value(errno(LINUX_EINVAL));
                 }
-                // Linux's own order, from `do_mprotect_pkey`: a zero length is a no-op, then the
-                // length is rounded up to whole guest pages, and a range that wraps the address
-                // space is `ENOMEM` — not `EINVAL`.
-                //
-                // The rounding is not cosmetic: it is what the wrap check measures.
+                // Linux's `do_mprotect_pkey` order: len 0 is a no-op, len rounds up to guest pages, a wrapping range is `ENOMEM` (not `EINVAL`) — the rounding is what the wrap check measures.
                 if len == 0 {
                     return SysResult::Value(0);
                 }
@@ -4550,6 +4464,12 @@ impl Process {
             }
         }
     }
+}
+
+/// Key convention for [`Process::warn_once`]: syscall number in the high 32 bits, sub-operation
+/// in the low, so a packed key can never collide with a plain syscall number.
+fn warn_key(nr: u64, sub: u64) -> u64 {
+    (nr << 32) | (sub & 0xffff_ffff)
 }
 
 #[cfg(test)]

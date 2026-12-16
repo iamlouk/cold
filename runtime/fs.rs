@@ -1,7 +1,4 @@
-//! The guest's filesystem view: the legacy `--fs-mode` (`passthrough`/`chroot`/`deny`) or a
-//! [`LayerStack`] from `--layer` specs. Both resolve paths component-wise (a symlink is where
-//! a re-rooted path would escape); the legacy `resolve` runs in the SIGTRAP handler, a stack
-//! resolve only from a `BlockingOp`'s `perform` (it may block on a 9p layer).
+//! The guest's filesystem view: legacy `--fs-mode` or a [`LayerStack`] from `--layer`; a stack resolve runs only from a `BlockingOp`'s `perform` (it may block on 9p).
 
 use crate::layer::LayerStack;
 use crate::runtime::{
@@ -59,10 +56,7 @@ impl FsView {
         }
     }
 
-    /// Read the whole file `path` names, through the view: resolved to a host path and read
-    /// from the host in `Legacy`, opened and read through the stack in `Stack`. Used where
-    /// host bytes are needed regardless of the view — the `PT_INTERP` handoff and a guest
-    /// `execve`'s image. `path` may carry a NUL terminator.
+    /// Read a whole file through the view — host bytes regardless of view (`PT_INTERP` handoff, `execve` image).
     pub fn read_file(&self, path: &[u8]) -> Result<Vec<u8>, u64> {
         use std::os::unix::ffi::OsStrExt;
         let path = strip_nul(path);
@@ -242,12 +236,7 @@ impl FsRoot {
 /// into the given buffer, returning its length; any error means "not a symlink".
 pub(crate) type SymlinkProbe<'a> = &'a mut dyn FnMut(&[u8], &mut [u8]) -> Result<usize, u64>;
 
-/// The component-wise path walk shared by [`FsRoot`] and [`LayerStack::resolve`]: `base` is
-/// where absolute paths start, `cwd` where relative ones do, and `floor` the length of the
-/// prefix `..` cannot climb past. `probe` reads the symlink target at a NUL-terminated path
-/// into the given buffer and returns its length. The walk itself allocates nothing (fixed
-/// buffers); whether it may run inside the SIGTRAP handler depends on `probe` — the legacy
-/// probe may, a layer probe may not.
+/// Component-wise walk shared by [`FsRoot`] and [`LayerStack::resolve`]: `base`/`cwd`/`floor`, and a `probe` for symlink targets. The walk allocates nothing; whether it may run in the SIGTRAP handler depends on `probe`.
 pub(crate) fn walk(
     path: &[u8],
     base: &[u8],

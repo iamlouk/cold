@@ -1,7 +1,4 @@
-//! The HVF backend: the guest runs at EL0 in a cold-managed VM. A guest `svc` traps to EL1,
-//! whose vector page cold fills with `hvc #0`, so syscalls arrive as HVC64 exits — no `svc`
-//! patching, no SIGTRAP handler, and x18 survives because it is vCPU state. The VM is
-//! process-global; each guest thread owns one vCPU, and guest memory lives in [`HVF_MEM`].
+//! HVF backend: guest at EL0 in a cold-managed VM, `svc` → EL1 vector (`hvc #0`) → HVC64 exits — no `svc` patching, no SIGTRAP handler, x18 survives as vCPU state. VM is process-global, one vCPU per guest thread, memory in [`HVF_MEM`].
 
 mod api;
 mod mem;
@@ -35,10 +32,7 @@ pub static HVF_START: OnceLock<HvfStart> = OnceLock::new();
 pub static HVF_VCPUS: Mutex<Vec<hv_vcpu_t>> = Mutex::new(Vec::new());
 /// Whether the HVF backend is running, so `child_entry` knows which engine a new thread uses.
 pub static HVF_ACTIVE: AtomicBool = AtomicBool::new(false);
-/// The loader's deferred ifunc resolvers, handed over by `load.rs` for the hvf backend.
-/// `run_vcpu` drains this into its pending-step queue before the entry stub, so each
-/// resolver runs on the vCPU and its result lands in the GOT slot — a slot left at
-/// its link-time lazy-stub value would jump to an unmapped address on the first call.
+/// Deferred ifunc resolvers for the hvf backend: `run_vcpu` drains these before the entry stub so results land in the GOT slot (a lazy-stub slot would jump to an unmapped address).
 pub(crate) static PENDING_IFUNCS: Mutex<Vec<crate::load::PendingIfunc>> = Mutex::new(Vec::new());
 
 /// Lock the global guest memory.
@@ -199,10 +193,7 @@ impl Engine for HvfEngine<'_> {
         // Capture the full vCPU state before the teardown.
         let saved = snapshot_regs(&self.vcpu.regs(), self.vcpu.regs().sp(), self.pc);
         let sysregs = snapshot_sysregs(&self.vcpu.regs());
-        // Destroy this thread's vCPU, then the VM: `hv_vm_destroy` is HV_BUSY while any
-        // vCPU exists. After this, `fork` works on both sides (measured). A failed destroy
-        // leaves the vCPU intact, so the engine keeps a runnable one instead of a dead
-        // placeholder.
+        // Destroy vCPU before the VM (`hv_vm_destroy` is HV_BUSY while any vCPU exists); a failed destroy keeps the vCPU so the engine stays runnable. After this, `fork` works on both sides.
         let mut old = std::mem::replace(self.vcpu, Vcpu::none());
         let old_id = old.id();
         if let Err(e) = old.destroy() {
@@ -322,10 +313,7 @@ pub struct HvfStart {
     pub ttbr0: u64,
 }
 
-/// Resume the guest at EL0 after an exception exit. HVF resumes an exception exit at
-/// EL1h, so the return goes through the `eret` trampoline: `ELR_EL1`/`SPSR_EL1` carry the
-/// guest's pc and pstate (the `hvc` clobbered `ELR_EL1`, so cold restores it from the
-/// vector entry's frame), and the trampoline drops to EL0.
+/// Resume at EL0 after an exception exit via the `eret` trampoline: HVF resumes at EL1h, so `ELR_EL1`/`SPSR_EL1` carry the guest pc/pstate (`hvc` clobbered `ELR_EL1`, restored from the vector frame).
 fn resume_guest(regs: &mut HvfRegs, trampoline: u64, pc: u64, spsr: u64) {
     regs.set_elr(pc);
     regs.set_spsr(spsr);
@@ -352,10 +340,7 @@ fn unregister_vcpu(id: hv_vcpu_t) {
         .retain(|&v| v != id);
 }
 
-/// Point a fresh vCPU at the entry stub and arm the MMU/vector state. The first entry
-/// starts at EL0t directly: HVF honours `HV_REG_CPSR = 0`. `scratch_top` is this vCPU's
-/// own `SP_EL1` stack: the vector entry's frame lives there, so sharing it between vCPUs
-/// would corrupt concurrent exceptions.
+/// Point a fresh vCPU at the entry stub and arm MMU/vectors; first entry starts at EL0t (`HV_REG_CPSR = 0` honoured). `scratch_top` is this vCPU's `SP_EL1` stack — sharing it would corrupt concurrent exceptions.
 pub fn setup_vcpu(vcpu: &mut Vcpu, start: &HvfStart, sp: u64, tp: u64, pc: u64, scratch_top: u64) {
     let mut regs = vcpu.regs();
     regs.set_sp(sp);
@@ -488,11 +473,7 @@ fn handle_syscall_exit(vcpu: &mut Vcpu, start: &HvfStart) -> Result<Option<i32>,
             // saves `pc`/`pstate` into the frame.
             regs.set_pc(pc);
             regs.set_pstate(spsr);
-            // A pending signal preempts the return, as the native trap
-            // handler delivers before resuming. Fold in anything a host
-            // signal parked in HELD_SIGNALS (cross-thread tgkill). The mem
-            // lock is taken before the runtime lock, as in `drive` — the
-            // opposite order deadlocks against a translating vCPU thread.
+            // A pending signal preempts the return; fold in HELD_SIGNALS (cross-thread tgkill). Mem lock before the runtime lock, as in `drive` — the opposite order deadlocks against a translating vCPU thread.
             let delivered = with_thread(|thread| {
                 let mem = &mut *lock_mem();
                 let mut rt = runtime();
@@ -531,10 +512,7 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
             let _ = vcpus_exit(id);
         });
     }
-    // Loader-stub state: guest code a `dlopen`/ifunc-`dlsym` deferred, run on this vCPU
-    // before the trapping `brk` resumes. `queue` holds steps not yet started, `current`
-    // the stack of running steps (a step may itself trap a nested `dlopen`), `frames`
-    // what to resume when the queue drains.
+    // Loader-stub state: `queue` = pending steps, `current` = running stack (a step may trap a nested `dlopen`), `frames` = resume points when the queue drains.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let (mut queue, mut current, mut frames) = (
         std::collections::VecDeque::<crate::runtime::PendingStep>::new(),
@@ -543,11 +521,7 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
     );
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let mut done_stub = 0u64;
-    // The loader's deferred ifunc resolvers run before the entry stub: each Resolve
-    // step calls the resolver on the vCPU and stores its result into the target slot,
-    // and the saved frame below resumes at the entry stub once the queue drains. Only
-    // the main vCPU sees them — this static is drained by whoever runs first, and no
-    // child vCPU can exist before the main one is running the guest.
+    // Deferred ifunc resolvers run before the entry stub; only the main vCPU sees them (drained by whoever runs first — no child vCPU exists before the main one runs the guest).
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         use crate::runtime::PendingStep;
@@ -632,10 +606,7 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
                     .map_err(|e| format!("hv_vcpu_set_vtimer_mask failed: {e}"))?;
             }
             HV_EXIT_EXCEPTION => {
-                // The vector entry turns every EL0 exception into an `hvc` exit, so the
-                // exit record's syndrome is always EC_HVC64. The real class stays in
-                // ESR_EL1: EC_SVC64 is a syscall, EC_BRK_LOWER a loader stub, 0x24/0x25
-                // a data abort.
+                // The vector entry turns every EL0 exception into an `hvc` exit (exit record always EC_HVC64); the real class stays in ESR_EL1: EC_SVC64 syscall, EC_BRK_LOWER loader stub, 0x24/0x25 data abort.
                 let esr = vcpu.regs().esr();
                 // Vector-mediated exits report EC_HVC64 in the exit record and keep the real
                 // class in ESR_EL1; an exception delivered raw (vector did not run) carries
@@ -718,11 +689,7 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
                             continue;
                         }
                         match kind {
-                            // A rewritten `mrs x<rt>, tpidr_el0` / `msr tpidr_el0, x<rt>`.
-                            // Under HVF the load-time code runs `tpidr_el0` natively on the
-                            // vCPU's own system register, so the patched sites must use that
-                            // same register — not the host thread-local the native handler
-                            // reads (macOS reserves the host's TPIDR_EL0).
+                            // Rewritten `mrs`/`msr tpidr_el0`: under HVF the vCPU's own tpidr_el0 runs natively — not the host thread-local (macOS reserves the host's TPIDR_EL0).
                             Trap::TpRead(rt) => {
                                 let tp = vcpu.regs().tpidr();
                                 let mut regs = vcpu.regs();
@@ -780,13 +747,7 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
                         return Err(format!("guest brk at {fault:#x} (syndrome {syndrome:#x})"));
                     }
                     EC_DATA_ABORT_LOWER | EC_DATA_ABORT_SAME => {
-                        // A fault on an address the guest may not touch is SIGSEGV: build the
-                        // frame and point the vCPU at the handler, no host signal involved.
-                        // Mem lock before the runtime lock, as in `drive` (see above).
-                        // At an exception exit the vCPU's pc/pstate are the EL1 vector's,
-                        // so seed the registers from the entry frame's stashed guest pc/pstate
-                        // first — otherwise a blocked signal (deliver returns true without
-                        // touching them) would resume the guest inside the vector page.
+                        // A fault on an address the guest may not touch is SIGSEGV: build the frame, point the vCPU at the handler, no host signal. At an exception exit pc/pstate are the vector's, so seed from the stashed guest pc/pstate first — else a blocked signal would resume the guest inside the vector page.
                         let (fpc, fspsr) = {
                             let regs = vcpu.regs();
                             let frame = regs.sp_el1();
@@ -799,10 +760,7 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
                         let delivered = with_thread(|thread| {
                             let mem = &mut *lock_mem();
                             let mut rt = runtime();
-                            // A synchronous SIGSEGV is force-delivered on Linux even
-                            // when blocked, and cold never lets a guest catch it, so
-                            // `deliver` returning true here only means "re-pended" —
-                            // resuming would re-run the faulting instruction forever.
+                            // A synchronous SIGSEGV is force-delivered on Linux even when blocked and cold never lets a guest catch it: `deliver` returning true here means "re-pended" — resuming would re-run the fault forever.
                             if !rt.handles(LINUX_SIGSEGV) {
                                 return false;
                             }
@@ -905,11 +863,7 @@ pub(crate) fn run_child(start_regs: u64, tls: Option<u64>) -> Result<i32, String
     code
 }
 
-// HACK: post-fork os_log repair. `hv_vcpu_create` calls `os_log_create`; in a forked
-// process libsystem_trace's cache can hold a key whose page was unmapped at fork time, so
-// the child's first `hv_vcpu_create` faults in `_os_log_find`. The handler skips exactly
-// that node — recognized by the faulting instruction being `ldrh w9, [x8, #2]` inside
-// libsystem_trace — and simply does not fire if Apple's codegen changes.
+// HACK: post-fork os_log repair — in a forked child, libsystem_trace's cache can hold a key whose page was unmapped at fork, so the first `hv_vcpu_create` faults in `_os_log_find`; the handler skips exactly that node (recognized by the faulting `ldrh w9, [x8, #2]`) and never fires if Apple's codegen changes.
 
 /// `ldrh w9, [x8, #2]` — the one instruction that faults on the dangling key.
 const LDRH_W9_X8_2: u32 = 0x7940_0509;
@@ -958,11 +912,7 @@ fn cache_os_log_image_base() {
     OS_LOG_IMAGE_BASE.store(di.dli_fbase as u64, Ordering::Relaxed);
 }
 
-/// Child-side SIGSEGV handler installed right after `fork`: if the fault is the known
-/// dangling-key read in `_os_log_find`, skip the node — advance the walk (x20 = [x20 +
-/// NODE_NEXT]) and resume at the loop head, or at the not-found exit when the node was the
-/// last. The lookup then misses and `os_log_create` inserts a fresh node. Anything else is
-/// fatal as usual.
+/// Child-side SIGSEGV handler after `fork`: on the known dangling-key read in `_os_log_find`, advance the walk (x20 = [x20 + NODE_NEXT]) and resume at the loop head (or the not-found exit); the lookup then misses and `os_log_create` inserts a fresh node. Anything else is fatal.
 extern "C" fn os_log_skip_dangling_node(
     sig: i32,
     _info: *mut std::ffi::c_void,

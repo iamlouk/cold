@@ -1,16 +1,9 @@
-//! Unit tests for the runtime.
-//!
-//! They live in their own file so `mod.rs` stays the hub it is meant to be. The
-//! tests reach the submodules through `super::*`, which is why the items they
-//! touch are `pub(crate)`.
+//! Runtime unit tests; they reach submodules via `super::*`, hence the `pub(crate)` items.
 
 use super::*;
 use crate::rtld::dlfcn;
 
-/// The trap immediate *is* the `dlfcn` table index, so the enum, `ALL` and
-/// the decoder have to agree. An entry added to the enum but not to `ALL`
-/// would make that hook call unreachable, and the guest would trap into the
-/// "not a brk" path instead.
+/// The trap immediate *is* the `dlfcn` table index — enum, `ALL` and decoder must agree, else the hook call traps into "not a brk".
 #[test]
 fn every_dlcall_round_trips_through_its_trap_immediate() {
     assert_eq!(DlCall::ALL.len(), dlfcn::ENTRIES);
@@ -40,11 +33,7 @@ fn the_runtime_is_seeded_when_it_is_built() {
     }
 }
 
-/// The handover from the seeded runtime to the real one keeps what the guest
-/// already had. An ifunc resolver runs before `run_guest` and may have
-/// opened a descriptor or bumped the heap; replacing the runtime wholesale
-/// would hand the guest a number that no longer resolves, and re-seed the
-/// standard three on top of the copies it already made.
+/// The runtime handover keeps guest state (a resolver may have opened fds/brk'd before `run_guest`); wholesale replace would re-seed 0/1/2 on top of copies.
 #[test]
 fn starting_the_runtime_keeps_the_state_the_guest_already_had() {
     let mut live = Process::seeded();
@@ -208,10 +197,7 @@ fn a_handler_frame_round_trips_through_sigreturn() {
     assert_eq!(thread.sig_frame, 0);
 }
 
-/// A handler can be interrupted by a *different* signal, so the frames have to
-/// chain: the inner `rt_sigreturn` must leave the outer handler's frame live, or
-/// the outer handler's own return finds nothing and the guest runs off the end of
-/// the restorer stub.
+/// Nested handler frames must chain: the inner `rt_sigreturn` must leave the outer frame live.
 #[test]
 fn a_nested_handler_returns_to_the_outer_one() {
     let mut rt = with_handler(10, 0);
@@ -280,11 +266,7 @@ fn a_siginfo_handler_gets_the_signal_in_x1() {
     assert_eq!(mem.read_u32(info + SIGINFO_CODE).unwrap(), LINUX_SI_USER);
 }
 
-/// `siginfo_t` is `{ int si_signo; int si_errno; int si_code; ... }`, so
-/// `si_code` is the third word. Pinned with literals: a test that used the
-/// constants would move with them, and `SI_USER` is 0, so writing it at the
-/// wrong offset is invisible until a guest reads `si_code` for a signal that
-/// has a non-zero one.
+/// `siginfo_t` is `{ signo, errno, code, ... }` so `si_code` is word 3; pinned with literals (`SI_USER` = 0 would hide a wrong offset).
 #[test]
 fn the_siginfo_layout_is_the_kernels() {
     assert_eq!(SIGINFO_SIGNO, 0);
@@ -321,11 +303,7 @@ fn a_frame_below_a_low_stack_pointer_fails_rather_than_panicking() {
     assert!(!rt.deliver(&mut thread, 10, &mut UcontextRegs::new(ucp), &mut mem));
 }
 
-/// `rt_sigaction` takes the *kernel* `struct sigaction` — handler, flags,
-/// restorer, then the mask — not the one glibc's headers declare, which puts
-/// the mask second and the flags at 136. Reading the glibc layout here
-/// silently ignores every `sa_flags` bit, so the offsets are pinned with
-/// literals: a test that used the constants would move with them.
+/// `rt_sigaction` uses the *kernel* sigaction, not glibc's (mask second, flags at 136) — reading glibc's layout silently zeroes every `sa_flags` bit; offsets pinned with literals.
 #[test]
 fn sigaction_reads_the_kernel_layout_and_writes_it_back() {
     // Measured from glibc's own `__libc_sigaction`, which builds this struct
@@ -372,12 +350,7 @@ fn sigaction_reads_the_kernel_layout_and_writes_it_back() {
     assert_eq!(mem.read_u64(oldact + RESTORER).unwrap(), 0x1234);
     assert_eq!(mem.read_u64(oldact + MASK).unwrap(), 1 << 10);
 
-    // The syscall ABI is the *kernel* struct — 24 bytes of fields plus the
-    // `setsize`-byte mask, 32 here — not glibc's 152-byte userspace struct a
-    // libc converts from. A musl guest hands a 32-byte stack buffer as
-    // `oldact`; writing 152 bytes smashed the caller's frame (observed as a
-    // NULL lock word read right after `sigaction`). Pin that the bytes past
-    // the kernel struct are left untouched.
+    // The syscall ABI is the kernel's 32-byte sigaction, not glibc's 152-byte one — writing 152 bytes smashed the caller's frame (a NULL lock word right after `sigaction`). Pin that the bytes past the kernel struct stay untouched.
     mem.copy_to(oldact, &[0xAAu8; SIGACTION_SIZE]).unwrap();
     assert!(matches!(
         rt.sigaction(12, 0, oldact, 8, &mut mem),
@@ -387,13 +360,7 @@ fn sigaction_reads_the_kernel_layout_and_writes_it_back() {
     assert!(tail.iter().all(|&b| b == 0xAA));
 }
 
-/// A blocking syscall hands back a description instead of performing it.
-///
-/// That is the whole point of `SysResult::Blocking`: the guard from
-/// `runtime()` is a temporary in the caller's statement, so it is gone by
-/// the time the caller has the op. A second guest thread can then make a
-/// syscall while this one is blocked in `read`; before this, it deadlocked
-/// on its first syscall because the lock was held for the read's duration.
+/// `SysResult::Blocking` exists because the `runtime()` guard is a statement temporary — a second thread must be able to syscall while this one blocks in `read` (it deadlocked before).
 #[test]
 fn a_blocking_syscall_hands_back_an_op_instead_of_performing_it() {
     let mut mem = HostMem;
@@ -429,11 +396,7 @@ fn sigreturn_without_a_frame_is_refused() {
     assert!(!rt.sigreturn(&mut thread, &mut UcontextRegs::new(ucp), &mut mem));
 }
 
-/// A signal with no handler takes its default action, which is to die from it.
-/// `deliver_pending` reports that rather than jumping itself: `siglongjmp` runs
-/// no destructors, so a jump from inside `with_thread` would leave the thread
-/// state borrowed and the next `with_thread` would panic instead of the process
-/// exiting with `128 + signal`.
+/// A no-handler signal: `deliver_pending` reports instead of jumping (`siglongjmp` runs no destructors; jumping inside `with_thread` would poison the borrow) — process exits `128 + signal`.
 #[test]
 fn a_signal_with_no_handler_is_reported_and_leaves_the_thread_state_usable() {
     let mut uc = fake_context();
@@ -585,13 +548,7 @@ fn clone3_refuses_a_stack_that_wraps() {
     ));
 }
 
-/// The trap immediate names the destination register, so the decoder has to
-/// agree with `patch_code` about which immediates exist, and none
-/// of them may collide with another trap's range.
-///
-/// `rt == 31` is `xzr`, which the patcher turns into a `nop` instead of a
-/// trap — so a guest that executes `brk #(BRK_TPIDR + 31)` itself must be
-/// reported as a guest trap rather than answered with a thread pointer.
+/// The trap immediate names the destination register, so the decoder must agree with `patch_code`; `rt == 31` (`xzr`) becomes a `nop`, so a guest-executed `brk #(BRK_TPIDR + 31)` must report as a guest trap, not a TP answer.
 #[test]
 fn every_tpidr_trap_names_a_real_register() {
     for rt in 0..31u16 {
@@ -610,10 +567,7 @@ fn every_tpidr_trap_names_a_real_register() {
     }
 }
 
-/// The `msr` half of the thread-pointer trap. A static libc installs its own
-/// pointer once per thread, and the trap has to name the source register so
-/// the handler can read it — the same shape as the `mrs` half, one range
-/// further on.
+/// The `msr` half of the TP trap: the immediate names the source register so the handler can read it.
 #[test]
 fn every_tpidr_set_trap_names_a_real_register() {
     for rt in 0..31u16 {
@@ -632,11 +586,7 @@ fn every_tpidr_set_trap_names_a_real_register() {
     }
 }
 
-/// The main thread's `Thread` cannot hold the process's pointer — it is a
-/// `const` thread-local that cannot read the runtime — so it stores `None`.
-/// A `clone` child that asked for `CLONE_SETTLS` with `tls = 0` stores
-/// `Some(0)`, which is a real pointer of zero on Linux and must not fall
-/// back to the process's block.
+/// The main thread's `Thread` is a `const` thread-local and stores `None` for the process pointer; a `CLONE_SETTLS` child with `tls = 0` stores `Some(0)` — a real zero pointer, not the process's block.
 #[test]
 fn a_thread_pointer_of_zero_is_not_the_processs() {
     let mut rt = Process::empty();
@@ -659,10 +609,7 @@ fn clone_settls_is_the_only_way_to_get_a_thread_pointer() {
     assert_eq!(child_tls(LINUX_CLONE_SETTLS, 0), Some(0));
 }
 
-/// A native stub loads the shim's address from its own literal pool and tail
-/// calls it. `br`, not `blr`: `blr` would set x30 to the instruction after it,
-/// and the shim restores x30 on return, so a following `ret` would jump to
-/// itself.
+/// Native stub: literal-pool load + tail call; `br`, not `blr` (blr sets x30, the shim restores it, a following `ret` would jump to itself).
 #[test]
 fn native_stub_tail_calls_the_shim_from_its_literal_pool() {
     let shim = 0x1234_5678_9abc_def0u64;
@@ -677,10 +624,7 @@ fn native_stub_tail_calls_the_shim_from_its_literal_pool() {
     assert_eq!(stub[3], (shim >> 32) as u32);
 }
 
-/// `madvise` is the one syscall that reaches the host's VM system without
-/// going through `Mem`, so it is the one that has to be told what the guest
-/// owns. Without the check a guest could `MADV_FREE` cold's own heap and let
-/// the host reclaim pages the loader is still using.
+/// `madvise` bypasses `Mem`, so it must be told what the guest owns — else a guest could `MADV_FREE` cold's own heap.
 #[test]
 fn madvise_only_reaches_the_guests_own_mappings() {
     let mut rt = Process::empty();
@@ -739,10 +683,7 @@ fn a_fault_while_holding_the_lock_is_not_reportable() {
     assert_eq!(sys::crash_exit(), sys::CrashExit::Report);
 }
 
-/// `AT_EACCESS` and `AT_REMOVEDIR` are both `0x200` on Linux, so the translation
-/// has to be told which flag the syscall takes. A table keyed on the value would
-/// hand `unlinkat` Darwin's `AT_EACCESS` as well, and `unlinkat` answers that
-/// with `EINVAL`.
+/// `AT_EACCESS` == `AT_REMOVEDIR` == `0x200`, so the flag is per-syscall, not value-keyed (a value-keyed table would hand `unlinkat` `AT_EACCESS` and get `EINVAL`).
 #[test]
 fn the_at_flag_translation_is_per_syscall() {
     assert_eq!(
@@ -978,10 +919,7 @@ fn the_termios_translation_maps_flags_cc_and_baud() {
     assert_eq!(u32at(TERMIOS_OFF_CFLAG) & 0x100f, LINUX_B0);
 }
 
-/// `TCGETS` fills the kernel's `struct termios`, which is 36 bytes — glibc's own 60-byte
-/// userspace struct is its translation of this one. Writing more than 36 bytes overran the
-/// caller's stack buffer and clobbered its saved registers (the pty SIGSEGV), so the size
-/// is pinned, and `TCGETS2`'s `termios2` adds exactly the two speed fields.
+/// `TCGETS` fills the kernel's 36-byte termios (glibc's 60-byte one is its translation); an overrun clobbered the caller's saved registers (the pty SIGSEGV). `TCGETS2`'s termios2 adds the two speed fields.
 #[test]
 fn the_termios_write_is_exactly_the_kernel_struct() {
     let t = sys::DarwinTermios {
@@ -1112,10 +1050,7 @@ fn every_unsupported_syscall_is_a_real_kernel_number() {
     }
 }
 
-/// aarch64 overrides four of the generic `O_*` values, and getting one wrong is
-/// silent: the guest's flag is simply dropped. `O_NOFOLLOW` is the one that
-/// bites, because dropping it makes the host follow a link the guest asked it
-/// not to.
+/// aarch64 overrides four generic `O_*` values; a wrong one silently drops the guest's flag — `O_NOFOLLOW` is the one that bites.
 #[test]
 fn the_open_flags_are_aarch64s_not_asm_generics() {
     assert_eq!(LINUX_O_DIRECTORY, 0o40000);
@@ -1195,10 +1130,7 @@ fn poll_timeout_ms_maps_int_milliseconds_exactly() {
     assert_eq!(poll_timeout_ms(i32::MAX), i32::MAX);
 }
 
-/// `ppoll`'s `perform` polls the op's own host array in place — the op is `&mut self` for
-/// exactly this — and a guest descriptor with no host fd answers `POLLNVAL`, which `poll`
-/// itself cannot say. A layer fd has no host fd either, but is answered as always ready, so
-/// it counts as ready and must not make the wait block even with an infinite timeout.
+/// `ppoll`'s `perform` writes `revents` in place (why the op is `&mut self`); a guest fd with no host fd answers `POLLNVAL`; layer fds are always-ready and must not block even with an infinite timeout.
 #[test]
 fn ppoll_perform_fills_revents_and_marks_missing_descriptors() {
     let (read, write) = sys::pipe_pair().expect("pipe");
@@ -1278,10 +1210,7 @@ fn set_guest_cwd_joins_onto_the_root_and_clamps_dotdot() {
     assert_eq!(p.as_path(), b"/r/a/b");
 }
 
-/// The loader runs a dynamic rv64 guest's initialisers by pointing `ra` at a sentinel and
-/// stepping the interpreter until the callee's `ret` lands there. Pin both halves: the call
-/// really runs and returns, and a trap inside the callee surfaces as the trap error rather
-/// than a silent return.
+/// rv64 initialisers: `ra` = sentinel, step until the callee's `ret` lands there; pin that the call runs and returns and an inner trap surfaces as the trap error.
 #[cfg(feature = "rv64")]
 #[test]
 fn interp_call_runs_a_function_until_its_ret() {
@@ -1325,12 +1254,7 @@ fn interp_call_surfaces_a_trap_in_the_callee() {
     );
 }
 
-/// The stop-at-sentinel contract in `call_interp_fn` rests on the sentinel being
-/// unfetchable: cold builds the flat array with exactly `MEMORY_SIZE`, so the sentinel one
-/// past its end can never be mapped, and an instruction fetch there is a `MemoryFault`.
-/// Pin both halves at the real size: the word before the sentinel is readable, a fetch at
-/// the sentinel faults, and a `step` parked on the sentinel returns that fault rather than
-/// executing anything.
+/// The stop-at-sentinel contract needs the sentinel unfetchable: the flat array is exactly `MEMORY_SIZE`, so pc one past the end can never be mapped and a fetch there is a `MemoryFault`.
 #[cfg(feature = "rv64")]
 #[test]
 fn interp_call_sentinel_is_unmapped_so_a_fetch_there_faults() {

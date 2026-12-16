@@ -1,9 +1,5 @@
-//! The address space the loader writes into.
-//!
-//! On aarch64 the guest runs natively, so its memory is the process's own (`mmap` + `mprotect`); on
-//! rv64 it is the interpreter's flat byte array and "mapping" is a bump allocation. Everything the
-//! loader does to guest memory goes through [`Mem`], so the relocation, TLS and stack code is
-//! written once.
+//! The address space the loader writes into: the process's own on aarch64 (`mmap`/`mprotect`), the
+//! interpreter's flat array on rv64. All loader guest-memory access goes through [`Mem`].
 
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -78,11 +74,7 @@ pub trait MemAccess {
     fn contains(&self, addr: u64, len: u64) -> bool;
 }
 
-/// Placing and protecting guest memory.
-///
-/// Separate from [`MemAccess`] because the two halves answer different questions: this one is
-/// about the address space's shape, the other about its contents. Nothing above the seam may
-/// assume a particular page size or that a protection is enforced.
+/// Placing/protecting guest memory, split from [`MemAccess`] (contents): nothing may assume a page size or an enforced protection.
 pub trait MemMap {
     /// The granularity this address space maps and protects in. Not the guest's 4 KiB: the native
     /// host is 16 KiB, and `mprotect` refuses anything else.
@@ -150,11 +142,8 @@ pub trait Mem: MemAccess + MemMap {
         false
     }
 
-    /// Pin `addr..addr+len` as a host slice, for a host call that reads the guest's memory
-    /// directly. The returned pin keeps the pages mapped for its lifetime — a concurrent guest
-    /// `munmap`/`mmap` waits for it — so the slice cannot dangle mid-call. `None` when this
-    /// backend is not host-mapped or the range is not guest memory. The caller must already
-    /// hold whatever lock guards the region table, and must not hold it across the host call.
+    /// Pin `addr..addr+len` as a host slice for a direct host call; the pin keeps the pages mapped
+    /// against a concurrent `munmap`/`mmap`. The caller holds the region-table lock but must drop it across the host call.
     fn pin(&self, addr: u64, len: usize) -> Option<Pinned> {
         let _ = (addr, len);
         None
@@ -199,9 +188,8 @@ impl Pinned {
     }
 
     /// A pinned range at `ptr..ptr+len`.
-    ///
     /// # Safety
-    /// `guard` must keep the pages at `ptr..ptr+len` mapped for the returned value's lifetime.
+    /// `guard` must keep the pages at `ptr..ptr+len` mapped for the value's lifetime.
     pub(crate) unsafe fn new(ptr: *mut u8, len: usize, guard: PinGuard) -> Pinned {
         Pinned {
             ptr,
@@ -253,11 +241,7 @@ fn mappings_mut() -> RwLockWriteGuard<'static, Vec<Mapping>> {
     MAPPINGS.write().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Punch `start..end` out of `maps`, keeping the parts of any mapping that stick out on
-/// either side, then record `replacement` if there is one.
-///
-/// Dropping a whole entry on a partial overlap would make `contains` deny memory that is still
-/// mapped, turning a working guest pointer into a spurious `EFAULT`.
+/// Punch `start..end` out of `maps`, keeping overhanging parts — dropping a partial-overlap entry would make `contains` deny still-mapped memory (spurious `EFAULT`).
 fn replace_range_in(
     maps: &mut Vec<Mapping>,
     start: u64,
@@ -319,10 +303,7 @@ fn register_mapping(start: u64, len: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// The guest ranges that are JIT code memory: allocated by `alloc_code` or by a runtime
-/// `PROT_EXEC` mapping. macOS only lets a JIT page gain write or exec while the thread's
-/// write-protect is off (`sys::mprotect_jit`), so `protect_guest` needs to know which ranges
-/// those are. Same shape and locking as `MAPPINGS`.
+/// JIT code ranges (`alloc_code` / runtime `PROT_EXEC`): macOS only lets a JIT page gain W/X while the thread's write-protect is off (`sys::mprotect_jit`). Same locking as `MAPPINGS`.
 static CODE_MAPPINGS: RwLock<Vec<Mapping>> = RwLock::new(Vec::new());
 
 fn code_mappings() -> RwLockReadGuard<'static, Vec<Mapping>> {
@@ -348,11 +329,7 @@ pub(crate) fn any_code(start: u64, end: u64) -> bool {
     any_in(&code_mappings(), start, end)
 }
 
-/// `MAP_FIXED` at the guest's 4 KiB page size, on a host whose page is 16 KiB.
-///
-/// Only host pages the request fully covers are remapped: remapping a partially covered one would
-/// replace neighbours the guest did not name. Such a page is left alone and the guest is warned,
-/// because the protection it asked for is then not in force.
+/// `MAP_FIXED` at guest 4 KiB pages on a 16 KiB host: only fully covered host pages are remapped — a partial one may hold a neighbour the guest did not name.
 fn map_fixed(addr: u64, len: u64, prot: u64, host_flags: i32, page: u64) -> Result<u64, String> {
     let end = addr
         .checked_add(len)
@@ -520,10 +497,7 @@ impl MemMap for HostMem {
         let Some(req_end) = addr.checked_add(len as u64) else {
             return Err(format!("munmap({addr:#x}, {len:#x}) wraps"));
         };
-        // Only host pages the request *fully* covers are taken back: a partially covered one
-        // may hold a neighbouring guest mapping (`map_fixed` creates those at 4 KiB), and
-        // unmapping the whole host page would destroy it. The guest's own range is still
-        // unregistered either way, so `contains` answers as Linux does.
+        // Only fully covered host pages are unmapped: a partial one may hold a neighbour (`map_fixed` creates those at 4 KiB); the guest's range is unregistered either way, so `contains` answers as Linux does.
         let (start, end) = self.page_range(addr, len as u64);
         let page = self.page_size();
         let mut p = start;
@@ -547,10 +521,7 @@ impl MemMap for HostMem {
         let Some(req_end) = addr.checked_add(len as u64) else {
             return Err(format!("mprotect({addr:#x}, {len:#x}) wraps"));
         };
-        // Darwin's `mprotect` only accepts whole host pages, so work host page by host page.
-        // A partially covered page is left alone when the uncovered part belongs to a mapping
-        // and the request would strip all W/X from it (a 4 KiB `PROT_READ` inside a 16 KiB
-        // page must not make the rest read-only); granting permissions may always widen.
+        // Darwin's `mprotect` is whole-host-page only: a partially covered page is left alone when it would strip all W/X from a shared mapping (granting may always widen).
         let (start, end) = self.page_range(addr, len as u64);
         let page = self.page_size();
         let deperms = prot & (PROT_WRITE | PROT_EXEC) == 0;
@@ -681,11 +652,7 @@ impl HostMem {
         Some(unsafe { Pinned::new(addr as *mut u8, len, PinGuard::Registry(maps)) })
     }
 
-    /// [`HostMem::pin_impl`] from signal-handler context: the registry is taken with
-    /// `try_read`, because a trap can interrupt this thread while it holds the write guard
-    /// (mid-`mmap`/`munmap`) and a blocking `read` would self-deadlock. `None` then means
-    /// "cannot pin here" and the caller falls back to the trampoline — which answers `EFAULT`
-    /// or the real result either way.
+    /// `pin_impl` from signal-handler context via `try_read`: a trap interrupting a write-guard holder must not self-deadlock; `None` = fall back to the trampoline.
     pub(crate) fn try_pin_mut(&self, addr: u64, len: usize) -> Option<Pinned> {
         let maps = MAPPINGS.try_read().ok()?;
         self.pin_impl(addr, len, maps)

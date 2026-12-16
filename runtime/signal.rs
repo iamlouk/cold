@@ -31,10 +31,7 @@ impl GuestAltStack {
 }
 
 thread_local! {
-    /// Signals that arrived from outside while cold was in the middle of a trap.
-    /// `guest_signal_handler` cannot wait for the runtime lock, and cannot build a frame from a
-    /// context that describes cold's own code, so it parks here. Per thread: a process-wide word
-    /// would hand it to whichever thread next trapped.
+    /// Signals parked when `guest_signal_handler` cannot take the lock or build a frame; per-thread so they go to the thread that trapped.
     pub(crate) static HELD_SIGNALS: Cell<u128> = const { Cell::new(0) };
 }
 
@@ -48,12 +45,7 @@ pub(crate) fn hold_signal(sig: u64) {
     HELD_SIGNALS.with(|h| h.set(h.get() | (1u128 << sig)));
 }
 
-/// Enter the guest's handler for the first signal that is waiting. A signal that arrives
-/// mid-syscall waits in `sig_pending` until the trap has finished.
-///
-/// `Err(sig)` means the signal has no handler, so the caller's only recourse is to die from it.
-/// The jump has to happen out there: `siglongjmp` runs no destructors, so jumping from inside
-/// `with_thread` would leave the thread state borrowed for the rest of the process.
+/// Enter the guest handler for the first pending signal; `Err(sig)` = no handler, the caller must die. The jump happens outside `with_thread` — `siglongjmp` runs no destructors, so jumping inside would leave the state borrowed.
 pub(crate) fn deliver_pending(uc: *mut c_void) -> Result<(), u64> {
     with_thread(|thread| {
         let mut rt = runtime();
@@ -119,11 +111,7 @@ impl Process {
             return SysResult::Value(errno(LINUX_EINVAL));
         };
         let idx = sig as usize;
-        // The syscall ABI is the *kernel* `struct sigaction` — handler, flags,
-        // restorer, then a `setsize`-byte mask — 24 + 8 = 32 bytes here. Not
-        // glibc's 152-byte userspace struct: a libc wrapper (musl) converts and
-        // hands the kernel a 32-byte buffer, so a 152-byte write would smash
-        // 120 bytes of the caller's stack.
+        // The syscall ABI is the *kernel* sigaction (32 bytes here), not glibc's 152-byte userspace struct — a 152-byte write would smash the caller's stack.
         let abi_size = SIGACTION_MASK as usize + setsize as usize;
         if oldact != 0 {
             let old = self.sigactions[idx].unwrap_or(GuestSigaction {
@@ -328,10 +316,7 @@ impl Process {
         // Saturating: `sp` is the guest's own register, and a guest that sets it below the frame
         // size must get a failed mapping check, not a panic.
         let sp = regs.sp();
-        // `SA_ONSTACK`: the frame goes at the *top* of the guest's alternate stack, like the
-        // kernel — but only when one is registered and big enough, and the thread is not already
-        // running on it (a nested signal's frame goes below the current sp, which is already the
-        // altstack's). The frame is guest memory, so `copy_to` below still validates the range.
+        // `SA_ONSTACK`: the frame goes at the *top* of the guest altstack, only when registered, big enough, and not already running on it (a nested frame goes below current sp).
         let base = if action.flags & LINUX_SA_ONSTACK != 0 {
             match thread.sig_altstack {
                 Some(ss) if ss.len >= LINUX_MINSIGSTKSZ && !ss.contains(sp) => {

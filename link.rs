@@ -274,11 +274,7 @@ fn is_mapping_symbol(sym: &Symbol<'_>) -> bool {
     sym.name.starts_with('$')
 }
 
-/// A symbol's `(st_shndx, st_value)` in the output image, or `None` when its section
-/// is not in the image at all (`.comment`, `.debug_info`).
-///
-/// `st_shndx` indexes the *output* section table, so an input object's index has to
-/// be translated: every allocatable section lands in one of the four buckets.
+/// A symbol's output `(st_shndx, st_value)`; `st_shndx` is an *output* index, so the input's is translated.
 fn sym_place(
     obj: &Object<'_>,
     placed: &[u64],
