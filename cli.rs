@@ -1,10 +1,4 @@
-//! cold — educational multi-arch (aarch64/rv64) ELF linker + loader.
-//!
-//! Usage:
-//!   cold link    --arch ARCH -o OUT.elf [--entry SYM] OBJ...
-//!   cold load    [--arch ARCH] [--run] [--sysroot DIR] [-L DIR]... [--clear-env] [--env K=V]... FILE.elf [ARGS...]
-//!   cold run     [--sysroot DIR] [-L DIR]... [--clear-env] [--env K=V]... FILE.elf [ARGS...]
-//!   cold inspect FILE.elf
+//! cold — multi-arch (aarch64/rv64) ELF linker + loader: `link`, `load`/`run`, `inspect` (see --help).
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -126,7 +120,7 @@ struct GuestArgs {
     /// (--fs-mode chroot or --layer)
     #[arg(long, value_name = "DIR")]
     guest_cwd: Option<PathBuf>,
-    /// how much to say: 0 nothing, 1 the load report, 2 a line per syscall
+    /// how much to say: 0 nothing, 1 the load report, 2 a line per trapped syscall (native backend only)
     #[arg(long, value_name = "N")]
     verbose: Option<u8>,
     /// which engine runs the guest
@@ -324,6 +318,7 @@ fn parse_inherit_fds(specs: &[String]) -> Result<Vec<(u64, i32)>, String> {
 }
 
 /// How to re-exec cold, for a guest `execve`; the flags are rebuilt from this invocation.
+// Not forwarded: --clear-env/--env/--argv0 (the execve's own argv/envp win) and --inherit-fd (the fd table is rebuilt from the exec, not the CLI).
 fn exec_spec(opts: &LoadOpts<'_>) -> Option<ExecSpec> {
     let g = opts.guest;
     let exe = std::env::current_exe().ok()?;
@@ -641,10 +636,8 @@ mod tests {
             path.push("cold");
             path.into_os_string()
         });
-        // arm64 macOS only executes MAP_JIT memory in signed processes. The
-        // `com.apple.security.hypervisor` entitlement (written to OUT_DIR by build.rs
-        // and embedded as the __entitlements section at link time) is passed here too,
-        // because a plain ad-hoc signature would drop it and `--backend hvf` needs it.
+        // arm64 macOS runs MAP_JIT memory only in signed processes; the entitlement is embedded
+        // (__entitlements section) and also passed here because ad-hoc signing drops the section.
         let ent = concat!(env!("OUT_DIR"), "/hv.entitlements");
         let _ = Command::new("codesign")
             .args(["-s", "-", "-f", "--entitlements", ent])
@@ -669,11 +662,7 @@ mod tests {
         assert!(status.success(), "lit suite failed");
     }
 
-    /// The aarch64-only build: no `rv64` feature, no submodule, no interpreter.
-    ///
-    /// This is the configuration an embedder uses, and nothing else builds it. It
-    /// cannot live in lit: it needs a second cargo build, which would clobber
-    /// `COLD_BIN` or fight the cargo lock.
+    /// The aarch64-only build (no `rv64`, no submodule); not in lit — a second cargo build would clobber `COLD_BIN`/fight the cargo lock.
     #[test]
     fn aarch64_only_build() {
         let manifest = env!("CARGO_MANIFEST_DIR");

@@ -1,11 +1,6 @@
-//! The layer-based filesystem core: the [`Layer`] trait, [`LayerStack`], the disk layer with
-//! overlay tombstones, the `--layer SPEC` parser, and the stack's guest-path resolution.
-//!
-//! Layers speak Linux errno ([`LErr`]) and take absolute, normalized guest paths as byte
-//! slices. The one non-obvious contract: the runtime never calls a layer method from inside
-//! the SIGTRAP handler — every call goes through a `BlockingOp`'s `perform` with the runtime
-//! lock dropped, so even a 9p layer is safe. Tombstones live in one `.cold.meta.json` at the
-//! RW layer's root, written atomically on every mutating change.
+//! Layer-based filesystem core: [`Layer`], [`LayerStack`], the disk layer with overlay tombstones
+//! (one `.cold.meta.json` at the RW root), the `--layer SPEC` parser. Contract: Linux errno in/out,
+//! absolute normalized guest paths, and every call from a `BlockingOp`'s `perform` with no lock held.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -74,12 +69,8 @@ pub trait FileHandle: Send + Sync {
     // close = drop
 }
 
-/// One filesystem layer. Paths are absolute, guest-style, '/'-separated, NUL-free byte slices,
-/// already normalized by the stack (no `.`/`..`); each layer resolves them against its own root
-/// and must keep them confined (the disk layer re-roots under its base dir exactly like
-/// `FsRoot::walk` does today). All methods are sync. The runtime calls every method from a
-/// `BlockingOp`'s `perform`, with no lock held (see the module doc), so a layer may allocate
-/// and block — a 9p layer does both on every call.
+/// Paths are absolute, normalized, NUL-free and confined under the layer's root; all methods
+/// sync, called only from a `BlockingOp`'s `perform` with no lock held (a 9p layer allocates and blocks).
 pub trait Layer: Send + Sync {
     fn name(&self) -> &'static str;
     /// Whether this layer accepts mutations at all (per-layer RO/RW config).
@@ -288,10 +279,8 @@ impl LayerStack {
         self.cwd = path.to_vec();
     }
 
-    /// Normalize a raw guest path into `out` as an absolute, symlink-resolved, NUL-terminated
-    /// guest path (returning the NUL index); `..` is clamped at the guest root, and symlink
-    /// probes go to [`LayerStack::readlink`] so a link can never escape the stack. The walk
-    /// allocates nothing but may hit a remote layer, so only call it from a `BlockingOp`.
+    /// Normalize + symlink-resolve a guest path (`..` clamped at the root, links can never escape
+    /// the stack); allocates nothing but may hit a remote layer — only call from a `BlockingOp`.
     pub fn resolve(
         &self,
         path: &[u8],
@@ -335,12 +324,8 @@ impl LayerStack {
         Err(LINUX_ENOENT)
     }
 
-    /// The merged view of a directory: the union of every layer's entries, a tombstoned name
-    /// hidden, and the topmost layer winning per name (overlay semantics). The directory
-    /// itself must exist in some layer and not be tombstoned above the first layer that has
-    /// it; a layer that has a non-directory at `path` shadows lower ones (ENOTDIR). The
-    /// result is sorted by name, so listings are deterministic. Used by both getdents64 and the
-    /// 9p server's `Treaddir`.
+    /// Union of every layer's entries, tombstones hidden, topmost layer wins; sorted so listings
+    /// are deterministic. Used by getdents64 and the 9p server's `Treaddir`.
     pub fn read_dir(&self, path: &[u8]) -> Result<Vec<DirEnt>, LErr> {
         let mut merged = BTreeMap::new();
         let mut found = false;
@@ -377,13 +362,8 @@ impl LayerStack {
         Ok(merged.into_values().collect())
     }
 
-    /// An `O_PATH` open is a path-only descriptor: the stack stats the resolved path
-    /// (first-hit, tombstone-aware) and returns a handle with no file behind it. Linux
-    /// ignores every other flag when `O_PATH` is set — `O_CREAT` included — so this branch
-    /// comes before the mutating-open routing, and no copy-up can happen.
-    /// A read-only open follows the first-hit rule; a mutating open (write access, `O_CREAT`,
-    /// `O_TRUNC`) goes to the first writable layer, never to a lower one — with copy-up when
-    /// the entry exists only below (see [`LayerStack::open_mutating`]).
+    /// `O_PATH` is path-only and comes first (Linux ignores other flags with it); read-only opens
+    /// follow first-hit, mutating opens go to the first writable layer with copy-up.
     pub fn open(&self, path: &[u8], flags: u32, mode: u32) -> Result<Box<dyn FileHandle>, LErr> {
         if flags & LINUX_O_PATH != 0 {
             let st = self.stat(path, flags & LINUX_O_NOFOLLOW as u32 == 0)?;
@@ -526,12 +506,7 @@ impl LayerStack {
         self.layers.iter().find(|l| l.writable()).map(|l| &**l)
     }
 
-    /// A mutating `open` in the first writable layer `w`, with copy-up: when `w` has no entry
-    /// at `path` but a lower layer does, the file is copied up (mode preserved) *before* the
-    /// open — with `O_CREAT` the upper would otherwise create an empty file shadowing the
-    /// lower one. With `O_CREAT`, a parent directory that exists only below is created in `w`
-    /// first, so creating a file in a base-only directory works. A path that exists nowhere
-    /// is left to `w.open`, which answers ENOENT.
+    /// Mutating open in the first writable layer, copying up a base-only file *before* the open (else `O_CREAT` shadows it with an empty file).
     fn open_mutating(
         &self,
         path: &[u8],
@@ -1498,11 +1473,6 @@ fn split_access_suffix(s: &str, default_writable: bool) -> (&str, bool) {
         (s, default_writable)
     }
 }
-
-// ---------------------------------------------------------------------------
-// The shared helpers (`host_open_flags`, `linux_errno`, `canonical`, `next_component`,
-// `strip_nul`, `walk`) come from `runtime`.
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

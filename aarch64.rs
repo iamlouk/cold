@@ -93,10 +93,8 @@ fn ldr_literal(rt: u32, byte_off: i64) -> u32 {
 /// glibc's `clone` wrapper depends on it. The second `brk` reports a returning stub.
 pub const THREAD_STUB_WORDS: [u32; 2] = [brk(BRK_THREAD_START), brk(0)];
 
-/// Install the guest stack pointer, run the image's initialisers, branch to `entry`.
-/// Initialisers run here, not in the loader, because they are guest code that may
-/// `svc` — the rewrite and SIGTRAP handler must already be in place. `TPIDR_EL0`
-/// is left alone: the SIGTRAP handler allocates on it.
+/// Initialisers run in the stub, not the loader: they are guest code that may `svc`, so the
+/// rewrite and SIGTRAP handler must already be live. `TPIDR_EL0` is left alone (the handler allocates on it).
 pub fn entry_stub(entry: u64, sp: u64, inits: &[u64], early_init: Option<u64>) -> Vec<u8> {
     /// `ldr` + `mov` for sp, `ldr` + `blr` per initialiser, `mov x0, 0` and
     /// `ldr` + `br` for the entry. An `early_init` call adds `mov x0, #1`, `ldr`, `blr`.
@@ -194,10 +192,7 @@ fn page_delta(pc: u64, target: u64) -> Option<i64> {
         .map(|d| d / ADRP_PAGE as i64)
 }
 
-/// What one instruction word rewrites to: the replacement word, and whether the site
-/// was a thread-pointer access. macOS reserves `TPIDR_EL0` (the kernel restores its
-/// own value on reschedule), so `mrs`/`msr` on it become `brk`s carrying the register
-/// in the immediate — the trap reads the per-thread slot, not the runtime lock.
+/// macOS reserves `TPIDR_EL0` (the kernel restores its own value on reschedule), so `mrs`/`msr` on it become `brk`s carrying the register in the immediate.
 fn patch_word(word: u32) -> Option<(u32, bool)> {
     if word == AARCH64_SVC0 {
         return Some((brk(BRK_SYSCALL), false));
@@ -225,12 +220,7 @@ fn patch_word(word: u32) -> Option<(u32, bool)> {
     }
 }
 
-/// Rewrite every `svc #0` to `brk #BRK_SYSCALL` and every `mrs`/`msr tpidr_el0` in one
-/// walk, returning (svc count, thread-pointer count). One pass rather than two scans:
-/// the rewrites never match the same word. A trailing partial word is left alone.
-///
-/// TODO: this scans every 4-byte word, so a literal pool or jump table that happens
-/// to encode `svc #0` is rewritten too.
+/// TODO: scans every 4-byte word, so a literal pool entry that happens to encode `svc #0` is rewritten too.
 pub fn patch_code(code: &mut [u8]) -> (usize, usize) {
     let mut counts = (0, 0);
     let mut off = 0usize;
@@ -273,10 +263,7 @@ pub fn loader_stub(imm: u16) -> [u32; LOADER_STUB_WORDS] {
     [brk(imm), AARCH64_RET]
 }
 
-/// A native-symbol stub: load the host shim's address from the literal pool and
-/// tail-call it, so the shim's own `ret` returns straight to the guest.
-/// `br`, not `blr`: `blr` would set x30 to the instruction after it, and the shim
-/// restores x30, so a following `ret` would jump to itself.
+/// `br`, not `blr`: `blr` sets x30 and the shim restores it on return, so a following `ret` would jump to itself.
 pub const NATIVE_STUB_WORDS: usize = 4;
 
 pub fn native_stub(shim: u64) -> [u32; NATIVE_STUB_WORDS] {
@@ -289,11 +276,8 @@ pub fn native_stub(shim: u64) -> [u32; NATIVE_STUB_WORDS] {
     ]
 }
 
-/// Under HVF cold cannot intercept the `pthread_self` symbol, so glibc's own
-/// `mrs x0, tpidr_el0; sub x0, x0, #0x740; ret` — which returns `struct pthread`
-/// (TP - 0x740), not TP — gets its `sub` patched to a `nop`, making it return TP
-/// like the native interception does. `code` is the function's own bytes.
-/// Returns how many sites were patched (0 or 1).
+/// HVF cannot intercept the `pthread_self` symbol, so nop glibc's `sub x0, x0, #0x740`
+/// (it returns `struct pthread` = TP-0x740, not TP); returns the patched-site count (0 or 1).
 pub fn patch_pthread_self(code: &mut [u8]) -> usize {
     let mut patched = 0;
     let mut off = 0usize;

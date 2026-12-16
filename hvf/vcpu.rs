@@ -5,10 +5,7 @@ use super::mem::{HvfMem, IDENTITY_WINDOW, IPA_BASE};
 use crate::mem::{MemAccess, MemMap, PROT_EXEC, PROT_READ};
 use crate::runtime::{RegFile, NREGS};
 
-/// The vector entry. `hvc` overwrites `ELR_EL1` with its own return address, so the guest's
-/// `ELR_EL1` has to be stashed first; `x9` is saved and restored around the `mrs` because the
-/// guest's `x9` is live across the `svc`. The frame lives on `SP_EL1`, which the guest cannot
-/// reach.
+/// The vector entry: `hvc` overwrites `ELR_EL1`, so the guest's is stashed first; `x9` is saved around the `mrs` (live across the `svc`); the frame lives on `SP_EL1`, unreachable from EL0.
 const VECTOR_ENTRY: [u32; 12] = [
     0xD100_C3FF, // sub sp, sp, #48
     0xF900_03E9, // str x9, [sp]
@@ -24,10 +21,7 @@ const VECTOR_ENTRY: [u32; 12] = [
     INSN_HVC_0,  // hvc #0
 ];
 
-/// Offsets in the vector entry's `SP_EL1` frame, as `VECTOR_ENTRY` writes them:
-/// x9 at 0, `ELR_EL1` at [`FRAME_ELR`], `ESR_EL1` at 16, `SPSR_EL1` at
-/// [`FRAME_SPSR`], `FAR_EL1` at 32. The run loop reads the guest's pc/pstate back
-/// from there, because the `hvc` clobbered `ELR_EL1`.
+/// `SP_EL1` frame offsets as `VECTOR_ENTRY` writes them; the run loop reads the guest pc/pstate back from here because `hvc` clobbered `ELR_EL1`.
 pub const FRAME_ELR: u64 = 8;
 pub const FRAME_SPSR: u64 = 24;
 
@@ -46,11 +40,7 @@ pub fn alloc_scratch_page(mem: &mut HvfMem) -> Result<u64, String> {
     mem.alloc(page as usize)
 }
 
-/// Mark one host page EL1-only (`AP=0b00`) in the stage-1 map rooted at `ttbr0`: every 4 KiB
-/// granule the host page covers, descending block levels (allocating tables) as needed.
-/// The vector page and every vCPU's `SP_EL1` scratch need it — HVF faults EL1 accesses to
-/// EL0-writable (`AP=0b01`) pages too, measured. Runs at runtime under the mem lock, because
-/// child vCPUs allocate their scratch after the map is built.
+/// Mark one host page EL1-only (`AP=0b00`) in the stage-1 map: HVF faults EL1 accesses from EL0-writable (`AP=0b01`) pages too (measured). Vector page + per-vCPU scratch; runs under the mem lock (child vCPUs allocate theirs later).
 pub fn mark_page_el1(mem: &mut HvfMem, ttbr0: u64, addr: u64) -> Result<(), String> {
     let page = mem.page_size();
     let base = addr & !(page - 1);
@@ -140,20 +130,11 @@ const SCTLR_ON: u64 = 0x1005;
 pub const PSTATE_EL1H: u64 = 0x3c5;
 /// A stage-1 block descriptor: valid, AF, RW at EL0 and EL1, attribute 0.
 const BLOCK_ATTRS: u64 = (1 << 10) | (0b01 << 6) | 0b01;
-/// 4 KiB page descriptors (bits[1:0]=0b11) at level 3: `AP=0b01` for guest memory, but
-/// `AP=0b00` (RW at EL1, no EL0) for the EL1 vector page —
-/// Apple HVF faults EL1 instruction fetches from `AP=0b01` (EL0-writable) pages,
-/// measured; see the project memory.
+/// Level-3 descriptors: `AP=0b01` for guest memory, `AP=0b00` for the EL1 vector page — HVF faults EL1 fetches from EL0-writable pages (measured).
 const PAGE_ATTRS: u64 = (1 << 10) | (0b01 << 6) | 0b11;
 const EL1_PAGE_ATTRS: u64 = (1 << 10) | 0b11;
 
-/// Identity-map the guest's address space at stage 1 and return the `TTBR0_EL1` root.
-///
-/// With the MMU off every access is Device-nGnRnE, which faults on unaligned loads, and real
-/// guests do unaligned loads — so the guest needs a stage-1 map even though stage 2 is where
-/// cold enforces the real permissions. Flat 1 GiB `AP=0b01` blocks, except that the 2 MiB
-/// regions holding `el1_pages` descend to 4 KiB `AP=0b00` pages: HVF will not fetch EL1 code
-/// from an EL0-writable page (measured).
+/// Stage-1 identity map → `TTBR0_EL1` root. MMU-off memory is Device-nGnRnE (faults the unaligned loads real guests do), so a stage-1 map is needed even though stage 2 enforces the real permissions. Flat 1 GiB `AP=0b01` blocks except `el1_pages`, which descend to 4 KiB `AP=0b00` (HVF won't fetch EL1 code from an EL0-writable page, measured).
 pub fn install_identity_map(mem: &mut HvfMem, el1_pages: &[u64]) -> Result<u64, String> {
     let page = mem.page_size();
     assert!(page >= 4096, "a host page must hold a 4 KiB table");

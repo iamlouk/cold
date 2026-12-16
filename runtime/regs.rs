@@ -1,8 +1,4 @@
-//! The guest's register file, as the syscall ABI and the signal frame see it.
-//!
-//! Every engine keeps its registers somewhere different — the kernel's signal frame for the
-//! in-process aarch64 guest, the interpreter's `CPU`, the vCPU under HVF — so the syscall and
-//! signal code goes through this instead of naming one of them.
+//! The guest register file behind one interface: kernel signal frame (native), interpreter `CPU` (rv64), vCPU (HVF).
 
 use std::ffi::c_void;
 

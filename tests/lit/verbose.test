@@ -3,8 +3,9 @@
 ; Running a guest is silent by default: the guest's own output is the only
 ; output, and the guest's exit status is cold's, so a shell that ran cold sees
 ; what it would have seen from the guest directly. `--verbose 1` adds the load
-; report, `--verbose 2` a line per syscall naming it and saying whether it was
-; trapped or answered by one of cold's own symbols.
+; report, `--verbose 2` a line per *trapped* syscall naming it and saying whether it
+; was trapped or answered inline (native backend only — hvf and inline-answered
+; syscalls are not traced).
 ;
 ; `args.elf` prints argv[1] and exits with argc, so it gives both an output and
 ; a non-zero status to check.

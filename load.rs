@@ -1,8 +1,5 @@
-//! The loader: the kernel-side half of "how a program starts". Everything here writes
-//! through [`Mem`], so the pipeline is shared between native and interpreted guests:
-//! parse and place the image, play ld.so (DT_NEEDED, scope, relocations, ifuncs), lay out
-//! PT_TLS, build the guest stack, rewrite `svc`/`mrs tpidr_el0`, seal RX. Invariant:
-//! `bias = base - min_vaddr`, so the runtime address of link-time vaddr `v` is `bias + v`.
+//! The loader: parse, place, play ld.so (DT_NEEDED/scope/relocs/ifuncs), lay out PT_TLS, build
+//! the stack, rewrite `svc`/`mrs tpidr_el0`, seal RX — all through `Mem`. Invariant: runtime addr of vaddr `v` = `bias + v`.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -26,10 +23,7 @@ pub(crate) const STACK_SIZE: usize = 128 * 1024;
 /// Room below the thread pointer for the TCB parts at negative offsets: glibc
 /// reads `struct pthread` at `TP - 0x648`. A page, since `adrp` works at 4 KiB.
 const TCB_HEADROOM: u64 = PAGE_SIZE;
-/// Static TLS surplus above the last initial module's block, reserved for `dlopen`ed
-/// libraries: their blocks must sit at `TP + offset` like the initial ones (cold
-/// resolves `TPREL64` itself), so the space has to exist before the first `dlopen`.
-/// glibc reserves a similar surplus for the same reason.
+/// Static-TLS surplus above the initial modules for `dlopen`ed blocks, which must sit at `TP + offset` like the initial ones (cold resolves `TPREL64` itself).
 pub(crate) const TLS_SURPLUS: u64 = 1 << 20;
 const STACK_ALIGN: usize = 16;
 const AT_RANDOM_LEN: usize = 16;
@@ -491,13 +485,7 @@ impl Image {
     }
 }
 
-/// Where a relocation whose link-time target is `offset` must be written.
-///
-/// A `PT_TLS` segment is loaded twice: in its `PT_LOAD`, and as the module's
-/// block in the shared TLS region. A `.tdata` relocation has to land in the
-/// *block*, because that is the copy the guest reads through its thread pointer;
-/// the `PT_LOAD` copy is dead. A target past `filesz` is `.tbss`, where the plain
-/// bias is right. `tp` is the region's base, or 0 when there is none.
+/// `.tdata` relocs land in the TLS *block* (the copy the guest reads via TP), not the dead `PT_LOAD` copy; past `filesz` is `.tbss`, where plain bias is right.
 fn reloc_target(tls: Option<&TlsSeg>, bias: u64, offset: u64, tp: u64) -> u64 {
     match tls {
         Some(t) if tp != 0 && offset >= t.vaddr && offset < t.vaddr + t.filesz => {
@@ -519,13 +507,7 @@ pub(crate) struct DynSym {
     defined: bool,
 }
 
-/// One image's symbol version tables.
-///
-/// Versioning lets a library change a symbol's ABI without breaking binaries
-/// linked against the old one: `memcpy@GLIBC_2.2.5` and `memcpy@@GLIBC_2.14` are
-/// two `.dynsym` entries told apart only by the index in `DT_VERSYM`. The index
-/// space is shared: 0 is local, 1 is the base version, and 2 up is either a
-/// definition (`DT_VERDEF`) or a need (`DT_VERNEED`).
+/// Symbol version tables; the `DT_VERSYM` index space is shared: 0 local, 1 base, 2+ a `DT_VERDEF` or `DT_VERNEED` entry.
 #[derive(Default)]
 pub(crate) struct Versions {
     /// `DT_VERSYM`: one `u16` per `.dynsym` entry.
@@ -592,11 +574,7 @@ fn validate_loads(loads: &[&Phdr], file_len: u64) -> Result<(), String> {
 // The pipeline. Static and dynamic executables take the same path.
 // ---------------------------------------------------------------------------
 
-/// Where `DT_NEEDED` libraries are looked up when the caller names no sysroot.
-///
-/// A *fixture* path, not a system one: cold has no `ld.so.cache`, so the default
-/// points at the sysroots committed under `examples/`, resolved at build time so
-/// `cold run` works from any directory. The arches have separate trees.
+/// Default `DT_NEEDED` search path when no sysroot is given: the committed `examples/` sysroots (cold has no `ld.so.cache`), resolved at build time.
 pub fn default_sysroot(arch: ArchKind) -> PathBuf {
     let tree = match arch {
         ArchKind::AArch64 => "sysroot",
@@ -639,10 +617,7 @@ pub struct FsSpec {
 }
 
 impl FsSpec {
-    /// The view to hand the runtime, once the sysroot is known. No `--layer` gives the
-    /// legacy view, built exactly as before; `--layer` specs build a `FsView::Stack`, and when
-    /// none of them is a `dir:`/`overlay:` base the sysroot is pushed at the bottom as a
-    /// read-only `dir:` layer.
+    /// No `--layer` gives the legacy view; `--layer` specs build a `FsView::Stack` with the sysroot pushed at the bottom when no `dir:`/`overlay:` base is given.
     fn resolve(&self, sysroot: &Path) -> Result<FsView, String> {
         if !self.layers.is_empty() {
             let mut specs = Vec::with_capacity(self.layers.len() + 1);
@@ -798,10 +773,8 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     };
 
     let mut images = vec![Image::load("<main>", file, arch, mem)?];
-    // A `PT_INTERP` naming musl's dynamic linker is handed off to the guest's own ld.so:
-    // cold maps the executable and the interpreter but relocates neither, because musl's
-    // `__dls2` self-relocates and loads `DT_NEEDED` itself through the guest's fs view.
-    // glibc keeps the cold-as-ld.so path.
+    // A musl `PT_INTERP` is handed to the guest's own ld.so (it self-relocates and loads `DT_NEEDED`
+    // through the guest fs view, so cold maps but does not relocate); glibc keeps the cold-as-ld.so path.
     let musl_handoff = arch == ArchKind::AArch64
         && interp_path(file, &images[0]).is_some_and(|p| {
             p.split(|&b| b == b'/')
@@ -1094,11 +1067,7 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
 /// Where ld.so looks for a `DT_NEEDED` name inside a sysroot, in order.
 const SYSROOT_SUBDIRS: [&str; 3] = ["", "lib", "usr/lib"];
 
-/// Read `path` and hand the bytes to the loader for the rest of the process.
-///
-/// An `Image` borrows its names and section bodies from the file and the loader's
-/// state lives in a `static Mutex<Process>`, so the borrow has to be `'static`.
-/// Leaking is honest: the loader never unmaps anything either.
+/// Leak the file bytes: `Image` borrows them and `Process` is `'static`; the loader never unmaps anything anyway.
 pub(crate) fn read_leaked(path: &Path) -> Result<&'static [u8], String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(leak_bytes(bytes))
@@ -1180,10 +1149,7 @@ pub(crate) fn load_needed(
     Ok(())
 }
 
-/// The global symbol scope: every defined dynsym across all images, stored as (defining
-/// image, index in its .dynsym) — a TLS symbol's `st_value` is an offset inside that
-/// image's block, so only the owner can resolve it. `Scope::lookup` picks between
-/// candidates by version; precedence is ld.so's: strong beats weak, then first image wins.
+/// Every defined dynsym across images as (image, index) — a TLS `st_value` is an offset in the owner's block, so only the owner can resolve it. Precedence: strong > weak, first image wins.
 #[derive(Default)]
 pub(crate) struct Scope {
     syms: HashMap<&'static str, Vec<(usize, usize)>>,
@@ -1194,11 +1160,7 @@ impl Scope {
         Scope::build_over(images, 0..images.len())
     }
 
-    /// A scope over a subset of the images, in the order given.
-    ///
-    /// `dlopen` needs this: a `RTLD_LOCAL` library is searched before the global
-    /// scope but never added to it, so its scope is its own dependency closure
-    /// plus the images the guest started with.
+    /// Scope over a subset: `dlopen`'s `RTLD_LOCAL` closure — the library's deps plus the startup images, never added to the global scope.
     pub(crate) fn build_over(images: &[Image], order: impl Iterator<Item = usize>) -> Scope {
         let mut syms: HashMap<&'static str, Vec<(usize, usize)>> = HashMap::new();
         for idx in order {
@@ -1225,11 +1187,7 @@ impl Scope {
         Scope { syms }
     }
 
-    /// Resolve `name` as seen from image `from` (`None` = cold's own reference), wanting
-    /// `version` if any. ld.so's rules: a versioned reference takes the matching version or
-    /// an unversioned definition; an unversioned reference takes the first non-hidden one
-    /// (default `foo@@V2` answers, `foo@V1` does not). Hidden means "not offered to other
-    /// images", not invisible — libc relocates against its own hidden `_res@GLIBC_2.17`.
+    /// ld.so's version rules: a versioned ref takes that version or an unversioned def; an unversioned ref takes the first non-hidden one; an image always reaches its own hidden defs.
     pub(crate) fn lookup(
         &self,
         images: &[Image],
@@ -1313,10 +1271,7 @@ pub(crate) fn relocate(
             applied += apply_relr_table(images, idx, d.relr, d.relrsz, ctx.tp, mem)?;
         }
     }
-    // A `PT_TLS` relocation was applied to the live TLS block, not to the image's
-    // own `.tdata` — see [`reloc_target`]. But `l_tls_initimage` points at the
-    // image and `_dl_allocate_tls_init` copies *that* into every new thread's
-    // block, so refresh the image from the block, which is the same bytes.
+    // `l_tls_initimage` points at the image but `_dl_allocate_tls_init` copies *that* into each thread's block, so refresh the image from the live block.
     for idx in group {
         let img = &images[idx];
         let Some(t) = img.tls.as_ref() else { continue };
@@ -1357,10 +1312,7 @@ pub(crate) fn image_has_general_dynamic_tls(img: &Image, a: &dyn Arch) -> Result
     Ok(false)
 }
 
-/// Call one ifunc resolver and return the address it picked.
-///
-/// A resolver is guest code, so the trap handler has to be live first. glibc's
-/// resolvers read `dl_hwcap`, which is zero here, so they return the generic ones.
+/// A resolver is guest code, so the trap handler must be live first (glibc's read `dl_hwcap` = 0, so they pick the generic impls).
 pub(crate) fn call_ifunc_resolver(resolver: u64) -> Result<u64, String> {
     sys::install_trap_handler(runtime::trap_handler)?;
     let f: extern "C" fn() -> u64 = unsafe { std::mem::transmute(resolver as usize) };
@@ -1569,11 +1521,7 @@ fn dynsym(img: &Image, sym_idx: u32) -> Result<&DynSym, String> {
         .ok_or_else(|| format!("{}: dynsym index {sym_idx} is out of range", img.name))
 }
 
-/// Lay every module's TLS block out in one region and return the thread pointer. There is
-/// one `TPIDR_EL0`: the main executable's block must sit at exactly its baked-in `gap`
-/// (local-exec), shared libraries pack after via the TPREL64 relocation we fill in. A
-/// region is allocated even with no `PT_TLS`: libc reaches `errno` at a negative TP
-/// offset, so `TP = 0` would fault on the first failed syscall.
+/// One `TPIDR_EL0`: the main module's block sits at its baked-in `gap` (local-exec), libraries pack after via `TPREL64`. A region exists even with no `PT_TLS` — libc reaches `errno` at a negative TP offset.
 fn setup_tls_region(images: &mut [Image], a: &dyn Arch, mem: &mut dyn Mem) -> Result<u64, String> {
     // The TCB lives at TP itself, so a packed block starts after it.
     let mut cursor = a.tls_tcb_size();
@@ -1626,11 +1574,7 @@ pub(crate) fn tls_region_end(images: &[Image], a: &dyn Arch) -> u64 {
 
 /// How many 8-byte words one `DT_RELR` bitmap entry covers: its upper 63 bits.
 const RELR_BITMAP_WORDS: u64 = 63;
-/// `DT_RELR`: `R_*_RELATIVE` relocations in a bitmap form.
-///
-/// An even word is an address to relocate; an odd word is a bitmap of the 63
-/// words that follow the previous address. Every entry means `*place += bias`,
-/// which is why the table needs no symbol and no type.
+/// `DT_RELR`: even word = address, odd word = bitmap of the 63 following; every entry is `*place += bias`.
 fn apply_relr_table(
     images: &[Image],
     img_idx: usize,
@@ -1728,10 +1672,7 @@ pub(crate) fn init_functions(
     Ok(out)
 }
 
-/// Whether cold plays ld.so for this image, and so relocates it and runs its
-/// initialisers.
-///
-/// The `PT_INTERP` path of an image, without its NUL terminator, or `None` for a static image.
+/// The `PT_INTERP` path (sans NUL), or `None` for a static image — whether cold plays ld.so for it.
 fn interp_path<'a>(file: &'a [u8], img: &Image) -> Option<&'a [u8]> {
     let p = img.phdrs.iter().find(|p| p.p_type == PT_INTERP)?;
     let start = p.offset as usize;
@@ -1739,10 +1680,7 @@ fn interp_path<'a>(file: &'a [u8], img: &Image) -> Option<&'a [u8]> {
     Some(&file[start..end])
 }
 
-/// A `PT_INTERP` means cold stands in for ld.so; a static PIE carries its own
-/// `__dls2`/`__dls3` and does both itself. ELF has no flag for "I bring a dynamic
-/// linker", so cold reads it off the shape: `DF_1_PIE`, no interpreter, no
-/// dependencies, and initialisers to run. A freestanding PIE has none of those.
+/// Static PIE carries its own `__dls2`/`__dls3`; ELF has no "I bring a linker" flag, so cold reads the shape: `DF_1_PIE`, no interp, no deps, initialisers to run.
 fn loader_runs_initialisers(img: &Image) -> Result<bool, String> {
     if img.phdrs.iter().any(|p| p.p_type == PT_INTERP) {
         return Ok(true);
@@ -1758,13 +1696,7 @@ fn loader_runs_initialisers(img: &Image) -> Result<bool, String> {
     Ok(!img.defines_libc_start_main()?)
 }
 
-/// Rewrite every `svc #0` to `brk #BRK_SYSCALL` in exec segments, then seal them RX.
-/// Returns `None` for an arch with no CPU engine: the interpreter's flat memory is
-/// never executed, so it has no trap sites and nothing to seal.
-///
-/// The patching is the in-process engine's trap mechanism; the HVF backend gets its
-/// syscalls from the EL1 vector instead and runs `tpidr_el0` natively, so for it only
-/// the seal runs.
+/// Rewrite `svc`→`brk` in exec segments and seal RX; `None` when the arch has no CPU engine (the interpreter never executes, nothing to seal). HVF gets syscalls from the EL1 vector, so only the seal runs there.
 pub(crate) fn patch_and_seal(
     images: &[Image],
     group: Range<usize>,
@@ -1800,11 +1732,7 @@ pub(crate) fn patch_and_seal(
     Ok(Some((patched, tp_patched)))
 }
 
-/// `mprotect` rounds the range *out* to whole pages of the address space's own
-/// granularity (16 KiB on Apple Silicon), so an executable segment's seal can reach
-/// into the next segment. A *writable* segment inside that rounding would fault on
-/// the guest's first store, so reject the image up front. The rounding must match
-/// `Mem::page_range`.
+/// `mprotect` rounds out to the host's own page granularity (16 KiB on Apple Silicon), so a seal can reach into a writable segment and fault on first store — reject up front. Must match `Mem::page_range`.
 fn check_seal_ranges(images: &[Image], mem: &dyn Mem) -> Result<(), String> {
     let page = mem.page_size();
     for img in images {
@@ -1854,11 +1782,7 @@ pub(crate) const ARM64_MINSIGSTKSZ: u64 = 5120;
 /// How many `(tag, value)` pairs the auxv carries, not counting `AT_NULL`.
 const AUXV_LEN: usize = 14;
 
-/// Build the initial process stack at the top of `stack_base..+STACK_SIZE` and
-/// return the value SP should have at `e_entry` (16-byte aligned) and the address
-/// of the auxv array. From the top down: the argv/envp/AT_RANDOM strings, then
-/// `[argc][argv..][NULL][envp..][auxv..][AT_NULL]`.
-/// `at_base` is `AT_BASE`, the interpreter's load address (0 when there is none).
+/// Initial stack from the top: argv/envp/AT_RANDOM strings, then `[argc][argv..][NULL][envp..][auxv..][AT_NULL]`; returns 16-aligned sp and the auxv address (`at_base` = `AT_BASE`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_initial_stack<S: AsRef<str>>(
     stack_base: u64,
@@ -2180,11 +2104,7 @@ mod tests {
         file[at..at + 4].copy_from_slice(&v.to_le_bytes());
     }
 
-    /// A PIE's last `.dynsym` entries are undefined imports, which `.gnu.hash` never
-    /// indexes, so the bucket walk stops at symoffset; the strtab-adjacency bound must
-    /// win. Layout: gnu.hash at 0x40 whose single bucket names sym 1 with a terminated
-    /// chain (walk derives 2), then 5 syms at 0x100 — two defined, three imports —
-    /// with the strtab immediately after them.
+    /// A PIE's trailing `.dynsym` entries are undefined imports that `.gnu.hash` never indexes, so the bucket walk stops at symoffset and the strtab-adjacency bound must win.
     #[test]
     fn dynsym_count_covers_undefined_imports_beyond_the_gnu_hash_walk() {
         const GNU_HASH: usize = 0x40;
@@ -2330,10 +2250,7 @@ mod tests {
         );
     }
 
-    /// The four rules `Scope::lookup` documents, which are ld.so's: a versioned
-    /// reference takes the definition naming that version or an unversioned one, an
-    /// unversioned reference skips a non-default version, and an image may always
-    /// reach its own hidden definition.
+    /// Pins `Scope::lookup`'s ld.so rules: versioned/unversioned ref matching and own-hidden reachability.
     #[test]
     fn a_versioned_reference_picks_the_definition_that_names_it() {
         let mut old = image("libold.so", Vec::new(), 0x1000, 0x1000, 0x100);

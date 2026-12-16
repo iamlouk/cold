@@ -10,10 +10,7 @@ pub(crate) fn set_thread_tp(tp: u64) {
     with_thread(|thread| thread.set_tp(Some(tp)));
 }
 
-/// Write the child's tid into the two words `clone` names, child first, and undo the ones it
-/// managed to write if either fails. The order is the kernel's: a bad child pointer is `EFAULT`
-/// with the parent's word untouched. Generic over the memory: the HVF engine's clone path
-/// writes guest addresses through the VM's memory, not `HostMem`.
+/// Write the child-tid words child-first (kernel order: a bad child pointer is `EFAULT` with the parent's word untouched), undoing on failure. Generic over the memory (HVF clone writes through the VM).
 pub(crate) fn write_tid_words(
     child_tid: u64,
     parent_tid: u64,
@@ -84,10 +81,7 @@ pub(crate) fn create_thread(mut start: Box<ChildStart>) -> u64 {
     }
 }
 
-/// Live guest threads, process-global rather than inside [`Process`] because the main thread
-/// waits on it *without* holding the runtime lock — a child's exit takes that lock to reap
-/// itself, so waiting under it would deadlock. Host threads are detached, so this count is
-/// the only join bookkeeping: `wait_guest_threads` is the process-end "last thread exits" wait.
+/// Process-global (not in [`Process`]) because the main thread waits on it without the runtime lock — a child's exit takes that lock to reap, so waiting under it would deadlock. Detached host threads make this count the only join bookkeeping.
 static LIVE_THREADS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
 
 /// Count a thread being created. Called before the host thread exists, so a child that exits
@@ -133,10 +127,7 @@ pub(crate) fn clear_tid_on_exit() {
     }
 }
 
-/// Reap a finished guest thread: its host thread is detached, so the only bookkeeping is the
-/// `threads` map entry (which `tgkill` reads) and the live count (which [`wait_guest_threads`]
-/// waits on). Called from `child_entry` when the thread exits, and from `create_thread` when
-/// the spawn itself failed.
+/// Reap a finished thread: drop the `threads`-map entry (`tgkill` reads it) and the live count (`wait_guest_threads` waits on it); from `child_entry` or a failed spawn.
 pub(crate) fn reap_thread(tid: u64) {
     runtime().threads.remove(&tid);
     thread_exited();

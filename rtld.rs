@@ -27,13 +27,7 @@ pub(crate) const RTLD_GLOBAL_RO_SIZE: u64 = 0x2a0;
 const _: () = assert!(tls_glibc::RTLD_GLOBAL_RO_TLS_STATIC_ALIGN + 8 <= RTLD_GLOBAL_RO_SIZE);
 const _: () = assert!(dlfcn::HOOK_IN_RTLD_GLOBAL_RO + 8 <= RTLD_GLOBAL_RO_SIZE);
 
-/// The `struct link_map` fields the loader has to fill in.
-///
-/// glibc's `__libc_start_main` reaches the main image through
-/// `_rtld_global._dl_ns[0]._ns_loaded`, which ld.so's `_dl_start` builds; cold
-/// builds one itself. Only the fields glibc's startup path touches are filled in.
-/// glibc 2.36 aarch64: `l_info[DT_INIT]` is at `+0xa0`, and `DT_INIT` is 12, so
-/// `l_info` starts at `0x40`.
+/// `struct link_map` fields cold fills — only what glibc's startup path touches. glibc 2.36 aarch64: `l_info[DT_INIT]` at `+0xa0`, `DT_INIT` = 12, so `l_info` starts at `0x40`.
 pub(crate) mod linkmap {
     pub const L_ADDR: u64 = 0x00;
     pub const L_NAME: u64 = 0x08;
@@ -43,22 +37,14 @@ pub(crate) mod linkmap {
     pub const L_PREV: u64 = 0x20;
     pub const L_REAL: u64 = 0x28;
     pub const L_NS: u64 = 0x30;
-    /// `l_info[]`: one `ElfW(Dyn) *` per `DT_*` tag, indexed by tag. The count is
-    /// `DT_NUM + DT_THISPROCNUM + DT_VERSIONTAGNUM + DT_EXTRANUM + DT_VALNUM +
-    /// DT_ADDRNUM` = 35 + 0 + 16 + 3 + 12 + 11.
-    ///
-    /// TODO: glibc remaps the high tags through `DT_VERSIONTAGIDX` and friends, so
-    /// `DT_VERSYM` lands at 77-16, not at its raw value. cold only fills the low
-    /// tags, which is enough for `__libc_start_main`.
+    /// `l_info[]`: one `ElfW(Dyn) *` per `DT_*` tag; count = 35+0+16+3+12+11 = 77.
+    /// TODO: glibc remaps high tags (`DT_VERSYM` lands at 77-16); cold fills the low tags only, enough for `__libc_start_main`.
     pub const L_INFO: u64 = 0x40;
     pub const L_INFO_COUNT: i64 = 77;
     pub const L_PHDR: u64 = 0x2a8;
     pub const L_ENTRY: u64 = 0x2b0;
     pub const L_PHNUM: u64 = 0x2b8;
-    /// `l_tls_initimage` .. `l_tls_modid`: what `_dl_allocate_tls_init` copies
-    /// from, and where. `l_tls_offset` is TP-relative, the same number cold calls
-    /// `tp_offset` — but glibc reads 0 there as `NO_TLS_OFFSET`, so only rv64,
-    /// which has no TCB, can place a block at `TP + 0`.
+    /// `l_tls_*` block: glibc reads `l_tls_offset` 0 as `NO_TLS_OFFSET`, so only rv64 (no TCB) may place a block at `TP + 0`.
     pub const L_TLS_INITIMAGE: u64 = 0x478;
     pub const L_TLS_INITIMAGE_SIZE: u64 = 0x480;
     pub const L_TLS_BLOCKSIZE: u64 = 0x488;
@@ -91,10 +77,7 @@ pub(crate) mod global {
     pub const NS0_LOADED: u64 = 0x00;
     /// `_dl_ns[0]._ns_nloaded`: how many objects that namespace holds.
     pub const NS0_NLOADED: u64 = 0x08;
-    /// `_dl_stack_used`, `_dl_stack_user`, `_dl_stack_cache`: the three `list_t`s
-    /// `pthread_create` walks to find a reusable stack. Each is circular and empty
-    /// when it points at itself; left zeroed, `pthread_create` follows a NULL
-    /// `next` and faults.
+    /// The three circular `list_t`s `pthread_create` walks; left zeroed, it follows a NULL `next` and faults.
     pub const STACK_LISTS: [u64; 3] = [0x1160, 0x1170, 0x1180];
     /// `GL(dl_tls_max_dtv_idx)`: the highest modid in use; `allocate_dtv` sizes the
     /// dtv from it.
@@ -105,12 +88,7 @@ pub(crate) mod global {
     pub const TLS_GENERATION: u64 = 0x1150;
 }
 
-/// The `_rtld_global_ro` fields cold fills: the page size and static-TLS geometry
-/// `__libc_early_init` and `allocate_stack` read, plus `dl_auxv` and `dl_minsigstacksize`.
-///
-/// The TLS fields left zero make `allocate_stack` compute `ALIGN_UP(size, 0)` and trip its
-/// own `assert (size != 0)`. `dl_auxv` left zero makes `getauxval` dereference NULL,
-/// and `dl_minsigstacksize` left zero trips `sysconf_sigstksz`'s own assert.
+/// `_rtld_global_ro` fields cold fills. Left zero: TLS fields trip `allocate_stack`'s `assert(size != 0)`, `dl_auxv` NULL-derefs in `getauxval`, `dl_minsigstacksize` trips `sysconf`'s assert.
 pub(crate) mod tls_glibc {
     /// `GLRO(dl_pagesize)`; `__libc_early_init` reads it directly.
     pub const RTLD_GLOBAL_RO_PAGESIZE: u64 = 0x18;
@@ -228,10 +206,7 @@ pub(crate) fn install_rtld_hooks(
     Ok(n)
 }
 
-/// `_rtld_global_ro`, or `None` for a guest with no ld.so.
-///
-/// Every field cold writes is checked against the image that holds it, so a glibc bump
-/// fails loudly instead of writing into whatever follows the struct.
+/// `_rtld_global_ro` address, or `None`; every written field is checked against its image, so a glibc bump fails loudly.
 pub(crate) fn rtld_global_ro(images: &[Image], scope: &Scope) -> Result<Option<u64>, String> {
     let Some(ro) = sym_addr(images, scope, "_rtld_global_ro") else {
         return Ok(None);
@@ -269,11 +244,7 @@ pub(crate) fn call_libc_early_init(images: &[Image], scope: &Scope) -> Result<bo
     Ok(true)
 }
 
-/// Call ld.so's `_dl_allocate_tls(tp)` for the main thread. It runs `allocate_dtv` +
-/// `_dl_allocate_tls_init`, which builds a real dtv at `TP[0]` — cold's own `TP[0] = TP`
-/// is a self-pointer, not a dtv, and a general-dynamic TLS access from the main thread
-/// would index it and fault. Needs the slotinfo table and rtld hooks, so it runs after
-/// `setup_rtld_global` and `install_rtld_hooks`. Guest code: native engine only.
+/// Run ld.so's `_dl_allocate_tls(tp)` for the main thread: cold's `TP[0] = TP` self-pointer is not a dtv, so general-dynamic TLS from the main thread would fault. Native engine only.
 pub(crate) fn call_dl_allocate_tls(
     images: &[Image],
     scope: &Scope,
@@ -294,11 +265,7 @@ pub(crate) fn sym_addr(images: &[Image], scope: &Scope, name: &str) -> Option<u6
         .map(|(owner, si)| images[owner].bias + images[owner].dynsyms()[si].value)
 }
 
-/// Build one image's `struct link_map` and return its address, plus how many `l_info`
-/// slots were filled.
-///
-/// glibc reaches an image's dynamic section through its map: `l_info[tag]` points at
-/// the `Elf64_Dyn` entry carrying that tag.
+/// Build one image's `link_map`; `l_info[tag]` points at the `Elf64_Dyn` entry carrying that tag (glibc reaches `.dynamic` through the map).
 pub(crate) fn build_link_map(img: &Image, mem: &mut dyn Mem) -> Result<(u64, usize), String> {
     let Some(dynamic) = img.phdrs.iter().find(|p| p.p_type == PT_DYNAMIC) else {
         return Ok((0, 0));
@@ -349,20 +316,14 @@ pub(crate) fn build_link_map(img: &Image, mem: &mut dyn Mem) -> Result<(u64, usi
 pub(crate) struct RtldGlobal {
     /// `_rtld_global`'s address, or 0 for a guest with no ld.so.
     pub(crate) addr: u64,
-    /// One `struct link_map` per image, indexed like the image list, 0 where the
-    /// image has none: `dlopen` hands a map back as the handle for a library that
-    /// is already loaded. Always one entry per image, zeros included, so the caller
-    /// can `zip`.
+    /// One `link_map` per image (0 where none, so the caller can `zip`); `dlopen` hands one back as an already-loaded library's handle.
     pub(crate) maps: Vec<u64>,
     /// How many dynamic entries were indexed into an `l_info` slot, summed over the
     /// images. A repeated tag counts once per entry — `DT_NEEDED` does.
     pub(crate) slots: usize,
 }
 
-/// Build every image's `struct link_map` and install the namespace in ld.so's
-/// `_rtld_global`, so glibc's `__libc_start_main` can find the main image and
-/// `_dl_allocate_tls_init` can find every module's TLS block. The maps come back with
-/// it because the flat rv64 path only has `&[Image]`.
+/// Install every image's `link_map` into `_rtld_global._dl_ns[0]` so `__libc_start_main` finds the main image; maps come back because the rv64 path only has `&[Image]`.
 pub(crate) fn setup_rtld_global(
     images: &[Image],
     scope: &Scope,

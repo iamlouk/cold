@@ -1,10 +1,5 @@
-//! The per-architecture seam: relocation encoding and TLS layout, which ELF
-//! parameterizes behind `e_machine` and the relocation type numbers so the linker
-//! and the loader stay generic. Each arch gets its own file.
-//!
-//! How the guest *executes* is not here: that is a property of the host, not of the
-//! ISA. See `load.rs`, whose `arch == ArchKind::AArch64` checks mean "is this the
-//! host's own ISA", not a fact about the ISA.
+//! Per-arch seam: relocation encoding and TLS layout. How the guest *executes* is a host
+//! property, not an ISA one — `load.rs`'s `arch == ArchKind::AArch64` means "is this the host's ISA".
 
 use crate::elf::{EM_AARCH64, EM_RISCV};
 
@@ -25,11 +20,7 @@ pub trait Arch {
     fn abs64(&self) -> u32;
     /// Dynamic relocation the loader adds the load bias to (R_*_RELATIVE).
     fn relative(&self) -> u32;
-    /// What a dynamic-section relocation type means, arch-independently.
-    ///
-    /// `apply` below encodes the *static* relocations a `.o` carries, where the arch
-    /// decides the bit layout. A dynamic relocation does the same thing on both
-    /// arches, so the arch only classifies it and `load.rs::relocate` applies it.
+    /// Dynamic reloc: same on both arches, so the arch only classifies it and `load.rs::relocate` applies it.
     fn dyn_kind(&self, rtype: u32) -> DynKind;
     /// The "high" half of a paired relocation, if `rtype` is the "low" half.
     fn paired_high(&self, _rtype: u32) -> Option<u32> {
@@ -37,10 +28,7 @@ pub trait Arch {
     }
     /// How many bytes the thread control block occupies at `TP` itself.
     fn tls_tcb_size(&self) -> u64;
-    /// Distance from the thread pointer to the first byte of the static TLS block.
-    /// Variant 1 puts the block *after* TP (with a gap for the TCB), variant 2 before;
-    /// the gap also absorbs the padding that makes `TP + gap` congruent to `p_vaddr`
-    /// modulo `p_align`.
+    /// TP-to-static-TLS-block distance: variant 1 after TP, variant 2 before; the gap also absorbs the padding making `TP + gap` congruent to `p_vaddr` mod `p_align`.
     fn tls_tp_gap(&self, tls_vaddr: u64, tls_align: u64) -> u64 {
         let tcb = self.tls_tcb_size();
         // `tls_align - 1` would wrap for 0; no alignment means no padding.

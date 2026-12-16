@@ -1,10 +1,5 @@
-//! What the loader does while the guest runs.
-//!
-//! `Process` holds what every thread shares, `Thread` what each thread owns. The runtime
-//! exists before the guest does, because ifunc resolvers are guest code and may syscall.
-//! A syscall that can block returns a `BlockingOp` so the caller can drop the lock first.
-//!
-//! A guest thread is a host thread: `clone` is emulated in the SIGTRAP handler.
+//! What runs the guest: `Process` (shared) and `Thread` (per-thread, thread-local). The runtime
+//! exists before the guest — ifunc resolvers may syscall — and a blocking syscall returns a `BlockingOp` so the caller can drop the lock first.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -65,9 +60,7 @@ pub(crate) use sysnames::*;
 pub(crate) use thread::*;
 
 // Linux aarch64 syscall numbers (asm-generic table, shared with riscv64).
-/// `poll`: asm-generic defines no `poll` — nr 7 is `fsetxattr` there, only `ppoll` (73)
-/// exists — but cold answers nr 7 as `poll` anyway for x86-numbered userspace; see the
-/// `LINUX_SYS_POLL` arm in syscall.rs.
+/// `poll`: asm-generic nr 7 is `fsetxattr`, but cold answers 7 as `poll` anyway for x86-numbered userspace (see the `LINUX_SYS_POLL` arm).
 pub(crate) const LINUX_SYS_POLL: u64 = 7;
 pub(crate) const LINUX_SYS_GETCWD: u64 = 17;
 pub(crate) const LINUX_SYS_EVENTFD2: u64 = 19;
@@ -705,11 +698,7 @@ impl FutexTable {
     }
 }
 
-/// The half of the loader's state that every thread shares.
-///
-/// There is exactly one, behind [`RUNTIME`]. `Process::new` builds a value that
-/// [`Process::start`] moves into it, because the runtime has to exist before the first ifunc
-/// resolver runs. The lock is never held while guest code runs: that code may call `dlopen`.
+/// The shared half of the loader's state, one per process behind [`RUNTIME`]; `Process::new` builds it and `start` moves it in because the runtime must exist before the first ifunc resolver. The lock is never held while guest code runs (it may `dlopen`).
 pub(crate) struct Process {
     images: Vec<Image>,
     /// The global scope: the images the guest started with. `RTLD_LOCAL` means `dlopen` never adds to it.
@@ -746,11 +735,7 @@ pub(crate) struct Process {
     sig_restorer: u64,
     /// The next guest tid to hand out; [`Process::take_tid`] skips the pid.
     next_tid: u64,
-    /// Live guest threads: guest tid -> host thread. The main thread is not here — it is
-    /// [`Process::main_handle`]. Host threads are detached, so an entry lives exactly as long
-    /// as the thread: `reap_thread` removes it when the thread exits, which is what keeps a
-    /// loop of `pthread_create`/`pthread_join` from growing this map (and leaking host
-    /// threads) until process exit.
+    /// Live guest threads (tid -> host handle); the main thread is `main_handle`. Host threads are detached, so `reap_thread` removes the entry on exit — keeps create/join loops from growing the map.
     threads: HashMap<u64, HostThread>,
     /// The main thread's host handle, so `tgkill` can address it.
     main_handle: HostThread,
@@ -798,10 +783,7 @@ impl Process {
     }
 }
 
-/// The half of the loader's state that belongs to one thread. One per host thread, in a
-/// thread-local, so a guest thread's `rt_sigprocmask` cannot change another's. Fields are
-/// private to `runtime/` (its submodules can still reach them); other modules go through
-/// the accessors.
+/// The per-thread half of the loader's state, in a thread-local so one thread's `rt_sigprocmask` cannot change another's; fields private to `runtime/` (others use the accessors).
 pub(crate) struct Thread {
     /// This thread's guest tid, or [`MAIN_TID`] for the main thread. Read it through [`Thread::tid`].
     tid: u64,
@@ -966,10 +948,7 @@ pub(crate) enum SysResult {
     Exec(ExecOp),
 }
 
-/// An `execve`, with everything the host call needs copied out of the guest. For a Linux ELF
-/// of the guest's arch, cold re-execs *itself*, so the new argv, environment and descriptors
-/// travel as command-line arguments. For a host-native image, `host_image` is set and the
-/// process execs it directly, with the descriptors placed at the guest's numbers.
+/// An `execve`: a Linux ELF re-execs cold itself (argv/envp/fds travel as CLI args); a host-native image is exec'd directly with fds placed at the guest's numbers.
 pub(crate) struct ExecOp {
     /// cold's own binary.
     pub(crate) exe: PathBuf,
@@ -1133,11 +1112,7 @@ pub(crate) enum BlockingOp {
         options: i32,
         rusage: u64,
     },
-    /// `poll`/`ppoll`: the guest's `pollfd` array was copied out in `translate`, and `buf` is
-    /// where the `revents` words go back. `guest_fds` and `host_fds` are parallel; a guest number
-    /// with no host descriptor is `-1` here, which `poll` ignores, and `POLLNVAL` in the answer.
-    /// `layer` marks the entries that are layer fds (9p/proc): they have no host descriptor, so
-    /// `perform` answers them as always ready instead of waiting on them.
+    /// `poll`/`ppoll`: the guest's `pollfd` array was copied out in `translate`; a guest fd with no host fd is `-1` (→ `POLLNVAL`), and layer fds are answered always-ready in `perform`.
     Ppoll {
         buf: u64,
         guest_fds: Vec<i32>,
@@ -1306,10 +1281,7 @@ pub(crate) enum LayerOp {
     },
 }
 
-/// The staged result of one Stack-mode layer call, carried to the next `translate` pass of
-/// the same syscall (see `drive`): the layer work ran in `perform`, with no lock held, and
-/// this is what `translate` consumes on re-entry. Per-thread, because the runtime lock is
-/// dropped between the two passes.
+/// Staged result of one Stack-mode layer call, consumed by `translate` on re-entry after `perform` ran with no lock held (per-thread: the lock is dropped between the passes).
 pub(crate) enum LayerStage {
     /// Resolved guest paths (NUL-free), in the order the arm asked for them.
     Paths(Vec<Vec<u8>>),
@@ -1404,14 +1376,7 @@ pub(crate) enum Outcome {
 }
 
 impl BlockingOp {
-    /// Do the host call. No lock is held: the caller dropped the runtime guard first, and on
-    /// host-mapped backends the guest buffer was pinned (and the mem lock dropped) by `drive`
-    /// before this runs. `&mut self` because `poll` writes the `revents` into the op's own
-    /// array in place.
-    ///
-    /// This is the bounce path: the bytes are copied out of the guest in `translate` and back
-    /// in `commit`. Host-mapped backends skip the copy for the plain IO syscalls — see
-    /// `zero_copy_io` and `drive`.
+    /// Do the host call with no lock held (`&mut self` because `poll` writes `revents` in place). This is the bounce path — copied out in `translate`, back in `commit`; host-mapped backends skip the copy for plain IO (`zero_copy_io` via `drive`).
     pub(crate) fn perform(&mut self) -> Outcome {
         match self {
             BlockingOp::Read { host, buf, len } => {
@@ -1640,10 +1605,7 @@ impl BlockingOp {
                 Err(e) => Outcome::Err(guest_errno(e)),
             },
             // ---- layer-stack ops ----
-            // `perform` runs without the runtime lock, so reaching the stack means taking it
-            // again. The point of the op is not the lock but the allocation: the disk layer's
-            // tombstone bookkeeping and the handle's `Box` must not happen in the SIGTRAP
-            // handler. The disk I/O under the lock is what the legacy inline mutations already do.
+            // `perform` runs without the runtime lock, so reaching the stack takes it again — the point is the allocation (tombstone bookkeeping, `Box` handles must not happen in the SIGTRAP handler).
             BlockingOp::LayerOpen { path, flags, mode } => {
                 let rt = runtime();
                 let Some(stack) = rt.stack() else {
@@ -2119,10 +2081,7 @@ pub(crate) fn commit(out: Outcome, mem: &mut dyn Mem) -> u64 {
 /// The loader's state while the guest runs, created empty on first use.
 pub(crate) static RUNTIME: OnceLock<Mutex<Process>> = OnceLock::new();
 
-/// Set by `exit_group`: the whole process is ending, so every other thread dies at its next
-/// trap — including a trap answered inline, which is why this is checked in `trap_handler`
-/// and not only in `translate`. Process-global rather than a `Process` field so there is one
-/// source of truth, readable from the signal handler where the runtime lock cannot be taken.
+/// Set by `exit_group`: every thread dies at its next trap, including inline-answered ones — checked in `trap_handler`, and process-global so the signal handler can read it without the runtime lock.
 static EXITING: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn exiting() -> bool {
@@ -2133,11 +2092,7 @@ pub(crate) fn set_exiting() {
     EXITING.store(true, Ordering::Release);
 }
 
-/// The runtime, created empty on first use. It has to exist before the guest starts:
-/// `apply_irelative` runs ifunc resolvers, which are guest code and may syscall.
-///
-/// The guard is not reentrant, so bind the result to a `let` before matching on it: a temporary
-/// guard in a `match` scrutinee lives until the end of the match.
+/// The runtime, created empty on first use (ifunc resolvers may syscall before the guest starts). The guard is not reentrant: bind it to a `let` before matching — a match-scrutinee temporary lives to the end of the match.
 pub(crate) fn runtime() -> RuntimeGuard {
     let guard = RUNTIME
         .get_or_init(|| Mutex::new(Process::seeded()))
@@ -2148,11 +2103,7 @@ pub(crate) fn runtime() -> RuntimeGuard {
 }
 
 thread_local! {
-    /// How many runtime guards this thread holds. It exists for the crash path: a fault while the
-    /// lock is held `siglongjmp`s out of the frame that owns the guard, so the lock is never released
-    /// and the report would block on it forever. `segv_handler` reads this and exits.
-    ///
-    /// `const` init and no destructor: it is read from inside a signal handler.
+    /// Guard depth per thread, for the crash path: a fault with the lock held `siglongjmp`s out of the guard's frame, so `segv_handler` reads this and exits instead of blocking on the lock forever. `const` init — read from a signal handler.
     static LOCK_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -2187,10 +2138,7 @@ impl Drop for RuntimeGuard {
     }
 }
 
-/// Set the process's thread pointer before any guest code runs. The loader calls `__libc_early_init`
-/// before `run_guest` builds the runtime, and it reads TLS. The value is mirrored into the main
-/// thread's thread-local slot too, so a rewritten `mrs tpidr_el0` trap reads it without taking
-/// the runtime lock (see [`current_tp`]).
+/// Set TP before any guest code runs (`__libc_early_init` reads TLS); mirrored into the main thread's slot so the `mrs tpidr_el0` trap reads it lock-free (see [`current_tp`]).
 pub(crate) fn set_tp(tp: u64) {
     runtime().tp = tp;
     with_thread(|thread| thread.set_tp(Some(tp)));
@@ -2332,30 +2280,21 @@ pub(crate) fn run_guest_hvf(
 ) -> Result<(i32, usize), String> {
     let (stack_top, rtld) = prepare_guest(&mut rt, guest_args, env, mem)?;
     let tp = rt.tp;
-    // libc's `dlopen` and friends call through `_rtld_global_ro`. The hook's stubs are
-    // `brk`s, which the vCPU loop dispatches as EC_BRK_LOWER exits; the deferred guest
-    // code (resolvers, initialisers) runs on the vCPU before the `brk` resumes. A musl
-    // guest's own ld.so answers `dlopen`, so the hook must not fire there either.
+    // libc's `dlopen`/`dlsym` call `_rtld_global_ro` hooks: `brk` stubs the vCPU dispatches as EC_BRK_LOWER, deferred guest code runs on the vCPU first; a musl guest's own ld.so answers `dlopen`, so no hook there.
     let _hook = if rt.musl {
         0
     } else {
         install_dlfcn_hook(&rt.images, &rt.global, mem)?
     };
 
-    // The stub sets SP, runs the initialisers and branches to the entry, so the vCPU can
-    // start at it directly.
-    // Under HVF cold cannot call `__libc_early_init` on the host (it is guest
-    // code), so the entry stub calls it in the VM instead.
+    // The stub sets SP, runs the initialisers, branches to entry; under HVF `__libc_early_init` is guest code, so the stub calls it in the VM.
     let early_init = crate::rtld::sym_addr(&rt.images, &rt.global, "__libc_early_init");
     let stub = emit_code(
         mem,
         &aarch64::entry_stub(entry, stack_top, inits, early_init),
     )?;
     let vectors = crate::hvf::install_vector_page(mem)?;
-    // Only the vector page is EL1-only at map-build time; each vCPU's SP_EL1 scratch page is
-    // marked EL1-only separately (children allocate theirs later, at clone time). HVF faults
-    // EL1 accesses from EL0-writable (AP=0b01) pages. Scratch pages are per-vCPU — sharing one
-    // would let concurrent exceptions clobber each other's frames.
+    // Only the vector page is EL1-only at map-build time; per-vCPU SP_EL1 scratch pages are marked later (clone). HVF faults EL1 accesses from EL0-writable (AP=0b01) pages; scratch is per-vCPU so concurrent exceptions cannot clobber each other.
     let ttbr0 = crate::hvf::install_identity_map(mem, &[vectors.vbar])?;
     let scratch = crate::hvf::alloc_scratch_page(mem)?;
     crate::hvf::mark_page_el1(mem, ttbr0, scratch)?;
@@ -2481,11 +2420,7 @@ impl SyscallHandler for InterpHost {
 #[cfg(feature = "rv64")]
 const INTERP_CALL_SENTINEL: u64 = MEMORY_SIZE as u64;
 
-/// Call one guest function on the interpreter and wait for its `ret`. This is how the loader
-/// runs `DT_INIT`/`DT_INIT_ARRAY` before `e_entry`: the register file is directly reachable
-/// between `step`s, and a translation block always ends at a branch, so the callee's `ret`
-/// lands pc on the sentinel. The loop tests pc before every `step`, so a branch landing
-/// exactly on the sentinel is stopped on, never fetched.
+/// Call one guest fn on the interpreter until its `ret` lands pc on the sentinel — how `DT_INIT`/`DT_INIT_ARRAY` run before `e_entry`. The loop tests pc before every `step`.
 #[cfg(feature = "rv64")]
 fn call_interp_fn(
     cpu: &mut CPU,
@@ -2521,12 +2456,7 @@ fn interp_code(cpu: &CPU, r: Result<i32, InterpError>) -> Result<i32, String> {
     }
 }
 
-/// Run the guest on the rv64 interpreter instead of the CPU.
-///
-/// The loader's initialisers run here before `e_entry`, as the native path's entry stub runs
-/// them: a dynamic rv64 guest has a `PT_INTERP`, so this path *is* its ld.so and nothing else
-/// would run its `DT_INIT`/`DT_INIT_ARRAY`. For a static guest `inits` is empty — its own libc
-/// runs them from `__libc_start_main`, which is the distinction `init_functions` already made.
+/// The rv64 path: the loader's initialisers run here before `e_entry` (a dynamic rv64 guest's `PT_INTERP` makes this its ld.so); a static guest runs them from `__libc_start_main`.
 #[cfg(feature = "rv64")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_guest_interp(
@@ -2613,10 +2543,7 @@ fn insn_at(pc: u64) -> Option<u32> {
     Some(unsafe { std::ptr::read_volatile(pc as *const u32) })
 }
 
-/// What a `brk` immediate decodes to. One decoder for both CPU engines — the native
-/// SIGTRAP handler and the HVF vCPU loop read the same immediates, so the slicing of
-/// the immediate space lives here once. The ranges are disjoint by construction
-/// (`the_brk_slices_hold_their_tables` pins it).
+/// One decoder for both engines' `brk` immediates; the ranges are disjoint by construction (`the_brk_slices_hold_their_tables` pins it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Trap {
     /// The syscall trampoline's `brk #BRK_RESUME`: resume the saved context.
@@ -2654,11 +2581,7 @@ pub(crate) fn decode_trap(imm: u16) -> Trap {
     }
 }
 
-/// SIGTRAP handler: every guest `svc #0` was rewritten to `brk #BRK_SYSCALL`, so this is where
-/// syscalls are emulated; the immediate distinguishes them from a guest's own `brk`. Not
-/// strictly async-signal-safe, which is sound only because guest code runs from the entry
-/// stub, `apply_irelative` and `run_pending` — never inside `malloc` — and `clone` leaves
-/// the handler first because `pthread_create` is not safe here.
+/// Syscall entry: every `svc #0` was rewritten to `brk #BRK_SYSCALL`; the immediate tells a syscall trap from a guest `brk`. Not strictly async-signal-safe, sound because guest code never runs inside `malloc` (`clone` leaves the handler first).
 pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_void) {
     let pc = sys::uc_get(uc, sys::ucontext::UC_PC);
     let imm = insn_at(pc).and_then(aarch64::brk_imm);
@@ -2736,16 +2659,7 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
     deliver_or_die(uc);
 }
 
-/// The syscalls [`trap_handler`] answers inline, without the trampoline round trip (measured:
-/// native getpid 3.2 µs through the signal round trip vs ~1.6 µs inline).
-///
-/// Every entry must stay lock-free, allocation-free, non-blocking, and free of observable side
-/// effects beyond x0 and pc in the trap frame. The clock entries write the guest's 16-byte
-/// result buffer, which is safe because the buffer is pinned with a *try*-read of the mapping
-/// registry ([`HostMem::try_pin_mut`]): a trap that interrupted a `munmap` holding the write
-/// guard gets `None` and falls back to the trampoline instead of self-deadlocking. Deliberately
-/// absent: `futex` (needs the runtime lock), `umask`/`brk` (mutate shared state), `getrandom`
-/// (fills an unbounded guest buffer in the handler; startup-only, not worth the risk).
+/// Syscalls [`trap_handler`] answers inline (measured: getpid 3.2 µs via the signal round trip vs ~1.6 µs inline). Entries must stay lock-free, allocation-free, non-blocking; the clock entries write the guest buffer via `try_pin_mut` (`None` → trampoline fallback, no self-deadlock). Absent: `futex` (needs the lock), `umask`/`brk` (shared state), `getrandom` (unbounded buffer in the handler).
 fn inline_value_syscall(nr: u64, a: [u64; 6]) -> Option<u64> {
     let v = match nr {
         // The host's identity, which is the guest's: process-wide constants, each a raw
@@ -2928,10 +2842,7 @@ impl Process {
         rt
     }
 
-    /// The descriptor table an exec'd image inherits. The host descriptors are already open, so this
-    /// only rebuilds the guest's numbering. Each one is `dup`ed, for the same reason
-    /// [`Process::seeded`] dups the standard three: a guest fd must not be a host fd. The inherited
-    /// original is then closed, so the guest's `close` still reaches the last reference.
+    /// The fd table an exec'd image inherits: each entry is `dup`ed (a guest fd must not be a host fd) and the inherited original closed, so the guest's `close` reaches the last reference.
     fn fds_from(inherit: &[(u64, i32)]) -> Vec<Option<Fd>> {
         let mut fds: Vec<Option<Fd>> = Vec::new();
         for &(guest, host) in inherit {
@@ -2996,10 +2907,7 @@ impl Process {
         self.inherit_fds = Some(fds);
     }
 
-    /// The guest's `chdir` on the legacy view. In passthrough the host's cwd is the guest's;
-    /// when isolated cold tracks the cwd itself and leaves the host's alone. The stack view
-    /// is handled in the syscall layer (`Process::stack_chdir`), which has the resolved
-    /// guest path.
+    /// Legacy-view `chdir`: passthrough = the host's cwd; isolated = cold tracks it. The stack view lives in `stack_chdir`.
     pub(crate) fn chdir(&mut self, path: &[u8]) -> Result<(), u64> {
         let FsView::Legacy(fs) = &mut self.fs else {
             return Err(LINUX_ENOSYS);
@@ -3035,10 +2943,7 @@ impl Process {
         // An exec'd image brings its own table; a fresh load keeps the guest's.
         self.fds = match self.inherit_fds.take() {
             Some(inherit) => {
-                // The old image's descriptors went with it. `seeded` dup'ed 0/1/2 without
-                // `CLOEXEC`, so they survived the exec and would leak one set per `execve`.
-                // A layer fd has no host descriptor to close by number: dropping the entry
-                // runs the handle's `Drop`, which closes it.
+                // The old image's descriptors went with the exec; `seeded` dup'ed 0/1/2 without `CLOEXEC`, so they would leak a set per `execve`. A layer fd closes via its handle's `Drop`.
                 for entry in carried.fds.iter().flatten() {
                     if let Fd::Host(h) = entry {
                         if h.owned {

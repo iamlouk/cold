@@ -1,9 +1,5 @@
-//! The 9P2000.L client layer: a [`Layer`] backed by a 9p server over unix socket or TCP.
-//! One outstanding request per connection, serialized by a `Mutex`. Pipelining was measured
-//! (`pipelining_microbench`, run with `-- --ignored`): 1.4-2x on 64B Treads over a loopback
-//! unix socket (~1.5-3us/op saved) — marginal next to the SIGTRAP+BlockingOp cost every guest
-//! syscall already pays, so it stays serialized (TODO(perf) if a remote transport ever lands).
-//! Reached only from a `BlockingOp`'s `perform`, never inline in the SIGTRAP handler.
+//! 9P2000.L client layer over unix socket or TCP, one outstanding request per connection
+//! (pipelining measured marginal: 1.4-2x on 64B Treads — TODO(perf)). Reached only from a `BlockingOp`'s `perform`.
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -32,10 +28,7 @@ const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const NEW_ENTRY_GID: u32 = u32::MAX;
 /// The `count:4` field of `Tread`/`Rread`/`Twrite`.
 const COUNT_LEN: usize = 4;
-/// The `O_*` bits 9P2000.L `Tlopen` understands; the numeric space is Linux's (design §5.2).
-/// `O_CREAT` is deliberately absent — creation is `Tlcreate`'s job — and `O_PATH`/`O_NOFOLLOW`
-/// pass through so the server answers a path-only open (a nofollow non-path open of a
-/// symlink is refused client-side with ELOOP before any Tlopen).
+/// The `O_*` bits `Tlopen` understands (Linux numbering); `O_CREAT` is `Tlcreate`'s job, `O_PATH`/`O_NOFOLLOW` pass through.
 const OPEN_FLAGS_9P: u32 = (LINUX_O_ACCMODE
     | LINUX_O_TRUNC
     | LINUX_O_APPEND
@@ -272,10 +265,7 @@ fn splice_target(path: &[u8], target: &[u8]) -> Vec<u8> {
     p
 }
 
-/// Walk to `path` following a final symlink (Linux `follow_last` semantics), returning the
-/// fid and its stat. The wire walk leaves a final symlink unfollowed (9P2000.L: its last
-/// qid carries QTSYMLINK), so the follow happens here: Treadlink the fid, splice the target
-/// over the last component, and re-walk — capped like the runtime walk.
+/// `follow_last` walk: the wire walk leaves a final symlink unfollowed (QTSYMLINK qid), so Treadlink + splice + re-walk here, capped like the runtime walk.
 fn walk_follow(c: &mut Conn, path: &[u8]) -> Result<(u32, Stat), LErr> {
     let mut path = path.to_vec();
     for _ in 0..MAX_SYMLINKS {
@@ -2263,11 +2253,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Micro-bench, not part of the suite (`cargo test -- --ignored --nocapture`): N small
-    /// Treads over one loopback connection, serialized through the client (one round trip
-    /// per request) vs pipelined (all requests written back-to-back, replies read after).
-    /// The numbers decide whether request pipelining is worth its complexity (the module
-    /// doc's TODO(perf)); they are recorded in the r13-9p review note.
+    /// Micro-bench (`-- --ignored`): serialized vs pipelined Treads on loopback — decides the module doc's TODO(perf).
     #[test]
     #[ignore = "micro-bench, not part of the suite"]
     fn pipelining_microbench() {

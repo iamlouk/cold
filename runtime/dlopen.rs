@@ -150,11 +150,7 @@ pub(crate) fn dispatch(call: DlCall, args: &[u64; 6], mem: &mut dyn Mem) -> u64 
     }
 }
 
-// ---------------------------------------------------------------------------
-// The HVF backend. The `dlfcn` hook still traps on a `brk`, but its guest code
-// cannot run on the host, so `dlopen` hands the vCPU the deferred resolvers and
-// initialisers to run before the trapping `brk` resumes.
-// ---------------------------------------------------------------------------
+// HVF backend: the `dlfcn` hook still traps on a `brk`, but its guest code cannot run on the host, so `dlopen` hands the vCPU the deferred steps to run first.
 
 /// One piece of guest code a hook call deferred under HVF.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -177,10 +173,7 @@ pub(crate) enum PendingStep {
     },
 }
 
-/// Like [`dispatch`], but for the HVF backend. `dlopen` and an ifunc `dlsym` return
-/// their pending steps for the vCPU instead of running them on the host. Returns the
-/// value for the guest's x0 (a placeholder for an ifunc `dlsym`, whose resolver result
-/// the vCPU writes into the saved frame) and the steps in order.
+/// [`dispatch`] for the HVF backend: pending steps go to the vCPU instead of running on the host; returns the guest x0 value (a placeholder for an ifunc `dlsym`).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn dispatch_hvf(
     call: DlCall,
@@ -212,10 +205,7 @@ fn guest_str_arg(mem: &mut dyn Mem, addr: u64) -> Result<String, u64> {
     guest_str(mem, addr).map_err(|e| fail(e, 0))
 }
 
-/// Load `name` through the runtime, mapping an error to the `dlerror` return value. The
-/// guard is a temporary of its own statement, so the lock is released before `fail`
-/// (which re-locks) and before anything guest-shaped runs (a resolver or an initialiser
-/// may itself call `dlopen`).
+/// Load `name` through the runtime; the guard is a temporary of its own statement, so the lock is released before `fail` (which re-locks) and before guest code runs.
 fn open_mapped(name: &str, mode: i32, mem: &mut dyn Mem) -> Result<Opened, u64> {
     let loaded = runtime().open(name, mode, mem);
     loaded.map_err(|e| fail(e, 0))
@@ -460,10 +450,7 @@ impl Process {
         loaded
     }
 
-    /// Mark a `dlopen`ed group as not loaded, so a second `dlopen` of it reports the failure
-    /// instead of handing back a handle. The images stay in the list: dropping them would make the
-    /// next `dlopen` map a second, half-initialised copy. The group's maps are unlinked from
-    /// `_dl_ns[0]`, so the namespace never describes a load that failed.
+    /// Mark a `dlopen`ed group unloaded without dropping its images (a re-`dlopen` would otherwise map a half-initialised copy); maps unlinked from `_dl_ns[0]`.
     pub(crate) fn abandon(&mut self, group: Range<usize>, mem: &mut dyn Mem) {
         let _ = self.unlink_from_namespace(&group, mem);
         for img in &mut self.images[group] {
@@ -531,11 +518,8 @@ impl Process {
         for img in &mut self.images[start..end] {
             img.describe_tls(&*a)?;
         }
-        // Place the group's TLS blocks in the surplus reserved above the initial modules
-        // (`setup_tls_region`): cold resolves `TPREL64` itself, so a block at `TP + offset`
-        // works for every thread, whose layout is the same. The general-dynamic model still
-        // cannot work — it reaches the block through `__tls_get_addr` and a DTV cold does not
-        // build — so a library whose relocs contain `DTPMOD64`/`DTPREL64` is refused cleanly.
+        // `dlopen`ed TLS blocks sit in the surplus above the initial modules; cold resolves `TPREL64` itself.
+        // General-dynamic (`__tls_get_addr` + a DTV cold does not build) is refused cleanly.
         if self.images[start..end].iter().any(|i| i.tls.is_some()) {
             if self.group_has_general_dynamic_tls(start..end, &*a)? {
                 return Err(format!(
@@ -600,13 +584,8 @@ impl Process {
         })
     }
 
-    /// The scope a `dlopen`ed image is relocated and searched in: its own dependency closure first,
-    /// then the images the guest started with.
-    ///
-    /// `RTLD_LOCAL` is what makes this a *new* scope: the library's symbols are visible to itself
-    /// and its dependencies, and to nobody else.
-    /// Whether any image in `group` uses general-dynamic TLS (see
-    /// [`crate::load::image_has_general_dynamic_tls`]).
+    /// The scope a `dlopen`ed image is relocated in: its own dependency closure, then the startup images (`RTLD_LOCAL` is never added to the global scope).
+    /// Whether any image in `group` uses general-dynamic TLS (see [`crate::load::image_has_general_dynamic_tls`]).
     fn group_has_general_dynamic_tls(
         &self,
         group: Range<usize>,
@@ -658,12 +637,7 @@ impl Process {
         Ok(())
     }
 
-    /// The address `name` resolves to, as seen through `handle`, and its symbol type: an
-    /// `STT_GNU_IFUNC` answer is the resolver, which the caller must call.
-    ///
-    /// The two non-`RTLD_DEFAULT` arms would rebuild a `Scope` from every dynsym of every
-    /// image in it (~3700 hash inserts per `dlsym` against glibc), so each is cached —
-    /// per handle, per `RTLD_NEXT` caller — and the caches are cleared by `dlopen`.
+    /// Resolve `name` through `handle`; `STT_GNU_IFUNC` answers the resolver. Non-`RTLD_DEFAULT` arms rebuild a full `Scope` (~3700 inserts per `dlsym` vs glibc), so they are cached per handle and cleared by `dlopen`.
     pub(crate) fn sym(
         &mut self,
         handle: u64,

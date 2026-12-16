@@ -1,7 +1,4 @@
-//! Generates the Hypervisor.framework bindings into `OUT_DIR`.
-//!
-//! The generated file is not committed, so building cold needs libclang. Off macOS/aarch64
-//! the framework does not exist and an empty file is emitted instead.
+//! Generates the Hypervisor.framework bindings into `OUT_DIR` (empty off macOS/aarch64; needs libclang).
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -53,10 +50,7 @@ fn main() {
         .expect("cannot write the Hypervisor bindings");
     println!("cargo:rustc-link-lib=framework=Hypervisor");
 
-    // Embed the hypervisor entitlement at link time as the `__TEXT,__entitlements`
-    // section AND write it to OUT_DIR: a plain ad-hoc `codesign -s -` drops the embedded
-    // section (measured: HV_DENIED despite it), so signing must still pass
-    // `--entitlements $OUT_DIR/hv.entitlements` once per build.
+    // Embed the entitlement as `__TEXT,__entitlements` AND write it to OUT_DIR: ad-hoc `codesign -s -` drops the section (measured: HV_DENIED despite it), so signing must still pass `--entitlements` once per build.
     let ent = PathBuf::from(&out_dir).join("hv.entitlements");
     std::fs::write(&ent, ENTITLEMENTS).expect("cannot write hv.entitlements");
     println!(

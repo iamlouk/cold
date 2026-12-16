@@ -87,10 +87,7 @@ const SA_SIGINFO: i32 = 0x0040;
 /// executes `brk` too. The crash handlers must *not* have it.
 const SA_NODEFER: i32 = 0x0010;
 const ALTSTACK_SIZE: usize = 64 * 1024;
-/// The stack one trampoline level gets. Twice the alternate stack's budget: a `dlopen` hook
-/// dispatches inline in the handler and runs the new image's initialisers there, so a syscall
-/// they make nests a trampoline on top of that handler, and `translate`'s frame (one path buffer
-/// per arm, legacy and layer alike) has to fit in this stack, not the alternate one.
+/// One trampoline level's stack: twice the altstack budget — a `dlopen` hook dispatches inline in the handler, so its syscalls nest a trampoline on top and `translate`'s frame must fit here, not the altstack.
 const TRAMP_STACK: usize = 128 * 1024;
 /// How deep trampolines can nest, so a runaway one reports instead of scribbling over the level
 /// below.
@@ -497,12 +494,7 @@ pub fn install_trap_handler(f: extern "C" fn(i32, *mut c_void, *mut c_void)) -> 
 /// async-signal-safe.
 static DEBUG_DUMP: AtomicBool = AtomicBool::new(false);
 
-/// Install the SIGSEGV/SIGBUS handlers that turn a guest crash into an exit code. Idempotent, and
-/// separate from `run_guest_body` so the loader can install it before the guest starts. Installed
-/// unconditionally: the dump is the only opt-in part.
-///
-/// This is also what gives each *new* guest thread its alternate stack — do not drop the call from
-/// `run_guest_body`.
+/// Turn guest crashes into exit codes; unconditional (only the dump is opt-in) and also what gives each new guest thread its altstack — do not drop the call from `run_guest_body`.
 pub fn install_crash_handlers() -> Result<(), String> {
     DEBUG_DUMP.store(dump_enabled(), Ordering::Relaxed);
     install_handler(SIGSEGV, segv_handler, SA_ONSTACK | SA_SIGINFO)?;
@@ -651,11 +643,7 @@ pub(crate) fn crash_exit() -> CrashExit {
     }
 }
 
-/// Crash handler: dump the registers under `COLD_DEBUG=1`, then leave the guest the same way its
-/// own `_exit` does. Returning would re-execute the faulting instruction, so the handler always
-/// leaves through [`crash_exit`]; the jump is safe because `HostMem` validates every guest pointer
-/// before dereferencing it. Signal handlers must not allocate, so the dump formats into a static
-/// buffer.
+/// Crash handler: dump registers under `COLD_DEBUG=1`, then leave via [`crash_exit`] (returning would re-execute the fault); no allocation in a handler, so the dump uses a static buffer.
 #[cfg(target_os = "macos")]
 extern "C" fn segv_handler(sig: i32, _info: *mut c_void, uc: *mut c_void) {
     if DEBUG_DUMP.load(Ordering::Relaxed) {
@@ -776,11 +764,7 @@ pub fn exit_now(code: i32) -> ! {
     unsafe { _exit(code) }
 }
 
-/// Run `f` — the guest's entry stub — and return the code the guest exited with.
-///
-/// The guest ends by calling `_exit`, which `translate` turns into `SysResult::Exit`; the trap
-/// handler cannot return to the loader, so it jumps back here. `target` says what such a jump lands
-/// on: `run_guest`'s frame leads to the report, a worker's does not.
+/// Run the guest's entry stub; the guest's `_exit` jumps back here via `siglongjmp` (the trap handler cannot return to the loader).
 pub fn run_guest_body(f: extern "C" fn(), target: JumpTarget) -> Result<i32, String> {
     install_crash_handlers()?;
     // `sigsetjmp` has to be called in *this* frame: `siglongjmp` restores the stack pointer it
@@ -839,12 +823,6 @@ pub fn mmap_rw(len: usize) -> Result<usize, String> {
     }
     Ok(p as usize)
 }
-
-// ---------------------------------------------------------------------------
-// The guest's view of the host: memory mappings and file descriptors.
-//
-// Every one of these returns the host's `errno`; `runtime.rs` turns Darwin's into Linux's.
-// ---------------------------------------------------------------------------
 
 /// `mmap` at `addr` (0 for "anywhere") with Darwin `prot`/`flags`.
 pub fn mmap_at(addr: u64, len: usize, prot: i32, flags: i32) -> Result<u64, i32> {
@@ -1542,11 +1520,7 @@ pub const XATTR_REPLACE: i32 = 0x4;
 /// Linux has no `position` argument; Darwin's must be 0.
 pub const XATTR_POSITION: u32 = 0;
 
-/// The xattr calls, each with the Linux-side `nofollow` already folded into `options`.
-/// `path`/`name` are NUL-terminated; `value`/`list` are raw buffers of `size` bytes. An empty
-/// buffer is passed as NULL: Darwin's `getxattr` answers a size query only with a NULL
-/// pointer (a non-NULL zero-size buffer is ERANGE there), and `listxattr` returns the needed
-/// length for either.
+/// xattr calls (`nofollow` folded into `options`); an empty buffer goes as NULL because Darwin's `getxattr` answers size queries only with NULL (non-NULL + 0 is ERANGE there).
 fn xattr_buf(buf: &mut [u8]) -> (*mut u8, usize) {
     if buf.is_empty() {
         (std::ptr::null_mut(), 0)
@@ -1732,13 +1706,9 @@ pub fn egid() -> u64 {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct HostThread(usize);
 
-/// Create a host thread and return its handle. Not async-signal-safe, which is why `clone` leaves
-/// the trap handler before calling this.
-///
+/// Create a host thread; not async-signal-safe, which is why `clone` leaves the trap handler first.
 /// # Safety
-///
-/// `arg` is handed to `start` unchanged: it must outlive the thread, and `start` must take
-/// ownership of it.
+/// `arg` must outlive the thread, and `start` must take ownership of it.
 pub unsafe fn spawn_host_thread(
     start: extern "C" fn(*mut c_void) -> *mut c_void,
     arg: *mut c_void,
