@@ -144,10 +144,82 @@ pub trait Mem: MemAccess + MemMap {
     }
 
     /// Whether this backend's guest memory *is* host memory. When true, a host `read`/`write`
-    /// can target the guest's buffer directly (pinned by [`HostMem::with_pinned`]); the
-    /// interpreter's flat array is a separate allocation, so it keeps the bounce path.
+    /// can target the guest's buffer directly (pinned by [`Mem::pin`]); the interpreter's flat
+    /// array is a separate allocation, so it keeps the bounce path.
     fn host_mapped(&self) -> bool {
         false
+    }
+
+    /// Pin `addr..addr+len` as a host slice, for a host call that reads the guest's memory
+    /// directly. The returned pin keeps the pages mapped for its lifetime — a concurrent guest
+    /// `munmap`/`mmap` waits for it — so the slice cannot dangle mid-call. `None` when this
+    /// backend is not host-mapped or the range is not guest memory. The caller must already
+    /// hold whatever lock guards the region table, and must not hold it across the host call.
+    fn pin(&self, addr: u64, len: usize) -> Option<Pinned> {
+        let _ = (addr, len);
+        None
+    }
+
+    /// [`Mem::pin`], for a host `read` straight into the guest's buffer.
+    fn pin_mut(&self, addr: u64, len: usize) -> Option<Pinned> {
+        self.pin(addr, len)
+    }
+}
+
+/// A guest range pinned as a host slice: the guard keeps the pages mapped (and unreused) for
+/// as long as this value lives, so a host `read`/`write` can target the guest's buffer
+/// directly without a bounce copy. Only host-mapped backends produce one.
+pub struct Pinned {
+    ptr: *mut u8,
+    len: usize,
+    _guard: PinGuard,
+}
+
+/// What keeps a [`Pinned`] range's pages alive. The guards are held for their side effect
+/// (the lock stays taken until drop), never read.
+#[allow(dead_code)]
+pub(crate) enum PinGuard {
+    /// The native backend's mapping-registry read guard.
+    Registry(RwLockReadGuard<'static, Vec<Mapping>>),
+    /// A process-global pin lock's read guard (the HVF backend's): its guest `mmap`/`munmap`
+    /// take the write guard before freeing or reusing host pages.
+    Global(RwLockReadGuard<'static, ()>),
+    /// A zero-length pin: nothing to guard.
+    None,
+}
+
+impl Pinned {
+    /// A zero-length pin: needs no mapping and must not build a null slice.
+    pub(crate) fn empty() -> Pinned {
+        Pinned {
+            ptr: std::ptr::NonNull::<u8>::dangling().as_ptr(),
+            len: 0,
+            _guard: PinGuard::None,
+        }
+    }
+
+    /// A pinned range at `ptr..ptr+len`.
+    ///
+    /// # Safety
+    /// `guard` must keep the pages at `ptr..ptr+len` mapped for the returned value's lifetime.
+    pub(crate) unsafe fn new(ptr: *mut u8, len: usize, guard: PinGuard) -> Pinned {
+        Pinned {
+            ptr,
+            len,
+            _guard: guard,
+        }
+    }
+
+    /// The pinned range as a host slice.
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        // SAFETY: the pin keeps the pages mapped; a zero-length range uses a dangling pointer.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    /// The pinned range as a mutable host slice, for a host `read` into the guest's buffer.
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: as `as_slice`; the loader is the only writer while the guest is in a syscall.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
 }
 
@@ -160,7 +232,7 @@ pub trait Mem: MemAccess + MemMap {
 pub struct HostMem;
 
 /// One guest mapping: what `contains` answers for, and what `munmap` takes back out.
-struct Mapping {
+pub(crate) struct Mapping {
     start: u64,
     end: u64,
 }
@@ -588,53 +660,51 @@ impl MemAccess for HostMem {
 }
 
 impl HostMem {
-    /// Run `f` with `addr..addr+len` as a host slice, pinned against a concurrent guest
-    /// `munmap`/`mmap`: the registry's read guard is held for the whole call, and those take
-    /// the write guard, so the pages cannot be taken back (or reused) mid-call. `None` when
-    /// the range is not guest memory.
-    pub(crate) fn with_pinned<R>(
+    /// The pin for `addr..addr+len`: the registry's read guard, held for the pin's lifetime,
+    /// so a guest `munmap`/`mmap` (which take the write guard) cannot take or reuse the pages
+    /// mid-call. `None` when the range is not guest memory.
+    fn pin_impl(
         &self,
         addr: u64,
         len: usize,
-        f: impl FnOnce(&[u8]) -> R,
-    ) -> Option<R> {
+        maps: RwLockReadGuard<'static, Vec<Mapping>>,
+    ) -> Option<Pinned> {
         // As `bytes`: a zero-length access needs no mapping and must not build a null slice.
         if len == 0 {
-            return Some(f(&[]));
+            return Some(Pinned::empty());
         }
-        let maps = mappings();
         if !mapped_range_ok_in(&maps, addr, len as u64) {
             return None;
         }
         // SAFETY: the guard pins the mapping the range was found in, so the pages stay
-        // mapped for the duration of `f`.
-        let src = unsafe { std::slice::from_raw_parts(addr as *const u8, len) };
-        Some(f(src))
+        // mapped for as long as the pin lives.
+        Some(unsafe { Pinned::new(addr as *mut u8, len, PinGuard::Registry(maps)) })
     }
 
-    /// [`HostMem::with_pinned`], mutably, for a host `read` straight into the guest's buffer.
-    pub(crate) fn with_pinned_mut<R>(
-        &self,
-        addr: u64,
-        len: usize,
-        f: impl FnOnce(&mut [u8]) -> R,
-    ) -> Option<R> {
-        if len == 0 {
-            return Some(f(&mut []));
-        }
-        let maps = mappings();
-        if !mapped_range_ok_in(&maps, addr, len as u64) {
-            return None;
-        }
-        // SAFETY: as `with_pinned`; as `bytes_mut`, the loader is the only writer.
-        let dst = unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, len) };
-        Some(f(dst))
+    /// [`HostMem::pin_impl`] from signal-handler context: the registry is taken with
+    /// `try_read`, because a trap can interrupt this thread while it holds the write guard
+    /// (mid-`mmap`/`munmap`) and a blocking `read` would self-deadlock. `None` then means
+    /// "cannot pin here" and the caller falls back to the trampoline — which answers `EFAULT`
+    /// or the real result either way.
+    pub(crate) fn try_pin_mut(&self, addr: u64, len: usize) -> Option<Pinned> {
+        let maps = MAPPINGS.try_read().ok()?;
+        self.pin_impl(addr, len, maps)
     }
 }
 
 impl Mem for HostMem {
     fn host_mapped(&self) -> bool {
         true
+    }
+
+    fn pin(&self, addr: u64, len: usize) -> Option<Pinned> {
+        self.pin_impl(addr, len, mappings())
+    }
+
+    fn pin_mut(&self, addr: u64, len: usize) -> Option<Pinned> {
+        // The loader is the only writer while the guest is stopped in a syscall, so the same
+        // pin serves a host `read` into the guest's buffer.
+        self.pin(addr, len)
     }
 }
 

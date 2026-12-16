@@ -7,15 +7,23 @@
 
 use super::api::*;
 use crate::elf::PAGE_SIZE;
-use crate::mem::{Mem, MemAccess, MemMap, MAP_FIXED, PROT_EXEC, PROT_READ, PROT_WRITE};
+use crate::mem::{Mem, MemAccess, MemMap, Pinned, MAP_FIXED, PROT_EXEC, PROT_READ, PROT_WRITE};
 use crate::runtime::LINUX_ENOMEM;
 use crate::sys;
+use std::sync::RwLock;
 
 /// Where the first `alloc` lands. Above the loader's own mappings and well inside the
 /// 48-bit guest physical range.
 pub const IPA_BASE: u64 = 0x1_0000_0000;
 /// How much of the guest address space the stage-1 identity map covers.
 pub const IDENTITY_WINDOW: u64 = 16 << 30;
+
+/// The pin lock for zero-copy host IO: a pinned guest range (see [`Mem::pin`]) holds the read
+/// guard, and every guest `mmap`/`munmap`/file-map that can free or reuse host pages takes the
+/// write guard first, so the pages stay alive for the pin's lifetime. Process-global because
+/// the VM (and so the region table) is. Lock order: `HVF_MEM` -> `HVF_PIN`, never the reverse —
+/// pins are resolved under `HVF_MEM` and the host IO runs after it is dropped.
+pub(crate) static HVF_PIN: RwLock<()> = RwLock::new(());
 
 /// One published range: guest IPAs `ipa..ipa+len` are the host bytes at `host`.
 struct Region {
@@ -337,6 +345,30 @@ impl HvfMem {
         unsafe { std::slice::from_raw_parts_mut(host, len as usize) }.fill(0);
     }
 
+    /// Pin `addr..addr+len` as a host slice: the pin's read guard on [`HVF_PIN`] plus the host
+    /// pointer `locate` found. The caller must hold `HVF_MEM` (every call site goes through
+    /// `Engine::with_mem`), which is what makes reading the region table here safe; the host IO
+    /// then runs after that lock is dropped, with only the pin held. `None` when the range is
+    /// not guest memory.
+    fn pin_impl(&self, addr: u64, len: usize) -> Option<Pinned> {
+        // As `bytes`: a zero-length access needs no region and must not build a null slice.
+        if len == 0 {
+            return Some(Pinned::empty());
+        }
+        let guard = HVF_PIN.read().unwrap_or_else(|e| e.into_inner());
+        let (host, off) = self.locate(addr, len as u64)?;
+        // SAFETY: the pin's read guard stops any `munmap`/re-map (which take the write guard)
+        // from freeing or reusing these host pages for as long as the pin lives, and `locate`
+        // proved the range is inside a region we allocated.
+        Some(unsafe {
+            Pinned::new(
+                host.add(off as usize),
+                len,
+                crate::mem::PinGuard::Global(guard),
+            )
+        })
+    }
+
     /// Drop `start..end` from the table, keeping the parts of any region that stick out.
     fn punch(&mut self, start: u64, end: u64) {
         let mut kept = Vec::with_capacity(self.regions.len() + 2);
@@ -509,6 +541,8 @@ impl MemMap for HvfMem {
     }
 
     fn map_guest(&mut self, addr: u64, len: usize, prot: u64, flags: u64) -> Result<u64, String> {
+        // May punch (and so free) host pages: exclude pinned zero-copy IO for the duration.
+        let _pin = HVF_PIN.write().unwrap_or_else(|e| e.into_inner());
         // The request end before rounding: a MAP_FIXED request that covers only part of a
         // host page must leave that page alone, like the native `map_fixed` does.
         // Checked: both come from the guest, and a wrap must be an error, not a panic.
@@ -577,6 +611,8 @@ impl MemMap for HvfMem {
     }
 
     fn unmap_guest(&mut self, addr: u64, len: usize) -> Result<(), String> {
+        // Punches (and so frees) host pages: exclude pinned zero-copy IO for the duration.
+        let _pin = HVF_PIN.write().unwrap_or_else(|e| e.into_inner());
         let Some(end) = addr.checked_add(len as u64) else {
             return Err(format!("munmap({addr:#x}, {len:#x}) wraps"));
         };
@@ -615,6 +651,8 @@ impl MemMap for HvfMem {
         fd: i32,
         off: u64,
     ) -> Result<u64, String> {
+        // MAP_FIXED punches (and so frees) host pages: exclude pinned zero-copy IO.
+        let _pin = HVF_PIN.write().unwrap_or_else(|e| e.into_inner());
         // A real host MAP_SHARED of the file, published into the VM at the guest's IPA.
         // The host mmap picks the address; the guest's `addr` only matters when it is
         // MAP_FIXED, and then the IPA is the requested one.
@@ -795,6 +833,15 @@ impl Mem for HvfMemGuard<'_> {
     fn madvise(&self, addr: u64, len: usize, advice: i32) -> Result<(), i32> {
         (**self).madvise(addr, len, advice)
     }
+    fn host_mapped(&self) -> bool {
+        true
+    }
+    fn pin(&self, addr: u64, len: usize) -> Option<Pinned> {
+        (**self).pin_impl(addr, len)
+    }
+    fn pin_mut(&self, addr: u64, len: usize) -> Option<Pinned> {
+        (**self).pin_impl(addr, len)
+    }
 }
 
 impl Mem for HvfMem {
@@ -803,6 +850,17 @@ impl Mem for HvfMem {
         // the host pages the guest mapping is made of.
         let (host, off) = self.locate(addr, len as u64).ok_or(LINUX_ENOMEM as i32)?;
         sys::madvise_range(host as u64 + off, len, advice)
+    }
+    // HVF guest memory *is* host memory (the region table publishes host pages at the IPAs),
+    // so host IO can target it directly, pinned by `pin_impl`.
+    fn host_mapped(&self) -> bool {
+        true
+    }
+    fn pin(&self, addr: u64, len: usize) -> Option<Pinned> {
+        self.pin_impl(addr, len)
+    }
+    fn pin_mut(&self, addr: u64, len: usize) -> Option<Pinned> {
+        self.pin_impl(addr, len)
     }
 }
 

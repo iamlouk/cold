@@ -132,7 +132,7 @@ pub(crate) fn darwin_clock(linux: u64) -> Option<i32> {
 
 /// Read a host clock. Raw `clock_gettime`, not `SystemTime`: this runs inside the SIGTRAP handler,
 /// where `SystemTime::now` is not async-signal-safe.
-fn host_clock(clock: i32) -> Result<sys::Timespec, u64> {
+pub(crate) fn host_clock(clock: i32) -> Result<sys::Timespec, u64> {
     let mut ts = sys::Timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -735,7 +735,7 @@ const AFFINITY_MAX_LEN: u64 = 128;
 const DIRENT_RECLEN_OFFSET: usize = 16;
 
 /// A `struct timespec` as the guest's 16 bytes.
-fn timespec_bytes(ts: &sys::Timespec) -> [u8; TIMESPEC_SIZE] {
+pub(crate) fn timespec_bytes(ts: &sys::Timespec) -> [u8; TIMESPEC_SIZE] {
     let mut out = [0u8; TIMESPEC_SIZE];
     let (sec, nsec) = out.split_at_mut(TIMESPEC_SIZE / 2);
     sec.copy_from_slice(&ts.tv_sec.to_le_bytes());
@@ -2660,7 +2660,7 @@ impl Process {
                 };
                 // Copied out here, under the lock, so `perform` needs no guest memory: holding the
                 // registry across a write to a full pipe would stall others. (Host-mapped backends
-                // skip this copy via `zero_copy_write`; layer fds still bounce.)
+                // skip this copy via `zero_copy_io` in engine.rs; layer fds still bounce.)
                 let data = match mem.bytes(buf, count as usize) {
                     Ok(src) => src.to_vec(),
                     Err(_) => return SysResult::Value(errno(LINUX_EFAULT)),
@@ -2709,7 +2709,7 @@ impl Process {
                 let (fd, buf, count) = (a[0], a[1], a[2]);
                 // Validated now, so a bad pointer is `EFAULT` *before* the host call: consuming
                 // bytes and then failing to deliver them would lose them. (Host-mapped backends
-                // skip the bounce via `perform_io`; layer fds still copy.)
+                // skip the bounce in `drive`; layer fds still copy.)
                 if mem.bytes(buf, count as usize).is_err() {
                     return SysResult::Value(errno(LINUX_EFAULT));
                 }
