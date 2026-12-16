@@ -106,18 +106,25 @@ impl Process {
         if setsize != 8 || sig == 0 || sig >= LINUX_NSIG {
             return SysResult::Value(errno(LINUX_EINVAL));
         }
-        // Refused before `oldact` is written, as Linux does: a guest that asks about a signal cold
-        // keeps for itself gets `EINVAL` and an untouched buffer.
-        if matches!(
+        // `act == NULL` only queries, and Linux answers queries for every valid signal —
+        // the refusal below is for *installing* on a signal cold keeps for itself.
+        let settable = !matches!(
             sig,
             LINUX_SIGKILL | LINUX_SIGSTOP | LINUX_SIGTRAP | LINUX_SIGSEGV | LINUX_SIGBUS
-        ) {
+        );
+        if act != 0 && !settable {
             return SysResult::Value(errno(LINUX_EINVAL));
         }
         let Some(host) = sys::linux_to_darwin_signal(sig) else {
             return SysResult::Value(errno(LINUX_EINVAL));
         };
         let idx = sig as usize;
+        // The syscall ABI is the *kernel* `struct sigaction` — handler, flags,
+        // restorer, then a `setsize`-byte mask — 24 + 8 = 32 bytes here. Not
+        // glibc's 152-byte userspace struct: a libc wrapper (musl) converts and
+        // hands the kernel a 32-byte buffer, so a 152-byte write would smash
+        // 120 bytes of the caller's stack.
+        let abi_size = SIGACTION_MASK as usize + setsize as usize;
         if oldact != 0 {
             let old = self.sigactions[idx].unwrap_or(GuestSigaction {
                 handler: 0,
@@ -130,14 +137,14 @@ impl Process {
             bytes[SIGACTION_MASK as usize..][..8].copy_from_slice(&old.mask.to_le_bytes());
             bytes[SIGACTION_FLAGS as usize..][..8].copy_from_slice(&old.flags.to_le_bytes());
             bytes[SIGACTION_RESTORER as usize..][..8].copy_from_slice(&old.restorer.to_le_bytes());
-            if mem.copy_to(oldact, &bytes).is_err() {
+            if mem.copy_to(oldact, &bytes[..abi_size]).is_err() {
                 return SysResult::Value(errno(LINUX_EFAULT));
             }
         }
         if act == 0 {
             return SysResult::Value(0);
         }
-        let Ok(bytes) = mem.bytes(act, SIGACTION_SIZE) else {
+        let Ok(bytes) = mem.bytes(act, abi_size) else {
             return SysResult::Value(errno(LINUX_EFAULT));
         };
         let word = |off: u64| u64::from_le_bytes(bytes[off as usize..][..8].try_into().unwrap());

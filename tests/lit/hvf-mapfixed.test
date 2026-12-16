@@ -1,9 +1,10 @@
 ; MAP_FIXED at a guest-page (4 KiB) address inside a 16 KiB host page: the
 ; request partially covers that host page, so the loader must accept the
-; guest-page-aligned address and leave the host page's existing mapping alone
-; (Linux aligns MAP_FIXED at the guest page; the native backend warns and skips
-; the partial host page). Under HVF this was refused with ENOMEM because the
-; backend checked host-page alignment.
+; guest-page-aligned address. The uncovered part of the shared host page keeps
+; its old mapping and contents; the covered part belongs to the new mapping (an
+; anonymous one is zeroed there, as Linux does at 4 KiB granularity — musl's
+; `.bss`-tail re-map depends on it). Under HVF this was refused with ENOMEM
+; because the backend checked host-page alignment.
 ;
 ; REQUIRES: macos-aarch64
 

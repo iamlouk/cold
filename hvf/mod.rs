@@ -783,10 +783,32 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
                         // A fault on an address the guest may not touch is SIGSEGV: build the
                         // frame and point the vCPU at the handler, no host signal involved.
                         // Mem lock before the runtime lock, as in `drive` (see above).
+                        // At an exception exit the vCPU's pc/pstate are the EL1 vector's,
+                        // so seed the registers from the entry frame's stashed guest pc/pstate
+                        // first — otherwise a blocked signal (deliver returns true without
+                        // touching them) would resume the guest inside the vector page.
+                        let (fpc, fspsr) = {
+                            let regs = vcpu.regs();
+                            let frame = regs.sp_el1();
+                            let mem = lock_mem();
+                            (
+                                mem.read_u64(frame + FRAME_ELR).unwrap_or(0),
+                                mem.read_u64(frame + FRAME_SPSR).unwrap_or(0),
+                            )
+                        };
                         let delivered = with_thread(|thread| {
                             let mem = &mut *lock_mem();
                             let mut rt = runtime();
+                            // A synchronous SIGSEGV is force-delivered on Linux even
+                            // when blocked, and cold never lets a guest catch it, so
+                            // `deliver` returning true here only means "re-pended" —
+                            // resuming would re-run the faulting instruction forever.
+                            if !rt.handles(LINUX_SIGSEGV) {
+                                return false;
+                            }
                             let mut regs = vcpu.regs();
+                            regs.set_pc(fpc);
+                            regs.set_pstate(fspsr);
                             rt.deliver(thread, LINUX_SIGSEGV, &mut regs, mem)
                         });
                         if delivered {
