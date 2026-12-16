@@ -588,7 +588,6 @@ pub(crate) const UNSUPPORTED_SYSCALLS: &[u64] = &[
     210,
     211,
     212,
-    216,
     217,
     218,
     219,
@@ -1345,6 +1344,116 @@ struct MmapArgs {
     flags: u64,
     fd: u64,
     off: u64,
+}
+
+impl Process {
+    /// `mremap`: Linux's grow/move of a mapping. Darwin has no host `mremap`, but every
+    /// backend's guest range is cold-managed (HostMem registry / HvfMem / flat `Memory`), so
+    /// the move is pure cold-side: map a fresh range, copy the shared prefix, unmap the
+    /// old — no host call needed. Shrinking stays in place, as on Linux.
+    fn mremap(&mut self, mem: &mut dyn Mem, a: [u64; 6]) -> SysResult {
+        let (old_addr, old_size, new_size, flags, new_addr) = (a[0], a[1], a[2], a[3], a[4]);
+        const KNOWN_FLAGS: u64 = MREMAP_MAYMOVE | MREMAP_FIXED;
+        if flags & !KNOWN_FLAGS != 0 {
+            return SysResult::Value(errno(LINUX_EINVAL));
+        }
+        // `MREMAP_FIXED` without `MREMAP_MAYMOVE` is refused, as Linux's `do_mremap` does.
+        if flags & MREMAP_FIXED != 0 && flags & MREMAP_MAYMOVE == 0 {
+            return SysResult::Value(errno(LINUX_EINVAL));
+        }
+        let page = mem.guest_page_size();
+        if old_addr % page != 0 || (flags & MREMAP_FIXED != 0 && new_addr % page != 0) {
+            return SysResult::Value(errno(LINUX_EINVAL));
+        }
+        // Linux rounds both sizes up to whole guest pages; a wrapping round is `ENOMEM`.
+        let (Some(old_size), Some(new_size)) = (
+            crate::elf::checked_align_up(old_size, page),
+            crate::elf::checked_align_up(new_size, page),
+        ) else {
+            return SysResult::Value(errno(LINUX_ENOMEM));
+        };
+        if old_size == 0 {
+            return SysResult::Value(errno(LINUX_EINVAL));
+        }
+        // Linux faults an old range that was never mapped, before touching anything.
+        if !mem.contains(old_addr, old_size) {
+            return SysResult::Value(errno(LINUX_EFAULT));
+        }
+        // A zero new size is a plain `munmap` of the old range.
+        if new_size == 0 {
+            return match mem.unmap_guest(old_addr, old_size as usize) {
+                Ok(()) => SysResult::Value(0),
+                Err(_) => SysResult::Value(errno(LINUX_EINVAL)),
+            };
+        }
+        if new_size <= old_size {
+            // Shrink in place: unmap the tail, the address is unchanged.
+            if new_size < old_size {
+                let tail = old_addr + new_size;
+                let tail_len = (old_size - new_size) as usize;
+                if mem.unmap_guest(tail, tail_len).is_err() {
+                    return SysResult::Value(errno(LINUX_EINVAL));
+                }
+            }
+            return SysResult::Value(old_addr);
+        }
+        // Grow. Without `MREMAP_MAYMOVE` the only legal grow is into the free pages right
+        // after the old range; anything else would overlap the old mapping, which is
+        // `EINVAL`. The old contents stay put, so there is nothing to copy.
+        if flags & MREMAP_MAYMOVE == 0 {
+            let ext = old_addr + old_size;
+            let ext_len = (new_size - old_size) as usize;
+            if mem.contains(ext, ext_len as u64) {
+                return SysResult::Value(errno(LINUX_EINVAL));
+            }
+            return match mem.map_guest(
+                ext,
+                ext_len,
+                crate::mem::PROT_READ | PROT_WRITE,
+                crate::mem::MAP_FIXED | crate::mem::MAP_PRIVATE | MAP_ANONYMOUS,
+            ) {
+                Ok(_) => SysResult::Value(old_addr),
+                Err(_) => SysResult::Value(errno(LINUX_ENOMEM)),
+            };
+        }
+        // `MREMAP_MAYMOVE`: a `MREMAP_FIXED` destination overlapping the old range is `EINVAL`.
+        let (dst_hint, dst_flags) = if flags & MREMAP_FIXED != 0 {
+            // Checked: both ends come from the guest and must not wrap.
+            let (Some(old_end), Some(new_end)) = (
+                old_addr.checked_add(old_size),
+                new_addr.checked_add(new_size),
+            ) else {
+                return SysResult::Value(errno(LINUX_EINVAL));
+            };
+            if new_addr < old_end && old_addr < new_end {
+                return SysResult::Value(errno(LINUX_EINVAL));
+            }
+            (new_addr, crate::mem::MAP_FIXED)
+        } else {
+            (0, 0)
+        };
+        // The old mapping's protection is not tracked per range; mremap callers (allocators)
+        // move anonymous RW ranges, so RW is the safe reconstruction.
+        let dst = match mem.map_guest(
+            dst_hint,
+            new_size as usize,
+            crate::mem::PROT_READ | PROT_WRITE,
+            dst_flags | crate::mem::MAP_PRIVATE | MAP_ANONYMOUS,
+        ) {
+            Ok(b) => b,
+            Err(_) => return SysResult::Value(errno(LINUX_ENOMEM)),
+        };
+        // Copy the shared prefix (here `old_size`, since we are growing), then drop the old
+        // range — `MREMAP_FIXED` without `MREMAP_MAYMOVE` was already refused above.
+        if mem.copy_within(old_addr, dst, old_size as usize).is_err() {
+            let _ = mem.unmap_guest(dst, new_size as usize);
+            return SysResult::Value(errno(LINUX_EFAULT));
+        }
+        match mem.unmap_guest(old_addr, old_size as usize) {
+            Ok(()) => SysResult::Value(dst),
+            Err(_) => SysResult::Value(errno(LINUX_EINVAL)),
+        }
+    }
 }
 
 impl Process {
@@ -4169,6 +4278,7 @@ impl Process {
                     Err(_) => SysResult::Value(errno(LINUX_EINVAL)),
                 }
             }
+            LINUX_SYS_MREMAP => self.mremap(mem, a),
             // `madvise` is a hint, and the guest's pages *are* the host's, so pass it through.
             // Zeroing the range instead would be wrong twice over: `MADV_DONTNEED` is lazy, and a
             // guest range may include a `PROT_NONE` guard page.
