@@ -24,7 +24,7 @@ use crate::load::{
     RelocCtx, Scope, STACK_SIZE,
 };
 use crate::mem::{
-    HostMem, Mem, MemAccess, MemMap, MAP_ANONYMOUS, MAP_SHARED, PROT_EXEC, PROT_WRITE,
+    HostMem, Mem, MemAccess, MemMap, Pinned, MAP_ANONYMOUS, MAP_SHARED, PROT_EXEC, PROT_WRITE,
 };
 use crate::rtld::{build_link_map, global, linkmap, setup_rtld_global, RtldGlobal};
 use crate::sys;
@@ -101,6 +101,7 @@ pub(crate) const LINUX_SYS_GETDENTS64: u64 = 61;
 pub(crate) const LINUX_SYS_LSEEK: u64 = 62;
 pub(crate) const LINUX_SYS_READ: u64 = 63;
 pub(crate) const LINUX_SYS_WRITE: u64 = 64;
+pub(crate) const LINUX_SYS_READV: u64 = 65;
 pub(crate) const LINUX_SYS_WRITEV: u64 = 66;
 pub(crate) const LINUX_SYS_PREAD64: u64 = 67;
 pub(crate) const LINUX_SYS_PWRITE64: u64 = 68;
@@ -1403,32 +1404,17 @@ pub(crate) enum Outcome {
 }
 
 impl BlockingOp {
-    /// Do the host call. No lock is held: the caller dropped the runtime guard first.
-    /// `&mut self` because `poll` writes the `revents` into the op's own array in place.
-    /// Only the unit tests call this directly; `drive` goes through [`BlockingOp::perform_io`].
-    #[cfg(test)]
-    fn perform(&mut self) -> Outcome {
-        // The bounce path: the caller is not a host-mapped backend.
-        self.perform_io(false)
-    }
-
-    /// [`BlockingOp::perform`], with `host_mapped` saying whether the guest's memory is the
-    /// host's: then `read`/`pread64` target the guest's buffer directly, pinned by
-    /// [`HostMem::with_pinned_mut`] so a concurrent `munmap` cannot take the pages mid-call.
-    fn perform_io(&mut self, host_mapped: bool) -> Outcome {
+    /// Do the host call. No lock is held: the caller dropped the runtime guard first, and on
+    /// host-mapped backends the guest buffer was pinned (and the mem lock dropped) by `drive`
+    /// before this runs. `&mut self` because `poll` writes the `revents` into the op's own
+    /// array in place.
+    ///
+    /// This is the bounce path: the bytes are copied out of the guest in `translate` and back
+    /// in `commit`. Host-mapped backends skip the copy for the plain IO syscalls — see
+    /// `zero_copy_io` and `drive`.
+    pub(crate) fn perform(&mut self) -> Outcome {
         match self {
             BlockingOp::Read { host, buf, len } => {
-                if host_mapped {
-                    // Zero-copy: the bytes land in the guest's buffer, so the outcome is the
-                    // plain value and `commit` has nothing to copy back. The range was
-                    // validated in `translate`; a `munmap` in between is EFAULT, as on Linux.
-                    return match HostMem.with_pinned_mut(*buf, *len, |dst| sys::read_fd(*host, dst))
-                    {
-                        Some(Ok(n)) => Outcome::Value(n as u64),
-                        Some(Err(e)) => Outcome::Err(guest_errno(e)),
-                        None => Outcome::Err(errno(LINUX_EFAULT)),
-                    };
-                }
                 let mut data = vec![0u8; *len];
                 match sys::read_fd(*host, &mut data) {
                     Ok(n) => {
@@ -1513,15 +1499,6 @@ impl BlockingOp {
                 len,
                 off,
             } => {
-                if host_mapped {
-                    return match HostMem
-                        .with_pinned_mut(*buf, *len, |dst| sys::pread_fd(*host, dst, *off))
-                    {
-                        Some(Ok(n)) => Outcome::Value(n as u64),
-                        Some(Err(e)) => Outcome::Err(guest_errno(e)),
-                        None => Outcome::Err(errno(LINUX_EFAULT)),
-                    };
-                }
                 let mut data = vec![0u8; *len];
                 match sys::pread_fd(*host, &mut data, *off) {
                     Ok(n) => {
@@ -1971,43 +1948,6 @@ impl BlockingOp {
             }
         }
     }
-}
-
-/// `write`/`pwrite64` on a host fd, answered without copying the guest's buffer out first:
-/// the host call reads the guest memory directly, pinned by [`HostMem::with_pinned`] so a
-/// concurrent `munmap` cannot take the pages mid-call. Only for host-mapped backends and
-/// host fds. `None` when `nr` is neither of these or the fd is not a host fd — a layer fd
-/// keeps the bounce path — and the caller falls through to `translate`.
-pub(crate) fn zero_copy_write(nr: u64, a: [u64; 6], host_mapped: bool) -> Option<Resume> {
-    if !host_mapped || !matches!(nr, LINUX_SYS_WRITE | LINUX_SYS_PWRITE64) {
-        return None;
-    }
-    let (fd, buf, count, off) = (a[0], a[1], a[2], a[3]);
-    let host = {
-        let mut rt = runtime();
-        match rt.fd_entry(fd) {
-            // A layer fd has no host descriptor to write to.
-            Some(Fd::Layer { .. }) => return None,
-            _ => match rt.host_fd(fd) {
-                Some(host) => host,
-                None => return Some(Resume::Continue(errno(LINUX_EBADF))),
-            },
-        }
-    };
-    // The runtime lock is dropped: the host call runs pinned against the mapping registry
-    // instead, which is what makes reading guest memory here safe.
-    let out = match nr {
-        LINUX_SYS_WRITE => HostMem.with_pinned(buf, count as usize, |src| sys::write_fd(host, src)),
-        _ => HostMem.with_pinned(buf, count as usize, |src| {
-            sys::pwrite_fd(host, src, off as i64)
-        }),
-    };
-    Some(Resume::Continue(match out {
-        Some(Ok(n)) => n as u64,
-        Some(Err(e)) => guest_errno(e),
-        // The range was validated in `translate`; a `munmap` in between is EFAULT.
-        None => errno(LINUX_EFAULT),
-    }))
 }
 
 /// The instant a futex wait sleeps until, or `None` for "until woken". A guest can name a deadline
@@ -2799,10 +2739,13 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
 /// The syscalls [`trap_handler`] answers inline, without the trampoline round trip (measured:
 /// native getpid 3.2 µs through the signal round trip vs ~1.6 µs inline).
 ///
-/// Every entry must stay lock-free, allocation-free, non-blocking, and free of guest-memory
-/// writes and observable side effects: only x0 and pc in the trap frame change. Deliberately
-/// absent: `clock_gettime`/`gettimeofday` (guest buffer a `munmap` could take), `futex`
-/// (needs the runtime lock), `umask`/`brk` (mutate shared state).
+/// Every entry must stay lock-free, allocation-free, non-blocking, and free of observable side
+/// effects beyond x0 and pc in the trap frame. The clock entries write the guest's 16-byte
+/// result buffer, which is safe because the buffer is pinned with a *try*-read of the mapping
+/// registry ([`HostMem::try_pin_mut`]): a trap that interrupted a `munmap` holding the write
+/// guard gets `None` and falls back to the trampoline instead of self-deadlocking. Deliberately
+/// absent: `futex` (needs the runtime lock), `umask`/`brk` (mutate shared state), `getrandom`
+/// (fills an unbounded guest buffer in the handler; startup-only, not worth the risk).
 fn inline_value_syscall(nr: u64, a: [u64; 6]) -> Option<u64> {
     let v = match nr {
         // The host's identity, which is the guest's: process-wide constants, each a raw
@@ -2831,6 +2774,44 @@ fn inline_value_syscall(nr: u64, a: [u64; 6]) -> Option<u64> {
         // A scheduling hint; `sched_yield` is async-signal-safe and touches no guest state.
         LINUX_SYS_SCHED_YIELD => {
             std::thread::yield_now();
+            0
+        }
+        // The clock reads: the host clock call is a raw async-signal-safe syscall, and the
+        // guest's 16-byte result buffer is pinned (try-read of the registry — see above), so
+        // a concurrent `munmap` cannot take the page mid-write.
+        LINUX_SYS_CLOCK_GETTIME => {
+            let Some(clock) = darwin_clock(a[0]) else {
+                return Some(errno(LINUX_EINVAL));
+            };
+            let ts = match host_clock(clock) {
+                Ok(ts) => ts,
+                Err(e) => return Some(e),
+            };
+            let bytes = timespec_bytes(&ts);
+            let mut pinned = HostMem.try_pin_mut(a[1], bytes.len())?;
+            pinned.as_mut_slice().copy_from_slice(&bytes);
+            0
+        }
+        LINUX_SYS_GETTIMEOFDAY => {
+            let (tv, tz) = (a[0], a[1]);
+            let (sec, usec) = match sys::gettimeofday_host() {
+                Ok(v) => v,
+                Err(e) => return Some(guest_errno(e)),
+            };
+            if tv != 0 {
+                // `struct timeval` is `struct timespec` with microseconds in the second word.
+                let out = timespec_bytes(&sys::Timespec {
+                    tv_sec: sec,
+                    tv_nsec: usec,
+                });
+                let mut pinned = HostMem.try_pin_mut(tv, out.len())?;
+                pinned.as_mut_slice().copy_from_slice(&out);
+            }
+            // The timezone is obsolete on Linux too, and always reported as zero.
+            if tz != 0 {
+                let mut pinned = HostMem.try_pin_mut(tz, 16)?;
+                pinned.as_mut_slice().fill(0);
+            }
             0
         }
         _ => return None,

@@ -1,0 +1,17 @@
+; Vectored and positioned IO on a host fd, on both host-mapped backends: writev and
+; pwrite64 write a pattern in pieces, readv and pread64 read it back across an iovec split
+; that differs from the write's, and a bad iovec pointer is EFAULT with nothing written.
+; On native and hvf these calls go zero-copy (the host call reads/writes the guest's
+; buffers directly, pinned), which is the behavior being pinned here; readv itself is
+; new on host-mapped backends (it used to answer ENOSYS). No timing assertions.
+;
+; REQUIRES: macos-aarch64
+
+; RUN: mkdir -p %t.d
+; RUN: cp %cold %t.d/cold-hvf
+; RUN: codesign -s - -f --entitlements %S/../hv.entitlements %t.d/cold-hvf
+; RUN: %t.d/cold-hvf run --backend hvf %fixtures/iov.elf %t.d/io.bin 2>&1 | %FileCheck %s --check-prefix=HVF
+; RUN: %coldok run --backend native %fixtures/iov.elf %t.d/io.bin 2>&1 | %FileCheck %s --check-prefix=NATIVE
+
+; HVF: {{^}}iov ok{{$}}
+; NATIVE: {{^}}iov ok{{$}}

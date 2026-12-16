@@ -70,7 +70,7 @@ FREE_EXE := sum args brk badsys badptr bss align tp \
 # `exmap` maps its own .elf file; cold's loader needs a full host page (16 KiB)
 # between the RX and RW segments, so link it with that max-page-size (the
 # default 64 KiB puts segments past the file's end).
-PAGE4K_EXE := exmap remapfill
+PAGE4K_EXE := exmap remapfill iov
 # Freestanding C fixtures that are only ever linked into something else, so they
 # are built as objects and the test does the linking.
 FREE_OBJ := main lib weak weaklib

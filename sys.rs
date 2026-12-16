@@ -167,6 +167,8 @@ extern "C" {
     fn openat(dirfd: i32, path: *const u8, flags: i32, ...) -> i32;
     fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
     fn write(fd: i32, buf: *const u8, n: usize) -> isize;
+    fn readv(fd: i32, iov: *const DarwinIovec, iovcnt: i32) -> isize;
+    fn writev(fd: i32, iov: *const DarwinIovec, iovcnt: i32) -> isize;
     fn close(fd: i32) -> i32;
     fn lseek(fd: i32, off: i64, whence: i32) -> i64;
     fn dup(fd: i32) -> i32;
@@ -930,6 +932,13 @@ pub fn read_at_path(path: &[u8], buf: &mut [u8]) -> Result<(), i32> {
     }
 }
 
+/// Darwin's `struct iovec` (`{ void *iov_base; size_t iov_len; }`), for `readv`/`writev`.
+#[repr(C)]
+struct DarwinIovec {
+    base: *mut c_void,
+    len: usize,
+}
+
 pub fn read_fd(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
     let n = unsafe { read(fd, buf.as_mut_ptr(), buf.len()) };
     if n < 0 {
@@ -940,6 +949,38 @@ pub fn read_fd(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
 
 pub fn write_fd(fd: i32, buf: &[u8]) -> Result<usize, i32> {
     let n = unsafe { write(fd, buf.as_ptr(), buf.len()) };
+    if n < 0 {
+        return Err(last_errno());
+    }
+    Ok(n as usize)
+}
+
+/// One vectored host `read`: the bytes land in each buffer in order, as Linux `readv` does.
+pub fn readv_fd(fd: i32, bufs: &mut [&mut [u8]]) -> Result<usize, i32> {
+    let iov: Vec<DarwinIovec> = bufs
+        .iter_mut()
+        .map(|b| DarwinIovec {
+            base: b.as_mut_ptr() as *mut c_void,
+            len: b.len(),
+        })
+        .collect();
+    let n = unsafe { readv(fd, iov.as_ptr(), iov.len() as i32) };
+    if n < 0 {
+        return Err(last_errno());
+    }
+    Ok(n as usize)
+}
+
+/// One vectored host `write`, as Linux `writev` does.
+pub fn writev_fd(fd: i32, bufs: &[&[u8]]) -> Result<usize, i32> {
+    let iov: Vec<DarwinIovec> = bufs
+        .iter()
+        .map(|b| DarwinIovec {
+            base: b.as_ptr() as *mut c_void,
+            len: b.len(),
+        })
+        .collect();
+    let n = unsafe { writev(fd, iov.as_ptr(), iov.len() as i32) };
     if n < 0 {
         return Err(last_errno());
     }
