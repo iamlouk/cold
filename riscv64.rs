@@ -290,8 +290,7 @@ mod tests {
         assert!(e.contains("out of bounds"), "{e}");
     }
 
-    /// `r_offset` comes from the file: a call pair at the top of the address space
-    /// must be an error, not `p + 4` wrapping back to a low offset.
+    /// `r_offset` comes from the file: a call pair at the top of the address space must be an error, not `p + 4` wrapping back to a low offset.
     #[test]
     fn a_call_at_the_top_of_the_address_space_is_an_error() {
         let e = Riscv64

@@ -91,17 +91,13 @@ struct GuestArgs {
     /// extra directory to search for libraries, before the sysroot (repeatable)
     #[arg(short = 'L', long = "library-path", value_name = "DIR")]
     library_path: Vec<PathBuf>,
-    /// how the guest's paths map onto the host's (default: passthrough); cannot be combined
-    /// with --layer — the layer stack replaces the legacy view
+    /// how the guest's paths map onto the host's (default: passthrough); cannot be combined with --layer — the layer stack replaces the legacy view
     #[arg(long, value_enum, conflicts_with = "layer")]
     fs_mode: Option<FsModeArg>,
-    /// the directory the guest is confined to; default: the sysroot; cannot be combined
-    /// with --layer
+    /// the directory the guest is confined to; default: the sysroot; cannot be combined with --layer
     #[arg(long, value_name = "DIR", conflicts_with = "layer")]
     fs_root: Option<PathBuf>,
-    /// a filesystem layer, repeatable, in stack order (first = topmost): `dir:PATH[:ro|:rw]`,
-    /// `overlay:BASE:RW`, `proc`, `9p:unix:SOCK[:ro|:rw]`, `9p:tcp:HOST:PORT[:ro|:rw]`; when
-    /// no dir:/overlay: base is given, the sysroot is appended at the bottom as dir:SYSROOT:ro
+    /// a filesystem layer, repeatable, in stack order (first = topmost): `dir:PATH[:ro|:rw]`, `overlay:BASE:RW`, `proc`, `9p:unix:SOCK[:ro|:rw]`, `9p:tcp:HOST:PORT[:ro|:rw]`; when no dir:/overlay: base is given, the sysroot is appended at the bottom as dir:SYSROOT:ro
     #[arg(long = "layer", value_name = "SPEC")]
     layer: Vec<String>,
     /// drop all host environment variables before applying --env
@@ -116,8 +112,7 @@ struct GuestArgs {
     /// seed the guest's descriptor table from these host descriptors (GUEST=HOST)
     #[arg(long = "inherit-fd", value_name = "GUEST=HOST")]
     inherit_fd: Vec<String>,
-    /// the guest's working directory; only meaningful with a confined view
-    /// (--fs-mode chroot or --layer)
+    /// the guest's working directory; only meaningful with a confined view (--fs-mode chroot or --layer)
     #[arg(long, value_name = "DIR")]
     guest_cwd: Option<PathBuf>,
     /// how much to say: 0 nothing, 1 the load report, 2 a line per trapped syscall (native backend only)
@@ -317,8 +312,7 @@ fn parse_inherit_fds(specs: &[String]) -> Result<Vec<(u64, i32)>, String> {
         .collect()
 }
 
-/// How to re-exec cold, for a guest `execve`; the flags are rebuilt from this invocation.
-// Not forwarded: --clear-env/--env/--argv0 (the execve's own argv/envp win) and --inherit-fd (the fd table is rebuilt from the exec, not the CLI).
+/// How to re-exec cold, for a guest `execve`; the flags are rebuilt from this invocation. Not forwarded: --clear-env/--env/--argv0 (the execve's own argv/envp win) and --inherit-fd (the fd table is rebuilt from the exec, not the CLI).
 fn exec_spec(opts: &LoadOpts<'_>) -> Option<ExecSpec> {
     let g = opts.guest;
     let exe = std::env::current_exe().ok()?;
@@ -458,9 +452,7 @@ fn file_range(buf: &[u8], off: u64, len: u64) -> Option<&[u8]> {
     buf.get(usize::try_from(off).ok()?..usize::try_from(end).ok()?)
 }
 
-/// The file offset of a link-time vaddr, through the `PT_LOAD` that holds it.
-/// `DT_STRTAB` and section addresses are vaddrs, not offsets; they only look like
-/// offsets because every fixture has its first `PT_LOAD` at `vaddr == offset == 0`.
+/// The file offset of a link-time vaddr, through the `PT_LOAD` that holds it. `DT_STRTAB` and section addresses are vaddrs, not offsets; they only look like offsets because every fixture has its first `PT_LOAD` at `vaddr == offset == 0`.
 fn vaddr_to_offset(phdrs: &[Phdr], vaddr: u64) -> Option<u64> {
     phdrs
         .iter()
@@ -626,9 +618,7 @@ mod tests {
     #[test]
     fn lit_suite() {
         let manifest = env!("CARGO_MANIFEST_DIR");
-        // The binary under test. `CARGO_BIN_EXE_<name>` is only set for integration
-        // tests, so derive it from this test executable's path. An explicit COLD_BIN
-        // wins; lit.cfg.py reads the same variable.
+        // The binary under test. `CARGO_BIN_EXE_<name>` is only set for integration tests, so derive it from this test executable's path. An explicit COLD_BIN wins; lit.cfg.py reads the same variable.
         let cold = std::env::var_os("COLD_BIN").unwrap_or_else(|| {
             let mut path = std::env::current_exe().expect("test executable path");
             path.pop(); // the test binary
@@ -636,8 +626,7 @@ mod tests {
             path.push("cold");
             path.into_os_string()
         });
-        // arm64 macOS runs MAP_JIT memory only in signed processes; the entitlement is embedded
-        // (__entitlements section) and also passed here because ad-hoc signing drops the section.
+        // arm64 macOS runs MAP_JIT memory only in signed processes; the entitlement is embedded (__entitlements section) and also passed here because ad-hoc signing drops the section.
         let ent = concat!(env!("OUT_DIR"), "/hv.entitlements");
         let _ = Command::new("codesign")
             .args(["-s", "-", "-f", "--entitlements", ent])

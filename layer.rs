@@ -1,6 +1,4 @@
-//! Layer-based filesystem core: [`Layer`], [`LayerStack`], the disk layer with overlay tombstones
-//! (one `.cold.meta.json` at the RW root), the `--layer SPEC` parser. Contract: Linux errno in/out,
-//! absolute normalized guest paths, and every call from a `BlockingOp`'s `perform` with no lock held.
+//! Layer-based filesystem core: [`Layer`], [`LayerStack`], the disk layer with overlay tombstones (one `.cold.meta.json` at the RW root), the `--layer SPEC` parser. Contract: Linux errno in/out, absolute normalized guest paths, and every call from a `BlockingOp`'s `perform` with no lock held.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -22,8 +20,7 @@ use crate::sys;
 /// A Linux errno, the same channel the syscall layer already uses.
 pub type LErr = u64;
 
-/// Linux-shaped stat: the common currency between layers and `write_stat`. Fields mirror the
-/// Linux `struct stat` subset cold fills today.
+/// Linux-shaped stat: the common currency between layers and `write_stat`. Fields mirror the Linux `struct stat` subset cold fills today.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerStat {
     /// Includes the S_IFMT bits (S_IFDIR etc.).
@@ -59,18 +56,15 @@ pub struct SetAttr {
     pub atime: Option<i64>,
 }
 
-/// An open file on some layer. `Box`ed because a layer may be remote (9p) or synthetic (proc)
-/// and needs its own state.
+/// An open file on some layer. `Box`ed because a layer may be remote (9p) or synthetic (proc) and needs its own state.
 pub trait FileHandle: Send + Sync {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, LErr>;
     fn write(&mut self, buf: &[u8]) -> Result<usize, LErr>;
     fn lseek(&mut self, off: i64, whence: i32) -> Result<u64, LErr>;
     fn stat(&self) -> Result<LayerStat, LErr>;
-    // close = drop
 }
 
-/// Paths are absolute, normalized, NUL-free and confined under the layer's root; all methods
-/// sync, called only from a `BlockingOp`'s `perform` with no lock held (a 9p layer allocates and blocks).
+/// Paths are absolute, normalized, NUL-free and confined under the layer's root; all methods sync, called only from a `BlockingOp`'s `perform` with no lock held (a 9p layer allocates and blocks).
 pub trait Layer: Send + Sync {
     fn name(&self) -> &'static str;
     /// Whether this layer accepts mutations at all (per-layer RO/RW config).
@@ -83,13 +77,10 @@ pub trait Layer: Send + Sync {
     // ---- directory listing ----
     fn read_dir(&self, path: &[u8]) -> Result<Vec<DirEnt>, LErr>;
 
-    // ---- open/create ----
-    /// `flags` are Linux `O_*` bits (the disk layer maps them via the shared `host_open_flags`).
+    // ---- open/create ---- `flags` are Linux `O_*` bits (the disk layer maps them via the shared `host_open_flags`).
     fn open(&self, path: &[u8], flags: u32, mode: u32) -> Result<Box<dyn FileHandle>, LErr>;
 
-    /// Whether `path` is deleted in this layer (an overlay tombstone). The stack answers ENOENT
-    /// for a tombstoned path before any lower layer can hit. Layers without tombstones (proc,
-    /// a plain RO disk layer) take the default.
+    /// Whether `path` is deleted in this layer (an overlay tombstone). The stack answers ENOENT for a tombstoned path before any lower layer can hit. Layers without tombstones (proc, a plain RO disk layer) take the default.
     fn tombstoned(&self, path: &[u8]) -> bool {
         let _ = path;
         false
@@ -144,17 +135,13 @@ pub trait Layer: Send + Sync {
     }
 }
 
-/// `flags` bits that make an `open` a mutation: a non-`O_RDONLY` access mode (O_RDONLY is 0)
-/// plus `O_CREAT`/`O_TRUNC`. Shared with the non-disk layers (proc), which refuse them.
+/// `flags` bits that make an `open` a mutation: a non-`O_RDONLY` access mode (O_RDONLY is 0) plus `O_CREAT`/`O_TRUNC`. Shared with the non-disk layers (proc), which refuse them.
 pub(crate) const MUTATING_OPEN_MASK: u64 = LINUX_O_ACCMODE | LINUX_O_CREAT | LINUX_O_TRUNC;
 
-/// Linux `O_PATH` (aarch64 `0o10000000`): a path-only descriptor. It lives here rather than
-/// with the other `O_*` constants in `runtime` because only the layer stack interprets it —
-/// the legacy view passes flags to the host, which has no `O_PATH`.
+/// Linux `O_PATH` (aarch64 `0o10000000`): a path-only descriptor. It lives here rather than with the other `O_*` constants in `runtime` because only the layer stack interprets it — the legacy view passes flags to the host, which has no `O_PATH`.
 pub(crate) const LINUX_O_PATH: u32 = 0o1000_0000;
 
-/// The handle an `O_PATH` open returns: the entry's stat and a cursor, nothing else. Linux
-/// answers EBADF for read/write on a path-only descriptor, and no file is opened behind it.
+/// The handle an `O_PATH` open returns: the entry's stat and a cursor, nothing else. Linux answers EBADF for read/write on a path-only descriptor, and no file is opened behind it.
 pub(crate) struct PathHandle {
     st: LayerStat,
     pos: u64,
@@ -164,6 +151,16 @@ impl PathHandle {
     pub(crate) fn new(st: LayerStat) -> PathHandle {
         PathHandle { st, pos: 0 }
     }
+}
+
+/// The shared `O_PATH` arm of a layer's `open`: `O_DIRECTORY` checked against the stat, then the path-only handle.
+pub(crate) fn o_path_handle(st: LayerStat, flags: u32) -> Result<Box<dyn FileHandle>, LErr> {
+    if flags & LINUX_O_DIRECTORY as u32 != 0
+        && st.mode & u32::from(sys::S_IFMT) != u32::from(sys::S_IFDIR)
+    {
+        return Err(LINUX_ENOTDIR);
+    }
+    Ok(Box::new(PathHandle::new(st)))
 }
 
 impl FileHandle for PathHandle {
@@ -202,13 +199,10 @@ fn child_path(dir: &[u8], name: &[u8]) -> Vec<u8> {
     p
 }
 
-/// A stack of layers, index 0 = top: the first layer whose `stat` succeeds provides the entry,
-/// and every mutation is routed to the first layer with `writable() == true`.
+/// A stack of layers, index 0 = top: the first layer whose `stat` succeeds provides the entry, and every mutation is routed to the first layer with `writable() == true`.
 pub struct LayerStack {
     layers: Vec<Box<dyn Layer>>,
-    /// The guest's working directory as a normalized absolute guest path (`/` at the root).
-    /// Only the syscall layer's view uses it — a `cold-9p` server never sets it — but the
-    /// walk needs a cwd for relative paths, so it lives here.
+    /// The guest's working directory as a normalized absolute guest path (`/` at the root). Only the syscall layer's view uses it — a `cold-9p` server never sets it — but the walk needs a cwd for relative paths, so it lives here.
     cwd: Vec<u8>,
 }
 
@@ -279,8 +273,7 @@ impl LayerStack {
         self.cwd = path.to_vec();
     }
 
-    /// Normalize + symlink-resolve a guest path (`..` clamped at the root, links can never escape
-    /// the stack); allocates nothing but may hit a remote layer — only call from a `BlockingOp`.
+    /// Normalize + symlink-resolve a guest path (`..` clamped at the root, links can never escape the stack); allocates nothing but may hit a remote layer — only call from a `BlockingOp`.
     pub fn resolve(
         &self,
         path: &[u8],
@@ -324,15 +317,13 @@ impl LayerStack {
         Err(LINUX_ENOENT)
     }
 
-    /// Union of every layer's entries, tombstones hidden, topmost layer wins; sorted so listings
-    /// are deterministic. Used by getdents64 and the 9p server's `Treaddir`.
+    /// Union of every layer's entries, tombstones hidden, topmost layer wins; sorted so listings are deterministic. Used by getdents64 and the 9p server's `Treaddir`.
     pub fn read_dir(&self, path: &[u8]) -> Result<Vec<DirEnt>, LErr> {
         let mut merged = BTreeMap::new();
         let mut found = false;
         for (i, layer) in self.layers.iter().enumerate() {
             if layer.tombstoned(path) {
-                // A tombstone deletes the directory from every layer below it; above the
-                // first layer that has it, it is inert (the hit shadows it).
+                // A tombstone deletes the directory from every layer below it; above the first layer that has it, it is inert (the hit shadows it).
                 if !found {
                     return Err(LINUX_ENOENT);
                 }
@@ -362,17 +353,11 @@ impl LayerStack {
         Ok(merged.into_values().collect())
     }
 
-    /// `O_PATH` is path-only and comes first (Linux ignores other flags with it); read-only opens
-    /// follow first-hit, mutating opens go to the first writable layer with copy-up.
+    /// `O_PATH` is path-only and comes first (Linux ignores other flags with it); read-only opens follow first-hit, mutating opens go to the first writable layer with copy-up.
     pub fn open(&self, path: &[u8], flags: u32, mode: u32) -> Result<Box<dyn FileHandle>, LErr> {
         if flags & LINUX_O_PATH != 0 {
             let st = self.stat(path, flags & LINUX_O_NOFOLLOW as u32 == 0)?;
-            if flags & LINUX_O_DIRECTORY as u32 != 0
-                && st.mode & sys::S_IFMT as u32 != sys::S_IFDIR as u32
-            {
-                return Err(LINUX_ENOTDIR);
-            }
-            return Ok(Box::new(PathHandle::new(st)));
+            return o_path_handle(st, flags);
         }
         if u64::from(flags) & MUTATING_OPEN_MASK != 0 {
             let w = self.first_writable().ok_or(LINUX_EROFS)?;
@@ -400,8 +385,7 @@ impl LayerStack {
         let w = self.first_writable().ok_or(LINUX_EROFS)?;
         match w.rename(old, new) {
             Ok(()) => Ok(()),
-            // The source may live only in a lower layer: copy it up as `new`, then delete
-            // (tombstone) `old`. Copy first, so a failure cannot lose the data.
+            // The source may live only in a lower layer: copy it up as `new`, then delete (tombstone) `old`. Copy first, so a failure cannot lose the data.
             Err(LINUX_ENOENT) => {
                 let st = self.stat(old, false)?;
                 self.copy_entry(old, new, &st, w)?;
@@ -419,8 +403,7 @@ impl LayerStack {
         let w = self.first_writable().ok_or(LINUX_EROFS)?;
         match w.link(old, new) {
             Ok(()) => Ok(()),
-            // A hard link across layers is a copy (the two files then diverge, as a
-            // cross-device link would not — noted in the design's edge cases).
+            // A hard link across layers is a copy (the two files then diverge, as a cross-device link would not — noted in the design's edge cases).
             Err(LINUX_ENOENT) => {
                 let st = self.stat(old, false)?;
                 self.copy_entry(old, new, &st, w)
@@ -467,8 +450,7 @@ impl LayerStack {
         Err(LINUX_ENOENT)
     }
 
-    /// xattr mutations land in the first writable layer, copying the file up first when it
-    /// exists only in a lower layer (as overlayfs does).
+    /// xattr mutations land in the first writable layer, copying the file up first when it exists only in a lower layer (as overlayfs does).
     pub fn setxattr(
         &self,
         path: &[u8],
@@ -539,9 +521,7 @@ impl LayerStack {
         w.open(path, flags, mode)
     }
 
-    /// Copy one entry (a regular file, or a symlink recreated as a link) from wherever the
-    /// stack finds it (`src`) to `dst` in the writable layer `w`. A directory tree is not a
-    /// cheap copy: `EXDEV`, the honest cross-device answer.
+    /// Copy one entry (a regular file, or a symlink recreated as a link) from wherever the stack finds it (`src`) to `dst` in the writable layer `w`. A directory tree is not a cheap copy: `EXDEV`, the honest cross-device answer.
     fn copy_entry(
         &self,
         src: &[u8],
@@ -561,9 +541,7 @@ impl LayerStack {
         self.copy_file(src, dst, st, w)
     }
 
-    /// Copy the regular file `src` to `dst` in the writable layer `w`, preserving `st`'s
-    /// permission bits (the create mode is umask-masked on the host, so `set_attr` applies
-    /// the real one after the copy).
+    /// Copy the regular file `src` to `dst` in the writable layer `w`, preserving `st`'s permission bits (the create mode is umask-masked on the host, so `set_attr` applies the real one after the copy).
     fn copy_file(&self, src: &[u8], dst: &[u8], st: &LayerStat, w: &dyn Layer) -> Result<(), LErr> {
         self.ensure_parents(w, dst)?;
         let mut src_h = self.open(src, LINUX_O_RDONLY as u32, 0)?;
@@ -598,9 +576,7 @@ impl LayerStack {
         )
     }
 
-    /// Create `path`'s parent directories in the writable layer `w`, when the parent exists
-    /// somewhere below (overlay semantics: a base-only directory is copied up on the first
-    /// write into it). `Err(LINUX_ENOENT)` when the parent exists nowhere.
+    /// Create `path`'s parent directories in the writable layer `w`, when the parent exists somewhere below (overlay semantics: a base-only directory is copied up on the first write into it). `Err(LINUX_ENOENT)` when the parent exists nowhere.
     fn ensure_parents(&self, w: &dyn Layer, path: &[u8]) -> Result<(), LErr> {
         let Some(slash) = path.iter().rposition(|&b| b == b'/') else {
             return Ok(());
@@ -612,8 +588,7 @@ impl LayerStack {
         if self.stat(parent, true).is_err() {
             return Err(LINUX_ENOENT);
         }
-        // `mkdir` each ancestor in the upper, ignoring EEXIST; a tombstoned ancestor means the
-        // stack view considers the whole subtree deleted, so stop there.
+        // `mkdir` each ancestor in the upper, ignoring EEXIST; a tombstoned ancestor means the stack view considers the whole subtree deleted, so stop there.
         let mut at = 1usize;
         let mut end = 1usize;
         while let Some(comp) = next_component(parent, &mut at) {
@@ -636,8 +611,7 @@ pub(crate) const MODE_PERMS: u32 = 0o7777;
 /// Mode used for directories created by copy-up (`ensure_parents`).
 const DIR_MODE: u32 = 0o755;
 
-/// A stack is itself a layer, so `cold-9p` can serve a whole stack (overlay included) through
-/// the same [`Layer`] interface: every method is the stack's inherent first-hit/routing rule.
+/// A stack is itself a layer, so `cold-9p` can serve a whole stack (overlay included) through the same [`Layer`] interface: every method is the stack's inherent first-hit/routing rule.
 impl Layer for LayerStack {
     fn name(&self) -> &'static str {
         "stack"
@@ -708,8 +682,7 @@ impl Layer for LayerStack {
     }
 }
 
-/// A host directory served as a layer, re-rooted under `base`. When `writable`, it is an
-/// overlay upper: mutations land here and deletions become tombstones in `.cold.meta.json`.
+/// A host directory served as a layer, re-rooted under `base`. When `writable`, it is an overlay upper: mutations land here and deletions become tombstones in `.cold.meta.json`.
 pub struct DiskLayer {
     /// Canonical host base, no trailing slash (except `/` itself).
     base: Vec<u8>,
@@ -718,16 +691,14 @@ pub struct DiskLayer {
     tombstones: Mutex<BTreeSet<Vec<u8>>>,
 }
 
-/// Buffer for a re-rooted host path: the canonical base plus a guest path (at most
-/// `GUEST_PATH_MAX`), plus a slash and the NUL.
+/// Buffer for a re-rooted host path: the canonical base plus a guest path (at most `GUEST_PATH_MAX`), plus a slash and the NUL.
 const HOST_PATH_BUF: usize = 2 * GUEST_PATH_MAX + 2;
 
 /// uid/gid value that leaves that id unchanged in `fchownat` (POSIX `-1`).
 const ID_UNCHANGED: u32 = u32::MAX;
 
 impl DiskLayer {
-    /// Open the host directory `base` as a layer. A missing or non-directory root, or a corrupt
-    /// `.cold.meta.json` on a writable layer, is a loud error.
+    /// Open the host directory `base` as a layer. A missing or non-directory root, or a corrupt `.cold.meta.json` on a writable layer, is a loud error.
     pub fn new(base: &[u8], writable: bool) -> Result<DiskLayer, String> {
         let base = canonical(base);
         if !PathBuf::from(OsStr::from_bytes(&base)).is_dir() {
@@ -756,9 +727,7 @@ impl DiskLayer {
         }
     }
 
-    /// Re-root a normalized guest path under the base, one component at a time, with `..`
-    /// clamped at the base — the same confinement `FsRoot::walk` applies. Writes the
-    /// NUL-terminated host path into `out` and returns the index of the NUL.
+    /// Re-root a normalized guest path under the base, one component at a time, with `..` clamped at the base — the same confinement `FsRoot::walk` applies. Writes the NUL-terminated host path into `out` and returns the index of the NUL.
     fn host_path(&self, guest: &[u8], out: &mut [u8]) -> Result<usize, LErr> {
         let base_len = self.base.len();
         if base_len + 1 > out.len() {
@@ -882,12 +851,7 @@ impl Layer for DiskLayer {
         if flags & LINUX_O_PATH != 0 {
             // A bare-served disk layer (the 9p server's tests) sees O_PATH directly.
             let st = self.stat(path, flags & LINUX_O_NOFOLLOW as u32 == 0)?;
-            if flags & LINUX_O_DIRECTORY as u32 != 0
-                && st.mode & sys::S_IFMT as u32 != sys::S_IFDIR as u32
-            {
-                return Err(LINUX_ENOTDIR);
-            }
-            return Ok(Box::new(PathHandle::new(st)));
+            return o_path_handle(st, flags);
         }
         if u64::from(flags) & MUTATING_OPEN_MASK != 0 {
             self.require_writable()?;
@@ -1079,8 +1043,7 @@ impl Drop for DiskHandle {
     }
 }
 
-/// Darwin's `struct stat` to the layer's Linux-shaped one. The S_IFMT/S_IF* values are the same
-/// on both systems, so `st_mode` passes through with its type bits.
+/// Darwin's `struct stat` to the layer's Linux-shaped one. The S_IFMT/S_IF* values are the same on both systems, so `st_mode` passes through with its type bits.
 fn layer_stat(st: &sys::DarwinStat) -> LayerStat {
     LayerStat {
         mode: u32::from(st.st_mode),
@@ -1096,15 +1059,12 @@ fn layer_stat(st: &sys::DarwinStat) -> LayerStat {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Overlay tombstones: `.cold.meta.json` at the RW layer's root.
-// ---------------------------------------------------------------------------
+// --------------------------------------------------------------------------- Overlay tombstones: `.cold.meta.json` at the RW layer's root. ---------------------------------------------------------------------------
 
 /// The tombstone file at an RW layer's root, and its atomic-write temp name.
 const META_FILE: &[u8] = b".cold.meta.json";
 const META_TMP_FILE: &[u8] = b".cold.meta.json.tmp";
-/// The JSON object's keys and the only format version this parser accepts. Future formats add
-/// fields under a new `version`; refusing them loudly is what makes the field meaningful.
+/// The JSON object's keys and the only format version this parser accepts. Future formats add fields under a new `version`; refusing them loudly is what makes the field meaningful.
 const META_KEY_VERSION: &[u8] = b"version";
 const META_KEY_TOMBSTONES: &[u8] = b"tombstones";
 const META_VERSION: u64 = 1;
@@ -1115,8 +1075,7 @@ fn meta_path(base: &[u8], name: &[u8]) -> PathBuf {
     PathBuf::from(OsStr::from_bytes(base)).join(OsStr::from_bytes(name))
 }
 
-/// Load the tombstone set of the RW layer rooted at `base`. Missing file = empty set; a corrupt
-/// file is a loud error, never silently ignored.
+/// Load the tombstone set of the RW layer rooted at `base`. Missing file = empty set; a corrupt file is a loud error, never silently ignored.
 fn load_tombstones(base: &[u8]) -> Result<BTreeSet<Vec<u8>>, String> {
     let path = meta_path(base, META_FILE);
     let bytes = match std::fs::read(&path) {
@@ -1160,8 +1119,7 @@ fn meta_to_json(set: &BTreeSet<Vec<u8>>) -> Vec<u8> {
     out
 }
 
-/// Append `s` as a JSON string. Bytes >= 0x20 pass through raw (UTF-8 is valid in JSON strings);
-/// `"`, `\` and the C0 controls are escaped.
+/// Append `s` as a JSON string. Bytes >= 0x20 pass through raw (UTF-8 is valid in JSON strings); `"`, `\` and the C0 controls are escaped.
 fn json_escape(out: &mut Vec<u8>, s: &[u8]) {
     out.push(b'"');
     for &b in s {
@@ -1184,8 +1142,7 @@ fn json_escape(out: &mut Vec<u8>, s: &[u8]) {
     out.push(b'"');
 }
 
-/// Parse exactly the shape `meta_to_json` writes. Anything else — wrong version, unknown field,
-/// trailing bytes, bad escape — is an error.
+/// Parse exactly the shape `meta_to_json` writes. Anything else — wrong version, unknown field, trailing bytes, bad escape — is an error.
 fn meta_from_json(bytes: &[u8]) -> Result<BTreeSet<Vec<u8>>, String> {
     let mut r = JsonReader::new(bytes);
     r.skip_ws();
@@ -1365,9 +1322,7 @@ impl<'a> JsonReader<'a> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The `--layer SPEC` parser.
-// ---------------------------------------------------------------------------
+// --------------------------------------------------------------------------- The `--layer SPEC` parser. ---------------------------------------------------------------------------
 
 /// One `--layer SPEC`, parsed by [`parse_layer_spec`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1398,8 +1353,7 @@ const SUFFIX_RW: &str = ":rw";
 const SPEC_USAGE: &str = "expected `proc` | `dir:PATH[:ro|:rw]` | `overlay:BASE:RW` | \
     `9p:unix:SOCK[:ro|:rw]` | `9p:tcp:HOST:PORT[:ro|:rw]`";
 
-/// Parse one `--layer` spec. A path may contain `:`; only a *trailing* `:ro`/`:rw` is an access
-/// suffix.
+/// Parse one `--layer` spec. A path may contain `:`; only a *trailing* `:ro`/`:rw` is an access suffix.
 pub fn parse_layer_spec(spec: &str) -> Result<LayerSpec, String> {
     if spec == SCHEME_PROC {
         return Ok(LayerSpec::Proc);
@@ -1829,8 +1783,7 @@ mod tests {
             std::fs::Permissions::from_mode(0o640),
         )
         .expect("chmod");
-        // O_RDWR (no O_CREAT/O_TRUNC) on a base-only file: the file is copied up, the base is
-        // untouched, and the copy keeps the base's mode.
+        // O_RDWR (no O_CREAT/O_TRUNC) on a base-only file: the file is copied up, the base is untouched, and the copy keeps the base's mode.
         {
             let mut h = ov
                 .stack
@@ -1854,15 +1807,13 @@ mod tests {
             0o640,
             "mode preserved through the copy-up"
         );
-        // A read-only open still hits the base (no copy): the upper shadows only after the
-        // copy-up, which is exactly overlay semantics.
+        // A read-only open still hits the base (no copy): the upper shadows only after the copy-up, which is exactly overlay semantics.
     }
 
     #[test]
     fn o_creat_on_a_base_only_file_copies_up_instead_of_shadowing_empty() {
         let ov = Overlay::new("creat-copyup");
-        // O_CREAT on a base-only file must copy the content up, not create an empty upper
-        // file that shadows the base.
+        // O_CREAT on a base-only file must copy the content up, not create an empty upper file that shadows the base.
         let mut h = ov
             .stack
             .open(b"/note", (LINUX_O_CREAT | LINUX_O_RDWR) as u32, 0o644)
@@ -1930,8 +1881,7 @@ mod tests {
             ov.stack.stat(b"/etc/orig", true).is_ok(),
             "the link source survives"
         );
-        // Renaming a path that exists nowhere is still ENOENT, and a base-only directory is
-        // not a cheap copy (EXDEV), not a propagated host error.
+        // Renaming a path that exists nowhere is still ENOENT, and a base-only directory is not a cheap copy (EXDEV), not a propagated host error.
         std::fs::create_dir_all(ov.base.join("only")).expect("base/only");
         assert_eq!(ov.stack.rename(b"/etc/nope", b"/etc/x"), Err(LINUX_ENOENT));
         assert_eq!(ov.stack.rename(b"/only", b"/only2"), Err(LINUX_EXDEV));
@@ -1985,8 +1935,7 @@ mod tests {
         let n = ov.stack.readlink(b"/link", &mut buf).expect("readlink");
         assert_eq!(&buf[..n], b"etc/motd");
 
-        // read_dir of /etc is the merged view: the upper's entries plus the base's, sorted
-        // by name, the upper winning per name. The base's motd shows through the empty upper.
+        // read_dir of /etc is the merged view: the upper's entries plus the base's, sorted by name, the upper winning per name. The base's motd shows through the empty upper.
         std::fs::write(ov.base.join("etc/zzbase"), b"").expect("zzbase");
         let ents = ov.stack.read_dir(b"/etc").unwrap();
         let names: Vec<&[u8]> = ents.iter().map(|e| &e.name[..]).collect();
@@ -2045,8 +1994,7 @@ mod tests {
         );
         let st = ov.stack.stat(b"/etc/motd", true).unwrap();
         assert_eq!(st.size, 6, "the upper's motd shadows the base's");
-        // A directory that exists only in the base merges nothing from a layer that
-        // lacks it — and one that exists nowhere is ENOENT.
+        // A directory that exists only in the base merges nothing from a layer that lacks it — and one that exists nowhere is ENOENT.
         std::fs::create_dir_all(ov.base.join("baseonly")).unwrap();
         let ents = ov.stack.read_dir(b"/baseonly").unwrap();
         assert!(
@@ -2066,8 +2014,7 @@ mod tests {
     #[test]
     fn o_path_opens_a_path_only_descriptor() {
         let ov = Overlay::new("opath");
-        // stat/lseek work, read/write are EBADF, and no copy-up happens: the base file is
-        // untouched and nothing lands in the upper.
+        // stat/lseek work, read/write are EBADF, and no copy-up happens: the base file is untouched and nothing lands in the upper.
         let mut h = ov
             .stack
             .open(b"/etc/motd", LINUX_O_PATH, 0)

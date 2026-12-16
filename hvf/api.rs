@@ -87,14 +87,11 @@ pub fn exception_class(syndrome: u64) -> u64 {
     syndrome >> 26
 }
 
-/// `EC` for an `svc` executed at AArch64 from EL0: the guest's syscall. The EL1 vector
-/// entry turns every EL0 exception into an `hvc` exit, so the exit record's syndrome is
-/// always `EC_HVC64`; the real class stays in `ESR_EL1` and cold reads it from there.
+/// `EC` for an `svc` executed at AArch64 from EL0: the guest's syscall. The EL1 vector entry turns every EL0 exception into an `hvc` exit, so the exit record's syndrome is always `EC_HVC64`; the real class stays in `ESR_EL1` and cold reads it from there.
 pub const EC_SVC64: u64 = 0x15;
 /// `EC` for an `hvc` executed at AArch64: how every guest exception reaches cold.
 pub const EC_HVC64: u64 = 0x16;
-/// `EC` for a `brk` executed at AArch64 from EL0: the loader's call stubs (`dlfcn` hook,
-/// a patched `svc`). The immediate is in the low 16 bits of the syndrome.
+/// `EC` for a `brk` executed at AArch64 from EL0: the loader's call stubs (`dlfcn` hook, a patched `svc`). The immediate is in the low 16 bits of the syndrome.
 pub const EC_BRK_LOWER: u64 = 0x3c;
 /// `EC` for a data abort taken from a lower exception level: a guest page fault.
 pub const EC_DATA_ABORT_LOWER: u64 = 0x24;
@@ -125,9 +122,7 @@ pub fn vm_allocate(len: usize) -> HvResult<*mut u8> {
     Ok(p as *mut u8)
 }
 
-/// Map `len` host pages at `ipa` into the VM.
-/// # Safety
-/// `host` must be `len` bytes from [`vm_allocate`] (or a page-aligned sub-range), not already mapped at `ipa`.
+/// Map `len` host pages at `ipa` into the VM. # Safety `host` must be `len` bytes from [`vm_allocate`] (or a page-aligned sub-range), not already mapped at `ipa`.
 pub unsafe fn vm_map(host: *mut u8, ipa: u64, len: usize, flags: hv_memory_flags_t) -> HvResult {
     unsafe { check(hv_vm_map(host as *mut std::ffi::c_void, ipa, len, flags)) }
 }

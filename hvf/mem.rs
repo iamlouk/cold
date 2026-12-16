@@ -8,8 +8,7 @@ use crate::runtime::LINUX_ENOMEM;
 use crate::sys;
 use std::sync::RwLock;
 
-/// Where the first `alloc` lands. Above the loader's own mappings and well inside the
-/// 48-bit guest physical range.
+/// Where the first `alloc` lands. Above the loader's own mappings and well inside the 48-bit guest physical range.
 pub const IPA_BASE: u64 = 0x1_0000_0000;
 /// How much of the guest address space the stage-1 identity map covers.
 pub const IDENTITY_WINDOW: u64 = 16 << 30;
@@ -23,8 +22,7 @@ struct Region {
     host: *mut u8,
     len: u64,
     prot: u64,
-    /// True when `host` is a host `mmap` of a file (MAP_SHARED), not `hv_vm_allocate`
-    /// memory: freeing it is `munmap`, not `hv_vm_deallocate`.
+    /// True when `host` is a host `mmap` of a file (MAP_SHARED), not `hv_vm_allocate` memory: freeing it is `munmap`, not `hv_vm_deallocate`.
     file_backed: bool,
 }
 
@@ -32,10 +30,7 @@ struct Region {
 pub struct HvfMem {
     regions: Vec<Region>,
     next_ipa: u64,
-    /// Guest-granular ([`MemMap::guest_page_size`], 4 KiB, unrounded) record of what the guest
-    /// has mapped, like the native backend's mapping registry. A MAP_FIXED request over a
-    /// partially covered backing page must consult this, not the backing-page regions: a hole
-    /// inside a backing page counts as unmapped.
+    /// Guest-granular ([`MemMap::guest_page_size`], 4 KiB, unrounded) record of what the guest has mapped, like the native backend's mapping registry. A MAP_FIXED request over a partially covered backing page must consult this, not the backing-page regions: a hole inside a backing page counts as unmapped.
     maps: Vec<(u64, u64)>,
     /// Whether a VM exists, so a new region has to be mapped as it is created.
     live: bool,
@@ -93,8 +88,7 @@ impl HvfMem {
         self.maps = kept;
     }
 
-    /// Advance the bump pointer by `len` host pages and return the old `next_ipa`,
-    /// refusing a wrap or a range past the stage-1 identity map.
+    /// Advance the bump pointer by `len` host pages and return the old `next_ipa`, refusing a wrap or a range past the stage-1 identity map.
     fn bump(&mut self, len: u64) -> Result<u64, String> {
         let ipa = self.next_ipa;
         let Some(end) = ipa.checked_add(len) else {
@@ -140,8 +134,7 @@ impl HvfMem {
             file_backed: false,
         });
         self.regions.sort_unstable_by_key(|r| r.ipa);
-        // A fixed-address carve (brk heap, loaded image) must not be handed out again
-        // by the next anonymous `map_guest`.
+        // A fixed-address carve (brk heap, loaded image) must not be handed out again by the next anonymous `map_guest`.
         if end > self.next_ipa {
             self.next_ipa = end;
         }
@@ -204,8 +197,7 @@ impl HvfMem {
         self.live
     }
 
-    /// Whether the guest's mapping record covers any of `start..end`. An empty range is
-    /// never covered, even at a point inside a larger recorded mapping.
+    /// Whether the guest's mapping record covers any of `start..end`. An empty range is never covered, even at a point inside a larger recorded mapping.
     fn any_mapped(&self, start: u64, end: u64) -> bool {
         if start >= end {
             return false;
@@ -220,8 +212,7 @@ impl HvfMem {
             .iter()
             .find(|r| r.ipa == ipa)
             .expect("publishing a region that was never carved");
-        // SAFETY: `region.host` is the `hv_vm_allocate` allocation this region owns, and
-        // the IPA was unmapped before the carve (or the VM was just created).
+        // SAFETY: `region.host` is the `hv_vm_allocate` allocation this region owns, and the IPA was unmapped before the carve (or the VM was just created).
         unsafe { vm_map(region.host, ipa, len as usize, memory_flags(prot)) }
             .map_err(|e| format!("hv_vm_map({ipa:#x}, {len:#x}) failed: {e}"))
     }
@@ -230,8 +221,7 @@ impl HvfMem {
     pub fn publish_all(&mut self) -> Result<(), String> {
         self.live = true;
         for r in &self.regions {
-            // SAFETY: each region owns its allocation; the VM was just created, so no
-            // IPA is mapped yet.
+            // SAFETY: each region owns its allocation; the VM was just created, so no IPA is mapped yet.
             unsafe { vm_map(r.host, r.ipa, r.len as usize, memory_flags(r.prot)) }
                 .map_err(|e| format!("hv_vm_map({:#x}, {:#x}) failed: {e}", r.ipa, r.len))?;
         }
@@ -266,16 +256,14 @@ impl HvfMem {
         Some((first_host, addr - first_ipa))
     }
 
-    /// The region fully containing host page `p..p+len`, if any. Regions are always
-    /// host-page aligned, so a page is either wholly inside one region or wholly outside.
+    /// The region fully containing host page `p..p+len`, if any. Regions are always host-page aligned, so a page is either wholly inside one region or wholly outside.
     fn region_at(&self, p: u64, len: u64) -> Option<usize> {
         self.regions
             .iter()
             .position(|r| p >= r.ipa && p + len <= r.ipa + r.len)
     }
 
-    /// Split any region crossing `boundary` into two, keeping both halves' host pointers
-    /// inside the same allocation, so `locate` can still span them.
+    /// Split any region crossing `boundary` into two, keeping both halves' host pointers inside the same allocation, so `locate` can still span them.
     fn split_region_at(&mut self, boundary: u64) {
         let mut out = Vec::with_capacity(self.regions.len() + 1);
         for r in std::mem::take(&mut self.regions) {
@@ -303,8 +291,7 @@ impl HvfMem {
         self.regions = out;
     }
 
-    /// Give host page `p..p+len` a new prot in the table, splitting the region it lies in
-    /// at the page boundaries. The host pages stay mapped and keep their contents.
+    /// Give host page `p..p+len` a new prot in the table, splitting the region it lies in at the page boundaries. The host pages stay mapped and keep their contents.
     fn set_page_prot(&mut self, p: u64, len: u64, prot: u64) {
         self.split_region_at(p);
         self.split_region_at(p + len);
@@ -313,8 +300,7 @@ impl HvfMem {
         }
     }
 
-    /// Zero host page `p` of the region at `p`: a re-mapped page must not leak the previous
-    /// mapping's contents, since Linux hands out zeroed pages.
+    /// Zero host page `p` of the region at `p`: a re-mapped page must not leak the previous mapping's contents, since Linux hands out zeroed pages.
     fn zero_page(&mut self, p: u64) {
         let Some((host, len)) = self
             .regions
@@ -336,9 +322,7 @@ impl HvfMem {
         }
         let guard = HVF_PIN.read().unwrap_or_else(|e| e.into_inner());
         let (host, off) = self.locate(addr, len as u64)?;
-        // SAFETY: the pin's read guard stops any `munmap`/re-map (which take the write guard)
-        // from freeing or reusing these host pages for as long as the pin lives, and `locate`
-        // proved the range is inside a region we allocated.
+        // SAFETY: the pin's read guard stops any `munmap`/re-map (which take the write guard) from freeing or reusing these host pages for as long as the pin lives, and `locate` proved the range is inside a region we allocated.
         Some(unsafe {
             Pinned::new(
                 host.add(off as usize),
@@ -359,9 +343,7 @@ impl HvfMem {
             let drop_start = r.ipa.max(start);
             let drop_end = (r.ipa + r.len).min(end);
             if drop_start < drop_end {
-                // SAFETY: the dropped span is inside this region's allocation and
-                // host-page-aligned, so it can be freed on its own — `munmap` for a
-                // file-backed region, `hv_vm_deallocate` for an allocated one.
+                // SAFETY: the dropped span is inside this region's allocation and host-page-aligned, so it can be freed on its own — `munmap` for a file-backed region, `hv_vm_deallocate` for an allocated one.
                 let host = unsafe { r.host.add((drop_start - r.ipa) as usize) };
                 if r.file_backed {
                     let _ = sys::munmap_range(host as u64, (drop_end - drop_start) as usize);
@@ -482,16 +464,13 @@ impl MemMap for HvfMem {
         let len = round_up(raw_len, self.backing_page_size());
         let ipa = self.bump(len)?;
         self.carve(ipa, len, PROT_READ | PROT_WRITE)?;
-        // Recorded at guest granularity, like the native registry, and only once the
-        // carve succeeded so a failed alloc leaves no phantom mapping behind.
+        // Recorded at guest granularity, like the native registry, and only once the carve succeeded so a failed alloc leaves no phantom mapping behind.
         self.register_guest_range(ipa, ipa + raw_len);
         Ok(ipa)
     }
 
     fn alloc_code(&mut self, len: usize) -> Result<u64, String> {
-        // No W^X dance: stage-2 permissions are cold's to set, so code is just memory —
-        // but it still counts as cold-managed code memory for `is_code`, which is what
-        // lets a guest re-map/mprotect a segment of it executable later.
+        // No W^X dance: stage-2 permissions are cold's to set, so code is just memory — but it still counts as cold-managed code memory for `is_code`, which is what lets a guest re-map/mprotect a segment of it executable later.
         let ipa = self.alloc(len)?;
         crate::mem::register_code(ipa, len as u64)?;
         Ok(ipa)
@@ -522,17 +501,14 @@ impl MemMap for HvfMem {
     fn map_guest(&mut self, addr: u64, len: usize, prot: u64, flags: u64) -> Result<u64, String> {
         // May punch (and so free) host pages: exclude pinned zero-copy IO for the duration.
         let _pin = HVF_PIN.write().unwrap_or_else(|e| e.into_inner());
-        // The request end before rounding: a MAP_FIXED request that covers only part of a
-        // host page must leave that page alone, like the native `map_fixed` does.
-        // Checked: both come from the guest, and a wrap must be an error, not a panic.
+        // The request end before rounding: a MAP_FIXED request that covers only part of a host page must leave that page alone, like the native `map_fixed` does. Checked: both come from the guest, and a wrap must be an error, not a panic.
         let Some(req_end) = addr.checked_add(len as u64) else {
             return Err(format!("mmap({addr:#x}, {len:#x}) wraps"));
         };
         let raw_len = len as u64;
         let len = round_up(raw_len, self.backing_page_size());
         let ipa = if flags & MAP_FIXED != 0 {
-            // Linux aligns MAP_FIXED at the guest's 4 KiB page, not the backing page's:
-            // the loop below remaps per backing page and skips partial ones.
+            // Linux aligns MAP_FIXED at the guest's 4 KiB page, not the backing page's: the loop below remaps per backing page and skips partial ones.
             if !addr.is_multiple_of(self.guest_page_size()) {
                 return Err(format!("MAP_FIXED at {addr:#x} is not page-aligned"));
             }
@@ -544,20 +520,14 @@ impl MemMap for HvfMem {
                     backing_page_cover(p, page, addr, req_end, |a, b| self.any_mapped(a, b));
                 if covered.0 < covered.1 {
                     if shared {
-                        // Like the native `map_fixed`: remapping a partially covered backing
-                        // page would take away the parts the request does not name, so it is
-                        // left alone — except that the covered sub-range belongs to the NEW
-                        // mapping now: anonymous pages are zeroed (Linux semantics), so it
-                        // must not keep old content — e.g. musl's anon `MAP_FIXED` over a
-                        // file-filled `.bss`-tail page past `p_filesz`.
+                        // Like the native `map_fixed`: remapping a partially covered backing page would take away the parts the request does not name, so it is left alone — except that the covered sub-range belongs to the NEW mapping now: anonymous pages are zeroed (Linux semantics), so it must not keep old content — e.g. musl's anon `MAP_FIXED` over a file-filled `.bss`-tail page past `p_filesz`.
                         if flags & crate::mem::MAP_ANONYMOUS != 0 {
                             if let Some(ri) = self.region_at(p, page) {
                                 let r = &self.regions[ri];
                                 // Offsets are into the region's allocation, not the page.
                                 let start = covered.0 - r.ipa;
                                 let end = covered.1 - r.ipa;
-                                // SAFETY: the region owns the allocation and the range
-                                // is inside the page it covers.
+                                // SAFETY: the region owns the allocation and the range is inside the page it covers.
                                 unsafe {
                                     std::slice::from_raw_parts_mut(
                                         r.host.add(start as usize),
@@ -595,8 +565,7 @@ impl MemMap for HvfMem {
         } else {
             self.bump(len)?
         };
-        // `MAP_SHARED` and `MAP_PRIVATE` differ only for file-backed mappings, and cold
-        // fills those in itself, so both are anonymous here.
+        // `MAP_SHARED` and `MAP_PRIVATE` differ only for file-backed mappings, and cold fills those in itself, so both are anonymous here.
         self.carve(ipa, len, prot)?;
         self.register_guest_range(ipa, ipa + raw_len);
         Ok(ipa)
@@ -610,9 +579,7 @@ impl MemMap for HvfMem {
         };
         self.unregister_guest_range(addr, end);
         crate::mem::unregister_code(addr, end);
-        // Only backing pages the request fully covers are taken back, as on the native
-        // backend: a partially covered one may hold a neighbouring guest mapping, and
-        // punching the whole backing page would destroy it (and make `locate` deny it).
+        // Only backing pages the request fully covers are taken back, as on the native backend: a partially covered one may hold a neighbouring guest mapping, and punching the whole backing page would destroy it (and make `locate` deny it).
         let page = self.backing_page_size();
         let (start, stop) = self.backing_page_range(addr, len as u64);
         let mut p = start;
@@ -620,8 +587,7 @@ impl MemMap for HvfMem {
             let (_, shared) = backing_page_cover(p, page, addr, end, |a, b| self.any_mapped(a, b));
             if !shared {
                 if self.live {
-                    // Like the native `munmap` of a hole: not an error, so the host
-                    // failure is ignored; the region table is updated either way.
+                    // Like the native `munmap` of a hole: not an error, so the host failure is ignored; the region table is updated either way.
                     let _ = vm_unmap(p, page as usize);
                 }
                 self.punch(p, p + page);
@@ -642,9 +608,7 @@ impl MemMap for HvfMem {
     ) -> Result<u64, String> {
         // MAP_FIXED punches (and so frees) host pages: exclude pinned zero-copy IO.
         let _pin = HVF_PIN.write().unwrap_or_else(|e| e.into_inner());
-        // A real host MAP_SHARED of the file, published into the VM at the guest's IPA.
-        // The host mmap picks the address; the guest's `addr` only matters when it is
-        // MAP_FIXED, and then the IPA is the requested one.
+        // A real host MAP_SHARED of the file, published into the VM at the guest's IPA. The host mmap picks the address; the guest's `addr` only matters when it is MAP_FIXED, and then the IPA is the requested one.
         let raw_len = len as u64;
         let len = round_up(raw_len, self.backing_page_size());
         let mut host_prot_bits = 0;
@@ -688,10 +652,7 @@ impl MemMap for HvfMem {
         let Some(req_end) = addr.checked_add(len as u64) else {
             return Err(format!("mprotect({addr:#x}, {len:#x}) wraps"));
         };
-        // Backing page by backing page, with the same rule as the native backend and
-        // `map_guest`: a partially covered page is left alone when the uncovered part
-        // belongs to a mapping and the request would strip all write/exec from the page
-        // (granting is always safe).
+        // Backing page by backing page, with the same rule as the native backend and `map_guest`: a partially covered page is left alone when the uncovered part belongs to a mapping and the request would strip all write/exec from the page (granting is always safe).
         let (start, end) = self.backing_page_range(addr, len as u64);
         let page = self.backing_page_size();
         let deperms = prot & (PROT_WRITE | PROT_EXEC) == 0;
@@ -707,9 +668,7 @@ impl MemMap for HvfMem {
                 vm_protect(p, page as usize, memory_flags(prot))
                     .map_err(|e| format!("hv_vm_protect({p:#x}, {page:#x}) failed: {e}"))?;
             }
-            // Split the overlapped region so only this page changes prot: an image is one
-            // region spanning all its segments, and sealing the text segment must not make
-            // the data segment read-only at stage 2.
+            // Split the overlapped region so only this page changes prot: an image is one region spanning all its segments, and sealing the text segment must not make the data segment read-only at stage 2.
             self.set_page_prot(p, page, prot);
             p += page;
         }
@@ -717,12 +676,10 @@ impl MemMap for HvfMem {
     }
 }
 
-/// The host page pointers are owned allocations; sharing the table across the guest's
-/// host threads is safe because every access goes through the global `HVF_MEM` mutex.
+/// The host page pointers are owned allocations; sharing the table across the guest's host threads is safe because every access goes through the global `HVF_MEM` mutex.
 unsafe impl Send for HvfMem {}
 
-/// A locked borrow of the global guest memory, so the `Engine::mem` seam (which returns
-/// `&mut dyn Mem`) can hand out guest memory while it lives behind a mutex.
+/// A locked borrow of the global guest memory, so the `Engine::mem` seam (which returns `&mut dyn Mem`) can hand out guest memory while it lives behind a mutex.
 pub struct HvfMemGuard<'a>(pub std::sync::MutexGuard<'a, Option<HvfMem>>);
 
 impl std::ops::Deref for HvfMemGuard<'_> {
@@ -833,13 +790,11 @@ impl Mem for HvfMemGuard<'_> {
 
 impl Mem for HvfMem {
     fn madvise(&self, addr: u64, len: usize, advice: i32) -> Result<(), i32> {
-        // The IPA is not a host address: translate through the region table and advise
-        // the host pages the guest mapping is made of.
+        // The IPA is not a host address: translate through the region table and advise the host pages the guest mapping is made of.
         let (host, off) = self.locate(addr, len as u64).ok_or(LINUX_ENOMEM as i32)?;
         sys::madvise_range(host as u64 + off, len, advice)
     }
-    // HVF guest memory *is* host memory (the region table publishes host pages at the IPAs),
-    // so host IO can target it directly, pinned by `pin_impl`.
+    // HVF guest memory *is* host memory (the region table publishes host pages at the IPAs), so host IO can target it directly, pinned by `pin_impl`.
     fn host_mapped(&self) -> bool {
         true
     }
@@ -874,8 +829,7 @@ mod tests {
     fn any_mapped_treats_an_empty_range_as_unmapped() {
         let mut m = HvfMem::new();
         m.register_guest_range(0x1000, 0x5000);
-        // A point strictly inside a recorded mapping must not count for an empty range:
-        // the MAP_FIXED partial-page check relies on this.
+        // A point strictly inside a recorded mapping must not count for an empty range: the MAP_FIXED partial-page check relies on this.
         assert!(!m.any_mapped(0x2000, 0x2000));
         assert!(m.any_mapped(0x2000, 0x3000));
         assert!(m.any_mapped(0x4000, 0x6000));
@@ -911,8 +865,7 @@ mod tests {
         let (host, mut m) = region_with_buffer(0x100000, 0x10000);
         m.split_region_at(0x104000);
         m.split_region_at(0x108000);
-        // The three pieces share one allocation, so a range spanning them is one
-        // host slice — this is what a bulk fill/patch over a re-mapped segment needs.
+        // The three pieces share one allocation, so a range spanning them is one host slice — this is what a bulk fill/patch over a re-mapped segment needs.
         assert_eq!(m.locate(0x103000, 0x5000), Some((host, 0x3000)));
         // A hole (a punched gap) ends the span.
         m.punch(0x104000, 0x108000);
@@ -924,9 +877,7 @@ mod tests {
     fn map_fixed_reuses_region_pages_and_zeroes_them() {
         let (host, mut m) = region_with_buffer(0x100000, 0x10000);
         m.register_guest_range(0x100000, 0x110000);
-        // A 4 KiB-aligned interior re-map, like musl's data-segment re-map: the
-        // pages it fully covers must keep the region's host pages (only the prot
-        // changes and the pages are zeroed), not become one-page allocations.
+        // A 4 KiB-aligned interior re-map, like musl's data-segment re-map: the pages it fully covers must keep the region's host pages (only the prot changes and the pages are zeroed), not become one-page allocations.
         let page = m.backing_page_size();
         let addr = 0x100000 + page / 4; // 4 KiB-aligned, interior to a host page
         let len = (page * 2) as usize;
@@ -934,12 +885,9 @@ mod tests {
             .map_guest(addr, len, PROT_READ | PROT_WRITE, MAP_FIXED)
             .expect("map_guest");
         assert_eq!(got, addr);
-        // The region table still spans the whole original allocation in big,
-        // host-contiguous pieces, so a bulk access across the re-mapped span works.
+        // The region table still spans the whole original allocation in big, host-contiguous pieces, so a bulk access across the re-mapped span works.
         assert!(m.locate(addr, len as u64).is_some());
-        // The fully covered host page was zeroed, not left with the old contents;
-        // the partial first/last host pages keep them, like the native backend.
-        // SAFETY: the buffer is the region's own allocation and outlives the test.
+        // The fully covered host page was zeroed, not left with the old contents; the partial first/last host pages keep them, like the native backend. SAFETY: the buffer is the region's own allocation and outlives the test.
         let buf = unsafe { std::slice::from_raw_parts(host, 0x10000) };
         assert!(buf[0x4000..0x8000].iter().all(|&b| b == 0));
         assert!(buf[..0x4000].iter().all(|&b| b == 0xAA));

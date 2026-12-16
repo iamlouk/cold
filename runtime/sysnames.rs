@@ -1,6 +1,4 @@
-//! aarch64 syscall numbers to names, from a Linux checkout's
-//! `include/uapi/asm-generic/unistd.h` (`clang -E -dM` with the `__ARCH_WANT_*`
-//! set arm64 uses, then resolve the `__NR3264_*` aliases). Sorted by number.
+//! aarch64 syscall numbers to names, from a Linux checkout's `include/uapi/asm-generic/unistd.h` (`clang -E -dM` with the `__ARCH_WANT_*` set arm64 uses, then resolve the `__NR3264_*` aliases). Sorted by number.
 
 /// Every syscall the kernel defines for aarch64, by number.
 pub(crate) const SYSCALL_NAMES: &[(u64, &str)] = &[
@@ -11,8 +9,7 @@ pub(crate) const SYSCALL_NAMES: &[(u64, &str)] = &[
     (4, "io_getevents"),
     (5, "setxattr"),
     (6, "lsetxattr"),
-    // nr 7 is `fsetxattr` in asm-generic; cold answers it as `poll` (x86 numbering) instead —
-    // see the `LINUX_SYS_POLL` arm in syscall.rs. The table itself stays kernel-truthful.
+    // nr 7 is `fsetxattr` in asm-generic; cold answers it as `poll` (x86 numbering) instead — see the `LINUX_SYS_POLL` arm in syscall.rs. The table itself stays kernel-truthful.
     (7, "fsetxattr"),
     (8, "getxattr"),
     (9, "lgetxattr"),

@@ -1,5 +1,4 @@
-//! What runs the guest: `Process` (shared) and `Thread` (per-thread, thread-local). The runtime
-//! exists before the guest — ifunc resolvers may syscall — and a blocking syscall returns a `BlockingOp` so the caller can drop the lock first.
+//! What runs the guest: `Process` (shared) and `Thread` (per-thread, thread-local). The runtime exists before the guest — ifunc resolvers may syscall — and a blocking syscall returns a `BlockingOp` so the caller can drop the lock first.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -59,8 +58,7 @@ pub(crate) use syscall::*;
 pub(crate) use sysnames::*;
 pub(crate) use thread::*;
 
-// Linux aarch64 syscall numbers (asm-generic table, shared with riscv64).
-/// `poll`: asm-generic nr 7 is `fsetxattr`, but cold answers 7 as `poll` anyway for x86-numbered userspace (see the `LINUX_SYS_POLL` arm).
+// Linux aarch64 syscall numbers (asm-generic table, shared with riscv64). `poll`: asm-generic nr 7 is `fsetxattr`, but cold answers 7 as `poll` anyway for x86-numbered userspace (see the `LINUX_SYS_POLL` arm).
 pub(crate) const LINUX_SYS_POLL: u64 = 7;
 pub(crate) const LINUX_SYS_GETCWD: u64 = 17;
 pub(crate) const LINUX_SYS_EVENTFD2: u64 = 19;
@@ -223,8 +221,7 @@ pub(crate) const FUTEX_CMP_REQUEUE: u32 = 4;
 pub(crate) const FUTEX_WAKE_OP: u32 = 5;
 pub(crate) const FUTEX_WAIT_BITSET: u32 = 9;
 pub(crate) const FUTEX_WAKE_BITSET: u32 = 10;
-/// The priority-inheritance ops. cold has no kernel-side lock to inherit through, so they run
-/// as their non-PI equivalents — see `syscall::Process::futex`.
+/// The priority-inheritance ops. cold has no kernel-side lock to inherit through, so they run as their non-PI equivalents — see `syscall::Process::futex`.
 pub(crate) const FUTEX_LOCK_PI: u32 = 6;
 pub(crate) const FUTEX_UNLOCK_PI: u32 = 7;
 pub(crate) const FUTEX_TRYLOCK_PI: u32 = 8;
@@ -246,8 +243,7 @@ pub(crate) const DARWIN_ESTALE: i32 = 70;
 pub(crate) const DARWIN_ENOSYS: i32 = 78;
 pub(crate) const DARWIN_EOVERFLOW: i32 = 84;
 
-// Linux `O_*` bits. Darwin's differ for every one, so `host_open_flags` translates by name.
-/// `O_RDONLY` is zero, named so a read-only open does not pass a bare 0.
+// Linux `O_*` bits. Darwin's differ for every one, so `host_open_flags` translates by name. `O_RDONLY` is zero, named so a read-only open does not pass a bare 0.
 pub(crate) const LINUX_O_RDONLY: u64 = 0;
 pub(crate) const LINUX_O_ACCMODE: u64 = 0o3;
 pub(crate) const LINUX_O_WRONLY: u64 = 0o1;
@@ -274,8 +270,7 @@ pub(crate) const LINUX_F_DUPFD_CLOEXEC: u64 = 1030;
 
 // Linux aarch64 `ioctl` requests. asm-generic spells these as literals, so aarch64 and riscv64 share them.
 pub(crate) const LINUX_TCGETS: u64 = 0x5401;
-/// `_IOR('T', 0x2A, struct termios2)`: direction, the 44-byte size and the 'T' type are all
-/// part of the request, not just the number.
+/// `_IOR('T', 0x2A, struct termios2)`: direction, the 44-byte size and the 'T' type are all part of the request, not just the number.
 pub(crate) const LINUX_TCGETS2: u64 = 0x802C_542A;
 pub(crate) const LINUX_TIOCGWINSZ: u64 = 0x5413;
 pub(crate) const LINUX_FIONREAD: u64 = 0x541B;
@@ -326,8 +321,7 @@ pub(crate) const LINUX_PR_SET_VMA_ANON_NAME: u64 = 0;
 
 /// `struct sysinfo` is 112 bytes.
 pub(crate) const SYSINFO_SIZE: usize = 112;
-/// Field offsets of `struct sysinfo` cold fills: `uptime`, the three `loads`, `totalram`,
-/// `procs` (a u16) and `mem_unit` (a u32).
+/// Field offsets of `struct sysinfo` cold fills: `uptime`, the three `loads`, `totalram`, `procs` (a u16) and `mem_unit` (a u32).
 pub(crate) const SYSINFO_UPTIME: usize = 0;
 pub(crate) const SYSINFO_LOADS: usize = 8;
 pub(crate) const SYSINFO_TOTALRAM: usize = 32;
@@ -347,8 +341,7 @@ pub(crate) const RUSAGE_MAXRSS: usize = 2;
 /// Darwin reports `ru_maxrss` in bytes, Linux in KiB.
 pub(crate) const BYTES_PER_KIB: i64 = 1024;
 
-/// Serialize a host `rusage` into the guest's 144-byte `struct rusage`, converting
-/// `ru_maxrss` from bytes to KiB. Shared by `getrusage` and `wait4`'s commit.
+/// Serialize a host `rusage` into the guest's 144-byte `struct rusage`, converting `ru_maxrss` from bytes to KiB. Shared by `getrusage` and `wait4`'s commit.
 pub(crate) fn rusage_bytes(mut usage: [i64; 18]) -> [u8; RUSAGE_SIZE] {
     usage[RUSAGE_MAXRSS] /= BYTES_PER_KIB;
     let mut out = [0u8; RUSAGE_SIZE];
@@ -365,8 +358,7 @@ pub(crate) const POLLFD_FD: usize = 0;
 pub(crate) const POLLFD_EVENTS: usize = 4;
 /// `POLLNVAL`: the descriptor is not open. The same value on both systems.
 pub(crate) const POLLNVAL: i16 = 0x020;
-/// `POLLIN`/`POLLOUT`: readable/writable. The same values on both systems, and all a layer
-/// fd (a regular file on Linux) can honestly report.
+/// `POLLIN`/`POLLOUT`: readable/writable. The same values on both systems, and all a layer fd (a regular file on Linux) can honestly report.
 pub(crate) const POLLIN: i16 = 0x001;
 pub(crate) const POLLOUT: i16 = 0x004;
 
@@ -379,9 +371,7 @@ pub(crate) const LINUX_SIGSTOP: u64 = 19;
 /// `_NSIG`: one past the highest signal number.
 pub(crate) const LINUX_NSIG: u64 = 65;
 
-// The *kernel* `struct sigaction` that `rt_sigaction` takes, not glibc's: 152
-// bytes, handler/flags/restorer then the 128-byte `sigset_t`. glibc's own puts
-// the mask second, so reading that layout here ignores every `sa_flags` bit.
+// The *kernel* `struct sigaction` that `rt_sigaction` takes, not glibc's: 152 bytes, handler/flags/restorer then the 128-byte `sigset_t`. glibc's own puts the mask second, so reading that layout here ignores every `sa_flags` bit.
 pub(crate) const SIGACTION_SIZE: usize = 152;
 pub(crate) const SIGACTION_HANDLER: u64 = 0;
 pub(crate) const SIGACTION_FLAGS: u64 = 8;
@@ -397,14 +387,12 @@ pub(crate) const STACK_T_LEN: u64 = 16;
 /// `ss_flags`: the guest's alternate stack is disabled, or the thread is running on it.
 pub(crate) const LINUX_SS_ONSTACK: u32 = 1;
 pub(crate) const LINUX_SS_DISABLE: u32 = 2;
-/// arm64 Linux's `MINSIGSTKSZ`: a smaller `ss_size` is refused with `ENOMEM`, and a signal
-/// whose handler has `SA_ONSTACK` falls back to the normal stack.
+/// arm64 Linux's `MINSIGSTKSZ`: a smaller `ss_size` is refused with `ENOMEM`, and a signal whose handler has `SA_ONSTACK` falls back to the normal stack.
 pub(crate) const LINUX_MINSIGSTKSZ: u64 = 4096;
 
 /// `siginfo_t` is 128 bytes; cold fills the three leading `int`s.
 pub(crate) const SIGINFO_SIZE: usize = 128;
-/// `{ int si_signo; int si_errno; int si_code; ... }`: `si_code` is the *third* word, and
-/// `si_errno` stays zero.
+/// `{ int si_signo; int si_errno; int si_code; ... }`: `si_code` is the *third* word, and `si_errno` stays zero.
 pub(crate) const SIGINFO_SIGNO: u64 = 0;
 pub(crate) const SIGINFO_CODE: u64 = 8;
 /// `si_code` for a signal the process sent itself.
@@ -430,8 +418,7 @@ pub(crate) const SIGFRAME_PC: u64 = SIGFRAME_SP + 8;
 /// `cpsr`, so the guest's condition flags survive a handler.
 pub(crate) const SIGFRAME_PSTATE: u64 = SIGFRAME_PC + 8;
 pub(crate) const SIGFRAME_MASK: u64 = SIGFRAME_PSTATE + 8;
-/// The frame of the handler this one interrupted, or 0. A handler can be interrupted by another
-/// signal, and each `rt_sigreturn` has to find the frame that was live when its own was built.
+/// The frame of the handler this one interrupted, or 0. A handler can be interrupted by another signal, and each `rt_sigreturn` has to find the frame that was live when its own was built.
 pub(crate) const SIGFRAME_PREV: u64 = SIGFRAME_MASK + 8;
 pub(crate) const SIGFRAME_SIZE: u64 = SIGFRAME_PREV + 8;
 /// The guest's `sp` must be 16-byte aligned at a call, so the frame is too.
@@ -495,8 +482,7 @@ pub(crate) const LINUX_CLONE_CHILD_SETTID: u64 = 0x100_0000;
 /// `CLONE_DETACHED` has been a no-op since Linux 2.6.16, but musl passes it on every `pthread_create`.
 pub(crate) const LINUX_CLONE_DETACHED: u64 = 0x40_0000;
 
-/// The `clone` flags cold implements. Anything else names a namespace, a process or
-/// a tracer, so it is refused. `CLONE_VFORK` is absent on purpose: cold has no `exec`.
+/// The `clone` flags cold implements. Anything else names a namespace, a process or a tracer, so it is refused. `CLONE_VFORK` is absent on purpose: cold has no `exec`.
 pub(crate) const CLONE_SUPPORTED: u64 = LINUX_CLONE_VM
     | LINUX_CLONE_FS
     | LINUX_CLONE_FILES
@@ -528,32 +514,22 @@ pub(crate) const CLONE_ARGS_MIN: u64 = 64;
 /// Every field cold reads has to sit inside [`CLONE_ARGS_MIN`].
 const _: () = assert!(CLONE_ARGS_TLS + 8 <= CLONE_ARGS_MIN);
 
-// ---------------------------------------------------------------------------
-// The runtime.
-// ---------------------------------------------------------------------------
+// --------------------------------------------------------------------------- The runtime. ---------------------------------------------------------------------------
 
-/// An open layer file behind a guest fd: the handle is shared by `dup` (the file offset is
-/// part of the open file, so a dup shares it, as on Linux), and behind a `Mutex` because a
-/// blocking `read` on it runs with the runtime lock dropped.
+/// An open layer file behind a guest fd: the handle is shared by `dup` (the file offset is part of the open file, so a dup shares it, as on Linux), and behind a `Mutex` because a blocking `read` on it runs with the runtime lock dropped.
 pub(crate) type LayerHandle = Arc<Mutex<Box<dyn FileHandle>>>;
 
-/// One guest file descriptor: a host descriptor (the legacy view's only kind) or an open
-/// file on a layer stack. `Host` keeps today's exact behavior, so legacy mode is
-/// bit-identical; `Layer` exists only in `FsView::Stack` mode.
+/// One guest file descriptor: a host descriptor (the legacy view's only kind) or an open file on a layer stack. `Host` keeps today's exact behavior, so legacy mode is bit-identical; `Layer` exists only in `FsView::Stack` mode.
 pub(crate) enum Fd {
     Host(HostFd),
     Layer {
-        /// The open handle, shared by `dup` (the file offset is part of the open file, so a
-        /// dup shares it, as on Linux). Behind a `Mutex` because a blocking `read` on it runs
-        /// with the runtime lock dropped, so the handle cannot stay inside the table's lock.
+        /// The open handle, shared by `dup` (the file offset is part of the open file, so a dup shares it, as on Linux). Behind a `Mutex` because a blocking `read` on it runs with the runtime lock dropped, so the handle cannot stay inside the table's lock.
         handle: LayerHandle,
         /// A directory's listing, read once and handed out a record at a time.
         dir: Option<DirCache>,
-        /// The normalized guest path the fd was opened as: `dirfd`-relative resolution,
-        /// `fchdir` and the fd-based `fchmod`/`fchown` need it.
+        /// The normalized guest path the fd was opened as: `dirfd`-relative resolution, `fchdir` and the fd-based `fchmod`/`fchown` need it.
         path: Vec<u8>,
-        /// The Linux `O_*` bits the descriptor was opened with, updated by `F_SETFL`; what
-        /// `F_GETFL` answers.
+        /// The Linux `O_*` bits the descriptor was opened with, updated by `F_SETFL`; what `F_GETFL` answers.
         flags: u32,
         /// `FD_CLOEXEC`, as `F_GETFD`/`F_SETFD` see it.
         cloexec: bool,
@@ -561,8 +537,7 @@ pub(crate) enum Fd {
 }
 
 impl Fd {
-    /// A freshly opened layer fd: the handle boxed behind its mutex, an empty listing
-    /// cache, and the fcntl state the open flags imply.
+    /// A freshly opened layer fd: the handle boxed behind its mutex, an empty listing cache, and the fcntl state the open flags imply.
     pub(crate) fn layer(handle: Box<dyn FileHandle>, path: Vec<u8>, flags: u32) -> Fd {
         Fd::Layer {
             handle: Arc::new(Mutex::new(handle)),
@@ -573,8 +548,7 @@ impl Fd {
         }
     }
 
-    /// A `dup` of this entry, when it is a layer fd: the handle (and so the file offset) is
-    /// shared, the listing cache and cloexec are not — as on Linux for a plain `dup`.
+    /// A `dup` of this entry, when it is a layer fd: the handle (and so the file offset) is shared, the listing cache and cloexec are not — as on Linux for a plain `dup`.
     fn dup_layer(&self) -> Option<Fd> {
         match self {
             Fd::Layer {
@@ -620,9 +594,7 @@ pub(crate) struct DirCache {
     pos: usize,
 }
 
-/// One thread asleep on a futex word. The `Mutex`/`Condvar` pair is per waiter, not per word,
-/// because `FUTEX_WAKE` must wake exactly one thread on a word; `woken` is a `Mutex<bool>` so
-/// the check and the sleep have no gap.
+/// One thread asleep on a futex word. The `Mutex`/`Condvar` pair is per waiter, not per word, because `FUTEX_WAKE` must wake exactly one thread on a word; `woken` is a `Mutex<bool>` so the check and the sleep have no gap.
 pub(crate) struct FutexWaiter {
     woken: Mutex<bool>,
     cv: Condvar,
@@ -630,9 +602,7 @@ pub(crate) struct FutexWaiter {
     bitset: u32,
 }
 
-/// The threads asleep on each futex word, keyed by guest address. Guarded by the runtime lock:
-/// the value check and the enqueue in `FUTEX_WAIT` must be atomic against `FUTEX_WAKE`. The
-/// sleep itself is not under it — see [`BlockingOp`].
+/// The threads asleep on each futex word, keyed by guest address. Guarded by the runtime lock: the value check and the enqueue in `FUTEX_WAIT` must be atomic against `FUTEX_WAKE`. The sleep itself is not under it — see [`BlockingOp`].
 #[derive(Default)]
 pub(crate) struct FutexTable {
     waiters: HashMap<u64, Vec<Arc<FutexWaiter>>>,
@@ -644,8 +614,7 @@ impl FutexTable {
         self.waiters.entry(addr).or_default().push(waiter);
     }
 
-    /// Wake up to `count` waiters on `addr` whose bitset intersects `bitset`. A woken
-    /// waiter is removed here, so a second `FUTEX_WAKE` cannot count it twice.
+    /// Wake up to `count` waiters on `addr` whose bitset intersects `bitset`. A woken waiter is removed here, so a second `FUTEX_WAKE` cannot count it twice.
     fn wake(&mut self, addr: u64, count: u32, bitset: u32) -> u32 {
         let Some(list) = self.waiters.get_mut(&addr) else {
             return 0;
@@ -668,9 +637,7 @@ impl FutexTable {
         woken
     }
 
-    /// Move up to `count` waiters from `from` to `to`, and return how many moved. This is what
-    /// `pthread_cond_broadcast` uses: moving waiters to the mutex's word makes them contend for
-    /// it instead of all waking to find it taken.
+    /// Move up to `count` waiters from `from` to `to`, and return how many moved. This is what `pthread_cond_broadcast` uses: moving waiters to the mutex's word makes them contend for it instead of all waking to find it taken.
     fn requeue(&mut self, from: u64, to: u64, count: u32) -> u32 {
         let Some(list) = self.waiters.get_mut(&from) else {
             return 0;
@@ -707,16 +674,14 @@ pub(crate) struct Process {
     images: Vec<Image>,
     /// The global scope: the images the guest started with. `RTLD_LOCAL` means `dlopen` never adds to it.
     global: Scope,
-    /// Cached `dlsym` scopes for `dlopen` handles, and `RTLD_NEXT` scopes keyed by the caller's
-    /// image index. Cleared by every successful `open`: the image list grows, so the ranges change.
+    /// Cached `dlsym` scopes for `dlopen` handles, and `RTLD_NEXT` scopes keyed by the caller's image index. Cleared by every successful `open`: the image list grows, so the ranges change.
     handle_scopes: HashMap<u64, Scope>,
     next_scopes: HashMap<usize, Scope>,
     /// How many images the guest started with; the rest were `dlopen`ed.
     global_len: usize,
     dirs: Vec<PathBuf>,
     root: PathBuf,
-    /// The main thread's thread pointer, which is the process's. A `clone` child's is in its own
-    /// [`Thread::tp`].
+    /// The main thread's thread pointer, which is the process's. A `clone` child's is in its own [`Thread::tp`].
     tp: u64,
     /// The initial `sp`, so an initialiser sees the same `(argc, argv, envp)` as the entry stub.
     stack_top: u64,
@@ -726,9 +691,7 @@ pub(crate) struct Process {
     error: Option<String>,
     /// Where `dlerror` copies that message. One reused buffer: the guest must not free it.
     error_buf: u64,
-    /// The guest's descriptors: the index is the guest's number, the value the entry behind
-    /// it. A guest fd is not a host fd: the guest may close 1 and reopen it, and the
-    /// loader's own diagnostics must keep working.
+    /// The guest's descriptors: the index is the guest's number, the value the entry behind it. A guest fd is not a host fd: the guest may close 1 and reopen it, and the loader's own diagnostics must keep working.
     fds: Vec<Option<Fd>>,
     /// The guest's `brk` region, and how far it has been bumped.
     heap_base: u64,
@@ -763,8 +726,7 @@ pub(crate) struct Process {
     inherit_fds: Option<Vec<(u64, i32)>>,
     /// Set in a process this one forked: it loaded nothing, so it prints no report.
     forked: bool,
-    /// Set for a musl `PT_INTERP` handoff: the guest's own ld.so runs, so cold skips every
-    /// glibc-ld.so emulation step and jumps to the interpreter's entry instead.
+    /// Set for a musl `PT_INTERP` handoff: the guest's own ld.so runs, so cold skips every glibc-ld.so emulation step and jumps to the interpreter's entry instead.
     musl: bool,
     /// `AT_BASE`: the interpreter's load address, for the musl handoff.
     at_base: u64,
@@ -793,26 +755,19 @@ pub(crate) struct Thread {
     tid: u64,
     /// Where to clear this thread's tid when it exits. `pthread_join` waits on this word.
     clear_tid: u64,
-    /// The guest's blocked mask, one bit per Linux signal number. A blocked signal is held in `sig_pending`.
-    /// `u128` so Linux's signal 64 (`1 << 64`) has a bit; the guest-facing mask is still 8 bytes.
+    /// The guest's blocked mask, one bit per Linux signal number. A blocked signal is held in `sig_pending`. `u128` so Linux's signal 64 (`1 << 64`) has a bit; the guest-facing mask is still 8 bytes.
     sig_blocked: u128,
     /// Signals that arrived while blocked, waiting for `rt_sigprocmask`.
     sig_pending: u128,
     /// The guest's alternate stack, if it set one.
     sig_altstack: Option<GuestAltStack>,
-    /// The frame a running guest handler will `rt_sigreturn` from, or 0. Frames chain through
-    /// [`SIGFRAME_PREV`], so a handler interrupted by another signal returns to the right one.
+    /// The frame a running guest handler will `rt_sigreturn` from, or 0. Frames chain through [`SIGFRAME_PREV`], so a handler interrupted by another signal returns to the right one.
     sig_frame: u64,
-    /// This thread's thread pointer, or `None` for the main thread, whose pointer lives
-    /// in [`Process::tp`]. `None` rather than 0, because `clone(CLONE_SETTLS, …, tls = 0)`
-    /// gives a child a pointer of literally zero.
+    /// This thread's thread pointer, or `None` for the main thread, whose pointer lives in [`Process::tp`]. `None` rather than 0, because `clone(CLONE_SETTLS, …, tls = 0)` gives a child a pointer of literally zero.
     tp: Option<u64>,
-    /// The register file this thread starts with, or 0 once it has started. Linux gives a `clone`
-    /// child the parent's registers, and glibc's wrapper passes the start routine and its argument
-    /// in x0/x1 across the `svc`.
+    /// The register file this thread starts with, or 0 once it has started. Linux gives a `clone` child the parent's registers, and glibc's wrapper passes the start routine and its argument in x0/x1 across the `svc`.
     start_regs: u64,
-    /// This thread's robust-list head, as `set_robust_list` gave it. Recorded so `get_robust_list`
-    /// round-trips; never walked at exit. A `clone` child starts with none, as Linux does.
+    /// This thread's robust-list head, as `set_robust_list` gave it. Recorded so `get_robust_list` round-trips; never walked at exit. A `clone` child starts with none, as Linux does.
     robust_list: u64,
 }
 
@@ -906,20 +861,16 @@ impl Thread {
 }
 
 thread_local! {
-    /// The calling thread's half of the runtime state. `const` init and no destructor:
-    /// this is read from inside a signal handler.
+    /// The calling thread's half of the runtime state. `const` init and no destructor: this is read from inside a signal handler.
     static THREAD: RefCell<Thread> = const { RefCell::new(Thread::new()) };
 }
 
-/// Run `f` with the calling thread's state.
-///
-/// Panics if the state is already borrowed: a signal handler must use [`try_with_thread`].
+/// Run `f` with the calling thread's state. Panics if the state is already borrowed: a signal handler must use [`try_with_thread`].
 pub(crate) fn with_thread<R>(f: impl FnOnce(&mut Thread) -> R) -> R {
     try_with_thread(f).expect("thread state borrowed across a trap")
 }
 
-/// [`with_thread`], but `None` when the state is already borrowed. A signal handler can interrupt
-/// a trap that holds the borrow, so it parks the signal rather than panicking inside a handler.
+/// [`with_thread`], but `None` when the state is already borrowed. A signal handler can interrupt a trap that holds the borrow, so it parks the signal rather than panicking inside a handler.
 pub(crate) fn try_with_thread<R>(f: impl FnOnce(&mut Thread) -> R) -> Option<R> {
     THREAD.with(|t| t.try_borrow_mut().ok().map(|mut t| f(&mut t)))
 }
@@ -943,8 +894,7 @@ pub(crate) enum SysResult {
     Sigreturn,
     /// The syscall needs a host call that may block. The caller drops the runtime lock first.
     Blocking(BlockingOp),
-    /// `clone`: a new guest thread, created outside the trap handler because
-    /// `pthread_create` is not async-signal-safe.
+    /// `clone`: a new guest thread, created outside the trap handler because `pthread_create` is not async-signal-safe.
     Clone(CloneOp),
     /// `fork`/`vfork`: a second process, performed with no lock held.
     Fork,
@@ -966,15 +916,13 @@ pub(crate) struct ExecOp {
     pub(crate) host_image: Option<String>,
 }
 
-/// A `clone` that needs a host thread. Everything is copied out of the guest in `translate`, so it
-/// needs no lock and no guest memory.
+/// A `clone` that needs a host thread. Everything is copied out of the guest in `translate`, so it needs no lock and no guest memory.
 pub(crate) struct CloneOp {
     /// The child's stack pointer.
     pub(crate) sp: u64,
     /// Where the parent writes the child's tid (`CLONE_PARENT_SETTID`), or 0.
     pub(crate) parent_tid: u64,
-    /// Where the child's own tid is written (`CLONE_CHILD_SETTID`), or 0. The *parent*
-    /// writes it, before the thread starts.
+    /// Where the child's own tid is written (`CLONE_CHILD_SETTID`), or 0. The *parent* writes it, before the thread starts.
     pub(crate) child_tid: u64,
     /// Where the child clears its tid on exit (`CLONE_CHILD_CLEARTID`), or 0.
     pub(crate) clear_tid: u64,
@@ -995,16 +943,13 @@ pub(crate) struct ChildStart {
     pub(crate) regs: u64,
 }
 
-/// How many `u64`s a thread's starting register file holds: x0..x30, then sp, then pc. Linux copies
-/// the parent's register file into a `clone` child, and glibc's wrapper relies on it for x0 (the
-/// start routine) and x1 (its argument).
+/// How many `u64`s a thread's starting register file holds: x0..x30, then sp, then pc. Linux copies the parent's register file into a `clone` child, and glibc's wrapper relies on it for x0 (the start routine) and x1 (its argument).
 pub(crate) const THREAD_REGS: usize = 33;
 /// Where `sp` and `pc` sit in a [`THREAD_REGS`] block, after x0..x30.
 pub(crate) const THREAD_REGS_SP: usize = 31;
 pub(crate) const THREAD_REGS_PC: usize = 32;
 
-/// Copy the interrupted thread's register file out of its `ucontext`. `sp` and `pc` are
-/// passed in: the child's stack is the one `clone` was given.
+/// Copy the interrupted thread's register file out of its `ucontext`. `sp` and `pc` are passed in: the child's stack is the one `clone` was given.
 pub(crate) fn snapshot_regs(uc: *mut c_void, sp: u64, pc: u64) -> [u64; THREAD_REGS] {
     let mut regs = [0u64; THREAD_REGS];
     regs[..NREGS].copy_from_slice(&UcontextRegs::new(uc).snapshot());
@@ -1015,16 +960,13 @@ pub(crate) fn snapshot_regs(uc: *mut c_void, sp: u64, pc: u64) -> [u64; THREAD_R
     regs
 }
 
-/// Install a new thread's starting register file into its `ucontext`. This is why the entry stub
-/// traps instead of branching: restoring 31 registers needs a scratch register, and every register
-/// is one the guest owns.
+/// Install a new thread's starting register file into its `ucontext`. This is why the entry stub traps instead of branching: restoring 31 registers needs a scratch register, and every register is one the guest owns.
 pub(crate) fn install_start_regs(thread: &mut Thread, uc: *mut c_void) {
     let block = thread.take_start_regs();
     if block == 0 {
         return;
     }
-    // SAFETY: `block` is the `[u64; THREAD_REGS]` `clone` leaked for this thread, and
-    // this is the only reader — the field is cleared above. Taking the box back frees it.
+    // SAFETY: `block` is the `[u64; THREAD_REGS]` `clone` leaked for this thread, and this is the only reader — the field is cleared above. Taking the box back frees it.
     let regs = unsafe { Box::from_raw(block as *mut [u64; THREAD_REGS]) };
     let mut rf = UcontextRegs::new(uc);
     for (i, value) in regs.iter().enumerate().take(NREGS) {
@@ -1034,9 +976,7 @@ pub(crate) fn install_start_regs(thread: &mut Thread, uc: *mut c_void) {
     rf.set_pc(regs[THREAD_REGS_PC]);
 }
 
-/// A host call a syscall needs, with everything it needs already copied out of the guest.
-/// `translate` returns one of these so the trap handler can drop the runtime lock first: a blocking
-/// `read` that held it would stall every other guest thread.
+/// A host call a syscall needs, with everything it needs already copied out of the guest. `translate` returns one of these so the trap handler can drop the runtime lock first: a blocking `read` that held it would stall every other guest thread.
 pub(crate) enum BlockingOp {
     /// `read`: the bytes land in a bounce buffer and `commit` copies them back.
     Read {
@@ -1065,8 +1005,7 @@ pub(crate) enum BlockingOp {
     Close {
         host: i32,
     },
-    /// `tgkill` for another thread. It must not run under the runtime lock: the
-    /// target's `guest_signal_handler` needs that lock to build the frame.
+    /// `tgkill` for another thread. It must not run under the runtime lock: the target's `guest_signal_handler` needs that lock to build the frame.
     Signal {
         handle: HostThread,
         sig: i32,
@@ -1108,8 +1047,7 @@ pub(crate) enum BlockingOp {
         dur: Duration,
         rem: u64,
     },
-    /// `wait4`: blocks until a child changes state. `status` and `rusage` are the guest's buffers,
-    /// either may be 0.
+    /// `wait4`: blocks until a child changes state. `status` and `rusage` are the guest's buffers, either may be 0.
     Wait4 {
         pid: i32,
         status: u64,
@@ -1124,17 +1062,14 @@ pub(crate) enum BlockingOp {
         layer: Vec<bool>,
         timeout_ms: i32,
     },
-    /// `getdents64` with no cached listing for `guest`: `fdopendir`/`readdir` do host I/O and
-    /// allocate, so the read happens here, off the runtime lock. `buf`/`count` travel along so
-    /// `commit` can finish the record packing once the listing is cached.
+    /// `getdents64` with no cached listing for `guest`: `fdopendir`/`readdir` do host I/O and allocate, so the read happens here, off the runtime lock. `buf`/`count` travel along so `commit` can finish the record packing once the listing is cached.
     ReadDir {
         guest: u64,
         host: i32,
         buf: u64,
         count: u64,
     },
-    /// `openat` in `FsView::Stack` mode: the normalized guest path and the Linux `O_*` bits.
-    /// The handle allocates, so this leaves the handler like the host `OpenAt` does.
+    /// `openat` in `FsView::Stack` mode: the normalized guest path and the Linux `O_*` bits. The handle allocates, so this leaves the handler like the host `OpenAt` does.
     LayerOpen {
         path: Vec<u8>,
         flags: u32,
@@ -1147,11 +1082,9 @@ pub(crate) enum BlockingOp {
         buf: u64,
         count: u64,
     },
-    /// A stack mutation. The disk layer's tombstone bookkeeping allocates, so mutations leave
-    /// the handler too.
+    /// A stack mutation. The disk layer's tombstone bookkeeping allocates, so mutations leave the handler too.
     LayerOp(LayerOp),
-    /// `read`/`write`/`writev`/`lseek`/`fstat`/`pread64`/`pwrite64` on a layer fd: the handle
-    /// is cloned out of the table so the host call runs with the runtime lock dropped.
+    /// `read`/`write`/`writev`/`lseek`/`fstat`/`pread64`/`pwrite64` on a layer fd: the handle is cloned out of the table so the host call runs with the runtime lock dropped.
     LayerRead {
         handle: LayerHandle,
         buf: u64,
@@ -1193,9 +1126,7 @@ pub(crate) enum BlockingOp {
         off: u64,
         prot: u64,
     },
-    /// Stack-mode path resolution, done here rather than in `translate`: a layer's walk
-    /// (a 9p walk is a network round trip per component) allocates and blocks, so it must
-    /// never run in the handler. The resolved paths are staged for the next `translate` pass.
+    /// Stack-mode path resolution, done here rather than in `translate`: a layer's walk (a 9p walk is a network round trip per component) allocates and blocks, so it must never run in the handler. The resolved paths are staged for the next `translate` pass.
     LayerResolve {
         raws: Vec<ResolveReq>,
     },
@@ -1208,15 +1139,13 @@ pub(crate) enum BlockingOp {
     LayerReadlink {
         path: Vec<u8>,
     },
-    /// `execve`'s image check/read in Stack mode: resolve happened, now stat, read and
-    /// spool to a temp file — all of which allocate.
+    /// `execve`'s image check/read in Stack mode: resolve happened, now stat, read and spool to a temp file — all of which allocate.
     LayerExecImage {
         path: Vec<u8>,
     },
 }
 
-/// One path a [`BlockingOp::LayerResolve`] resolves: the raw guest path (NUL-terminated),
-/// the `dirfd` base (`None` = the tracked cwd), and whether the last component is followed.
+/// One path a [`BlockingOp::LayerResolve`] resolves: the raw guest path (NUL-terminated), the `dirfd` base (`None` = the tracked cwd), and whether the last component is followed.
 pub(crate) struct ResolveReq {
     pub(crate) raw: Vec<u8>,
     pub(crate) base: Option<Vec<u8>>,
@@ -1307,8 +1236,7 @@ pub(crate) fn take_layer_stage() -> Option<LayerStage> {
     LAYER_STAGE.with(|s| s.borrow_mut().take())
 }
 
-/// Take the pending stage only when `pred` says it is the one this pass wants; otherwise leave
-/// it in place for the next check (a pass that consumed the wrong variant would loop forever).
+/// Take the pending stage only when `pred` says it is the one this pass wants; otherwise leave it in place for the next check (a pass that consumed the wrong variant would loop forever).
 pub(crate) fn take_layer_stage_if(pred: impl FnOnce(&LayerStage) -> bool) -> Option<LayerStage> {
     LAYER_STAGE.with(|s| {
         let mut b = s.borrow_mut();
@@ -1352,8 +1280,7 @@ pub(crate) enum Outcome {
         waiter: Arc<FutexWaiter>,
         timed_out: bool,
     },
-    /// A `getdents64` listing was read. `commit` caches it for `guest` (unless another thread got
-    /// there first) and packs the records into `buf`.
+    /// A `getdents64` listing was read. `commit` caches it for `guest` (unless another thread got there first) and packs the records into `buf`.
     Dir {
         guest: u64,
         buf: u64,
@@ -1403,8 +1330,7 @@ impl BlockingOp {
                     match sys::write_fd(*host, chunk) {
                         Ok(n) => {
                             total += n as u64;
-                            // A short write means the rest of this iovec did not fit; Linux stops
-                            // there rather than skipping ahead to the next one.
+                            // A short write means the rest of this iovec did not fit; Linux stops there rather than skipping ahead to the next one.
                             if n < chunk.len() {
                                 break;
                             }
@@ -1527,8 +1453,7 @@ impl BlockingOp {
             },
             BlockingOp::Sleep { dur, rem } => {
                 let req = sys::Timespec {
-                    // Clamped: `as i64` goes negative past `i64::MAX` seconds, which `nanosleep`
-                    // rejects, and the guest would see `EINTR` for a request it never made.
+                    // Clamped: `as i64` goes negative past `i64::MAX` seconds, which `nanosleep` rejects, and the guest would see `EINTR` for a request it never made.
                     tv_sec: dur.as_secs().min(i64::MAX as u64) as i64,
                     tv_nsec: dur.subsec_nanos() as i64,
                 };
@@ -1555,9 +1480,7 @@ impl BlockingOp {
                 layer,
                 timeout_ms,
             } => {
-                // A layer fd has no host descriptor to wait on. On Linux a regular file is
-                // always ready, so one that asks for events makes the call as a whole ready
-                // now, and the host wait must not block.
+                // A layer fd has no host descriptor to wait on. On Linux a regular file is always ready, so one that asks for events makes the call as a whole ready now, and the host wait must not block.
                 let layer_ready = host_fds
                     .iter()
                     .zip(layer.iter())
@@ -1571,9 +1494,7 @@ impl BlockingOp {
                         for ((guest, host), &is_layer) in
                             guest_fds.iter().zip(host_fds.iter()).zip(layer.iter())
                         {
-                            // A descriptor the guest does not have is `POLLNVAL`, which `poll`
-                            // cannot say; a layer fd is a regular file, so it reports the
-                            // readiness it was asked for.
+                            // A descriptor the guest does not have is `POLLNVAL`, which `poll` cannot say; a layer fd is a regular file, so it reports the readiness it was asked for.
                             let revents = if is_layer {
                                 host.events & (POLLIN | POLLOUT)
                             } else if host.fd < 0 {
@@ -1608,8 +1529,7 @@ impl BlockingOp {
                 },
                 Err(e) => Outcome::Err(guest_errno(e)),
             },
-            // ---- layer-stack ops ----
-            // `perform` runs without the runtime lock, so reaching the stack takes it again — the point is the allocation (tombstone bookkeeping, `Box` handles must not happen in the SIGTRAP handler).
+            // ---- layer-stack ops ---- `perform` runs without the runtime lock, so reaching the stack takes it again — the point is the allocation (tombstone bookkeeping, `Box` handles must not happen in the SIGTRAP handler).
             BlockingOp::LayerOpen { path, flags, mode } => {
                 let rt = runtime();
                 let Some(stack) = rt.stack() else {
@@ -1652,8 +1572,7 @@ impl BlockingOp {
                 let r = match op {
                     LayerOp::Mkdir { path, mode } => stack.mkdir(path, *mode),
                     LayerOp::Unlink { path, dir } => {
-                        // Linux answers ENOENT for a path that exists nowhere; the stack's
-                        // unlink turns a lower-layer-only hit into a tombstone, so check first.
+                        // Linux answers ENOENT for a path that exists nowhere; the stack's unlink turns a lower-layer-only hit into a tombstone, so check first.
                         match stack.stat(path, false) {
                             Err(e) => Err(e),
                             Ok(_) => stack.unlink(path, *dir),
@@ -1664,8 +1583,7 @@ impl BlockingOp {
                         new,
                         noreplace,
                     } => {
-                        // `RENAME_NOREPLACE` is a check followed by a plain rename: the window
-                        // between them is not atomic, but nothing else in cold is either.
+                        // `RENAME_NOREPLACE` is a check followed by a plain rename: the window between them is not atomic, but nothing else in cold is either.
                         if *noreplace && stack.stat(new, false).is_ok() {
                             Err(LINUX_EEXIST)
                         } else {
@@ -1811,8 +1729,7 @@ impl BlockingOp {
                     match h.write(chunk) {
                         Ok(n) => {
                             total += n as u64;
-                            // A short write means the rest of this iovec did not fit; Linux stops
-                            // there rather than skipping ahead to the next one.
+                            // A short write means the rest of this iovec did not fit; Linux stops there rather than skipping ahead to the next one.
                             if n < chunk.len() {
                                 break;
                             }
@@ -1916,9 +1833,7 @@ impl BlockingOp {
     }
 }
 
-/// The instant a futex wait sleeps until, or `None` for "until woken". A guest can name a deadline
-/// past the end of `Instant`'s range, where `+` would panic; such a deadline is unreachable, so it
-/// waits like no timeout at all.
+/// The instant a futex wait sleeps until, or `None` for "until woken". A guest can name a deadline past the end of `Instant`'s range, where `+` would panic; such a deadline is unreachable, so it waits like no timeout at all.
 fn futex_deadline(timeout: Option<Duration>) -> Option<Instant> {
     timeout.and_then(|d| Instant::now().checked_add(d))
 }
@@ -1937,9 +1852,7 @@ fn apply_pipe_flags(read: i32, write: i32, flags: i32) -> Result<(), i32> {
     Ok(())
 }
 
-/// Finish a blocking syscall: copy any bytes back into the guest, then take the runtime lock to
-/// record what changed. The two locks are taken in sequence, never together: `mem` holds the
-/// mapping registry.
+/// Finish a blocking syscall: copy any bytes back into the guest, then take the runtime lock to record what changed. The two locks are taken in sequence, never together: `mem` holds the mapping registry.
 pub(crate) fn commit(out: Outcome, mem: &mut dyn Mem) -> u64 {
     match out {
         Outcome::Read { buf, data } => match mem.bytes_mut(buf, data.len()) {
@@ -2029,8 +1942,7 @@ pub(crate) fn commit(out: Outcome, mem: &mut dyn Mem) -> u64 {
             stream,
         } => {
             let mut rt = runtime();
-            // Another thread may have filled the cache while this read was in flight; its cursor
-            // wins, so a shared descriptor is consumed in order.
+            // Another thread may have filled the cache while this read was in flight; its cursor wins, so a shared descriptor is consumed in order.
             if rt.dir_cache(guest).is_none() {
                 rt.set_dir_cache(guest, stream);
             }
@@ -2116,8 +2028,7 @@ pub(crate) fn lock_held() -> bool {
     LOCK_DEPTH.with(|d| d.get() > 0)
 }
 
-/// The runtime lock, with the depth counter above attached to its lifetime. A newtype so the counter
-/// cannot drift: the only way to get one is [`runtime`], and the only way to lose it is `Drop`.
+/// The runtime lock, with the depth counter above attached to its lifetime. A newtype so the counter cannot drift: the only way to get one is [`runtime`], and the only way to lose it is `Drop`.
 pub(crate) struct RuntimeGuard(MutexGuard<'static, Process>);
 
 impl std::ops::Deref for RuntimeGuard {
@@ -2148,17 +2059,13 @@ pub(crate) fn set_tp(tp: u64) {
     with_thread(|thread| thread.set_tp(Some(tp)));
 }
 
-/// The calling thread's thread pointer, from the thread-local alone: [`set_tp`] mirrors the
-/// process pointer into the main thread's slot and every `clone` child gets its own, so the
-/// hot `mrs tpidr_el0` trap never needs the runtime lock. 0 only before the guest starts.
+/// The calling thread's thread pointer, from the thread-local alone: [`set_tp`] mirrors the process pointer into the main thread's slot and every `clone` child gets its own, so the hot `mrs tpidr_el0` trap never needs the runtime lock. 0 only before the guest starts.
 pub(crate) fn current_tp() -> u64 {
     with_thread(|thread| thread.tp().unwrap_or(0))
 }
 
 thread_local! {
-    /// The stub and its two arguments, for `enter_child`.
-    ///
-    /// HACK: a thread-local because `run_guest_body` takes a plain `extern "C" fn()`.
+    /// The stub and its two arguments, for `enter_child`. HACK: a thread-local because `run_guest_body` takes a plain `extern "C" fn()`.
     static CHILD_ENTRY: Cell<ChildEntry> = const { Cell::new(ChildEntry { stub: 0, regs: 0 }) };
 }
 
@@ -2171,13 +2078,9 @@ pub(crate) struct ChildEntry {
     regs: u64,
 }
 
-// ---------------------------------------------------------------------------
-// Getting the guest started.
-// ---------------------------------------------------------------------------
+// --------------------------------------------------------------------------- Getting the guest started. ---------------------------------------------------------------------------
 
-/// The prologue both run paths share: the initial stack, `_rtld_global` with every image's
-/// link map (the handle `dlopen` returns), and the two pointers the runtime publishes.
-/// Returns the stack top and the rtld state (its `slots` is the reported TLS slot count).
+/// The prologue both run paths share: the initial stack, `_rtld_global` with every image's link map (the handle `dlopen` returns), and the two pointers the runtime publishes. Returns the stack top and the rtld state (its `slots` is the reported TLS slot count).
 fn prepare_guest(
     rt: &mut Process,
     guest_args: &[String],
@@ -2185,8 +2088,7 @@ fn prepare_guest(
     mem: &mut dyn Mem,
 ) -> Result<(u64, RtldGlobal), String> {
     let stack_base = mem.alloc(STACK_SIZE)?;
-    // AT_ENTRY is the *executable's* entry, even when cold starts at the interpreter's:
-    // musl's `__dls3` jumps to auxv AT_ENTRY when its work is done.
+    // AT_ENTRY is the *executable's* entry, even when cold starts at the interpreter's: musl's `__dls3` jumps to auxv AT_ENTRY when its work is done.
     let (stack_top, auxv) = build_initial_stack(
         stack_base,
         guest_args,
@@ -2197,8 +2099,7 @@ fn prepare_guest(
         rt.at_base,
         mem,
     )?;
-    // glibc's startup reads the main image's link map out of ld.so's `_rtld_global`.
-    // A musl handoff has no `_rtld_global`: the guest's ld.so builds its own state.
+    // glibc's startup reads the main image's link map out of ld.so's `_rtld_global`. A musl handoff has no `_rtld_global`: the guest's ld.so builds its own state.
     let rtld = if rt.musl {
         RtldGlobal {
             addr: 0,
@@ -2208,8 +2109,7 @@ fn prepare_guest(
     } else {
         setup_rtld_global(&rt.images, &rt.global, stack_top, auxv, mem)?
     };
-    // Every image's map, not just the main one: `dlopen` hands a map back as the handle,
-    // and reads a 0 as "a previous load failed".
+    // Every image's map, not just the main one: `dlopen` hands a map back as the handle, and reads a 0 as "a previous load failed".
     for (img, &map) in rt.images.iter_mut().zip(&rtld.maps) {
         img.map = map;
     }
@@ -2228,8 +2128,7 @@ pub(crate) fn run_guest(
     mem: &mut dyn Mem,
 ) -> Result<(i32, usize), String> {
     let (stack_top, rtld) = prepare_guest(&mut rt, guest_args, env, mem)?;
-    // libc's `dlopen` and friends call through `_rtld_global_ro`. A musl guest runs its
-    // own ld.so, which answers `dlopen` itself, so the hook must not fire.
+    // libc's `dlopen` and friends call through `_rtld_global_ro`. A musl guest runs its own ld.so, which answers `dlopen` itself, so the hook must not fire.
     let hook = if rt.musl {
         0
     } else {
@@ -2249,9 +2148,7 @@ pub(crate) fn run_guest(
         );
     }
     sys::install_trap_handler(trap_handler)?;
-    // Build a real dtv at TP[0] via ld.so's `_dl_allocate_tls`, replacing cold's
-    // placeholder `TP[0] = TP`. Needs the slotinfo table from `setup_rtld_global`
-    // and the rtld hooks from the loader. Guest code, so the trap handler is live.
+    // Build a real dtv at TP[0] via ld.so's `_dl_allocate_tls`, replacing cold's placeholder `TP[0] = TP`. Needs the slotinfo table from `setup_rtld_global` and the rtld hooks from the loader. Guest code, so the trap handler is live.
     if rt.tp != 0 {
         let _ = crate::rtld::call_dl_allocate_tls(&rt.images, &rt.global, rt.tp);
     }
@@ -2270,9 +2167,7 @@ pub(crate) fn run_guest(
     Ok((code, rtld.slots))
 }
 
-/// Run a loaded guest under HVF: like [`run_guest`] minus the trap machinery (the vCPU starts
-/// at guest code; `dlfcn` `brk` stubs arrive as EC_BRK_LOWER exits and deferred guest code
-/// runs on the vCPU).
+/// Run a loaded guest under HVF: like [`run_guest`] minus the trap machinery (the vCPU starts at guest code; `dlfcn` `brk` stubs arrive as EC_BRK_LOWER exits and deferred guest code runs on the vCPU).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn run_guest_hvf(
     mut rt: Process,
@@ -2311,8 +2206,7 @@ pub(crate) fn run_guest_hvf(
         trampoline: vectors.trampoline,
         ttbr0,
     };
-    // Publish the guest memory into the process-global VM, then hand the memory itself to
-    // the global slot every guest thread's host thread reads it through.
+    // Publish the guest memory into the process-global VM, then hand the memory itself to the global slot every guest thread's host thread reads it through.
     crate::hvf::vm_create()?;
     mem.publish_all()?;
     *crate::hvf::HVF_MEM
@@ -2323,23 +2217,19 @@ pub(crate) fn run_guest_hvf(
     }
     crate::hvf::HVF_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
     runtime().start(rt);
-    // Tear the VM down on the error paths too: a `?` below must not leave HVF_ACTIVE set
-    // with a dead VM, or a still-running guest thread's next lock_mem() panics.
+    // Tear the VM down on the error paths too: a `?` below must not leave HVF_ACTIVE set with a dead VM, or a still-running guest thread's next lock_mem() panics.
     let code = (|| -> Result<i32, String> {
         let mut vcpu = crate::hvf::Vcpu::create()?;
         crate::hvf::register_vcpu_pub(vcpu.id());
         let start = crate::hvf::HVF_START.get().expect("just installed");
         crate::hvf::setup_vcpu(&mut vcpu, start, stack_top, tp, stub, scratch_top);
-        // Destroy the vCPU even when the run errored: a live vCPU makes `vm_destroy`
-        // fail with HV_BUSY below, which would mask the real error.
+        // Destroy the vCPU even when the run errored: a live vCPU makes `vm_destroy` fail with HV_BUSY below, which would mask the real error.
         let code = crate::hvf::run_vcpu(&mut vcpu, start, scratch_top);
         crate::hvf::unregister_vcpu_pub(vcpu.id());
         vcpu.destroy()?;
         code
     })();
-    // Wait for every guest thread's vCPU to be destroyed before the VM: `hv_vm_destroy`
-    // fails with HV_BUSY while any vCPU exists, and `exit_group` only flags the others to
-    // die at their next trap.
+    // Wait for every guest thread's vCPU to be destroyed before the VM: `hv_vm_destroy` fails with HV_BUSY while any vCPU exists, and `exit_group` only flags the others to die at their next trap.
     wait_guest_threads();
     crate::hvf::vm_destroy()?;
     crate::hvf::lock_mem().unpublish();
@@ -2347,9 +2237,7 @@ pub(crate) fn run_guest_hvf(
     Ok((code?, rtld.slots))
 }
 
-/// A new guest thread's first frame. It runs on the host thread `pthread_create` made, so it is
-/// ordinary context. Its own `run_guest_body` is what `_exit` jumps back to, which keeps one
-/// thread's exit from taking the process down; a crash here must not jump.
+/// A new guest thread's first frame. It runs on the host thread `pthread_create` made, so it is ordinary context. Its own `run_guest_body` is what `_exit` jumps back to, which keeps one thread's exit from taking the process down; a crash here must not jump.
 pub(crate) extern "C" fn child_entry(arg: *mut c_void) -> *mut c_void {
     // SAFETY: `create_thread` leaked this box for exactly this thread.
     let start = unsafe { Box::from_raw(arg as *mut ChildStart) };
@@ -2363,8 +2251,7 @@ pub(crate) extern "C" fn child_entry(arg: *mut c_void) -> *mut c_void {
         )
     });
     let code = if crate::hvf::active() {
-        // The HVF backend: the child runs on its own vCPU in the shared VM, not on a
-        // host trap handler.
+        // The HVF backend: the child runs on its own vCPU in the shared VM, not on a host trap handler.
         match crate::hvf::run_child(start.regs, start.op.tls) {
             Ok(code) => code,
             Err(e) => {
@@ -2395,14 +2282,12 @@ pub(crate) extern "C" fn child_entry(arg: *mut c_void) -> *mut c_void {
 /// The child thread's entry stub, reached through `run_guest_body`'s `extern "C" fn()` parameter.
 extern "C" fn enter_child() {
     let entry = CHILD_ENTRY.with(|c| c.get());
-    // SAFETY: `Process::thread_stub` sealed this stub executable, and it never returns
-    // — it traps. x0 is the register block.
+    // SAFETY: `Process::thread_stub` sealed this stub executable, and it never returns — it traps. x0 is the register block.
     let enter: extern "C" fn(u64) -> ! = unsafe { std::mem::transmute(entry.stub as usize) };
     enter(entry.regs)
 }
 
-/// The interpreted guest's syscall handler: the same `translate` table, reached
-/// through the interpreter's `ecall` hook.
+/// The interpreted guest's syscall handler: the same `translate` table, reached through the interpreter's `ecall` hook.
 #[cfg(feature = "rv64")]
 pub(crate) struct InterpHost;
 
@@ -2418,9 +2303,7 @@ impl SyscallHandler for InterpHost {
     }
 }
 
-/// One past the end of the interpreter's flat array: an address no mapping can contain,
-/// used as the `ra` a loader-called guest function returns to. The call loop stops when pc
-/// lands on it, before fetching anything there.
+/// One past the end of the interpreter's flat array: an address no mapping can contain, used as the `ra` a loader-called guest function returns to. The call loop stops when pc lands on it, before fetching anything there.
 #[cfg(feature = "rv64")]
 const INTERP_CALL_SENTINEL: u64 = MEMORY_SIZE as u64;
 
@@ -2489,16 +2372,14 @@ pub(crate) fn run_guest_interp(
 
     let mut cpu = CPU::with_memory(flat);
     let mut host = InterpHost;
-    // Not a general-purpose register, so not part of `RegFile`. Set before any guest code:
-    // an initialiser may reach errno through the thread pointer.
+    // Not a general-purpose register, so not part of `RegFile`. Set before any guest code: an initialiser may reach errno through the thread pointer.
     cpu.set_reg(REG_TP, tp);
     {
         let mut regs = CpuRegs::new(&mut cpu);
         regs.set_sp(stack_top);
     }
     if !inits.is_empty() {
-        // argc/argv/envp sit at the bottom of the initial stack; initialisers take them in
-        // a0/a1/a2, the same arguments the native entry stub passes in x0/x1/x2.
+        // argc/argv/envp sit at the bottom of the initial stack; initialisers take them in a0/a1/a2, the same arguments the native entry stub passes in x0/x1/x2.
         let argc = cpu
             .memory
             .read_u64(stack_top)
@@ -2512,9 +2393,7 @@ pub(crate) fn run_guest_interp(
             }
         }
     }
-    // a0 is `rtld_fini` at entry, and glibc's `_start` hands it straight to
-    // `__cxa_atexit`, so it must not be an initialiser's leftover (the native
-    // entry stub does `mov x0, 0` here for the same reason).
+    // a0 is `rtld_fini` at entry, and glibc's `_start` hands it straight to `__cxa_atexit`, so it must not be an initialiser's leftover (the native entry stub does `mov x0, 0` here for the same reason).
     cpu.set_reg(REG_A0, 0);
     {
         let mut regs = CpuRegs::new(&mut cpu);
@@ -2532,13 +2411,9 @@ pub(crate) fn run_guest_interp(
     Ok((code, rtld.slots))
 }
 
-// ---------------------------------------------------------------------------
-// The trap handler: where a rewritten `svc` and every other `brk` arrive.
-// ---------------------------------------------------------------------------
+// --------------------------------------------------------------------------- The trap handler: where a rewritten `svc` and every other `brk` arrive. ---------------------------------------------------------------------------
 
-/// The instruction word at `pc`, whether it is guest code or cold's own.
-///
-/// The trampoline's `brk` lives in the host binary, which is not a guest mapping.
+/// The instruction word at `pc`, whether it is guest code or cold's own. The trampoline's `brk` lives in the host binary, which is not a guest mapping.
 fn insn_at(pc: u64) -> Option<u32> {
     if HostMem.contains(pc, 4) {
         return HostMem.read_u32(pc).ok();
@@ -2601,8 +2476,7 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
             regs.set_pc(pc + 4);
         }
         Some(Trap::TpRead(rt)) => {
-            // A rewritten `mrs x<rt>, tpidr_el0`. The pointer is per-thread, so the trap names the
-            // destination; it comes from the thread-local, not the runtime lock (see `current_tp`).
+            // A rewritten `mrs x<rt>, tpidr_el0`. The pointer is per-thread, so the trap names the destination; it comes from the thread-local, not the runtime lock (see `current_tp`).
             let tp = current_tp();
             let mut regs = UcontextRegs::new(uc);
             regs.set(rt as usize, tp);
@@ -2616,14 +2490,11 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
             regs.set_pc(pc + 4);
         }
         Some(Trap::ThreadStart) => {
-            // A new guest thread's first instruction. The pc comes out of the register file,
-            // so this does not resume at pc + 4.
+            // A new guest thread's first instruction. The pc comes out of the register file, so this does not resume at pc + 4.
             with_thread(|thread| install_start_regs(thread, uc));
         }
         Some(Trap::Syscall) => {
-            // A syscall. Pure-`Value` ones are answered inline; the rest are translated in
-            // ordinary context, so `fork`/`pthread_create` are legal there. If `exit_group`
-            // ran on another thread, this worker dies here even for an inline-answered one.
+            // A syscall. Pure-`Value` ones are answered inline; the rest are translated in ordinary context, so `fork`/`pthread_create` are legal there. If `exit_group` ran on another thread, this worker dies here even for an inline-answered one.
             if exiting() && try_with_thread(|thread| !thread.is_main()).unwrap_or(false) {
                 sys::jump_out(0);
             }
@@ -2631,8 +2502,7 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
             let nr = regs.nr();
             let a = regs.args();
             if let Some(v) = inline_value_syscall(nr, a) {
-                // Only x0 and pc in the kernel's frame change. Not even `--verbose 2` traces
-                // here: `trace_syscall` may allocate, and this handler must not.
+                // Only x0 and pc in the kernel's frame change. Not even `--verbose 2` traces here: `trace_syscall` may allocate, and this handler must not.
                 regs.set_ret(v);
                 regs.set_pc(pc + 4);
             } else {
@@ -2666,37 +2536,30 @@ pub(crate) extern "C" fn trap_handler(_sig: i32, _info: *mut c_void, uc: *mut c_
 /// Syscalls [`trap_handler`] answers inline (measured: getpid 3.2 µs via the signal round trip vs ~1.6 µs inline). Entries must stay lock-free, allocation-free, non-blocking; the clock entries write the guest buffer via `try_pin_mut` (`None` → trampoline fallback, no self-deadlock). Absent: `futex` (needs the lock), `umask`/`brk` (shared state), `getrandom` (unbounded buffer in the handler).
 fn inline_value_syscall(nr: u64, a: [u64; 6]) -> Option<u64> {
     let v = match nr {
-        // The host's identity, which is the guest's: process-wide constants, each a raw
-        // async-signal-safe host call.
+        // The host's identity, which is the guest's: process-wide constants, each a raw async-signal-safe host call.
         LINUX_SYS_GETPID => sys::pid(),
         LINUX_SYS_GETPPID => sys::ppid(),
         LINUX_SYS_GETUID => sys::uid(),
         LINUX_SYS_GETEUID => sys::euid(),
         LINUX_SYS_GETGID => sys::gid(),
         LINUX_SYS_GETEGID => sys::egid(),
-        // This thread's tid: a thread-local read (the pid for the main thread). If the
-        // thread-local is borrowed — a trap that interrupted runtime code — fall back to
-        // the trampoline rather than panic in a handler.
+        // This thread's tid: a thread-local read (the pid for the main thread). If the thread-local is borrowed — a trap that interrupted runtime code — fall back to the trampoline rather than panic in a handler.
         LINUX_SYS_GETTID => try_with_thread(|thread| thread.tid())?,
-        // No group database, so always the empty list, as `translate` answers; the
-        // negative-size check is Linux's and touches no memory.
+        // No group database, so always the empty list, as `translate` answers; the negative-size check is Linux's and touches no memory.
         LINUX_SYS_GETGROUPS => {
             if (a[0] as i64) < 0 {
                 return Some(errno(LINUX_EINVAL));
             }
             0
         }
-        // Query answer: guest threads are host threads in one address space, so the host's
-        // memory model already orders them; 0 is "no command needed".
+        // Query answer: guest threads are host threads in one address space, so the host's memory model already orders them; 0 is "no command needed".
         LINUX_SYS_MEMBARRIER => 0,
         // A scheduling hint; `sched_yield` is async-signal-safe and touches no guest state.
         LINUX_SYS_SCHED_YIELD => {
             std::thread::yield_now();
             0
         }
-        // The clock reads: the host clock call is a raw async-signal-safe syscall, and the
-        // guest's 16-byte result buffer is pinned (try-read of the registry — see above), so
-        // a concurrent `munmap` cannot take the page mid-write.
+        // The clock reads: the host clock call is a raw async-signal-safe syscall, and the guest's 16-byte result buffer is pinned (try-read of the registry — see above), so a concurrent `munmap` cannot take the page mid-write.
         LINUX_SYS_CLOCK_GETTIME => {
             let Some(clock) = darwin_clock(a[0]) else {
                 return Some(errno(LINUX_EINVAL));
@@ -2737,9 +2600,7 @@ fn inline_value_syscall(nr: u64, a: [u64; 6]) -> Option<u64> {
     Some(v)
 }
 
-/// Where a syscall is translated: ordinary context, on a cold stack, reached by `sigreturn`
-/// from the trap handler. It traps back with `brk #BRK_RESUME` rather than returning,
-/// because the frame it was entered from is the kernel's.
+/// Where a syscall is translated: ordinary context, on a cold stack, reached by `sigreturn` from the trap handler. It traps back with `brk #BRK_RESUME` rather than returning, because the frame it was entered from is the kernel's.
 extern "C" fn syscall_trampoline() -> ! {
     let saved = sys::tramp_saved();
     let mut regs = UcontextRegs::new(saved);
@@ -2768,9 +2629,7 @@ pub(crate) fn insn_bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
-/// Emit `code` into a fresh sealed code page and return its address. XNU allows only one
-/// non-contiguous RX seal per JIT mapping, which is why each stub gets its own page rather than
-/// sharing the image's.
+/// Emit `code` into a fresh sealed code page and return its address. XNU allows only one non-contiguous RX seal per JIT mapping, which is why each stub gets its own page rather than sharing the image's.
 pub(crate) fn emit_code(mem: &mut dyn Mem, code: &[u8]) -> Result<u64, String> {
     let page = mem.backing_page_size() as usize;
     if code.len() > page {
@@ -2824,15 +2683,13 @@ impl Process {
         }
     }
 
-    /// Switch this runtime to the musl handoff: the guest's own ld.so (mapped at `at_base`)
-    /// runs, so cold skips `_rtld_global`, the dlfcn hook, TLS setup and relocation.
+    /// Switch this runtime to the musl handoff: the guest's own ld.so (mapped at `at_base`) runs, so cold skips `_rtld_global`, the dlfcn hook, TLS setup and relocation.
     pub(crate) fn set_musl(&mut self, at_base: u64) {
         self.musl = true;
         self.at_base = at_base;
     }
 
-    /// The one runtime the global ever holds: empty, with the guest's standard descriptors already in
-    /// place. Seeding here rather than on first use is what lets the table have no "seeded yet" flag.
+    /// The one runtime the global ever holds: empty, with the guest's standard descriptors already in place. Seeding here rather than on first use is what lets the table have no "seeded yet" flag.
     pub(crate) fn seeded() -> Process {
         let mut rt = Process::empty();
         for fd in [0, 1, 2] {
@@ -2872,8 +2729,7 @@ impl Process {
         fds
     }
 
-    /// The runtime for a guest about to start: the images and scope the loader just
-    /// built, plus the `dlopen` search path.
+    /// The runtime for a guest about to start: the images and scope the loader just built, plus the `dlopen` search path.
     pub(crate) fn new(
         images: Vec<Image>,
         scope: Scope,
@@ -2932,9 +2788,7 @@ impl Process {
         Ok(())
     }
 
-    /// Take over the state the loader built, keeping what the guest already has. `self` is the
-    /// runtime the guest has been using; `rt` is the one the loader just built, and it knows nothing
-    /// about descriptors or the heap.
+    /// Take over the state the loader built, keeping what the guest already has. `self` is the runtime the guest has been using; `rt` is the one the loader just built, and it knows nothing about descriptors or the heap.
     pub(crate) fn start(&mut self, rt: Process) {
         let carried = std::mem::replace(self, rt);
         // The thread pointer has two writers, `set_tp` and `Process::new`, and only one value.
@@ -2961,8 +2815,7 @@ impl Process {
         };
         self.heap_base = carried.heap_base;
         self.heap_brk = carried.heap_brk;
-        // The previous guest's handlers are still installed on the host while `sigactions` is
-        // empty, so reset them.
+        // The previous guest's handlers are still installed on the host while `sigactions` is empty, so reset them.
         for (sig, action) in carried.sigactions.iter().enumerate() {
             if action.is_some() {
                 if let Some(host) = sys::linux_to_darwin_signal(sig as u64) {
@@ -2973,8 +2826,7 @@ impl Process {
         HELD_SIGNALS.with(|h| h.set(0));
     }
 
-    /// Whether the guest runs on the CPU rather than the interpreter. Only the native
-    /// engine can enter a guest handler.
+    /// Whether the guest runs on the CPU rather than the interpreter. Only the native engine can enter a guest handler.
     pub(crate) fn native(&self) -> bool {
         self.arch() == Some(ArchKind::AArch64)
     }
@@ -2984,9 +2836,7 @@ impl Process {
         ArchKind::from_machine(self.images.first()?.ehdr.machine)
     }
 
-    /// The next guest tid, skipping the process id: the main thread's tid *is* the pid, and
-    /// `tgkill` addresses a thread by tid, so a worker with the same number would be unreachable.
-    /// Called before the host thread exists, so a failed `pthread_create` burns a tid, as on Linux.
+    /// The next guest tid, skipping the process id: the main thread's tid *is* the pid, and `tgkill` addresses a thread by tid, so a worker with the same number would be unreachable. Called before the host thread exists, so a failed `pthread_create` burns a tid, as on Linux.
     pub(crate) fn take_tid(&mut self) -> u64 {
         let mut tid = self.next_tid;
         if tid == sys::pid() {
@@ -2996,14 +2846,12 @@ impl Process {
         tid
     }
 
-    /// The stub a new guest thread starts on, allocated on the first `clone`. One stub
-    /// serves every thread: the stack pointer and the entry pc arrive as arguments.
+    /// The stub a new guest thread starts on, allocated on the first `clone`. One stub serves every thread: the stack pointer and the entry pc arrive as arguments.
     pub(crate) fn thread_stub(&mut self) -> Result<u64, String> {
         if self.thread_stub != 0 {
             return Ok(self.thread_stub);
         }
-        // `HostMem` rather than the loader's `mem`: this is reached from `create_thread`,
-        // which has no engine parameter.
+        // `HostMem` rather than the loader's `mem`: this is reached from `create_thread`, which has no engine parameter.
         self.thread_stub = emit_code(&mut HostMem, &insn_bytes(&aarch64::THREAD_STUB_WORDS))?;
         Ok(self.thread_stub)
     }

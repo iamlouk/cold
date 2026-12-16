@@ -1,5 +1,4 @@
-//! Seam between syscall policy and the engine running the guest: `drive` (the `match SysResult`
-//! policy) is engine-agnostic, so it lives here and each engine supplies only what it alone can do.
+//! Seam between syscall policy and the engine running the guest: `drive` (the `match SysResult` policy) is engine-agnostic, so it lives here and each engine supplies only what it alone can do.
 
 use super::*;
 
@@ -17,8 +16,7 @@ pub(crate) enum Resume {
 
 /// The engine-specific half of a syscall.
 pub(crate) trait Engine {
-    /// Run `f` with the guest's address space. The borrow must not outlive the call:
-    /// a blocking syscall must never hold it, or no other guest thread can touch memory.
+    /// Run `f` with the guest's address space. The borrow must not outlive the call: a blocking syscall must never hold it, or no other guest thread can touch memory.
     fn with_mem<R>(&mut self, f: impl FnOnce(&mut dyn Mem) -> R) -> R;
     /// `rt_sigreturn`. `false` when no handler is running.
     fn sigreturn(&mut self) -> bool;
@@ -32,26 +30,20 @@ pub(crate) trait Engine {
 
 /// Translate one syscall and do whatever it needs. No lock is held across a blocking host call.
 pub(crate) fn drive<E: Engine>(engine: &mut E, nr: u64, a: [u64; 6]) -> Resume {
-    // Host-mapped backends skip the bounce buffer for the plain IO syscalls: the host call
-    // reads/writes the guest's memory directly, pinned so a concurrent `munmap` cannot take
-    // the pages mid-call.
+    // Host-mapped backends skip the bounce buffer for the plain IO syscalls: the host call reads/writes the guest's memory directly, pinned so a concurrent `munmap` cannot take the pages mid-call.
     if let Some(r) = zero_copy_io(engine, nr, a) {
         return r;
     }
     let host_mapped = engine.with_mem(|mem| mem.host_mapped());
     loop {
-        // Bound first: a temporary in a `match` scrutinee lives for the whole match, which would hold
-        // the lock across the `Sigreturn` arm.
+        // Bound first: a temporary in a `match` scrutinee lives for the whole match, which would hold the lock across the `Sigreturn` arm.
         let result =
             with_thread(|thread| engine.with_mem(|mem| runtime().translate(thread, nr, a, mem)));
         match result {
             SysResult::Value(v) => return Resume::Continue(v),
-            // The borrow from `translate` is gone and `perform` runs without it: a blocking
-            // op must not hold guest memory, or no other guest thread can make progress.
+            // The borrow from `translate` is gone and `perform` runs without it: a blocking op must not hold guest memory, or no other guest thread can make progress.
             SysResult::Blocking(mut op) => {
-                // Zero-copy `read`/`pread64` on host-mapped backends: pin the guest buffer
-                // under the mem lock, then run the (possibly blocking) host call after the
-                // lock is dropped.
+                // Zero-copy `read`/`pread64` on host-mapped backends: pin the guest buffer under the mem lock, then run the (possibly blocking) host call after the lock is dropped.
                 let out = if host_mapped
                     && matches!(&op, BlockingOp::Read { .. } | BlockingOp::Pread { .. })
                 {
@@ -82,9 +74,7 @@ pub(crate) fn drive<E: Engine>(engine: &mut E, nr: u64, a: [u64; 6]) -> Resume {
                 } else {
                     op.perform()
                 };
-                // A Stack-mode layer call (resolve/stat/readlink/exec-image) stages its result
-                // instead of answering: re-enter `translate`, which consumes the stage. The
-                // layer work itself ran in `perform`, with no lock held.
+                // A Stack-mode layer call (resolve/stat/readlink/exec-image) stages its result instead of answering: re-enter `translate`, which consumes the stage. The layer work itself ran in `perform`, with no lock held.
                 if let Outcome::Stage(stage) = out {
                     set_layer_stage(Some(stage));
                     continue;
@@ -107,8 +97,7 @@ pub(crate) fn drive<E: Engine>(engine: &mut E, nr: u64, a: [u64; 6]) -> Resume {
     }
 }
 
-/// Plain IO syscalls answered without copying guest buffers, pinned against concurrent `munmap`.
-/// `None` when `nr` is not one, the backend is not host-mapped, or the fd is a layer fd — the caller falls through to `translate`.
+/// Plain IO syscalls answered without copying guest buffers, pinned against concurrent `munmap`. `None` when `nr` is not one, the backend is not host-mapped, or the fd is a layer fd — the caller falls through to `translate`.
 fn zero_copy_io<E: Engine>(engine: &mut E, nr: u64, a: [u64; 6]) -> Option<Resume> {
     if !matches!(
         nr,
@@ -126,8 +115,7 @@ fn zero_copy_io<E: Engine>(engine: &mut E, nr: u64, a: [u64; 6]) -> Option<Resum
     }
 }
 
-/// The host fd behind a guest fd for a zero-copy call: `Ok` with it, `Err(None)` for a layer
-/// fd (fall through to `translate`), `Err(Some)` to answer `EBADF`.
+/// The host fd behind a guest fd for a zero-copy call: `Ok` with it, `Err(None)` for a layer fd (fall through to `translate`), `Err(Some)` to answer `EBADF`.
 fn host_fd_for_zero_copy(fd: u64) -> Result<i32, Option<Resume>> {
     let mut rt = runtime();
     match rt.fd_entry(fd) {
@@ -140,16 +128,14 @@ fn host_fd_for_zero_copy(fd: u64) -> Result<i32, Option<Resume>> {
     }
 }
 
-/// `write`/`pwrite64` on a host fd, reading the guest's buffer directly. Error order mirrors
-/// `translate`: `EBADF` before `EFAULT`.
+/// `write`/`pwrite64` on a host fd, reading the guest's buffer directly. Error order mirrors `translate`: `EBADF` before `EFAULT`.
 fn zero_copy_write<E: Engine>(engine: &mut E, nr: u64, a: [u64; 6]) -> Option<Resume> {
     let (fd, buf, count, off) = (a[0], a[1], a[2], a[3]);
     let host = match host_fd_for_zero_copy(fd) {
         Ok(host) => host,
         Err(r) => return r,
     };
-    // The pin is resolved under the mem lock; the host call runs after the lock is dropped,
-    // because a write to a full pipe may block and must not hold the backend's memory lock.
+    // The pin is resolved under the mem lock; the host call runs after the lock is dropped, because a write to a full pipe may block and must not hold the backend's memory lock.
     let pin = engine.with_mem(|mem| mem.pin(buf, count as usize));
     let out = match pin {
         Some(p) => match nr {
@@ -165,17 +151,13 @@ fn zero_copy_write<E: Engine>(engine: &mut E, nr: u64, a: [u64; 6]) -> Option<Re
     }))
 }
 
-/// `writev`/`readv` on a host fd, one vectored host call over the pinned iovecs. Error order
-/// mirrors `translate`: `EINVAL` (iovec count), then `EFAULT` with nothing transferred, then
-/// `EBADF`.
+/// `writev`/`readv` on a host fd, one vectored host call over the pinned iovecs. Error order mirrors `translate`: `EINVAL` (iovec count), then `EFAULT` with nothing transferred, then `EBADF`.
 fn zero_copy_vectored<E: Engine>(engine: &mut E, a: [u64; 6], read: bool) -> Option<Resume> {
     let (fd, iov, count) = (a[0], a[1], a[2]);
     if count > MAX_IOV_COUNT {
         return Some(Resume::Continue(errno(LINUX_EINVAL)));
     }
-    // Validate the iovec array first, so a bad pointer is EFAULT *before* the fd check, as
-    // `translate` copying the iovecs out would answer. No pins are held here: the runtime lock
-    // below must not be taken while holding a pin (lock order runtime -> mem).
+    // Validate the iovec array first, so a bad pointer is EFAULT *before* the fd check, as `translate` copying the iovecs out would answer. No pins are held here: the runtime lock below must not be taken while holding a pin (lock order runtime -> mem).
     let iovs = engine.with_mem(|mem| -> Option<Vec<(u64, u64)>> {
         let mut iovs = Vec::with_capacity(count as usize);
         for i in 0..count {
@@ -197,8 +179,7 @@ fn zero_copy_vectored<E: Engine>(engine: &mut E, a: [u64; 6], read: bool) -> Opt
         Ok(host) => host,
         Err(r) => return r,
     };
-    // Pin every range under the mem lock; the pins are held across the host call, after the
-    // lock is dropped. A `munmap` between the validation and here is EFAULT, as on Linux.
+    // Pin every range under the mem lock; the pins are held across the host call, after the lock is dropped. A `munmap` between the validation and here is EFAULT, as on Linux.
     let pins = engine.with_mem(|mem| -> Option<Vec<Pinned>> {
         iovs.iter()
             .map(|&(base, len)| mem.pin(base, len as usize))
@@ -252,8 +233,7 @@ impl Engine for NativeEngine {
     }
 
     fn clone_thread(&mut self, op: CloneOp) -> u64 {
-        // The child's register file is the parent's, taken here because this is the last point the
-        // parent's context is in hand. Leaked: `install_start_regs` frees it.
+        // The child's register file is the parent's, taken here because this is the last point the parent's context is in hand. Leaked: `install_start_regs` frees it.
         let regs = Box::into_raw(Box::new(snapshot_regs(self.uc, op.sp, self.pc + 4)));
         let start = Box::new(ChildStart {
             tid: runtime().take_tid(),
@@ -267,8 +247,7 @@ impl Engine for NativeEngine {
     fn fork(&mut self) -> u64 {
         let pid = sys::fork_host();
         if pid == 0 {
-            // The child's main thread is this one, and it has no joiner waiting on a
-            // `clear_child_tid` word.
+            // The child's main thread is this one, and it has no joiner waiting on a `clear_child_tid` word.
             let mut rt = runtime();
             rt.set_main_handle(sys::current_host_thread());
             rt.mark_forked();
@@ -291,9 +270,7 @@ impl Engine for NativeEngine {
     }
 }
 
-/// A host-native image: place the guest's descriptors at the guest's numbers, then exec it
-/// directly — no cold wrapper, the host program sees the host filesystem. Only reached on
-/// failure: `execv` replaces the image on success.
+/// A host-native image: place the guest's descriptors at the guest's numbers, then exec it directly — no cold wrapper, the host program sees the host filesystem. Only reached on failure: `execv` replaces the image on success.
 pub(crate) fn exec_host_image(host: &str, op: &ExecOp) -> u64 {
     for &(guest, host_fd) in &op.fds {
         if let Ok(g) = i32::try_from(guest) {

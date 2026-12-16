@@ -1,5 +1,4 @@
-//! 9P2000.L client layer over unix socket or TCP, one outstanding request per connection
-//! (pipelining measured marginal: 1.4-2x on 64B Treads — TODO(perf)). Reached only from a `BlockingOp`'s `perform`.
+//! 9P2000.L client layer over unix socket or TCP, one outstanding request per connection (pipelining measured marginal: 1.4-2x on 64B Treads — TODO(perf)). Reached only from a `BlockingOp`'s `perform`.
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -71,8 +70,7 @@ impl Transport for TcpTransport {
     }
 }
 
-/// 9P2000.L `Rerror.ecode` is already a Linux errno, so the layer's `LErr` is it unchanged;
-/// only out-of-range garbage is clamped to EIO.
+/// 9P2000.L `Rerror.ecode` is already a Linux errno, so the layer's `LErr` is it unchanged; only out-of-range garbage is clamped to EIO.
 fn ecode_to_lerr(ecode: u32) -> LErr {
     if ecode == 0 || ecode > MAX_LINUX_ERRNO {
         LINUX_EIO
@@ -86,8 +84,7 @@ fn max_read_count(msize: u32) -> usize {
     (msize as usize).saturating_sub(p9::HEADER_LEN + COUNT_LEN)
 }
 
-/// The connection: transport + negotiated msize + tag/fid allocators. All access is through
-/// the `Mutex` in [`Shared`], so there is exactly one outstanding request.
+/// The connection: transport + negotiated msize + tag/fid allocators. All access is through the `Mutex` in [`Shared`], so there is exactly one outstanding request.
 struct Conn {
     transport: Box<dyn Transport>,
     msize: u32,
@@ -111,8 +108,7 @@ impl Conn {
         f
     }
 
-    /// Encode, send, read one framed reply, decode it. `Rerror` becomes its errno; transport
-    /// and framing failures become EIO.
+    /// Encode, send, read one framed reply, decode it. `Rerror` becomes its errno; transport and framing failures become EIO.
     fn transact(&mut self, msg: Msg) -> Result<Msg, LErr> {
         let bytes = msg.encode();
         self.transport.send(&bytes).map_err(|_| LINUX_EIO)?;
@@ -166,8 +162,7 @@ fn split_parent(path: &[u8]) -> (Vec<&[u8]>, &[u8]) {
     }
 }
 
-/// Walk from the root fid to `comps`, returning an owned fid for the target (the caller
-/// clunks it). A zero-component walk clones the root fid, so the result is always owned.
+/// Walk from the root fid to `comps`, returning an owned fid for the target (the caller clunks it). A zero-component walk clones the root fid, so the result is always owned.
 fn walk_comps(c: &mut Conn, comps: &[&[u8]]) -> Result<u32, LErr> {
     let mut chunks: Vec<Vec<&[u8]>> = comps.chunks(p9::MAX_WELEM).map(|ch| ch.to_vec()).collect();
     if chunks.is_empty() {
@@ -237,6 +232,21 @@ fn readlink_fid(c: &mut Conn, fid: u32) -> Result<Vec<u8>, LErr> {
     }
 }
 
+/// `f` on `fid`, clunking the fid when `f` fails.
+fn call_fid<T>(
+    c: &mut Conn,
+    fid: u32,
+    f: impl FnOnce(&mut Conn, u32) -> Result<T, LErr>,
+) -> Result<T, LErr> {
+    match f(c, fid) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            let _ = clunk(c, fid);
+            Err(e)
+        }
+    }
+}
+
 /// Re-join path components as an absolute guest path (`/` when empty).
 fn join_comps(comps: &[&[u8]]) -> Vec<u8> {
     let mut p = Vec::new();
@@ -250,8 +260,7 @@ fn join_comps(comps: &[&[u8]]) -> Vec<u8> {
     p
 }
 
-/// The target of a symlink at `path`'s last component, spliced into the parent's place:
-/// absolute targets replace the whole path, relative ones append to the parent.
+/// The target of a symlink at `path`'s last component, spliced into the parent's place: absolute targets replace the whole path, relative ones append to the parent.
 fn splice_target(path: &[u8], target: &[u8]) -> Vec<u8> {
     if target.first() == Some(&b'/') {
         return target.to_vec();
@@ -270,23 +279,11 @@ fn walk_follow(c: &mut Conn, path: &[u8]) -> Result<(u32, Stat), LErr> {
     let mut path = path.to_vec();
     for _ in 0..MAX_SYMLINKS {
         let fid = walk_path(c, &path)?;
-        let st = match lstat_fid(c, fid) {
-            Ok(st) => st,
-            Err(e) => {
-                let _ = clunk(c, fid);
-                return Err(e);
-            }
-        };
+        let st = call_fid(c, fid, lstat_fid)?;
         if st.qid.ty != p9::QTSYMLINK {
             return Ok((fid, st));
         }
-        let target = match readlink_fid(c, fid) {
-            Ok(t) => t,
-            Err(e) => {
-                let _ = clunk(c, fid);
-                return Err(e);
-            }
-        };
+        let target = call_fid(c, fid, readlink_fid)?;
         let _ = clunk(c, fid);
         path = splice_target(&path, &target);
     }
@@ -320,9 +317,7 @@ struct Shared {
     conn: Mutex<Conn>,
 }
 
-/// A 9P2000.L server as a [`Layer`]. Build with [`P9ClientLayer::connect_unix`] or
-/// [`P9ClientLayer::connect_tcp`] (both default to writable; [`P9ClientLayer::with_writable`]
-/// applies the `:ro` suffix).
+/// A 9P2000.L server as a [`Layer`]. Build with [`P9ClientLayer::connect_unix`] or [`P9ClientLayer::connect_tcp`] (both default to writable; [`P9ClientLayer::with_writable`] applies the `:ro` suffix).
 pub struct P9ClientLayer {
     shared: Arc<Shared>,
     writable: bool,
@@ -419,6 +414,16 @@ impl P9ClientLayer {
     fn lock(&self) -> std::sync::MutexGuard<'_, Conn> {
         self.shared.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// Writable check + parent/name split shared by every mutating op.
+    fn mut_name<'p>(&self, path: &'p [u8]) -> Result<(Vec<&'p [u8]>, &'p [u8]), LErr> {
+        self.require_writable()?;
+        let (parent, name) = split_parent(path);
+        if name.is_empty() {
+            return Err(LINUX_EINVAL);
+        }
+        Ok((parent, name))
+    }
 }
 
 impl Layer for P9ClientLayer {
@@ -432,19 +437,12 @@ impl Layer for P9ClientLayer {
 
     fn stat(&self, path: &[u8], follow_last: bool) -> Result<LayerStat, LErr> {
         let mut c = self.lock();
-        // The wire walk leaves a final symlink unfollowed, so follow_last is honored here:
-        // nofollow stats the link itself, follow resolves it client-side (walk_follow).
+        // The wire walk leaves a final symlink unfollowed, so follow_last is honored here: nofollow stats the link itself, follow resolves it client-side (walk_follow).
         let (fid, st) = if follow_last {
             walk_follow(&mut c, path)?
         } else {
             let fid = walk_path(&mut c, path)?;
-            let st = match lstat_fid(&mut c, fid) {
-                Ok(st) => st,
-                Err(e) => {
-                    let _ = clunk(&mut c, fid);
-                    return Err(e);
-                }
-            };
+            let st = call_fid(&mut c, fid, lstat_fid)?;
             (fid, st)
         };
         clunk(&mut c, fid)?;
@@ -452,18 +450,10 @@ impl Layer for P9ClientLayer {
     }
 
     fn readlink(&self, path: &[u8], out: &mut [u8]) -> Result<usize, LErr> {
-        // A real Treadlink on the walked fid — the walk does not follow the final component,
-        // so this reaches the link itself, dangling or not. A non-symlink gets EINVAL, which
-        // is exactly what the resolve walk's per-component probe expects.
+        // A real Treadlink on the walked fid — the walk does not follow the final component, so this reaches the link itself, dangling or not. A non-symlink gets EINVAL, which is exactly what the resolve walk's per-component probe expects.
         let mut c = self.lock();
         let fid = walk_path(&mut c, path)?;
-        let target = match readlink_fid(&mut c, fid) {
-            Ok(t) => t,
-            Err(e) => {
-                let _ = clunk(&mut c, fid);
-                return Err(e);
-            }
-        };
+        let target = call_fid(&mut c, fid, readlink_fid)?;
         clunk(&mut c, fid)?;
         if target.len() > out.len() {
             return Err(LINUX_ENAMETOOLONG);
@@ -473,8 +463,7 @@ impl Layer for P9ClientLayer {
     }
 
     fn read_dir(&self, path: &[u8]) -> Result<Vec<crate::layer::DirEnt>, LErr> {
-        // Treaddir loop: each reply carries dirent records up to `count`, the record's
-        // own offset is the cookie for the next call, and an empty reply ends the listing.
+        // Treaddir loop: each reply carries dirent records up to `count`, the record's own offset is the cookie for the next call, and an empty reply ends the listing.
         let mut c = self.lock();
         let (fid, _) = walk_follow(&mut c, path)?;
         let mut ents = Vec::new();
@@ -536,14 +525,8 @@ impl Layer for P9ClientLayer {
 
     fn open(&self, path: &[u8], flags: u32, mode: u32) -> Result<Box<dyn FileHandle>, LErr> {
         if flags & LINUX_O_CREAT as u32 != 0 && flags & LINUX_O_PATH == 0 {
-            // O_CREAT is a Tlcreate in the parent directory; the fid it takes becomes the
-            // new file's handle. (Under O_PATH Linux ignores O_CREAT, so that combination
-            // falls through to the path-only Tlopen below.)
-            self.require_writable()?;
-            let (parent, name) = split_parent(path);
-            if name.is_empty() {
-                return Err(LINUX_EINVAL);
-            }
+            // O_CREAT is a Tlcreate in the parent directory; the fid it takes becomes the new file's handle. (Under O_PATH Linux ignores O_CREAT, so that combination falls through to the path-only Tlopen below.)
+            let (parent, name) = self.mut_name(path)?;
             let mut c = self.lock();
             let dfid = walk_comps(&mut c, &parent)?;
             let tag = c.tag();
@@ -575,26 +558,12 @@ impl Layer for P9ClientLayer {
             };
         }
         let mut c = self.lock();
-        // The walk leaves a final symlink unfollowed; decide client-side what that means for
-        // this open: follow it (Linux's default), ELOOP (O_NOFOLLOW without O_PATH), or keep
-        // the fid on the link (O_PATH, with or without O_NOFOLLOW — path-only either way).
+        // The walk leaves a final symlink unfollowed; decide client-side what that means for this open: follow it (Linux's default), ELOOP (O_NOFOLLOW without O_PATH), or keep the fid on the link (O_PATH, with or without O_NOFOLLOW — path-only either way).
         let fid = walk_path(&mut c, path)?;
-        let st = match lstat_fid(&mut c, fid) {
-            Ok(st) => st,
-            Err(e) => {
-                let _ = clunk(&mut c, fid);
-                return Err(e);
-            }
-        };
+        let st = call_fid(&mut c, fid, lstat_fid)?;
         let is_link = st.qid.ty == p9::QTSYMLINK;
         let fid = if is_link && flags & LINUX_O_NOFOLLOW as u32 == 0 {
-            let target = match readlink_fid(&mut c, fid) {
-                Ok(t) => t,
-                Err(e) => {
-                    let _ = clunk(&mut c, fid);
-                    return Err(e);
-                }
-            };
+            let target = call_fid(&mut c, fid, readlink_fid)?;
             let _ = clunk(&mut c, fid);
             walk_follow(&mut c, &splice_target(path, &target))?.0
         } else {
@@ -627,11 +596,7 @@ impl Layer for P9ClientLayer {
     }
 
     fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), LErr> {
-        self.require_writable()?;
-        let (parent, name) = split_parent(path);
-        if name.is_empty() {
-            return Err(LINUX_EINVAL);
-        }
+        let (parent, name) = self.mut_name(path)?;
         let mut c = self.lock();
         let dfid = walk_comps(&mut c, &parent)?;
         let tag = c.tag();
@@ -659,11 +624,7 @@ impl Layer for P9ClientLayer {
     }
 
     fn rename(&self, old: &[u8], new: &[u8]) -> Result<(), LErr> {
-        self.require_writable()?;
-        let (new_parent, new_name) = split_parent(new);
-        if new_name.is_empty() {
-            return Err(LINUX_EINVAL);
-        }
+        let (new_parent, new_name) = self.mut_name(new)?;
         let mut c = self.lock();
         let fid = walk_path(&mut c, old)?;
         let dfid = walk_comps(&mut c, &new_parent)?;
@@ -682,11 +643,7 @@ impl Layer for P9ClientLayer {
     }
 
     fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), LErr> {
-        self.require_writable()?;
-        let (parent, name) = split_parent(path);
-        if name.is_empty() {
-            return Err(LINUX_EINVAL);
-        }
+        let (parent, name) = self.mut_name(path)?;
         let mut c = self.lock();
         let dfid = walk_comps(&mut c, &parent)?;
         let tag = c.tag();
@@ -705,11 +662,7 @@ impl Layer for P9ClientLayer {
     }
 
     fn link(&self, old: &[u8], new: &[u8]) -> Result<(), LErr> {
-        self.require_writable()?;
-        let (new_parent, new_name) = split_parent(new);
-        if new_name.is_empty() {
-            return Err(LINUX_EINVAL);
-        }
+        let (new_parent, new_name) = self.mut_name(new)?;
         let mut c = self.lock();
         let dfid = walk_comps(&mut c, &new_parent)?;
         let fid = walk_path(&mut c, old)?;
@@ -733,8 +686,7 @@ impl Layer for P9ClientLayer {
         let mut c = self.lock();
         // chmod/utimes follow the final symlink, as on Linux.
         let (fid, _) = walk_follow(&mut c, path)?;
-        // Tsetattr carries only the fields to change (the `valid` bits), not a whole stat
-        // echo like Twstat. The wire times are sec+nsec; the layer's are seconds.
+        // Tsetattr carries only the fields to change (the `valid` bits), not a whole stat echo like Twstat. The wire times are sec+nsec; the layer's are seconds.
         let secs = |t: i64| t.clamp(0, i64::MAX) as u64;
         let mut valid = 0u32;
         let mut mode = 0u32;
@@ -898,9 +850,7 @@ impl Drop for P9Handle {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Unit tests: a scripted in-memory transport, plus unix/TCP smoke tests.
-// ---------------------------------------------------------------------------
+// --------------------------------------------------------------------------- Unit tests: a scripted in-memory transport, plus unix/TCP smoke tests. ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -914,9 +864,7 @@ mod tests {
     use std::net::TcpListener;
     use std::os::unix::net::UnixListener;
 
-    /// In-memory duplex transport: requests append to `sent`, replies are drained from the
-    /// front of `replies`. Fully synchronous — the whole exchange is scripted up front, so the
-    /// tests are deterministic.
+    /// In-memory duplex transport: requests append to `sent`, replies are drained from the front of `replies`. Fully synchronous — the whole exchange is scripted up front, so the tests are deterministic.
     struct MockTransport {
         sent: Vec<u8>,
         replies: VecDeque<u8>,
@@ -964,8 +912,7 @@ mod tests {
         }
     }
 
-    /// A stat whose qid says "symlink" (what a walk that leaves the final component
-    /// unfollowed returns for a link).
+    /// A stat whose qid says "symlink" (what a walk that leaves the final component unfollowed returns for a link).
     fn link_stat(name: &[u8], len: u64) -> Stat {
         let mut st = file_stat(name, 0, len);
         st.qid = link_qid();
@@ -1008,8 +955,7 @@ mod tests {
         ]
     }
 
-    /// A client over a mock preloaded with `script` replies; the first two must be the
-    /// handshake.
+    /// A client over a mock preloaded with `script` replies; the first two must be the handshake.
     fn scripted(script: &[Msg], writable: bool) -> (P9ClientLayer, MockHandle) {
         let replies: VecDeque<u8> = script.iter().flat_map(|m| m.encode()).collect();
         let mock = MockHandle(Arc::new(Mutex::new(MockTransport {
@@ -1167,8 +1113,7 @@ mod tests {
 
     #[test]
     fn rerror_maps_to_linux_errno_and_partial_walk_is_enoent() {
-        // One scripted client per case: a failed walk still sends a Tclunk for the fid it
-        // allocated, so each case's script is [walk reply, Rclunk{tag:2}].
+        // One scripted client per case: a failed walk still sends a Tclunk for the fid it allocated, so each case's script is [walk reply, Rclunk{tag:2}].
         let cases: [(Msg, &[u8], LErr); 5] = [
             (
                 Msg::Rerror {
@@ -1438,8 +1383,7 @@ mod tests {
 
     #[test]
     fn o_creat_uses_tlcreate_and_the_dir_fid_becomes_the_handle() {
-        // open /d/f with O_CREAT|O_WRONLY: walk the parent /d, Tlcreate f in it, and the
-        // handle's drop clunks that same fid.
+        // open /d/f with O_CREAT|O_WRONLY: walk the parent /d, Tlcreate f in it, and the handle's drop clunks that same fid.
         let mut script = handshake();
         script.extend([
             Msg::Rwalk {
@@ -1732,8 +1676,7 @@ mod tests {
             Msg::Rlink { tag: 15 },
             Msg::Rclunk { tag: 16 },
             Msg::Rclunk { tag: 17 },
-            // set_attr /a/b (mode 0o600, size 5): walk_follow's Tlstat, then one Tsetattr
-            // carrying only the requested fields — no whole-stat echo like Twstat.
+            // set_attr /a/b (mode 0o600, size 5): walk_follow's Tlstat, then one Tsetattr carrying only the requested fields — no whole-stat echo like Twstat.
             Msg::Rwalk {
                 tag: 18,
                 qids: vec![q, q],
@@ -1917,8 +1860,7 @@ mod tests {
 
     #[test]
     fn readlink_on_a_non_symlink_is_einval_so_the_walk_probe_continues() {
-        // The resolve walk probes readlink on every component; a regular file answers
-        // EINVAL (and clunks its fid), not file content read back as a "target".
+        // The resolve walk probes readlink on every component; a regular file answers EINVAL (and clunks its fid), not file content read back as a "target".
         let mut script = handshake();
         script.extend([
             Msg::Rwalk {
@@ -1952,8 +1894,7 @@ mod tests {
 
     #[test]
     fn stat_nofollow_stats_the_link_itself() {
-        // lstat("/l"): the wire walk leaves the final symlink unfollowed, so one Tlstat on
-        // the walked fid answers the link's own stat — no readlink, no second walk.
+        // lstat("/l"): the wire walk leaves the final symlink unfollowed, so one Tlstat on the walked fid answers the link's own stat — no readlink, no second walk.
         let mut script = handshake();
         script.extend([
             Msg::Rwalk {
@@ -1991,8 +1932,7 @@ mod tests {
 
     #[test]
     fn stat_follow_resolves_a_final_symlink_client_side() {
-        // stat("/l", follow): walk + lstat (QTSYMLINK) + readlink "d/t" + clunk, then walk the
-        // spliced path /d/t and lstat it.
+        // stat("/l", follow): walk + lstat (QTSYMLINK) + readlink "d/t" + clunk, then walk the spliced path /d/t and lstat it.
         let mut script = handshake();
         script.extend([
             Msg::Rwalk {
@@ -2049,8 +1989,7 @@ mod tests {
 
     #[test]
     fn readlink_answers_a_dangling_links_target() {
-        // The walk does not follow the final component, so a dangling link is reached and its
-        // target answered — not ENOENT.
+        // The walk does not follow the final component, so a dangling link is reached and its target answered — not ENOENT.
         let mut script = handshake();
         script.extend([
             Msg::Rwalk {
@@ -2111,8 +2050,7 @@ mod tests {
 
     #[test]
     fn open_follows_a_final_symlink_before_tlopen() {
-        // open("/l", O_RDWR) with l -> f: walk + lstat + readlink + clunk, then walk /f,
-        // lstat it, and Tlopen the resolved fid.
+        // open("/l", O_RDWR) with l -> f: walk + lstat + readlink + clunk, then walk /f, lstat it, and Tlopen the resolved fid.
         let mut script = handshake();
         script.extend([
             Msg::Rwalk {
@@ -2357,8 +2295,7 @@ mod tests {
                 .encode(),
             );
         }
-        // Read the replies on a second thread: with all N requests written before any reply
-        // is read, a naive read-after-write would deadlock once the socket buffers fill.
+        // Read the replies on a second thread: with all N requests written before any reply is read, a naive read-after-write would deadlock once the socket buffers fill.
         let mut c2r = c2.try_clone().unwrap();
         let reader = thread::spawn(move || {
             for _ in 0..N {

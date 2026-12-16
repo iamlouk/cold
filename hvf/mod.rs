@@ -23,8 +23,7 @@ use crate::runtime::{
 use crate::sys;
 use std::ffi::c_void;
 
-/// The guest's address space, shared by every guest thread's host thread. Installed by
-/// `run_guest_hvf` after the (single-threaded) load.
+/// The guest's address space, shared by every guest thread's host thread. Installed by `run_guest_hvf` after the (single-threaded) load.
 pub static HVF_MEM: Mutex<Option<HvfMem>> = Mutex::new(None);
 /// The vector page, trampoline, scratch stack and page tables: process-global, set once.
 pub static HVF_START: OnceLock<HvfStart> = OnceLock::new();
@@ -50,17 +49,14 @@ pub fn active() -> bool {
     HVF_ACTIVE.load(Ordering::SeqCst)
 }
 
-/// The engine half of a syscall under HVF. The vCPU's registers are the guest's register
-/// file, so the engine can do what only an engine can: restore a signal frame, clone a
-/// thread, fork the VM, exec.
+/// The engine half of a syscall under HVF. The vCPU's registers are the guest's register file, so the engine can do what only an engine can: restore a signal frame, clone a thread, fork the VM, exec.
 struct HvfEngine<'a> {
     vcpu: &'a mut Vcpu,
     /// The trapping syscall's return pc, so a `clone` child resumes after it.
     pc: u64,
 }
 
-/// `COLD_HVF_TRACE=1`: one line per vCPU exit, plus a 2 s watchdog that cancels a spinning
-/// vCPU so its state can be read (see the project memory's debugging notes).
+/// `COLD_HVF_TRACE=1`: one line per vCPU exit, plus a 2 s watchdog that cancels a spinning vCPU so its state can be read (see the project memory's debugging notes).
 fn trace() -> bool {
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TRACE.get_or_init(|| std::env::var_os("COLD_HVF_TRACE").is_some())
@@ -86,8 +82,7 @@ fn restore_regs(r: &mut HvfRegs, saved: &[u64; THREAD_REGS]) {
     r.set_pc(saved[THREAD_REGS_PC]);
 }
 
-/// The system registers a rebuilt vCPU must get back: a fresh vCPU resets these, and
-/// CPACR_EL1's reset (FPEN=0b00) traps every guest SIMD instruction with EC=0x07.
+/// The system registers a rebuilt vCPU must get back: a fresh vCPU resets these, and CPACR_EL1's reset (FPEN=0b00) traps every guest SIMD instruction with EC=0x07.
 #[derive(Clone, Copy)]
 struct SavedSysregs {
     sp_el1: u64,
@@ -131,30 +126,25 @@ fn restore_sysregs(r: &mut HvfRegs, s: &SavedSysregs) {
 }
 
 impl Engine for HvfEngine<'_> {
-    /// Lock the global guest memory per call: the borrow must not outlive it, because a
-    /// blocking syscall (futex wait, read) must never hold it across the block.
+    /// Lock the global guest memory per call: the borrow must not outlive it, because a blocking syscall (futex wait, read) must never hold it across the block.
     fn with_mem<R>(&mut self, f: impl FnOnce(&mut dyn Mem) -> R) -> R {
         lock_mem_dyn(f)
     }
 
-    /// `rt_sigreturn`: restore the vCPU from the frame the handler left, exactly as the
-    /// native engine restores its `ucontext` — the frame code is shared over `RegFile`.
+    /// `rt_sigreturn`: restore the vCPU from the frame the handler left, exactly as the native engine restores its `ucontext` — the frame code is shared over `RegFile`.
     fn sigreturn(&mut self) -> bool {
         let vcpu = &mut *self.vcpu;
         with_thread(|thread| lock_mem_dyn(|mem| runtime().sigreturn(thread, &mut vcpu.regs(), mem)))
     }
 
-    /// `clone`: one vCPU per guest thread. The child runs on a new host thread that
-    /// creates its own vCPU in the same VM, exactly as `hv_vcpu_create` requires.
+    /// `clone`: one vCPU per guest thread. The child runs on a new host thread that creates its own vCPU in the same VM, exactly as `hv_vcpu_create` requires.
     fn clone_thread(&mut self, op: CloneOp) -> u64 {
-        // The child's register file is the parent's: Linux copies it, and glibc's wrapper
-        // relies on x0/x1 arriving across the `svc`.
+        // The child's register file is the parent's: Linux copies it, and glibc's wrapper relies on x0/x1 arriving across the `svc`.
         let mut regs = snapshot_regs(&self.vcpu.regs(), op.sp, self.pc);
         regs[0] = 0; // what `clone` returns in the child
         let regs = Box::into_raw(Box::new(regs)) as u64;
         let tid = runtime().take_tid();
-        // Both tid words are written before the thread exists, as Linux does. They are
-        // guest addresses, so they go through the guest memory, not HostMem.
+        // Both tid words are written before the thread exists, as Linux does. They are guest addresses, so they go through the guest memory, not HostMem.
         let (child_tid, parent_tid) = (op.child_tid, op.parent_tid);
         if !crate::runtime::write_tid_words(child_tid, parent_tid, tid, &mut lock_mem()) {
             drop(unsafe { Box::from_raw(regs as *mut [u64; THREAD_REGS]) });
@@ -167,8 +157,7 @@ impl Engine for HvfEngine<'_> {
             regs,
         });
         let arg = Box::into_raw(start);
-        // Counted before the spawn: the child may exit and reap itself before this parent
-        // runs again, and the count must never go negative.
+        // Counted before the spawn: the child may exit and reap itself before this parent runs again, and the count must never go negative.
         crate::runtime::thread_starting();
         // SAFETY: the box is leaked for the child, which takes ownership in `child_entry`.
         match unsafe { sys::spawn_host_thread(crate::runtime::child_entry, arg as *mut c_void) } {
@@ -186,9 +175,7 @@ impl Engine for HvfEngine<'_> {
         }
     }
 
-    /// `fork`: the VM does not survive a live `fork`, so tear it down first, then rebuild
-    /// both sides from the inherited COW pages. Only the calling thread's vCPU exists:
-    /// `fork_guest` refuses a multithreaded guest.
+    /// `fork`: the VM does not survive a live `fork`, so tear it down first, then rebuild both sides from the inherited COW pages. Only the calling thread's vCPU exists: `fork_guest` refuses a multithreaded guest.
     fn fork(&mut self) -> u64 {
         // Capture the full vCPU state before the teardown.
         let saved = snapshot_regs(&self.vcpu.regs(), self.vcpu.regs().sp(), self.pc);
@@ -212,13 +199,11 @@ impl Engine for HvfEngine<'_> {
             eprintln!("[hvf] fork_host -> {pid}");
         }
         if pid == 0 {
-            // A forked child inherits libsystem_trace's os_log registry with a dangling
-            // node (see the post-fork os_log repair note at the bottom of this file).
+            // A forked child inherits libsystem_trace's os_log registry with a dangling node (see the post-fork os_log repair note at the bottom of this file).
             cache_os_log_image_base();
             let _ = sys::install_guest_signal(11, os_log_skip_dangling_node);
         }
-        // Both sides rebuild their own VM from the inherited COW pages: re-map the
-        // existing host pages, do not allocate new ones.
+        // Both sides rebuild their own VM from the inherited COW pages: re-map the existing host pages, do not allocate new ones.
         if trace() {
             eprintln!("[hvf] fork: vm_create pid={pid}");
         }
@@ -274,8 +259,7 @@ impl Engine for HvfEngine<'_> {
         }
     }
 
-    /// `execve`: the address space is replaced, so the VM dies with it. Tear it down,
-    /// then re-exec cold itself with the new image, exactly as the native engine does.
+    /// `execve`: the address space is replaced, so the VM dies with it. Tear it down, then re-exec cold itself with the new image, exactly as the native engine does.
     fn exec(&mut self, op: ExecOp) -> u64 {
         let mut old = std::mem::replace(self.vcpu, Vcpu::none());
         let old_id = old.id();
@@ -355,8 +339,7 @@ pub fn setup_vcpu(vcpu: &mut Vcpu, start: &HvfStart, sp: u64, tp: u64, pc: u64, 
     regs.set_pstate(0);
 }
 
-/// Where to resume when deferred guest code has run: the trapping `brk`'s continuation
-/// and what the guest sees in x0 (a `Sym` step overwrites `ret` with the resolver's result).
+/// Where to resume when deferred guest code has run: the trapping `brk`'s continuation and what the guest sees in x0 (a `Sym` step overwrites `ret` with the resolver's result).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 struct SavedFrame {
     pc: u64,
@@ -380,8 +363,7 @@ fn emit_done_stub(mem: &mut dyn Mem) -> Result<u64, String> {
     Ok(at)
 }
 
-/// Point the vCPU at a deferred step: call it with lr set to the done stub so its `ret`
-/// traps back into the loop, then resume at EL0.
+/// Point the vCPU at a deferred step: call it with lr set to the done stub so its `ret` traps back into the loop, then resume at EL0.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn start_pending_step(
     vcpu: &mut Vcpu,
@@ -412,12 +394,9 @@ fn start_pending_step(
     resume_guest(&mut regs, start.trampoline, f, spsr);
 }
 
-/// The syscall exit: `svc` (EC_SVC64) or the signal restorer's `brk #BRK_SYSCALL` both
-/// land here, with the syscall number in x8. Returns `Ok(Some(code))` when the guest
-/// exits, `Ok(None)` to run the vCPU again.
+/// The syscall exit: `svc` (EC_SVC64) or the signal restorer's `brk #BRK_SYSCALL` both land here, with the syscall number in x8. Returns `Ok(Some(code))` when the guest exits, `Ok(None)` to run the vCPU again.
 fn handle_syscall_exit(vcpu: &mut Vcpu, start: &HvfStart) -> Result<Option<i32>, String> {
-    // The vector entry stashed the guest's `ELR_EL1` on the `SP_EL1` frame,
-    // because the `hvc` overwrote it with its own return address.
+    // The vector entry stashed the guest's `ELR_EL1` on the `SP_EL1` frame, because the `hvc` overwrote it with its own return address.
     let (pc, spsr, nr, a) = {
         let regs = vcpu.regs();
         let frame = regs.sp_el1();
@@ -463,14 +442,11 @@ fn handle_syscall_exit(vcpu: &mut Vcpu, start: &HvfStart) -> Result<Option<i32>,
         eprintln!("[hvf]   -> {desc}");
     }
     match resume {
-        // `ELR_EL1` already points past the `svc`, so resuming there is the
-        // whole of "advance".
+        // `ELR_EL1` already points past the `svc`, so resuming there is the whole of "advance".
         Resume::Continue(v) => {
             let mut regs = vcpu.regs();
             regs.set_ret(v);
-            // At an exception exit PC is the EL1 vector and CPSR is EL1h;
-            // the guest's pc/pstate are the frame's ELR/SPSR, and `deliver`
-            // saves `pc`/`pstate` into the frame.
+            // At an exception exit PC is the EL1 vector and CPSR is EL1h; the guest's pc/pstate are the frame's ELR/SPSR, and `deliver` saves `pc`/`pstate` into the frame.
             regs.set_pc(pc);
             regs.set_pstate(spsr);
             // A pending signal preempts the return; fold in HELD_SIGNALS (cross-thread tgkill). Mem lock before the runtime lock, as in `drive` — the opposite order deadlocks against a translating vCPU thread.
@@ -501,9 +477,7 @@ fn handle_syscall_exit(vcpu: &mut Vcpu, start: &HvfStart) -> Result<Option<i32>,
     Ok(None)
 }
 
-/// Run one vCPU's guest until it exits, and return the exit code. `scratch_top` is this
-/// vCPU's own `SP_EL1` stack, reset before every run: the vector entry pushes its frame
-/// there, so it must never be shared with another vCPU.
+/// Run one vCPU's guest until it exits, and return the exit code. `scratch_top` is this vCPU's own `SP_EL1` stack, reset before every run: the vector entry pushes its frame there, so it must never be shared with another vCPU.
 pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i32, String> {
     if trace() {
         let id = vcpu.id();
@@ -556,9 +530,7 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
     loop {
         vcpu.regs().set_sp_el1(scratch_top);
         let (reason, syndrome, fault) = {
-            // A host signal (pthread_kill from another guest thread's tgkill) interrupts
-            // hv_vcpu_run. The handler parked the signal in HELD_SIGNALS; if any arrived,
-            // merge into sig_pending and re-enter the vCPU. Only a signal-free error is fatal.
+            // A host signal (pthread_kill from another guest thread's tgkill) interrupts hv_vcpu_run. The handler parked the signal in HELD_SIGNALS; if any arrived, merge into sig_pending and re-enter the vCPU. Only a signal-free error is fatal.
             let exit = match vcpu.run() {
                 Ok(e) => e,
                 Err(e) => {
@@ -608,9 +580,7 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
             HV_EXIT_EXCEPTION => {
                 // The vector entry turns every EL0 exception into an `hvc` exit (exit record always EC_HVC64); the real class stays in ESR_EL1: EC_SVC64 syscall, EC_BRK_LOWER loader stub, 0x24/0x25 data abort.
                 let esr = vcpu.regs().esr();
-                // Vector-mediated exits report EC_HVC64 in the exit record and keep the real
-                // class in ESR_EL1; an exception delivered raw (vector did not run) carries
-                // its real class in the exit record instead.
+                // Vector-mediated exits report EC_HVC64 in the exit record and keep the real class in ESR_EL1; an exception delivered raw (vector did not run) carries its real class in the exit record instead.
                 let ec = {
                     let s = exception_class(syndrome);
                     if s == EC_HVC64 {
@@ -639,8 +609,7 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
                                 (regs.esr() & 0xffff) as u16,
                             )
                         };
-                        // The signal restorer invokes `rt_sigreturn` with `brk #BRK_SYSCALL`:
-                        // same handling as a syscall, with the number in x8.
+                        // The signal restorer invokes `rt_sigreturn` with `brk #BRK_SYSCALL`: same handling as a syscall, with the number in x8.
                         let kind = crate::runtime::decode_trap(imm);
                         if kind == Trap::Syscall {
                             if let Some(code) = handle_syscall_exit(vcpu, start)? {
@@ -648,8 +617,7 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
                             }
                             continue;
                         }
-                        // ELR semantics differ per exception kind: normalise to the `brk`
-                        // instruction's own address, then the resume point is one past it.
+                        // ELR semantics differ per exception kind: normalise to the `brk` instruction's own address, then the resume point is one past it.
                         let brk_pc = match lock_mem().read_u32(pc) {
                             Ok(w) if crate::aarch64::brk_imm(w).is_some() => pc,
                             _ => pc.wrapping_sub(4),
@@ -802,8 +770,7 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
                         return Ok(128 + LINUX_SIGSEGV as i32);
                     }
                     EC_INSN_ABORT_LOWER => {
-                        // For an instruction abort the exit's virtual address is 0; the
-                        // guest pc is ELR_EL1.
+                        // For an instruction abort the exit's virtual address is 0; the guest pc is ELR_EL1.
                         let elr = vcpu.regs().elr();
                         return Err(format!(
                             "guest instruction abort at pc={elr:#x} (syndrome {syndrome:#x})"
@@ -827,18 +794,14 @@ pub fn run_vcpu(vcpu: &mut Vcpu, start: &HvfStart, scratch_top: u64) -> Result<i
     }
 }
 
-/// Set up and run a cloned thread's vCPU from the register block `clone` snapshotted.
-/// Called from `runtime::child_entry` on the new host thread, after the thread's state
-/// is installed.
+/// Set up and run a cloned thread's vCPU from the register block `clone` snapshotted. Called from `runtime::child_entry` on the new host thread, after the thread's state is installed.
 pub(crate) fn run_child(start_regs: u64, tls: Option<u64>) -> Result<i32, String> {
     let start = HVF_START
         .get()
         .expect("HVF_START installed by run_guest_hvf");
     let mut vcpu = Vcpu::create()?;
     register_vcpu(vcpu.id());
-    // This vCPU's own SP_EL1 scratch: the vector entry pushes its frame there, so it must
-    // not be the main vCPU's (or any other's) — concurrent exceptions would clobber it.
-    // The page is mapped EL1-only on allocation, like the vector page.
+    // This vCPU's own SP_EL1 scratch: the vector entry pushes its frame there, so it must not be the main vCPU's (or any other's) — concurrent exceptions would clobber it. The page is mapped EL1-only on allocation, like the vector page.
     let scratch_top = {
         let mut mem = lock_mem();
         let page = mem.backing_page_size();
@@ -867,24 +830,20 @@ pub(crate) fn run_child(start_regs: u64, tls: Option<u64>) -> Result<i32, String
 
 /// `ldrh w9, [x8, #2]` — the one instruction that faults on the dangling key.
 const LDRH_W9_X8_2: u32 = 0x7940_0509;
-/// Anything within this far of libsystem_trace's base counts as "inside it" (the image is
-/// small).
+/// Anything within this far of libsystem_trace's base counts as "inside it" (the image is small).
 const OS_LOG_WINDOW: u64 = 0x40_0000;
 /// The registry node's next pointer, at +0x10 in the node (the dangling key is at +0x18).
 const NODE_NEXT: u64 = 0x10;
-/// `_os_log_find` walk offsets from the faulting pc: loop head back 4, not-found exit
-/// forward 0x30 (fault at +0x40, loop at +0x3c, not-found at +0x70 in the disassembly).
+/// `_os_log_find` walk offsets from the faulting pc: loop head back 4, not-found exit forward 0x30 (fault at +0x40, loop at +0x3c, not-found at +0x70 in the disassembly).
 const LOOP_HEAD_BACK: u64 = 4;
 const MISS_EXIT_FWD: u64 = 0x30;
 /// x20 in the saved ucontext (`sys::ucontext::UC_X0` is x0's offset).
 const UC_X20: usize = sys::ucontext::UC_X0 + 8 * 20;
 
-/// libsystem_trace's image base in this process, cached when the child handler is
-/// installed. 0 = unknown, handler stays out of the way.
+/// libsystem_trace's image base in this process, cached when the child handler is installed. 0 = unknown, handler stays out of the way.
 static OS_LOG_IMAGE_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Cache libsystem_trace's base via the real `os_log_create` (RTLD_NEXT skips any
-/// main-executable symbol of the same name). Ordinary context only.
+/// Cache libsystem_trace's base via the real `os_log_create` (RTLD_NEXT skips any main-executable symbol of the same name). Ordinary context only.
 fn cache_os_log_image_base() {
     use std::sync::atomic::Ordering;
     #[repr(C)]
