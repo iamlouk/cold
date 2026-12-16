@@ -37,9 +37,7 @@ pub(crate) trait RegFile {
     }
 }
 
-/// The in-process aarch64 guest: its registers are the kernel's signal frame.
-///
-/// x0..x30 are contiguous in the frame, so `get`/`set` are one offset each.
+/// The in-process aarch64 guest: its registers are the kernel's signal frame. x0..x30 are contiguous in the frame, so `get`/`set` are one offset each.
 pub(crate) struct UcontextRegs {
     uc: *mut c_void,
 }

@@ -32,9 +32,7 @@ pub struct Vectors {
     pub trampoline: u64,
 }
 
-/// Allocate one vCPU's `SP_EL1` scratch page (its base). One page per vCPU, never shared: two
-/// vCPUs taking exceptions concurrently would clobber each other's stashed ELR/SPSR on a shared
-/// stack, and the host would resume the wrong pc with the wrong registers.
+/// Allocate one vCPU's `SP_EL1` scratch page (its base). One page per vCPU, never shared: two vCPUs taking exceptions concurrently would clobber each other's stashed ELR/SPSR on a shared stack, and the host would resume the wrong pc with the wrong registers.
 pub fn alloc_scratch_page(mem: &mut HvfMem) -> Result<u64, String> {
     let page = mem.backing_page_size();
     mem.alloc(page as usize)
@@ -69,8 +67,7 @@ fn mark_4k_el1(mem: &mut HvfMem, ttbr0: u64, addr: u64) -> Result<(), String> {
             shift -= 9;
             continue;
         }
-        // A block descriptor: replace it with a fresh table of next-level blocks (or 4 KiB
-        // pages at level 3), preserving the block's base.
+        // A block descriptor: replace it with a fresh table of next-level blocks (or 4 KiB pages at level 3), preserving the block's base.
         let block_base = addr & !((1u64 << shift) - 1);
         let new_table = mem.alloc(page as usize)?;
         for k in 0..512u64 {
@@ -88,26 +85,24 @@ fn mark_4k_el1(mem: &mut HvfMem, ttbr0: u64, addr: u64) -> Result<(), String> {
     }
 }
 
-/// Install the EL1 vector page: every slot is `hvc #0`, so any guest exception reaches cold
-/// as an `HVC64` exit. `HCR_EL2` is not writable, so routing `svc` straight to EL2 is not an
-/// option.
+/// Install the EL1 vector page: every slot is `hvc #0`, so any guest exception reaches cold as an `HVC64` exit. `HCR_EL2` is not writable, so routing `svc` straight to EL2 is not an option.
 pub fn install_vector_page(mem: &mut HvfMem) -> Result<Vectors, String> {
     let page = mem.backing_page_size();
     let at = mem.alloc_code(page as usize)?;
-    let mut insns: Vec<u8> = std::iter::repeat_n(0u32.to_le_bytes(), page as usize / 4)
+    // Fill the whole page with `hvc #0`: HVF can lose a single hvc trap (measured — the vCPU then
+    // falls through into the padding, UDFs at EL1 and dies with EC=0x0); padding of `hvc` makes
+    // any fall-through trap on the next word instead.
+    let mut insns: Vec<u8> = std::iter::repeat_n(INSN_HVC_0.to_le_bytes(), page as usize / 4)
         .flatten()
         .collect();
-    // A guest `svc` from EL0 enters at 0x400 (lower EL, AArch64, synchronous); 0x200 is the
-    // same slot for an exception taken while already at EL1, which only the entry itself can
-    // cause. Every other slot stays a bare `hvc`.
+    // A guest `svc` from EL0 enters at 0x400 (lower EL, AArch64, synchronous); 0x200 is the same slot for an exception taken while already at EL1, which only the entry itself can cause. Every other slot stays a bare `hvc`.
     let entry: &[u32] = &VECTOR_ENTRY;
     for slot in [0x200, 0x400] {
         for (i, w) in entry.iter().enumerate() {
             insns[slot + i * 4..][..4].copy_from_slice(&w.to_le_bytes());
         }
     }
-    // HVF resumes an exception exit at EL1h, so every resume goes through a lone `eret`
-    // that drops to the EL0 pc/pstate cold stashed in `ELR_EL1`/`SPSR_EL1`.
+    // HVF resumes an exception exit at EL1h, so every resume goes through a lone `eret` that drops to the EL0 pc/pstate cold stashed in `ELR_EL1`/`SPSR_EL1`.
     let trampoline = at + 0x800;
     insns[0x800..0x804].copy_from_slice(&INSN_ERET.to_le_bytes());
 
@@ -177,9 +172,7 @@ pub fn install_identity_map(mem: &mut HvfMem, el1_pages: &[u64]) -> Result<u64, 
     Ok(l0)
 }
 
-/// Turn the MMU on with the identity map at `ttbr0`. `CPACR_EL1.FPEN=0b11` lets the
-/// guest use SIMD/FP at EL0 — HVF's default traps it (EC=0x07), and musl's memset
-/// starts with `dup v0.16b`.
+/// Turn the MMU on with the identity map at `ttbr0`. `CPACR_EL1.FPEN=0b11` lets the guest use SIMD/FP at EL0 — HVF's default traps it (EC=0x07), and musl's memset starts with `dup v0.16b`.
 pub fn enable_mmu(regs: &mut HvfRegs, ttbr0: u64) {
     regs.set_cpacr(0b11 << 20);
     regs.set_mair(MAIR_NORMAL_WB);
@@ -188,9 +181,7 @@ pub fn enable_mmu(regs: &mut HvfRegs, ttbr0: u64) {
     regs.set_sctlr(SCTLR_ON);
 }
 
-/// A vCPU, owned by the host thread that created it: `hv_vcpu_destroy` and `hv_vcpu_run`
-/// from any other thread are `HV_BAD_ARGUMENT`. One per guest thread; the VM itself
-/// (`hv_vm_create`) is process-global.
+/// A vCPU, owned by the host thread that created it: `hv_vcpu_destroy` and `hv_vcpu_run` from any other thread are `HV_BAD_ARGUMENT`. One per guest thread; the VM itself (`hv_vm_create`) is process-global.
 pub struct Vcpu {
     vcpu: hv_vcpu_t,
     exit: *mut hv_vcpu_exit_t,
@@ -226,8 +217,7 @@ impl Vcpu {
         Ok(unsafe { &*self.exit })
     }
 
-    /// Destroy the vCPU. `hv_vm_destroy` stays `HV_BUSY` until every vCPU is gone. On
-    /// failure the vCPU is left intact, so a caller can put it back and keep running.
+    /// Destroy the vCPU. `hv_vm_destroy` stays `HV_BUSY` until every vCPU is gone. On failure the vCPU is left intact, so a caller can put it back and keep running.
     pub fn destroy(&mut self) -> Result<(), String> {
         vcpu_destroy(self.vcpu).map_err(|e| format!("hv_vcpu_destroy failed: {e}"))?;
         self.vcpu = 0;
@@ -288,8 +278,7 @@ impl HvfRegs {
         self.get_reg(xreg(i))
     }
 
-    /// `SCTLR_EL1`. HVF leaves `A` (bit 1) set, which faults every unaligned access; Linux
-    /// runs with it clear, and guest code relies on that.
+    /// `SCTLR_EL1`. HVF leaves `A` (bit 1) set, which faults every unaligned access; Linux runs with it clear, and guest code relies on that.
     pub fn sctlr(&self) -> u64 {
         self.get_sys(HV_SYS_REG_SCTLR_EL1)
     }

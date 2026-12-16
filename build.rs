@@ -59,9 +59,7 @@ fn main() {
     );
 }
 
-/// `com.apple.security.hypervisor`, accepted under ad-hoc signing (unlike the
-/// `com.apple.private.*` ones). Single source of truth: `tests/lit/hvf.test` signs with
-/// the same file.
+/// `com.apple.security.hypervisor`, accepted under ad-hoc signing (unlike the `com.apple.private.*` ones). Single source of truth: `tests/lit/hvf.test` signs with the same file.
 const ENTITLEMENTS: &str = include_str!("tests/hv.entitlements");
 
 /// The macOS SDK, from `SDKROOT` if set, else from `xcrun`.

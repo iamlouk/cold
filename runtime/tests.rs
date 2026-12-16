@@ -21,9 +21,7 @@ fn every_dlcall_round_trips_through_its_trap_immediate() {
     assert_eq!(DlCall::from_imm(aarch64::BRK_SYSCALL), None);
 }
 
-/// The global's constructor seeds the standard three, which is what lets the
-/// table have no "seeded yet" flag: every `Process` behind `RUNTIME` comes
-/// from here, so the table is always seeded.
+/// The global's constructor seeds the standard three, which is what lets the table have no "seeded yet" flag: every `Process` behind `RUNTIME` comes from here, so the table is always seeded.
 #[test]
 fn the_runtime_is_seeded_when_it_is_built() {
     let rt = Process::seeded();
@@ -53,8 +51,7 @@ fn starting_the_runtime_keeps_the_state_the_guest_already_had() {
     );
     live.start(fresh);
 
-    // The standard three and the guest's own descriptor both survive, and
-    // nothing was seeded a second time.
+    // The standard three and the guest's own descriptor both survive, and nothing was seeded a second time.
     assert_eq!(live.fds.len(), 4);
     assert_eq!(live.host_fd(3), Some(7));
     assert_eq!(live.heap_base, 0x1000);
@@ -63,9 +60,7 @@ fn starting_the_runtime_keeps_the_state_the_guest_already_had() {
     assert_eq!(live.tp, 0x40);
 }
 
-/// A zeroed buffer stands in for the interrupted context: `uc_get` and
-/// `uc_set` are plain pointer arithmetic, so nothing here needs a real
-/// signal to have arrived.
+/// A zeroed buffer stands in for the interrupted context: `uc_get` and `uc_set` are plain pointer arithmetic, so nothing here needs a real signal to have arrived.
 fn fake_context() -> [u8; sys::ucontext::UC_CPSR + 8] {
     [0u8; sys::ucontext::UC_CPSR + 8]
 }
@@ -95,8 +90,7 @@ fn the_lowest_pending_signal_is_the_one_taken() {
     assert_eq!(rt.take_pending(&mut thread), None);
 }
 
-/// A blocked signal stays pending rather than being taken or dropped: that
-/// is what makes `rt_sigprocmask` able to hand it back later.
+/// A blocked signal stays pending rather than being taken or dropped: that is what makes `rt_sigprocmask` able to hand it back later.
 #[test]
 fn a_blocked_signal_is_held_rather_than_taken() {
     let mut rt = Process::seeded();
@@ -108,9 +102,7 @@ fn a_blocked_signal_is_held_rather_than_taken() {
     assert_eq!(thread.sig_pending, 1 << 10);
 }
 
-/// `SIG_BLOCK` adds, `SIG_UNBLOCK` removes, `SIG_SETMASK` replaces, and
-/// `SIGTRAP` never survives any of them: it is cold's syscall trap, so a
-/// guest that blocked it would hang on its own next `brk`.
+/// `SIG_BLOCK` adds, `SIG_UNBLOCK` removes, `SIG_SETMASK` replaces, and `SIGTRAP` never survives any of them: it is cold's syscall trap, so a guest that blocked it would hang on its own next `brk`.
 #[test]
 fn sigprocmask_arithmetic_keeps_the_trap_unblockable() {
     let mut rt = Process::seeded();
@@ -151,9 +143,7 @@ fn sigprocmask_arithmetic_keeps_the_trap_unblockable() {
     assert_eq!(thread.sig_blocked, 1 << 12);
 }
 
-/// The frame `deliver` builds is the frame `sigreturn` reads back, so the
-/// two have to agree on every offset. This pins the layout: a field moved
-/// without the other side moving fails here rather than in a guest.
+/// The frame `deliver` builds is the frame `sigreturn` reads back, so the two have to agree on every offset. This pins the layout: a field moved without the other side moving fails here rather than in a guest.
 #[test]
 fn a_handler_frame_round_trips_through_sigreturn() {
     let mut rt = with_handler(10, 0);
@@ -172,8 +162,7 @@ fn a_handler_frame_round_trips_through_sigreturn() {
 
     assert!(rt.deliver(&mut thread, 10, &mut UcontextRegs::new(ucp), &mut mem));
 
-    // The guest resumes *at* the handler, with the signal in x0 and the
-    // restorer in lr, on a frame below the interrupted sp.
+    // The guest resumes *at* the handler, with the signal in x0 and the restorer in lr, on a frame below the interrupted sp.
     assert_eq!(sys::uc_get(ucp, sys::ucontext::UC_PC), 0xbeef_0000);
     assert_eq!(sys::uc_get(ucp, sys::ucontext::UC_X0), 10);
     assert_eq!(sys::uc_get(ucp, sys::ucontext::UC_LR), 0x1234);
@@ -241,8 +230,7 @@ fn a_nested_handler_returns_to_the_outer_one() {
     assert_eq!(thread.sig_frame, 0);
 }
 
-/// `SA_SIGINFO` puts the `siginfo_t` and the `ucontext` in x1 and x2, and
-/// the `siginfo_t` names the signal that arrived.
+/// `SA_SIGINFO` puts the `siginfo_t` and the `ucontext` in x1 and x2, and the `siginfo_t` names the signal that arrived.
 #[test]
 fn a_siginfo_handler_gets_the_signal_in_x1() {
     let mut rt = with_handler(12, LINUX_SA_SIGINFO);
@@ -273,8 +261,7 @@ fn the_siginfo_layout_is_the_kernels() {
     assert_eq!(SIGINFO_CODE, 8);
 }
 
-/// `SA_NODEFER` leaves the signal unblocked inside its own handler, so a
-/// handler that re-raises itself recurses instead of being held.
+/// `SA_NODEFER` leaves the signal unblocked inside its own handler, so a handler that re-raises itself recurses instead of being held.
 #[test]
 fn sa_nodefer_leaves_the_signal_unblocked_inside_the_handler() {
     let mut rt = with_handler(10, LINUX_SA_NODEFER);
@@ -289,8 +276,7 @@ fn sa_nodefer_leaves_the_signal_unblocked_inside_the_handler() {
     assert_eq!(thread.sig_blocked, 0);
 }
 
-/// A guest that sets sp below the frame size gets a failed mapping check,
-/// not a panic on the subtraction: `deliver` runs inside a signal handler.
+/// A guest that sets sp below the frame size gets a failed mapping check, not a panic on the subtraction: `deliver` runs inside a signal handler.
 #[test]
 fn a_frame_below_a_low_stack_pointer_fails_rather_than_panicking() {
     let mut rt = with_handler(10, 0);
@@ -306,9 +292,7 @@ fn a_frame_below_a_low_stack_pointer_fails_rather_than_panicking() {
 /// `rt_sigaction` uses the *kernel* sigaction, not glibc's (mask second, flags at 136) — reading glibc's layout silently zeroes every `sa_flags` bit; offsets pinned with literals.
 #[test]
 fn sigaction_reads_the_kernel_layout_and_writes_it_back() {
-    // Measured from glibc's own `__libc_sigaction`, which builds this struct
-    // on its stack before trapping: handler at 0, flags at 8, restorer at
-    // 16, mask at 24.
+    // Measured from glibc's own `__libc_sigaction`, which builds this struct on its stack before trapping: handler at 0, flags at 8, restorer at 16, mask at 24.
     const HANDLER: u64 = 0;
     const FLAGS: u64 = 8;
     const RESTORER: u64 = 16;
@@ -319,8 +303,7 @@ fn sigaction_reads_the_kernel_layout_and_writes_it_back() {
     let act = mem.alloc(SIGACTION_SIZE).unwrap();
     let oldact = mem.alloc(SIGACTION_SIZE).unwrap();
     let mut bytes = [0u8; SIGACTION_SIZE];
-    // `SIG_IGN`, because a real handler needs a native engine to enter it and
-    // this runtime has no image.
+    // `SIG_IGN`, because a real handler needs a native engine to enter it and this runtime has no image.
     bytes[HANDLER as usize..][..8].copy_from_slice(&1u64.to_le_bytes());
     bytes[FLAGS as usize..][..8].copy_from_slice(&LINUX_SA_SIGINFO.to_le_bytes());
     bytes[RESTORER as usize..][..8].copy_from_slice(&0x1234u64.to_le_bytes());
@@ -337,8 +320,7 @@ fn sigaction_reads_the_kernel_layout_and_writes_it_back() {
     assert_eq!(stored.restorer, 0x1234);
     assert_eq!(stored.mask, 1 << 10);
 
-    // `oldact` comes back in the same layout, so a guest can save and
-    // restore an action.
+    // `oldact` comes back in the same layout, so a guest can save and restore an action.
     assert_eq!(mem.read_u64(oldact + HANDLER).unwrap(), 0);
     assert_eq!(mem.read_u64(oldact + FLAGS).unwrap(), 0);
     assert!(matches!(
@@ -379,13 +361,11 @@ fn a_blocking_syscall_hands_back_an_op_instead_of_performing_it() {
     assert_eq!(got, buf, "the op names the guest buffer");
     assert_eq!(len, 16);
     assert!(host >= 0, "the op names a host descriptor");
-    // Nothing was read, and the lock is free. Both follow from `translate`
-    // having returned rather than performed.
+    // Nothing was read, and the lock is free. Both follow from `translate` having returned rather than performed.
     assert!(!lock_held(), "the runtime lock is still held");
 }
 
-/// `mremap` is a pure cold-side move: grow maps a fresh range, copies the old contents,
-/// unmaps the old range; shrink stays in place; the malformed calls answer Linux's errnos.
+/// `mremap` is a pure cold-side move: grow maps a fresh range, copies the old contents, unmaps the old range; shrink stays in place; the malformed calls answer Linux's errnos.
 #[test]
 fn mremap_moves_shrinks_and_validates_like_linux() {
     let mut mem = HostMem;
@@ -453,8 +433,7 @@ fn mremap_moves_shrinks_and_validates_like_linux() {
     );
     assert!(!mem.contains(new, page as u64));
 
-    // The old range must be mapped and the addresses page-aligned; the flags must be known,
-    // and MREMAP_FIXED needs MREMAP_MAYMOVE — `EFAULT`/`EINVAL` as on Linux.
+    // The old range must be mapped and the addresses page-aligned; the flags must be known, and MREMAP_FIXED needs MREMAP_MAYMOVE — `EFAULT`/`EINVAL` as on Linux.
     let unmapped = mem.alloc(page).unwrap();
     mem.unmap_guest(unmapped, page).unwrap();
     assert_eq!(
@@ -507,8 +486,7 @@ fn mremap_moves_shrinks_and_validates_like_linux() {
     );
 }
 
-/// The restorer stub with no handler running is a guest bug, and the caller
-/// is told so rather than restoring from address 0.
+/// The restorer stub with no handler running is a guest bug, and the caller is told so rather than restoring from address 0.
 #[test]
 fn sigreturn_without_a_frame_is_refused() {
     let mut rt = Process::seeded();
@@ -532,9 +510,7 @@ fn a_signal_with_no_handler_is_reported_and_leaves_the_thread_state_usable() {
     );
 }
 
-/// A futex deadline past the end of `Instant`'s range is unreachable, so it
-/// waits for the wake like no timeout at all. `Instant + Duration` panics on
-/// the overflow, and the duration is the guest's.
+/// A futex deadline past the end of `Instant`'s range is unreachable, so it waits for the wake like no timeout at all. `Instant + Duration` panics on the overflow, and the duration is the guest's.
 #[test]
 fn a_futex_deadline_past_the_end_of_instants_range_waits_for_the_wake() {
     assert_eq!(futex_deadline(None), None);
@@ -542,22 +518,17 @@ fn a_futex_deadline_past_the_end_of_instants_range_waits_for_the_wake() {
     assert!(futex_deadline(Some(Duration::from_secs(1))).is_some());
 }
 
-/// A thread-local starts as the main thread, because that is the thread that
-/// exists before any `clone`. `set_tid_address` has always reported 1, and
-/// `gettid` now agrees with it.
+/// A thread-local starts as the main thread, because that is the thread that exists before any `clone`. `set_tid_address` has always reported 1, and `gettid` now agrees with it.
 #[test]
 fn a_fresh_thread_is_the_main_thread() {
     let thread = Thread::new();
     assert!(thread.is_main());
     assert_eq!(thread.clear_tid, 0);
-    // Linux guarantees the main thread's tid *is* the process id, and guests
-    // use that equality to tell whether they are the main thread.
+    // Linux guarantees the main thread's tid *is* the process id, and guests use that equality to tell whether they are the main thread.
     assert_eq!(thread.tid(), sys::pid());
 }
 
-/// Tids are handed out from 2, so `clone`'s return value, `gettid` and
-/// `tgkill`'s target all name the same thread — and none of them collides
-/// with the main thread's, which is the process id.
+/// Tids are handed out from 2, so `clone`'s return value, `gettid` and `tgkill`'s target all name the same thread — and none of them collides with the main thread's, which is the process id.
 #[test]
 fn guest_tids_start_after_the_main_thread() {
     let mut rt = Process::empty();
@@ -566,9 +537,7 @@ fn guest_tids_start_after_the_main_thread() {
     assert_ne!(FIRST_CLONE_TID, sys::pid());
 }
 
-/// The pid is skipped wherever it falls in the sequence, not just when it is
-/// the next number: a worker whose tid *is* the pid would be unreachable,
-/// because `tgkill` and `Thread::tid` both read that number as the main thread.
+/// The pid is skipped wherever it falls in the sequence, not just when it is the next number: a worker whose tid *is* the pid would be unreachable, because `tgkill` and `Thread::tid` both read that number as the main thread.
 #[test]
 fn a_cloned_tid_never_collides_with_the_process_id() {
     let mut rt = Process::empty();
@@ -577,9 +546,7 @@ fn a_cloned_tid_never_collides_with_the_process_id() {
     assert_eq!(rt.take_tid(), sys::pid() + 2);
 }
 
-/// `clone` refuses anything that is not a thread. A `fork` would need a
-/// second address space, which cold does not have, so it is `ENOSYS` rather
-/// than a half-implemented process.
+/// `clone` refuses anything that is not a thread. A `fork` would need a second address space, which cold does not have, so it is `ENOSYS` rather than a half-implemented process.
 #[test]
 fn clone_refuses_anything_but_a_thread() {
     /// A namespace flag cold does not implement.
@@ -599,8 +566,7 @@ fn clone_refuses_anything_but_a_thread() {
     assert!(!clone_flags_ok(LINUX_CLONE_VM | LINUX_CLONE_SIGHAND));
     // `CLONE_VFORK` suspends the parent until the child execs.
     assert!(!clone_flags_ok(thread_flags | LINUX_CLONE_VFORK));
-    // A namespace or a tracer is not a thread, and must not be silently
-    // ignored: a guest asking for `CLONE_NEWPID` would believe it got one.
+    // A namespace or a tracer is not a thread, and must not be silently ignored: a guest asking for `CLONE_NEWPID` would believe it got one.
     assert!(!clone_flags_ok(thread_flags | LINUX_CLONE_NEWPID));
     // `CLONE_THREAD` without `CLONE_SIGHAND` is not a thread on Linux either.
     assert!(!clone_flags_ok(LINUX_CLONE_VM | LINUX_CLONE_THREAD));
@@ -612,17 +578,14 @@ fn clone_refuses_anything_but_a_thread() {
         rt.clone_thread(&thread, thread_flags, 0, 0, 0, 0),
         SysResult::Value(v) if v == errno(LINUX_EINVAL)
     ));
-    // A well-formed thread on a runtime with no guest: the interpreter has
-    // no handler to leave, so threads are the native engine's alone.
+    // A well-formed thread on a runtime with no guest: the interpreter has no handler to leave, so threads are the native engine's alone.
     assert!(matches!(
         rt.clone_thread(&thread, thread_flags, 0x1000, 0, 0, 0),
         SysResult::Value(v) if v == errno(LINUX_ENOSYS)
     ));
 }
 
-/// `clone3` takes a size so the kernel can grow `struct clone_args`. A size
-/// that does not cover the fields cold reads, or one larger than the struct
-/// it knows, is `EINVAL` rather than a silent misread.
+/// `clone3` takes a size so the kernel can grow `struct clone_args`. A size that does not cover the fields cold reads, or one larger than the struct it knows, is `EINVAL` rather than a silent misread.
 #[test]
 fn clone3_refuses_a_size_it_cannot_read() {
     let mut rt = Process::empty();
@@ -638,9 +601,7 @@ fn clone3_refuses_a_size_it_cannot_read() {
             "size {size} was accepted"
         );
     }
-    // The boundaries themselves are accepted, and get as far as the engine
-    // check — `ENOSYS` on an empty runtime, which is distinguishable from
-    // `EINVAL`. Without this, a range that became empty would still pass.
+    // The boundaries themselves are accepted, and get as far as the engine check — `ENOSYS` on an empty runtime, which is distinguishable from `EINVAL`. Without this, a range that became empty would still pass.
     for size in [CLONE_ARGS_MIN, CLONE_ARGS_SIZE] {
         assert!(
             matches!(
@@ -652,8 +613,7 @@ fn clone3_refuses_a_size_it_cannot_read() {
     }
 }
 
-/// `stack + stack_size` comes from the guest, so it can wrap. Unchecked it
-/// would panic inside the trap handler.
+/// `stack + stack_size` comes from the guest, so it can wrap. Unchecked it would panic inside the trap handler.
 #[test]
 fn clone3_refuses_a_stack_that_wraps() {
     let mut rt = Process::empty();
@@ -722,9 +682,7 @@ fn a_thread_pointer_of_zero_is_not_the_processs() {
     assert_eq!(thread_tp(&rt, &child), 0x9000);
 }
 
-/// `CLONE_SETTLS` is the only way a child gets a pointer of its own; without
-/// it the child inherits the parent's. The argument is honoured even when it
-/// is 0, which is the case a sentinel would get wrong.
+/// `CLONE_SETTLS` is the only way a child gets a pointer of its own; without it the child inherits the parent's. The argument is honoured even when it is 0, which is the case a sentinel would get wrong.
 #[test]
 fn clone_settls_is_the_only_way_to_get_a_thread_pointer() {
     assert_eq!(child_tls(0, 0x9000), None);
@@ -766,9 +724,7 @@ fn madvise_only_reaches_the_guests_own_mappings() {
         SysResult::Value(0)
     ));
 
-    // Unmapped again, so the registry no longer covers it: the advice must
-    // not reach the host, and Linux answers `ENOMEM` for a range it does not
-    // own.
+    // Unmapped again, so the registry no longer covers it: the advice must not reach the host, and Linux answers `ENOMEM` for a range it does not own.
     mem.unmap_guest(page, PAGE_SIZE as usize).unwrap();
     assert!(matches!(
         rt.translate(
@@ -781,8 +737,7 @@ fn madvise_only_reaches_the_guests_own_mappings() {
     ));
 }
 
-/// The lock depth follows the guard: a fault while the lock is held `siglongjmp`s past the
-/// guard's drop, so the crash path reads the counter to know a report would deadlock.
+/// The lock depth follows the guard: a fault while the lock is held `siglongjmp`s past the guard's drop, so the crash path reads the counter to know a report would deadlock.
 #[test]
 fn the_lock_depth_follows_the_guard() {
     assert!(!lock_held(), "nothing is held before the first guard");
@@ -795,8 +750,7 @@ fn the_lock_depth_follows_the_guard() {
     assert!(!lock_held(), "and released with it");
 }
 
-/// The crash policy's lock-held branch has no guest that can reach it, so the test checks
-/// the decision (the counter) rather than the handler.
+/// The crash policy's lock-held branch has no guest that can reach it, so the test checks the decision (the counter) rather than the handler.
 #[test]
 fn a_fault_while_holding_the_lock_is_not_reportable() {
     assert_eq!(sys::crash_exit(), sys::CrashExit::Report);
@@ -835,13 +789,11 @@ fn the_at_flag_translation_is_per_syscall() {
         ),
         Err(LINUX_EINVAL)
     );
-    // The two Linux constants really do collide, which is why the caller names
-    // the one its syscall takes.
+    // The two Linux constants really do collide, which is why the caller names the one its syscall takes.
     assert_eq!(0x200, LINUX_AT_REMOVEDIR);
 }
 
-/// The kernel reads fd/dirfd arguments as 32-bit ints, so a guest may pass
-/// `AT_FDCWD` either sign- or zero-extended; both spellings must match.
+/// The kernel reads fd/dirfd arguments as 32-bit ints, so a guest may pass `AT_FDCWD` either sign- or zero-extended; both spellings must match.
 #[test]
 fn at_fdcwd_matches_both_32_bit_spellings() {
     assert!(is_at_fdcwd(-100i64 as u64));
@@ -850,8 +802,7 @@ fn at_fdcwd_matches_both_32_bit_spellings() {
     assert!(!is_at_fdcwd(0));
 }
 
-/// `guest_duration` rejects a `tv_nsec` past a second rather than building a
-/// `Duration` that silently carries into the seconds field.
+/// `guest_duration` rejects a `tv_nsec` past a second rather than building a `Duration` that silently carries into the seconds field.
 #[test]
 fn a_nanosecond_field_past_a_second_is_refused() {
     let mut mem = HostMem;
@@ -869,9 +820,7 @@ fn a_nanosecond_field_past_a_second_is_refused() {
     );
 }
 
-/// Linux's `struct statfs` is 120 bytes with `f_type` first; Darwin's is 2168
-/// with the block counts in a different order. A field written at the wrong
-/// offset is a wrong answer, not a crash, so pin the ones that matter.
+/// Linux's `struct statfs` is 120 bytes with `f_type` first; Darwin's is 2168 with the block counts in a different order. A field written at the wrong offset is a wrong answer, not a crash, so pin the ones that matter.
 #[test]
 fn the_statfs_layout_is_linuxs() {
     let mut mem = HostMem;
@@ -905,8 +854,7 @@ fn the_statfs_layout_is_linuxs() {
     assert_eq!(i32::from_le_bytes(out[60..64].try_into().unwrap()), 8);
 }
 
-/// `struct statx` is 256 bytes on asm-generic, and a field at the wrong offset is a wrong
-/// answer, not a crash — same reason as the `statfs` test above.
+/// `struct statx` is 256 bytes on asm-generic, and a field at the wrong offset is a wrong answer, not a crash — same reason as the `statfs` test above.
 #[test]
 fn the_statx_layout_is_linuxs() {
     let mut mem = HostMem;
@@ -976,8 +924,7 @@ fn the_statx_layout_is_linuxs() {
     assert_eq!(u32at(STATX_OFF_RDEV_MINOR), gnu_dev_minor(0x5_0607));
 }
 
-/// `AT_NO_AUTOMOUNT` is accepted and dropped on this host (macOS has no automounts), and any
-/// other unknown bit is still `EINVAL`.
+/// `AT_NO_AUTOMOUNT` is accepted and dropped on this host (macOS has no automounts), and any other unknown bit is still `EINVAL`.
 #[test]
 fn at_no_automount_is_accepted_and_dropped() {
     assert_eq!(
@@ -998,9 +945,7 @@ fn at_no_automount_is_accepted_and_dropped() {
     );
 }
 
-/// The flag bits, the `c_cc` indices and the baud rate all live at different places on the
-/// two systems, so a pass-through would report wrong values. Pin the ones a terminal's
-/// default settings actually use.
+/// The flag bits, the `c_cc` indices and the baud rate all live at different places on the two systems, so a pass-through would report wrong values. Pin the ones a terminal's default settings actually use.
 #[test]
 fn the_termios_translation_maps_flags_cc_and_baud() {
     let mut t = sys::DarwinTermios {
@@ -1068,9 +1013,7 @@ fn the_termios_write_is_exactly_the_kernel_struct() {
     assert_eq!(u32at(TERMIOS2_OFF_OSPEED), 9600);
 }
 
-/// Every number in the unsupported table has to be a real Linux syscall
-/// number, and none of them may also be implemented: a duplicate would make the
-/// arm unreachable and the table a lie.
+/// Every number in the unsupported table has to be a real Linux syscall number, and none of them may also be implemented: a duplicate would make the arm unreachable and the table a lie.
 #[test]
 fn the_unsupported_table_is_disjoint_from_the_implemented_ones() {
     let mut seen = std::collections::HashSet::new();
@@ -1079,8 +1022,7 @@ fn the_unsupported_table_is_disjoint_from_the_implemented_ones() {
     for &nr in UNSUPPORTED_SYSCALLS {
         let name = syscall_name(nr).unwrap_or("<not a kernel syscall>");
         assert!(seen.insert(nr), "{name} ({nr}) is listed twice");
-        // A name at two numbers means one of them is wrong, and the numbers
-        // stay ascending either way, so this is the only check that sees it.
+        // A name at two numbers means one of them is wrong, and the numbers stay ascending either way, so this is the only check that sees it.
         assert!(names.insert(name), "{name} is listed at two numbers");
         // Ascending, so a number typed wrong is visible in the diff.
         assert!(last.is_none_or(|l| l < nr), "{name} ({nr}) is out of order");
@@ -1110,9 +1052,7 @@ fn the_unsupported_table_is_disjoint_from_the_implemented_ones() {
     }
 }
 
-/// The PI futex op numbers, the robust-list syscalls and the head size are the
-/// kernel's, and a wrong one is silent: the guest's op would land in the futex
-/// catch-all or the robust-list length check would reject a real head.
+/// The PI futex op numbers, the robust-list syscalls and the head size are the kernel's, and a wrong one is silent: the guest's op would land in the futex catch-all or the robust-list length check would reject a real head.
 #[test]
 fn the_pi_futex_ops_and_the_robust_list_size_are_the_kernels() {
     assert_eq!(FUTEX_LOCK_PI, 6);
@@ -1128,8 +1068,7 @@ fn the_pi_futex_ops_and_the_robust_list_size_are_the_kernels() {
     assert_eq!(ROBUST_LIST_HEAD_SIZE, 24);
 }
 
-/// The name table is what `--verbose 2` prints, and a binary search over an
-/// unsorted table silently misses entries.
+/// The name table is what `--verbose 2` prints, and a binary search over an unsorted table silently misses entries.
 #[test]
 fn the_syscall_name_table_is_sorted_and_complete() {
     for pair in SYSCALL_NAMES.windows(2) {
@@ -1160,9 +1099,7 @@ fn the_syscall_name_table_is_sorted_and_complete() {
     assert_eq!(syscall_name(9999), None);
 }
 
-/// `UNSUPPORTED_SYSCALLS` is numbers only — the name comes from the kernel table at the
-/// warn site — so the invariant left to pin is that every entry is a real kernel
-/// syscall number (a typo there would silently turn into an abort instead of ENOSYS).
+/// `UNSUPPORTED_SYSCALLS` is numbers only — the name comes from the kernel table at the warn site — so the invariant left to pin is that every entry is a real kernel syscall number (a typo there would silently turn into an abort instead of ENOSYS).
 #[test]
 fn every_unsupported_syscall_is_a_real_kernel_number() {
     for &nr in UNSUPPORTED_SYSCALLS {
@@ -1178,8 +1115,7 @@ fn every_unsupported_syscall_is_a_real_kernel_number() {
 fn the_open_flags_are_aarch64s_not_asm_generics() {
     assert_eq!(LINUX_O_DIRECTORY, 0o40000);
     assert_eq!(LINUX_O_NOFOLLOW, 0o100000);
-    // `O_LARGEFILE` is the value asm-generic gives `O_NOFOLLOW`, and confusing
-    // the two is exactly the bug this pins down.
+    // `O_LARGEFILE` is the value asm-generic gives `O_NOFOLLOW`, and confusing the two is exactly the bug this pins down.
     assert_ne!(LINUX_O_NOFOLLOW, 0o400000);
 
     let host = host_open_flags(LINUX_O_NOFOLLOW);
@@ -1191,8 +1127,7 @@ fn the_open_flags_are_aarch64s_not_asm_generics() {
     );
 }
 
-/// `writev` stops at the first short write and reports what it wrote; a pipe filled past
-/// one iovec makes the first write short and the second fail — the case to stop on.
+/// `writev` stops at the first short write and reports what it wrote; a pipe filled past one iovec makes the first write short and the second fail — the case to stop on.
 #[test]
 fn a_short_writev_reports_what_it_wrote_and_stops() {
     /// More than `PIPE_BUF`, so a partial write is allowed rather than `EAGAIN`.
@@ -1241,8 +1176,7 @@ fn a_short_writev_reports_what_it_wrote_and_stops() {
     let _ = sys::close_fd(write);
 }
 
-/// `poll`'s int timeout maps straight to host milliseconds: negative is "forever" (`-1`),
-/// zero is a non-blocking check — unlike `ppoll`, whose null timeout *pointer* is "forever".
+/// `poll`'s int timeout maps straight to host milliseconds: negative is "forever" (`-1`), zero is a non-blocking check — unlike `ppoll`, whose null timeout *pointer* is "forever".
 #[test]
 fn poll_timeout_ms_maps_int_milliseconds_exactly() {
     assert_eq!(poll_timeout_ms(-1), -1);
@@ -1314,9 +1248,7 @@ fn ppoll_perform_fills_revents_and_marks_missing_descriptors() {
     let _ = sys::close_fd(write);
 }
 
-/// `set_guest_cwd` joins the guest's path onto the root in `cwd` itself — no copy of the root
-/// beyond the prefix — and `..` stops at the root, or every later `resolve` of a relative path
-/// would escape the chroot.
+/// `set_guest_cwd` joins the guest's path onto the root in `cwd` itself — no copy of the root beyond the prefix — and `..` stops at the root, or every later `resolve` of a relative path would escape the chroot.
 #[test]
 fn set_guest_cwd_joins_onto_the_root_and_clamps_dotdot() {
     let mut fs = FsRoot::new(FsMode::Chroot, b"/r");

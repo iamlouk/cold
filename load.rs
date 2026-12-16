@@ -1,5 +1,4 @@
-//! The loader: parse, place, play ld.so (DT_NEEDED/scope/relocs/ifuncs), lay out PT_TLS, build
-//! the stack, rewrite `svc`/`mrs tpidr_el0`, seal RX — all through `Mem`. Invariant: runtime addr of vaddr `v` = `bias + v`.
+//! The loader: parse, place, play ld.so (DT_NEEDED/scope/relocs/ifuncs), lay out PT_TLS, build the stack, rewrite `svc`/`mrs tpidr_el0`, seal RX — all through `Mem`. Invariant: runtime addr of vaddr `v` = `bias + v`.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -20,16 +19,14 @@ use simrv64i::{Memory, MEMORY_SIZE};
 
 /// The guest's initial stack; `runtime.rs` builds one for the interpreter too.
 pub(crate) const STACK_SIZE: usize = 128 * 1024;
-/// Room below the thread pointer for the TCB parts at negative offsets: glibc
-/// reads `struct pthread` at `TP - 0x648`. A page, since `adrp` works at 4 KiB.
+/// Room below the thread pointer for the TCB parts at negative offsets: glibc reads `struct pthread` at `TP - 0x648`. A page, since `adrp` works at 4 KiB.
 const TCB_HEADROOM: u64 = PAGE_SIZE;
 /// Static-TLS surplus above the initial modules for `dlopen`ed blocks, which must sit at `TP + offset` like the initial ones (cold resolves `TPREL64` itself).
 pub(crate) const TLS_SURPLUS: u64 = 1 << 20;
 const STACK_ALIGN: usize = 16;
 const AT_RANDOM_LEN: usize = 16;
 
-/// The symbol a libc defines to run its own initialisers; a guest that defines
-/// it would run `.init_array` twice if the loader did too.
+/// The symbol a libc defines to run its own initialisers; a guest that defines it would run `.init_array` twice if the loader did too.
 const LIBC_START_MAIN: &str = "__libc_start_main";
 
 pub struct LoadReport {
@@ -77,34 +74,27 @@ impl EnvSpec {
     }
 }
 
-// ---------------------------------------------------------------------------
-// One mapped image.
-// ---------------------------------------------------------------------------
+// --------------------------------------------------------------------------- One mapped image. ---------------------------------------------------------------------------
 
 /// One ELF image mapped into the guest's address space.
 pub(crate) struct Image {
-    /// The name to report this image by, and the file it was parsed from. Both are
-    /// `'static` because loader state lives in a `static`; see [`read_leaked`].
+    /// The name to report this image by, and the file it was parsed from. Both are `'static` because loader state lives in a `static`; see [`read_leaked`].
     pub(crate) name: &'static str,
     pub(crate) file: &'static [u8],
     pub(crate) ehdr: Ehdr,
     pub(crate) phdrs: Vec<Phdr>,
     pub(crate) bias: u64,
     pub(crate) dyninfo: Option<DynInfo>,
-    /// The whole `.dynsym` table, parsed once and kept in file order: relocation
-    /// looks symbols up by index.
+    /// The whole `.dynsym` table, parsed once and kept in file order: relocation looks symbols up by index.
     pub(crate) dynsyms: Vec<DynSym>,
     /// `DT_VERSYM`/`DT_VERNEED`/`DT_VERDEF`; empty for every static binary.
     pub(crate) versions: Versions,
     pub(crate) tls: Option<TlsSeg>,
-    /// The `struct link_map` cold built for this image, or 0: `dlopen` returns it
-    /// as the handle. It lives here because `load_needed` appends images without
-    /// appending handles, and two lists indexed by one index drift.
+    /// The `struct link_map` cold built for this image, or 0: `dlopen` returns it as the handle. It lives here because `load_needed` appends images without appending handles, and two lists indexed by one index drift.
     pub(crate) map: u64,
 }
 
-/// One image's `PT_TLS` segment, before it is placed in the shared TLS region.
-/// The block starts at `TP + tp_offset`.
+/// One image's `PT_TLS` segment, before it is placed in the shared TLS region. The block starts at `TP + tp_offset`.
 pub(crate) struct TlsSeg {
     pub(crate) offset: u64,
     /// The segment's link-time address, which is how a relocation names it.
@@ -150,8 +140,7 @@ impl Image {
         } else {
             mem.alloc_code(map_len)?
         };
-        // On the host path `base` is a high mmap address, so this cannot
-        // underflow; on the flat path an image linked above MEMORY_BASE would wrap.
+        // On the host path `base` is a high mmap address, so this cannot underflow; on the flat path an image linked above MEMORY_BASE would wrap.
         let bias = base.checked_sub(min_vaddr).ok_or_else(|| {
             format!("{name}: first PT_LOAD at {min_vaddr:#x} is above the base {base:#x}")
         })?;
@@ -187,9 +176,7 @@ impl Image {
         self.bias + self.ehdr.entry
     }
 
-    /// Runtime address of the program header table, what the auxv's `AT_PHDR` reports.
-    /// A `PT_PHDR` segment names it directly; without one the table sits at `e_phoff`
-    /// inside the first `PT_LOAD`, which is where every linker puts it.
+    /// Runtime address of the program header table, what the auxv's `AT_PHDR` reports. A `PT_PHDR` segment names it directly; without one the table sits at `e_phoff` inside the first `PT_LOAD`, which is where every linker puts it.
     pub(crate) fn phdr_addr(&self) -> u64 {
         self.phdrs
             .iter()
@@ -227,9 +214,7 @@ impl Image {
         self.loads().map(|p| p.vaddr + p.memsz).max().unwrap_or(0) - self.min_vaddr()
     }
 
-    /// Dynsym entry count. `DT_GNU_HASH` undershoots (only defined symbols are indexed), so
-    /// bound the table by the next dynamic entry after `.dynsym` — linkers place `.dynstr`
-    /// or `.gnu.version` immediately after it.
+    /// Dynsym entry count. `DT_GNU_HASH` undershoots (only defined symbols are indexed), so bound the table by the next dynamic entry after `.dynsym` — linkers place `.dynstr` or `.gnu.version` immediately after it.
     fn dynsym_count(&self, d: &DynInfo) -> Result<u64, String> {
         let hash_count = if d.hash != 0 {
             // SysV hash: nbucket, nchain, then the tables. nchain is the count.
@@ -269,9 +254,7 @@ impl Image {
                 self.name
             ));
         };
-        // Tightest bound from the dynamic tables that follow the symtab. Tables never
-        // overlap `.dynsym`, so each gap is at least the real count; the nearest one
-        // is exact when it sits right after the table (the usual layout).
+        // Tightest bound from the dynamic tables that follow the symtab. Tables never overlap `.dynsym`, so each gap is at least the real count; the nearest one is exact when it sits right after the table (the usual layout).
         let mut bound = u64::MAX;
         for a in [
             d.strtab,
@@ -299,8 +282,7 @@ impl Image {
         &self.dynsyms
     }
 
-    /// Whether this image carries a libc that runs its own initialisers.
-    /// `.dynsym` first, then `.symtab`, the only table a plain static binary has.
+    /// Whether this image carries a libc that runs its own initialisers. `.dynsym` first, then `.symtab`, the only table a plain static binary has.
     fn defines_libc_start_main(&self) -> Result<bool, String> {
         if self
             .dynsyms
@@ -352,8 +334,7 @@ impl Image {
         Ok(out)
     }
 
-    /// Parse `DT_VERSYM`, `DT_VERNEED` and `DT_VERDEF`. The latter two are chains
-    /// of variable-length records linked by offsets relative to the chain start.
+    /// Parse `DT_VERSYM`, `DT_VERNEED` and `DT_VERDEF`. The latter two are chains of variable-length records linked by offsets relative to the chain start.
     fn parse_versions(&self) -> Result<Versions, String> {
         let mut v = Versions::default();
         let Some(d) = &self.dyninfo else {
@@ -399,8 +380,7 @@ impl Image {
             }
             off += next as u64;
         }
-        // Elf64_Verdef: the first Elf64_Verdaux is the version's own name; the rest
-        // are parents, which cold does not need.
+        // Elf64_Verdef: the first Elf64_Verdaux is the version's own name; the rest are parents, which cold does not need.
         let mut off = d.verdef;
         for _ in 0..d.verdefnum {
             let mut r = Reader::at(self.file, off as usize);
@@ -421,9 +401,7 @@ impl Image {
         Ok(v)
     }
 
-    /// The name of the ifunc whose resolver sits at `value`, if any. An
-    /// `R_*_IRELATIVE` carries no symbol index — the addend *is* the resolver's
-    /// address — so the name comes from the `STT_GNU_IFUNC` symbol there.
+    /// The name of the ifunc whose resolver sits at `value`, if any. An `R_*_IRELATIVE` carries no symbol index — the addend *is* the resolver's address — so the name comes from the `STT_GNU_IFUNC` symbol there.
     fn ifunc_at(&self, value: u64) -> Option<&'static str> {
         self.dynsyms()
             .iter()
@@ -457,8 +435,7 @@ impl Image {
         {
             return Err(format!("{}: PT_TLS file range out of bounds", self.name));
         }
-        // `relocate` writes the block back at `bias + vaddr` and `l_tls_initimage`
-        // points there, so it must be inside a *writable* `PT_LOAD`.
+        // `relocate` writes the block back at `bias + vaddr` and `l_tls_initimage` points there, so it must be inside a *writable* `PT_LOAD`.
         let end = p
             .vaddr
             .checked_add(p.filesz)
@@ -495,8 +472,7 @@ fn reloc_target(tls: Option<&TlsSeg>, bias: u64, offset: u64, tp: u64) -> u64 {
     }
 }
 
-/// One defined dynamic symbol. `value` is an offset, not an address — for a TLS
-/// symbol, the offset inside the module's block — so the scope keeps the owner.
+/// One defined dynamic symbol. `value` is an offset, not an address — for a TLS symbol, the offset inside the module's block — so the scope keeps the owner.
 pub(crate) struct DynSym {
     name: &'static str,
     pub(crate) value: u64,
@@ -570,9 +546,7 @@ fn validate_loads(loads: &[&Phdr], file_len: u64) -> Result<(), String> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// The pipeline. Static and dynamic executables take the same path.
-// ---------------------------------------------------------------------------
+// --------------------------------------------------------------------------- The pipeline. Static and dynamic executables take the same path. ---------------------------------------------------------------------------
 
 /// Default `DT_NEEDED` search path when no sysroot is given: the committed `examples/` sysroots (cold has no `ld.so.cache`), resolved at build time.
 pub fn default_sysroot(arch: ArchKind) -> PathBuf {
@@ -586,9 +560,7 @@ pub fn default_sysroot(arch: ArchKind) -> PathBuf {
         .join("lib")
 }
 
-/// Where libraries are looked for: `LD_LIBRARY_PATH`-style directories, searched
-/// as given, then a sysroot prefix. cold has no `ld.so.cache`, so these are the
-/// only two sources, and the explicit directories win.
+/// Where libraries are looked for: `LD_LIBRARY_PATH`-style directories, searched as given, then a sysroot prefix. cold has no `ld.so.cache`, so these are the only two sources, and the explicit directories win.
 #[derive(Default)]
 pub struct SearchPath {
     /// Searched as given, in order, before the root.
@@ -603,8 +575,7 @@ impl SearchPath {
     }
 }
 
-/// What the guest sees of the filesystem: the legacy `--fs-mode`/`--fs-root` pair, or a stack
-/// of `--layer` specs. The two are mutually exclusive (clap rejects the combination).
+/// What the guest sees of the filesystem: the legacy `--fs-mode`/`--fs-root` pair, or a stack of `--layer` specs. The two are mutually exclusive (clap rejects the combination).
 #[derive(Clone, Debug, Default)]
 pub struct FsSpec {
     pub mode: FsMode,
@@ -635,8 +606,7 @@ impl FsSpec {
             }
             let mut stack = LayerStack::from_specs(&specs)?;
             if let Some(cwd) = &self.guest_cwd {
-                // Normalize through the stack itself, so the tracked cwd is absolute and
-                // symlink-resolved like any other guest path.
+                // Normalize through the stack itself, so the tracked cwd is absolute and symlink-resolved like any other guest path.
                 let mut buf = [0u8; GUEST_PATH_MAX];
                 let n = stack
                     .resolve(cwd.as_os_str().as_bytes(), None, true, &mut buf)
@@ -656,9 +626,7 @@ impl FsSpec {
     }
 }
 
-/// How cold was invoked, so a guest's `execve` can re-exec cold itself with the
-/// new image. `flags` is the loader's own command line, already in CLI form, so
-/// the new cold parses it exactly as this one did.
+/// How cold was invoked, so a guest's `execve` can re-exec cold itself with the new image. `flags` is the loader's own command line, already in CLI form, so the new cold parses it exactly as this one did.
 #[derive(Clone, Debug)]
 pub struct ExecSpec {
     /// cold's own binary.
@@ -667,8 +635,7 @@ pub struct ExecSpec {
     pub flags: Vec<String>,
 }
 
-/// Which engine runs the guest. `Native` is the in-process SIGTRAP path; `Hvf` runs the
-/// guest at EL0 inside a cold-managed VM, which needs no `svc` patching and no x18 workaround.
+/// Which engine runs the guest. `Native` is the in-process SIGTRAP path; `Hvf` runs the guest at EL0 inside a cold-managed VM, which needs no `svc` patching and no x18 workaround.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Backend {
     #[default]
@@ -679,8 +646,7 @@ pub enum Backend {
 /// Everything about a load that is not the image or the guest's command line.
 #[derive(Clone, Copy)]
 pub struct LoadConfig<'a> {
-    /// `None` lets the ELF header decide. A `Some` that disagrees with `e_machine`
-    /// is an error rather than a silent override.
+    /// `None` lets the ELF header decide. A `Some` that disagrees with `e_machine` is an error rather than a silent override.
     pub arch: Option<ArchKind>,
     pub run: bool,
     pub search: &'a SearchPath,
@@ -732,11 +698,9 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     // Owned because Process::new takes it into the 'static runtime.
     let root = search.root.clone().unwrap_or_else(|| default_sysroot(arch));
     let fs = fs.resolve(&root)?;
-    // Whether the guest runs in this process (the SIGTRAP engine), as opposed to the
-    // HVF VM or the rv64 interpreter: only an aarch64 guest with the native backend does.
+    // Whether the guest runs in this process (the SIGTRAP engine), as opposed to the HVF VM or the rv64 interpreter: only an aarch64 guest with the native backend does.
     let in_process = arch == ArchKind::AArch64 && backend == Backend::Native;
-    // A natively executed guest must be position-independent: XNU rejects
-    // MAP_JIT|MAP_FIXED, so the kernel has to choose the base address.
+    // A natively executed guest must be position-independent: XNU rejects MAP_JIT|MAP_FIXED, so the kernel has to choose the base address.
     if ehdr.e_type != ET_DYN && in_process {
         return Err(format!(
             "e_type {}: only ET_DYN (position-independent) guests can run natively — \
@@ -745,8 +709,7 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
         ));
     }
 
-    // aarch64 runs natively, so the guest's memory is the process's; rv64 has no
-    // execution engine here, so it is the interpreter's flat array.
+    // aarch64 runs natively, so the guest's memory is the process's; rv64 has no execution engine here, so it is the interpreter's flat array.
     if backend == Backend::Hvf && arch != ArchKind::AArch64 {
         return Err("the hvf backend runs aarch64 guests only".into());
     }
@@ -773,8 +736,7 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     };
 
     let mut images = vec![Image::load("<main>", file, arch, mem)?];
-    // A musl `PT_INTERP` is handed to the guest's own ld.so (it self-relocates and loads `DT_NEEDED`
-    // through the guest fs view, so cold maps but does not relocate); glibc keeps the cold-as-ld.so path.
+    // A musl `PT_INTERP` is handed to the guest's own ld.so (it self-relocates and loads `DT_NEEDED` through the guest fs view, so cold maps but does not relocate); glibc keeps the cold-as-ld.so path.
     let musl_handoff = arch == ArchKind::AArch64
         && interp_path(file, &images[0]).is_some_and(|p| {
             p.split(|&b| b == b'/')
@@ -797,8 +759,7 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
         load_needed(&mut images, 0..1, &search.dirs, &root, arch, mem)?;
     }
 
-    // TLS blocks come before relocation: a TP-relative reloc needs the placement. A musl
-    // handoff skips this: the guest's ld.so allocates the TLS block and installs the TP.
+    // TLS blocks come before relocation: a TP-relative reloc needs the placement. A musl handoff skips this: the guest's ld.so allocates the TLS block and installs the TP.
     let a = arch.make();
     for img in &mut images {
         img.describe_tls(&*a)?;
@@ -808,8 +769,7 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     } else {
         setup_tls_region(&mut images, &*a, mem)?
     };
-    // The loader runs guest code (ifunc resolvers, `__libc_early_init`) before
-    // `run_guest` builds the runtime, so publish the TP as soon as the block exists.
+    // The loader runs guest code (ifunc resolvers, `__libc_early_init`) before `run_guest` builds the runtime, so publish the TP as soon as the block exists.
     if !musl_handoff {
         runtime::set_tp(tp);
     }
@@ -817,17 +777,13 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     let scope = Scope::build(&images);
     let mut relocs_skipped = Vec::new();
     let all = 0..images.len();
-    // cold's own implementations of guest symbols. Only the native engine can call
-    // them (the stubs are host code), so the interpreter and the HVF backend get none:
-    // under HVF the guest's own libc answers those symbols via real syscalls.
+    // cold's own implementations of guest symbols. Only the native engine can call them (the stubs are host code), so the interpreter and the HVF backend get none: under HVF the guest's own libc answers those symbols via real syscalls.
     let native_base = if run && in_process && !musl_handoff {
         runtime::install_native_stubs(mem)?
     } else {
         0
     };
-    // Whoever runs the initialisers also relocates: a static PIE's own `__dls2`
-    // applies its `DT_RELR`/`DT_RELA`, so doing it here too adds the bias twice.
-    // A musl handoff relocates nothing either: the guest's ld.so does it all.
+    // Whoever runs the initialisers also relocates: a static PIE's own `__dls2` applies its `DT_RELR`/`DT_RELA`, so doing it here too adds the bias twice. A musl handoff relocates nothing either: the guest's ld.so does it all.
     let ctx = RelocCtx {
         images: &images,
         scope: &scope,
@@ -841,13 +797,10 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
         } else {
             (0, Vec::new())
         };
-    // `svc`/`tpidr_el0` patching still applies to a handoff (the guest's syscalls and TLS
-    // access must reach cold), but the images are not relocated: musl's `__dls2` does that.
+    // `svc`/`tpidr_el0` patching still applies to a handoff (the guest's syscalls and TLS access must reach cold), but the images are not relocated: musl's `__dls2` does that.
     let (svc_patched, tp_patched) =
         patch_and_seal(&images, all.start..all.end, arch, mem, in_process)?.unwrap_or_default();
-    // Under HVF cold cannot intercept `pthread_self`, and glibc's returns
-    // `TP - 0x740` (struct pthread), not TP. Patch the `sub` to `nop` so it
-    // returns TP, matching `mrs tpidr_el0`. glibc-only: musl's `pthread_self` is the raw read.
+    // Under HVF cold cannot intercept `pthread_self`, and glibc's returns `TP - 0x740` (struct pthread), not TP. Patch the `sub` to `nop` so it returns TP, matching `mrs tpidr_el0`. glibc-only: musl's `pthread_self` is the raw read.
     let self_patched = if backend == Backend::Hvf && !musl_handoff {
         match crate::rtld::sym_addr(&images, &scope, "pthread_self") {
             Some(addr) => mem
@@ -859,18 +812,14 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     } else {
         0
     };
-    // ld.so's own data: filled in after relocation so a RELATIVE relocation cannot
-    // overwrite it, and before any guest code, which may allocate or lock. glibc-only:
-    // a musl handoff has no `_rtld_global` to fill.
+    // ld.so's own data: filled in after relocation so a RELATIVE relocation cannot overwrite it, and before any guest code, which may allocate or lock. glibc-only: a musl handoff has no `_rtld_global` to fill.
     let rtld_hooks = if musl_handoff {
         0
     } else {
         install_tls_geometry(&images, &scope, &*a, mem)?;
         install_rtld_hooks(&images, &scope, mem)?
     };
-    // A resolver is guest code, so only the native engine can call it, and only
-    // when we are going to run. The crash dump is installed first so a faulting
-    // resolver is reported rather than taking the loader down silently.
+    // A resolver is guest code, so only the native engine can call it, and only when we are going to run. The crash dump is installed first so a faulting resolver is reported rather than taking the loader down silently.
     let ifuncs = if !run || musl_handoff {
         // A musl handoff resolves ifuncs itself while applying its own relocations.
         0
@@ -880,16 +829,13 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
         relocs_applied += n;
         n
     } else if backend == Backend::Hvf {
-        // cold cannot run guest code on the host, so the VM runs the resolvers on
-        // the vCPU before the entry stub; run_vcpu seeds its pending queue from the
-        // list handed over here, and each result is stored into its GOT slot.
+        // cold cannot run guest code on the host, so the VM runs the resolvers on the vCPU before the entry stub; run_vcpu seeds its pending queue from the list handed over here, and each result is stored into its GOT slot.
         hand_pending_ifuncs_to_hvf(&mut pending_ifunc);
         0
     } else if pending_ifunc.is_empty() {
         0
     } else {
-        // Dropping these would leave the resolver's own address in the GOT slot, so
-        // the guest would call the resolver as if it were the implementation.
+        // Dropping these would leave the resolver's own address in the GOT slot, so the guest would call the resolver as if it were the implementation.
         return Err(format!(
             "{}: {} ifunc relocation(s), but only the native engine can call a resolver",
             images[0].name,
@@ -902,8 +848,7 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
     } else {
         false
     };
-    // A musl handoff starts at the interpreter's entry, not the executable's; musl's
-    // ld.so then relocates the executable, loads its `DT_NEEDED` and runs the initialisers.
+    // A musl handoff starts at the interpreter's entry, not the executable's; musl's ld.so then relocates the executable, loads its `DT_NEEDED` and runs the initialisers.
     let entry = match interp_idx {
         Some(i) => images[i].entry(),
         None => images[0].entry(),
@@ -945,8 +890,7 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
         verify.push(format!("rtld hooks: {rtld_hooks} pointer(s)"));
     }
     if !inits.run.is_empty() {
-        // Both engines run them before `e_entry`: the native entry stub calls them, and the
-        // interpreter's register file lets the loader call each one directly.
+        // Both engines run them before `e_entry`: the native entry stub calls them, and the interpreter's register file lets the loader call each one directly.
         verify.push(format!("initialisers: {}", inits.run.len()));
     }
     if inits.deferred > 0 {
@@ -957,8 +901,7 @@ pub fn load(path: &Path, guest_args: &[String], cfg: &LoadConfig) -> Result<Load
         ));
     }
     if !pending_ifunc.is_empty() {
-        // The names come from the IRELATIVE relocations, not from every
-        // STT_GNU_IFUNC symbol: only the former are resolvers cold calls.
+        // The names come from the IRELATIVE relocations, not from every STT_GNU_IFUNC symbol: only the former are resolvers cold calls.
         let names: Vec<&str> = pending_ifunc
             .iter()
             .map(|p| p.name)
@@ -1078,15 +1021,13 @@ pub(crate) fn leak_bytes(bytes: Vec<u8>) -> &'static [u8] {
     Box::leak(bytes.into_boxed_slice())
 }
 
-/// The same for a name that came from guest memory, which has no lifetime to borrow. The
-/// leak is load-bearing: the loader never unmaps anything, so the bytes stay resident anyway.
+/// The same for a name that came from guest memory, which has no lifetime to borrow. The leak is load-bearing: the loader never unmaps anything, so the bytes stay resident anyway.
 pub(crate) fn leak_str(s: &str) -> &'static str {
     Box::leak(Box::from(s))
 }
 
 pub(crate) fn find_library(dirs: &[PathBuf], root: &Path, name: &str) -> Result<PathBuf, String> {
-    // Paths are moved, not rendered, so a miss costs no allocation; the message is
-    // built only when every candidate has failed.
+    // Paths are moved, not rendered, so a miss costs no allocation; the message is built only when every candidate has failed.
     let mut tried = Vec::new();
     for dir in dirs {
         let path = dir.join(name);
@@ -1106,9 +1047,7 @@ pub(crate) fn find_library(dirs: &[PathBuf], root: &Path, name: &str) -> Result<
     Err(format!("{name}: not found (tried {})", tried.join(", ")))
 }
 
-/// The image whose *basename* is `name`'s, which is how a `DT_NEEDED` string
-/// names a library cold loaded from a path. Basename, not suffix: `ends_with`
-/// would make `dlopen("plug.so")` match `libdlopenplug.so`.
+/// The image whose *basename* is `name`'s, which is how a `DT_NEEDED` string names a library cold loaded from a path. Basename, not suffix: `ends_with` would make `dlopen("plug.so")` match `libdlopenplug.so`.
 pub(crate) fn find_image(images: &[Image], name: &str) -> Option<usize> {
     let want = Path::new(name).file_name()?;
     images
@@ -1166,8 +1105,7 @@ impl Scope {
         for idx in order {
             let img = &images[idx];
             for (si, sym) in img.dynsyms().iter().enumerate() {
-                // An unnamed symbol is a section symbol (`st_name` 0), and inserting
-                // it under "" would make it answer for the null symbol index.
+                // An unnamed symbol is a section symbol (`st_name` 0), and inserting it under "" would make it answer for the null symbol index.
                 if !sym.defined || sym.bind == STB_LOCAL || sym.name.is_empty() {
                     continue;
                 }
@@ -1234,8 +1172,7 @@ pub(crate) struct PendingIfunc {
     pub(crate) name: &'static str,
 }
 
-/// What every relocation in one pass shares: the images, the scope they resolve in,
-/// the arch's classification, and the two addresses a symbol's value is relative to.
+/// What every relocation in one pass shares: the images, the scope they resolve in, the arch's classification, and the two addresses a symbol's value is relative to.
 pub(crate) struct RelocCtx<'a> {
     pub(crate) images: &'a [Image],
     pub(crate) scope: &'a Scope,
@@ -1246,9 +1183,7 @@ pub(crate) struct RelocCtx<'a> {
     pub(crate) tp: u64,
 }
 
-/// Apply RELA + JMPREL for the images in `group` (a range because `dlopen` relocates only
-/// what it loaded), returning the count and the IRELATIVE relocs that still need a resolver
-/// call — those wait until all other relocations and the `svc` rewrite are done.
+/// Apply RELA + JMPREL for the images in `group` (a range because `dlopen` relocates only what it loaded), returning the count and the IRELATIVE relocs that still need a resolver call — those wait until all other relocations and the `svc` rewrite are done.
 pub(crate) fn relocate(
     ctx: &RelocCtx,
     group: Range<usize>,
@@ -1283,9 +1218,7 @@ pub(crate) fn relocate(
     Ok((applied, ifuncs))
 }
 
-/// Whether `img` has a general-dynamic TLS relocation (`DTPMOD64`/`DTPREL64`), which feeds
-/// `__tls_get_addr` and so needs a DTV cold does not build. Used to refuse such libraries
-/// at `dlopen` time rather than resolving them against a DTV that does not exist.
+/// Whether `img` has a general-dynamic TLS relocation (`DTPMOD64`/`DTPREL64`), which feeds `__tls_get_addr` and so needs a DTV cold does not build. Used to refuse such libraries at `dlopen` time rather than resolving them against a DTV that does not exist.
 pub(crate) fn image_has_general_dynamic_tls(img: &Image, a: &dyn Arch) -> Result<bool, String> {
     let Some(d) = &img.dyninfo else {
         return Ok(false);
@@ -1334,9 +1267,7 @@ pub(crate) fn apply_ifuncs(pending: &[PendingIfunc], mem: &mut dyn Mem) -> Resul
     Ok(pending.len())
 }
 
-/// Hand the deferred ifuncs to the hvf backend, which runs the resolvers on the vCPU
-/// before the entry stub (see [`crate::hvf::PENDING_IFUNCS`]). Only reachable on
-/// macOS/aarch64 — elsewhere the hvf backend is rejected before relocation.
+/// Hand the deferred ifuncs to the hvf backend, which runs the resolvers on the vCPU before the entry stub (see [`crate::hvf::PENDING_IFUNCS`]). Only reachable on macOS/aarch64 — elsewhere the hvf backend is rejected before relocation.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn hand_pending_ifuncs_to_hvf(pending: &mut Vec<PendingIfunc>) {
     *crate::hvf::PENDING_IFUNCS
@@ -1372,8 +1303,7 @@ fn apply_rela_table(
         let addend = r.i64()?;
         let rtype = (info & 0xffff_ffff) as u32;
         let sym_idx = (info >> 32) as u32;
-        // A target outside the image would be a wild write. The offset is a
-        // link-time vaddr, so it is bounded by the vaddr range, not by the span.
+        // A target outside the image would be a wild write. The offset is a link-time vaddr, so it is bounded by the vaddr range, not by the span.
         if offset < img.min_vaddr() || offset >= img.min_vaddr() + img.span() {
             return Err(format!(
                 "{}: relocation target {offset:#x} is outside the image ({:#x}..{:#x})",
@@ -1502,8 +1432,7 @@ fn apply_rela_table(
                 addend: 0,
                 name: img.ifunc_at(addend as u64).unwrap_or_default(),
             }),
-            // Not applied, so not counted: a guest with an unimplemented
-            // relocation type must not look fully relocated.
+            // Not applied, so not counted: a guest with an unimplemented relocation type must not look fully relocated.
             DynKind::Unsupported(t) => {
                 skipped.push(t);
                 continue;
@@ -1534,9 +1463,7 @@ fn setup_tls_region(images: &mut [Image], a: &dyn Arch, mem: &mut dyn Mem) -> Re
         };
         cursor = tls.tp_offset + tls.memsz;
     }
-    // `TCB_HEADROOM` is the space below TP for `errno` and the pthread struct; the
-    // page above TP is always mapped so a guest with no `PT_TLS` still has a TP.
-    // `TLS_SURPLUS` rides on top for `dlopen`ed modules' blocks.
+    // `TCB_HEADROOM` is the space below TP for `errno` and the pthread struct; the page above TP is always mapped so a guest with no `PT_TLS` still has a TP. `TLS_SURPLUS` rides on top for `dlopen`ed modules' blocks.
     let above = align_up(tls_region_end(images, a), PAGE_SIZE).max(PAGE_SIZE) + TLS_SURPLUS;
     let base = mem.alloc((TCB_HEADROOM + above) as usize)? + TCB_HEADROOM;
     for img in images.iter() {
@@ -1544,8 +1471,7 @@ fn setup_tls_region(images: &mut [Image], a: &dyn Arch, mem: &mut dyn Mem) -> Re
         let src = &img.file[tls.offset as usize..(tls.offset + tls.filesz) as usize];
         mem.copy_to(base + tls.tp_offset, src)?;
     }
-    // aarch64 glibc uses `TLS_DTV_AT_TP`: `TP[0]` is the dtv, `TP[8]` is `private`. The
-    // `TP[0] = TP` write is a placeholder until `run_guest` calls `_dl_allocate_tls`.
+    // aarch64 glibc uses `TLS_DTV_AT_TP`: `TP[0]` is the dtv, `TP[8]` is `private`. The `TP[0] = TP` write is a placeholder until `run_guest` calls `_dl_allocate_tls`.
     if a.tls_tcb_size() > 0 {
         mem.write_u64(base, base)?;
         mem.write_u64(base + 8, 0)?;
@@ -1553,8 +1479,7 @@ fn setup_tls_region(images: &mut [Image], a: &dyn Arch, mem: &mut dyn Mem) -> Re
     Ok(base)
 }
 
-/// The first offset at or after `cursor` that is congruent to `gap` modulo
-/// `align`: the whole freedom a shared library's block has.
+/// The first offset at or after `cursor` that is congruent to `gap` modulo `align`: the whole freedom a shared library's block has.
 pub(crate) fn pack_tls_offset(cursor: u64, gap: u64, align: u64) -> u64 {
     debug_assert!(
         align.is_power_of_two(),
@@ -1630,9 +1555,7 @@ pub(crate) struct Initialisers {
     pub(crate) deferred: usize,
 }
 
-/// The initialisers to run before `e_entry`, in ld.so's order: dependencies first
-/// (the group is walked in reverse), and within one image `DT_INIT` before
-/// `DT_INIT_ARRAY`. An array entry of 0 or -1 means "skip".
+/// The initialisers to run before `e_entry`, in ld.so's order: dependencies first (the group is walked in reverse), and within one image `DT_INIT` before `DT_INIT_ARRAY`. An array entry of 0 or -1 means "skip".
 pub(crate) fn init_functions(
     images: &[Image],
     group: Range<usize>,
@@ -1732,11 +1655,7 @@ pub(crate) fn patch_and_seal(
     Ok(Some((patched, tp_patched)))
 }
 
-/// The physical seal (`seal_exec` → host `mprotect`) rounds out to the *backing* page
-/// granularity (16 KiB on Apple Silicon), so a seal can reach into a writable segment and
-/// fault on first store — reject up front. Must match `Mem::backing_page_range`, not the
-/// guest's 4 KiB `Mem::page_range`: the check guards the physical widening, not the
-/// guest-visible range.
+/// The physical seal (`seal_exec` → host `mprotect`) rounds out to the *backing* page granularity (16 KiB on Apple Silicon), so a seal can reach into a writable segment and fault on first store — reject up front. Must match `Mem::backing_page_range`, not the guest's 4 KiB `Mem::page_range`: the check guards the physical widening, not the guest-visible range.
 fn check_seal_ranges(images: &[Image], mem: &dyn Mem) -> Result<(), String> {
     let page = mem.backing_page_size();
     for img in images {
@@ -1759,9 +1678,7 @@ fn check_seal_ranges(images: &[Image], mem: &dyn Mem) -> Result<(), String> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// The initial process stack.
-// ---------------------------------------------------------------------------
+// --------------------------------------------------------------------------- The initial process stack. ---------------------------------------------------------------------------
 
 // Linux auxv tags we provide.
 const AT_NULL: u64 = 0;
@@ -1779,9 +1696,7 @@ const AT_SECURE: u64 = 23;
 const AT_RANDOM: u64 = 25;
 const AT_EXECFN: u64 = 31;
 const AT_MINSIGSTKSZ: u64 = 51;
-/// What the arm64 kernel reports in `AT_MINSIGSTKSZ` at minimum: `MINSIGSTKSZ` from
-/// `arch/arm64/include/uapi/asm/signal.h` (it adds SVE context on top at runtime; cold's
-/// own signal frame is smaller than the kernel's, so the base is a safe value).
+/// What the arm64 kernel reports in `AT_MINSIGSTKSZ` at minimum: `MINSIGSTKSZ` from `arch/arm64/include/uapi/asm/signal.h` (it adds SVE context on top at runtime; cold's own signal frame is smaller than the kernel's, so the base is a safe value).
 pub(crate) const ARM64_MINSIGSTKSZ: u64 = 5120;
 /// How many `(tag, value)` pairs the auxv carries, not counting `AT_NULL`.
 const AUXV_LEN: usize = 14;
@@ -1883,9 +1798,7 @@ pub(crate) fn build_initial_stack<S: AsRef<str>>(
     Ok((sp, auxv_ptr))
 }
 
-// ---------------------------------------------------------------------------
-// PT_DYNAMIC.
-// ---------------------------------------------------------------------------
+// --------------------------------------------------------------------------- PT_DYNAMIC. ---------------------------------------------------------------------------
 
 pub(crate) struct DynInfo {
     pub(crate) needed: Vec<&'static str>,
@@ -1984,8 +1897,7 @@ fn parse_dynamic(file: &'static [u8], phdrs: &[Phdr]) -> Result<Option<DynInfo>,
             info.needed.push(str_at(strtab, off)?);
         }
     }
-    // The relocation loops compare a cursor against `off + size`, so a table that runs
-    // past the file has to be refused here rather than wrap there.
+    // The relocation loops compare a cursor against `off + size`, so a table that runs past the file has to be refused here rather than wrap there.
     for (off, size) in [
         (info.rela, info.relasz),
         (info.jmprel, info.pltrelsz),
@@ -2032,8 +1944,7 @@ mod tests {
     use crate::rtld::build_link_map;
     use crate::rtld::{dtv_slotinfo, global, linkmap, rtld_hooks};
 
-    /// A synthetic image: one `PT_LOAD` over `file` and no dynamic section. Enough for
-    /// the relocation and scope code, which reads only `file`, `bias` and the phdrs.
+    /// A synthetic image: one `PT_LOAD` over `file` and no dynamic section. Enough for the relocation and scope code, which reads only `file`, `bias` and the phdrs.
     fn image(name: &'static str, file: Vec<u8>, bias: u64, vaddr: u64, memsz: u64) -> Image {
         Image {
             name,
@@ -2147,8 +2058,7 @@ mod tests {
         assert_eq!(syms[4].name, "imp3");
     }
 
-    /// `DT_HASH`'s nchain and the strtab bound are maxed, and a strtab that does not
-    /// follow the symtab contributes nothing rather than underflowing.
+    /// `DT_HASH`'s nchain and the strtab bound are maxed, and a strtab that does not follow the symtab contributes nothing rather than underflowing.
     #[test]
     fn dynsym_count_takes_the_max_of_nchain_and_the_strtab_bound() {
         const SYMTAB: u64 = 0x100;
@@ -2184,9 +2094,7 @@ mod tests {
         );
     }
 
-    /// lld's layout puts `.gnu.version` between `.dynsym` and `.dynstr`, so the strtab
-    /// gap alone would overcount and parse garbage; the nearest following dynamic
-    /// table bounds the symtab instead.
+    /// lld's layout puts `.gnu.version` between `.dynsym` and `.dynstr`, so the strtab gap alone would overcount and parse garbage; the nearest following dynamic table bounds the symtab instead.
     #[test]
     fn dynsym_count_uses_the_nearest_following_table_not_just_strtab() {
         const GNU_HASH: usize = 0x40;
@@ -2207,9 +2115,7 @@ mod tests {
         assert_eq!(img.dynsym_count(&d).unwrap(), TOTAL);
     }
 
-    /// `DT_RELR` packs `R_*_RELATIVE` into a bitmap: an even word is an address, an odd
-    /// one names the 63 words after the previous address. Getting the bit-to-word
-    /// mapping or the 63-word stride wrong relocates the wrong words, silently.
+    /// `DT_RELR` packs `R_*_RELATIVE` into a bitmap: an even word is an address, an odd one names the 63 words after the previous address. Getting the bit-to-word mapping or the 63-word stride wrong relocates the wrong words, silently.
     #[cfg(feature = "rv64")]
     #[test]
     fn a_relr_bitmap_relocates_exactly_the_words_it_names() {
@@ -2279,8 +2185,7 @@ mod tests {
         assert_eq!(scope.lookup(&images, Some(0), "foo", None), Some((0, 0)));
     }
 
-    /// `find_image` matches a basename, not a suffix: `dlopen("plug.so")` must not
-    /// find `libdlopenplug.so`, or the guest gets a handle to the wrong library.
+    /// `find_image` matches a basename, not a suffix: `dlopen("plug.so")` must not find `libdlopenplug.so`, or the guest gets a handle to the wrong library.
     #[test]
     fn find_image_matches_a_basename_not_a_suffix() {
         let images = vec![
@@ -2294,9 +2199,7 @@ mod tests {
         assert_eq!(find_image(&images, "<main>"), Some(0));
     }
 
-    /// The name field is `linkmap::NAME_MAX` bytes and a `dlopen` name is a guest
-    /// string, so one that does not fit has to be refused rather than written past
-    /// the map.
+    /// The name field is `linkmap::NAME_MAX` bytes and a `dlopen` name is a guest string, so one that does not fit has to be refused rather than written past the map.
     #[cfg(feature = "rv64")]
     #[test]
     fn a_link_map_name_that_does_not_fit_is_refused() {
@@ -2321,13 +2224,10 @@ mod tests {
         assert!(build_link_map(&img, &mut mem).is_ok());
     }
 
-    /// `_rtld_global_ro`'s offsets are glibc 2.36's, so an image with room for the hook
-    /// tables before it and the TLS fields inside it but *not* for `_dlfcn_hook` after
-    /// it has to be refused: writing the hook would land past the image.
+    /// `_rtld_global_ro`'s offsets are glibc 2.36's, so an image with room for the hook tables before it and the TLS fields inside it but *not* for `_dlfcn_hook` after it has to be refused: writing the hook would land past the image.
     #[test]
     fn an_rtld_global_ro_without_room_for_the_dlfcn_hook_is_refused() {
-        // `_rtld_global_ro` at 0x1068 in an image ending at 0x1268: the TLS fields at
-        // +0x1d8 fit, the `dlfcn` hook at +0x288 does not.
+        // `_rtld_global_ro` at 0x1068 in an image ending at 0x1268: the TLS fields at +0x1d8 fit, the `dlfcn` hook at +0x288 does not.
         let mut img = image("ld.so", Vec::new(), 0x1000, 0, 0x268);
         img.dynsyms = vec![global_sym("_rtld_global_ro", 0x68)];
         let images = vec![img];
@@ -2344,9 +2244,7 @@ mod tests {
         );
     }
 
-    /// Every table offset in `PT_DYNAMIC` is a file offset, and the relocation loops
-    /// compare a cursor against `off + size`: a size that overflows has to be refused at
-    /// parse time, not panic in the loop.
+    /// Every table offset in `PT_DYNAMIC` is a file offset, and the relocation loops compare a cursor against `off + size`: a size that overflows has to be refused at parse time, not panic in the loop.
     #[test]
     fn a_dynamic_table_that_runs_past_the_file_is_refused() {
         const DYN_AT: usize = 0x40;
@@ -2373,9 +2271,7 @@ mod tests {
         );
     }
 
-    /// A `PT_TLS` segment is mapped twice and only the copy in the TLS region is
-    /// live, so a `.tdata` relocation goes at `tp + tp_offset + (offset - vaddr)`,
-    /// not at `bias + offset`.
+    /// A `PT_TLS` segment is mapped twice and only the copy in the TLS region is live, so a `.tdata` relocation goes at `tp + tp_offset + (offset - vaddr)`, not at `bias + offset`.
     #[test]
     fn a_tdata_relocation_lands_in_the_tls_block() {
         let tls = TlsSeg {
@@ -2423,8 +2319,7 @@ mod tests {
         }
     }
 
-    /// A packed block has to keep the residue the linker assumed, or every
-    /// TP-relative offset in the library is wrong, and stay at or after the cursor.
+    /// A packed block has to keep the residue the linker assumed, or every TP-relative offset in the library is wrong, and stay at or after the cursor.
     #[test]
     fn a_packed_block_keeps_its_gap_residue() {
         for align in [1u64, 2, 4, 8, 16, 32, 64] {
@@ -2449,8 +2344,7 @@ mod tests {
         }
     }
 
-    /// `_dl_allocate_tls_init` walks the modid table by these offsets: `len` at 0,
-    /// `next` at 8, `slotinfo` at 0x10, each entry `{gen, map}`.
+    /// `_dl_allocate_tls_init` walks the modid table by these offsets: `len` at 0, `next` at 8, `slotinfo` at 0x10, each entry `{gen, map}`.
     #[test]
     fn the_slotinfo_table_matches_what_glibc_walks() {
         assert_eq!(dtv_slotinfo::LEN, 0x00);
@@ -2467,8 +2361,7 @@ mod tests {
         };
     }
 
-    /// The two hook tables are written by offset from `_rtld_global_ro` and both
-    /// sit *before* it, so they must not overlap each other or the struct.
+    /// The two hook tables are written by offset from `_rtld_global_ro` and both sit *before* it, so they must not overlap each other or the struct.
     #[test]
     fn the_rtld_hook_tables_do_not_overlap() {
         let malloc = rtld_hooks::MALLOC_FROM_RTLD_GLOBAL_RO;
@@ -2487,15 +2380,13 @@ mod tests {
         );
     }
 
-    /// The offsets in `linkmap` are glibc 2.36 aarch64. This pins the fact the
-    /// whole `_rtld_global` build rests on: `l_info[DT_INIT]` is at `+0xa0`.
+    /// The offsets in `linkmap` are glibc 2.36 aarch64. This pins the fact the whole `_rtld_global` build rests on: `l_info[DT_INIT]` is at `+0xa0`.
     #[test]
     fn l_info_dt_init_lands_where_glibc_reads_it() {
         assert_eq!(linkmap::L_INFO + DT_INIT as u64 * 8, 0xa0);
     }
 
-    /// Every tag cold fills has to be inside the array, which has to end before
-    /// the next field: a tag at or past `L_INFO_COUNT` is silently dropped.
+    /// Every tag cold fills has to be inside the array, which has to end before the next field: a tag at or past `L_INFO_COUNT` is silently dropped.
     #[test]
     fn l_info_covers_every_tag_cold_fills() {
         let filled = [
@@ -2603,8 +2494,7 @@ mod tests {
         assert_eq!(v.wanted(0), None);
     }
 
-    /// `DT_VERDEF` and `DT_VERNEED` share one index space, so the same index means
-    /// "what I provide" or "what I want" depending on the table.
+    /// `DT_VERDEF` and `DT_VERNEED` share one index space, so the same index means "what I provide" or "what I want" depending on the table.
     #[test]
     fn definitions_and_needs_share_the_index_space() {
         let mut v = Versions {
@@ -2619,8 +2509,7 @@ mod tests {
         assert_eq!(v.wanted(2), Some(("libver.so", "V2")));
     }
 
-    /// `AT_PHDR` is the runtime address of the phdr table: `PT_PHDR`'s vaddr when the
-    /// image has one (which is where the kernel reports it), `e_phoff` otherwise.
+    /// `AT_PHDR` is the runtime address of the phdr table: `PT_PHDR`'s vaddr when the image has one (which is where the kernel reports it), `e_phoff` otherwise.
     #[test]
     fn phdr_addr_prefers_pt_phdr_and_falls_back_to_e_phoff() {
         let img = |phdrs: Vec<Phdr>, phoff: u64| Image {
@@ -2664,9 +2553,7 @@ mod tests {
         assert_eq!(moved.phdr_addr(), 0x1_0200);
     }
 
-    /// The auxv tells the guest who it is, and the answer has to be the host
-    /// process's: `ls -l` prints the file's real owner, so a made-up number makes
-    /// the guest see a mismatch that is not there.
+    /// The auxv tells the guest who it is, and the answer has to be the host process's: `ls -l` prints the file's real owner, so a made-up number makes the guest see a mismatch that is not there.
     #[cfg(feature = "rv64")]
     #[test]
     fn the_auxv_reports_the_hosts_identity() {
@@ -2696,8 +2583,7 @@ mod tests {
         assert_eq!(get(AT_MINSIGSTKSZ), Some(ARM64_MINSIGSTKSZ));
     }
 
-    /// The root is canonicalised but the guest's cwd is not, so the join has to happen after
-    /// canonicalisation: joining onto the given root leaves a prefix `cwd` cannot strip.
+    /// The root is canonicalised but the guest's cwd is not, so the join has to happen after canonicalisation: joining onto the given root leaves a prefix `cwd` cannot strip.
     #[test]
     fn the_guest_cwd_is_joined_onto_the_canonical_root() {
         let dir = std::env::temp_dir().join(format!("cold-guest-cwd-{}", std::process::id()));
@@ -2716,9 +2602,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// `--layer` specs build a `FsView::Stack` (first spec = topmost layer); no `--layer`
-    /// keeps the legacy view. A `dir:`/`overlay:` spec counts as a base, so the sysroot is
-    /// not pushed under it.
+    /// `--layer` specs build a `FsView::Stack` (first spec = topmost layer); no `--layer` keeps the legacy view. A `dir:`/`overlay:` spec counts as a base, so the sysroot is not pushed under it.
     #[test]
     fn fs_spec_resolves_to_legacy_or_a_layer_stack() {
         let dir = std::env::temp_dir().join(format!("cold-fsspec-{}", std::process::id()));
@@ -2753,8 +2637,7 @@ mod tests {
             FsView::Legacy(_) => panic!("--layer must give a stack"),
         }
 
-        // overlay: expands to the RW upper on top of the RO base, and --guest-cwd is
-        // normalized through the stack.
+        // overlay: expands to the RW upper on top of the RO base, and --guest-cwd is normalized through the stack.
         let spec = FsSpec {
             layers: vec![format!("overlay:{}:{}", base.display(), rw.display())],
             guest_cwd: Some(PathBuf::from("/etc/../usr")),

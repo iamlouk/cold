@@ -28,9 +28,7 @@ pub(crate) const NAME_MAX: usize = 255;
 /// Read chunk for `FsView::read_file`'s stack arm and stack-mode `execve`.
 pub(crate) const READ_CHUNK: usize = 64 * 1024;
 
-/// The guest's filesystem view: the legacy mode/root/cwd triple, or a layer stack. With no
-/// `--layer` flag the runtime holds `Legacy`, built from `--fs-mode`/`--fs-root` exactly as
-/// before; `--layer` specs build `Stack`.
+/// The guest's filesystem view: the legacy mode/root/cwd triple, or a layer stack. With no `--layer` flag the runtime holds `Legacy`, built from `--fs-mode`/`--fs-root` exactly as before; `--layer` specs build `Stack`.
 pub enum FsView {
     /// Today's passthrough/chroot/deny, untouched.
     Legacy(FsRoot),
@@ -39,8 +37,7 @@ pub enum FsView {
 }
 
 impl FsView {
-    /// The view's mode. A stack is confined and tracks its own cwd, so it reports `Chroot`:
-    /// that is what the exec passthrough (`--guest-cwd`) and `fchdir` checks key on.
+    /// The view's mode. A stack is confined and tracks its own cwd, so it reports `Chroot`: that is what the exec passthrough (`--guest-cwd`) and `fchdir` checks key on.
     pub fn mode(&self) -> FsMode {
         match self {
             FsView::Legacy(fs) => fs.mode(),
@@ -96,9 +93,7 @@ pub struct FsRoot {
 }
 
 impl FsRoot {
-    /// `root` is the directory the guest is confined to. Canonicalised here because the walk
-    /// resolves symlinks: on a host where `/tmp` links to `/private/tmp`, a root given as `/tmp/x`
-    /// would never match.
+    /// `root` is the directory the guest is confined to. Canonicalised here because the walk resolves symlinks: on a host where `/tmp` links to `/private/tmp`, a root given as `/tmp/x` would never match.
     pub fn new(mode: FsMode, root: &[u8]) -> FsRoot {
         let root = canonical(root);
         let cwd = match mode {
@@ -119,8 +114,7 @@ impl FsRoot {
         self.mode
     }
 
-    /// The guest's working directory, as the guest should see it. In chroot mode that is the path
-    /// relative to the root; in deny mode it is the host path.
+    /// The guest's working directory, as the guest should see it. In chroot mode that is the path relative to the root; in deny mode it is the host path.
     pub fn cwd(&self) -> &[u8] {
         match self.mode {
             FsMode::Chroot => {
@@ -139,9 +133,7 @@ impl FsRoot {
         self.cwd = host.to_vec();
     }
 
-    /// Record the guest's working directory, given as the guest sees it. Joined onto the canonical
-    /// root, so `cwd` can strip it back off; `..` stops at the root. Built in `cwd` in place: the
-    /// root prefix is copied, not cloned, because `cwd` is its own buffer.
+    /// Record the guest's working directory, given as the guest sees it. Joined onto the canonical root, so `cwd` can strip it back off; `..` stops at the root. Built in `cwd` in place: the root prefix is copied, not cloned, because `cwd` is its own buffer.
     pub fn set_guest_cwd(&mut self, guest: &[u8]) {
         self.cwd.clear();
         self.cwd.extend_from_slice(&self.root);
@@ -165,9 +157,7 @@ impl FsRoot {
         }
     }
 
-    /// Rewrite a NUL-terminated guest path into the NUL-terminated host path in `out`, returned
-    /// as a `ResolvedPath` borrowing `out`. `follow_last` is whether the syscall follows a
-    /// symlink in the final component: `stat` does, `lstat` not.
+    /// Rewrite a NUL-terminated guest path into the NUL-terminated host path in `out`, returned as a `ResolvedPath` borrowing `out`. `follow_last` is whether the syscall follows a symlink in the final component: `stat` does, `lstat` not.
     pub fn resolve<'a>(
         &self,
         path: &[u8],
@@ -208,9 +198,7 @@ impl FsRoot {
         }
     }
 
-    /// Resolve `path` against `base` (where absolute paths start) and `cwd` (where relative ones
-    /// do), following symlinks, and write the host path to `out`. `floor` is the length of the
-    /// prefix `..` cannot climb past.
+    /// Resolve `path` against `base` (where absolute paths start) and `cwd` (where relative ones do), following symlinks, and write the host path to `out`. `floor` is the length of the prefix `..` cannot climb past.
     fn walk(
         &self,
         path: &[u8],
@@ -232,8 +220,7 @@ impl FsRoot {
     }
 }
 
-/// The symlink probe [`walk`] calls per component: read the target at a NUL-terminated path
-/// into the given buffer, returning its length; any error means "not a symlink".
+/// The symlink probe [`walk`] calls per component: read the target at a NUL-terminated path into the given buffer, returning its length; any error means "not a symlink".
 pub(crate) type SymlinkProbe<'a> = &'a mut dyn FnMut(&[u8], &mut [u8]) -> Result<usize, u64>;
 
 /// Component-wise walk shared by [`FsRoot`] and [`LayerStack::resolve`]: `base`/`cwd`/`floor`, and a `probe` for symlink targets. The walk allocates nothing; whether it may run in the SIGTRAP handler depends on `probe`.
@@ -322,8 +309,7 @@ pub(crate) fn walk(
             out[..base.len()].copy_from_slice(base);
             done = base.len();
         } else {
-            // A relative one replaces the component just appended and its slash, not the
-            // floor's.
+            // A relative one replaces the component just appended and its slash, not the floor's.
             done -= comp.len();
             if done > floor && out[done - 1] == b'/' {
                 done -= 1;
@@ -339,8 +325,7 @@ pub(crate) fn walk(
     Ok(done)
 }
 
-/// A resolved host path: the NUL-terminated bytes written into the caller's buffer, so a
-/// caller never re-slices with a returned length.
+/// A resolved host path: the NUL-terminated bytes written into the caller's buffer, so a caller never re-slices with a returned length.
 #[derive(Debug)]
 pub struct ResolvedPath<'a> {
     bytes: &'a [u8],
@@ -373,9 +358,7 @@ pub(crate) fn next_component<'a>(path: &'a [u8], at: &mut usize) -> Option<&'a [
     Some(&path[start..*at])
 }
 
-/// The root with every symlink resolved, or as given if it cannot be. A relative root is
-/// joined onto the host's cwd first, so the result is always absolute — the rest of the
-/// type assumes that, and a relative root that does not exist would stay relative.
+/// The root with every symlink resolved, or as given if it cannot be. A relative root is joined onto the host's cwd first, so the result is always absolute — the rest of the type assumes that, and a relative root that does not exist would stay relative.
 pub(crate) fn canonical(root: &[u8]) -> Vec<u8> {
     use std::os::unix::ffi::OsStrExt;
     let given = trim_slashes(root);
@@ -452,8 +435,7 @@ mod tests {
             "/r/etc/hosts"
         );
         assert_eq!(resolve(FsMode::Chroot, "/r", "/r", "/").unwrap(), "/r");
-        // An empty path resolves to the root itself, so `AT_EMPTY_PATH` ("the
-        // descriptor itself") must be tested on the *raw* guest path, before resolve.
+        // An empty path resolves to the root itself, so `AT_EMPTY_PATH` ("the descriptor itself") must be tested on the *raw* guest path, before resolve.
         assert_eq!(resolve(FsMode::Chroot, "/r", "/r", "").unwrap(), "/r");
         assert_eq!(resolve(FsMode::Passthrough, "/r", "/r", "").unwrap(), "");
     }
@@ -544,8 +526,7 @@ mod tests {
         assert_eq!(fs.cwd(), b"/a/b");
     }
 
-    /// A relative symlink target replaces the component it was found in and its slash, and the
-    /// components after it follow the target rather than the link.
+    /// A relative symlink target replaces the component it was found in and its slash, and the components after it follow the target rather than the link.
     #[test]
     fn a_relative_symlink_target_replaces_its_component() {
         use std::os::unix::ffi::OsStrExt;
@@ -563,9 +544,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The same, one level up: a relative target must not take the floor's slash with it, or the
-    /// path stops being absolute and escapes. Only a root of `/` puts a component at the floor,
-    /// and `/tmp` is the one relative symlink every macOS host has.
+    /// The same, one level up: a relative target must not take the floor's slash with it, or the path stops being absolute and escapes. Only a root of `/` puts a component at the floor, and `/tmp` is the one relative symlink every macOS host has.
     #[test]
     fn a_relative_symlink_at_the_root_keeps_the_path_absolute() {
         let Ok(target) = std::fs::read_link("/tmp") else {
@@ -583,8 +562,7 @@ mod tests {
         assert!(!got.starts_with("/tmp/"), "{got}");
     }
 
-    /// A relative `--fs-root` is resolved against the host cwd, so `root` is always absolute
-    /// even when the path does not exist (canonicalize would fail and leave it relative).
+    /// A relative `--fs-root` is resolved against the host cwd, so `root` is always absolute even when the path does not exist (canonicalize would fail and leave it relative).
     #[test]
     fn a_relative_root_is_made_absolute() {
         let fs = FsRoot::new(FsMode::Chroot, b"definitely-not-here-cold-test");

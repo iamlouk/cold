@@ -327,13 +327,10 @@ pub fn parse_shdrs(buf: &[u8], shoff: u64, shnum: u16) -> Result<Vec<Shdr>, Stri
 pub const PAGE_SIZE: u64 = 0x1000;
 /// The largest section alignment we accept: 64 KiB, the biggest page any target uses.
 pub const MAX_SECTION_ALIGN: u64 = 0x1_0000;
-/// Alignment between the R-X and RW segments. Must be at least the host's VM page
-/// size: the loader seals R-X with `mprotect`, which rounds up to 16 KiB on Apple
-/// Silicon, so a 4 KiB gap would let the seal swallow `.data`.
+/// Alignment between the R-X and RW segments. Must be at least the host's VM page size: the loader seals R-X with `mprotect`, which rounds up to 16 KiB on Apple Silicon, so a 4 KiB gap would let the seal swallow `.data`.
 pub const SEGMENT_ALIGN: u64 = 0x4000;
 
-/// The NUL-terminated string at `off` in `strtab`, borrowed from it. A name that is
-/// not UTF-8 is an error, not a lossy replacement: a mangled name compares equal.
+/// The NUL-terminated string at `off` in `strtab`, borrowed from it. A name that is not UTF-8 is an error, not a lossy replacement: a mangled name compares equal.
 pub fn str_at(strtab: &[u8], off: u32) -> Result<&str, String> {
     if off as usize >= strtab.len() {
         return Err(format!("string offset {off:#x} out of range"));
@@ -383,8 +380,7 @@ impl Section<'_> {
     }
 }
 
-/// A parsed relocatable object file (ET_REL). Borrows its names and section bytes
-/// from the file, so the caller has to keep that buffer alive.
+/// A parsed relocatable object file (ET_REL). Borrows its names and section bytes from the file, so the caller has to keep that buffer alive.
 pub struct Object<'a> {
     pub machine: u16,
     pub sections: Vec<Section<'a>>,
@@ -590,8 +586,7 @@ mod tests {
         assert_eq!(align_up(123, 1), 123);
     }
 
-    /// The alignment comes out of the file, so `x + a - 1` can wrap: `align_up`
-    /// would panic on that in a debug build and wrap silently in a release one.
+    /// The alignment comes out of the file, so `x + a - 1` can wrap: `align_up` would panic on that in a debug build and wrap silently in a release one.
     #[test]
     fn checked_align_up_refuses_a_sum_that_wraps() {
         assert_eq!(checked_align_up(0, 16), Some(0));
@@ -600,13 +595,11 @@ mod tests {
         assert_eq!(checked_align_up(123, 0), Some(123));
         assert_eq!(checked_align_up(u64::MAX, 16), None);
         assert_eq!(checked_align_up(u64::MAX - 14, 16), None);
-        // The last value whose `x + a - 1` still fits, so the boundary is pinned
-        // rather than "somewhere near the top".
+        // The last value whose `x + a - 1` still fits, so the boundary is pinned rather than "somewhere near the top".
         assert_eq!(checked_align_up(u64::MAX - 15, 16), Some(u64::MAX - 15));
     }
 
-    /// A header that is cut short must be an error, not a panic: this is the
-    /// first thing that touches a file cold did not produce.
+    /// A header that is cut short must be an error, not a panic: this is the first thing that touches a file cold did not produce.
     #[test]
     fn parse_ehdr_refuses_a_truncated_header() {
         let mut w = Writer::new();
@@ -630,9 +623,7 @@ mod tests {
                 "{cut} bytes was accepted"
             );
         }
-        // The magic alone is not enough: the class and the byte order are checked
-        // before anything is read at an offset. Mutate in place and restore, so
-        // there is no copy to keep alive.
+        // The magic alone is not enough: the class and the byte order are checked before anything is read at an offset. Mutate in place and restore, so there is no copy to keep alive.
         w.buf[4] = 1; // ELFCLASS32
         assert!(parse_ehdr(&w.buf).is_err());
         w.buf[4] = ELFCLASS64;

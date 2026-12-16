@@ -1,5 +1,4 @@
-//! Per-arch seam: relocation encoding and TLS layout. How the guest *executes* is a host
-//! property, not an ISA one — `load.rs`'s `arch == ArchKind::AArch64` means "is this the host's ISA".
+//! Per-arch seam: relocation encoding and TLS layout. How the guest *executes* is a host property, not an ISA one — `load.rs`'s `arch == ArchKind::AArch64` means "is this the host's ISA".
 
 use crate::elf::{EM_AARCH64, EM_RISCV};
 
@@ -104,8 +103,7 @@ mod helpers {
     fn oob(off: u64) -> String {
         format!("relocation place {off:#x} out of bounds")
     }
-    /// `off..off+len` as a range, or an error. `off` comes from the file, so `off + len`
-    /// has to be checked: a hostile `r_offset` would panic.
+    /// `off..off+len` as a range, or an error. `off` comes from the file, so `off + len` has to be checked: a hostile `r_offset` would panic.
     fn place(off: u64, len: u64) -> Result<std::ops::Range<usize>, String> {
         let start = usize::try_from(off).map_err(|_| oob(off))?;
         let end =
@@ -200,8 +198,7 @@ mod tests {
         assert_eq!((got >> 29) & 0x3, 0, "immlo");
     }
 
-    /// The `ldr`/`str` forms put the low 12 bits in the same bits 21:10, but *scaled*
-    /// by the access size: `ldr x`'s immediate counts 8-byte words.
+    /// The `ldr`/`str` forms put the low 12 bits in the same bits 21:10, but *scaled* by the access size: `ldr x`'s immediate counts 8-byte words.
     #[test]
     fn aarch64_ldst_abs_lo12_nc_scales_by_access_size() {
         let a = crate::aarch64::AArch64;
@@ -299,9 +296,7 @@ mod tests {
         assert_eq!(a.tls_tp_gap(0x2033c, 16), 0x1c);
     }
 
-    /// `tls_align - 1` would wrap for 0; an alignment of 0 or 1 means no padding.
-    /// (load.rs rejects a non-power-of-two `p_align`, so 0 cannot arrive from a
-    /// file — the guard keeps the formula total for any caller.)
+    /// `tls_align - 1` would wrap for 0; an alignment of 0 or 1 means no padding. (load.rs rejects a non-power-of-two `p_align`, so 0 cannot arrive from a file — the guard keeps the formula total for any caller.)
     #[test]
     fn tls_tp_gap_without_alignment_is_just_the_tcb() {
         let a = crate::aarch64::AArch64;

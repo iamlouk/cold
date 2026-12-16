@@ -1,5 +1,4 @@
-//! The linker: relocatable objects (ET_REL) in, one static-PIE executable (ET_DYN, base 0)
-//! out. Two PT_LOADs (R-X then RW-), because the loader seals every `PF_X` segment to RX.
+//! The linker: relocatable objects (ET_REL) in, one static-PIE executable (ET_DYN, base 0) out. Two PT_LOADs (R-X then RW-), because the loader seals every `PF_X` segment to RX.
 
 use std::collections::HashMap;
 
@@ -39,8 +38,7 @@ const BUCKET_DATA: usize = 2;
 const BUCKET_BSS: usize = 3;
 const BUCKET_COUNT: usize = 4;
 
-/// The section header a bucket becomes: the buckets are emitted in order, right
-/// after the null header.
+/// The section header a bucket becomes: the buckets are emitted in order, right after the null header.
 const fn bucket_shndx(bucket: usize) -> u16 {
     (bucket + 1) as u16
 }
@@ -52,8 +50,7 @@ struct Region {
     size: u64,
 }
 
-/// Sizes and offsets come out of the input files, so every step of the layout is
-/// checked: `SHT_NOBITS` has no file bytes to bound it.
+/// Sizes and offsets come out of the input files, so every step of the layout is checked: `SHT_NOBITS` has no file bytes to bound it.
 const LAYOUT_OVERFLOW: &str = "image layout overflows 64 bits";
 
 impl Region {
@@ -107,8 +104,7 @@ pub struct Linked {
     pub entry: u64,
 }
 
-/// One input object: the name to report it by, and its bytes. The linker does no
-/// I/O, so every name and section body is borrowed from the caller's buffer.
+/// One input object: the name to report it by, and its bytes. The linker does no I/O, so every name and section body is borrowed from the caller's buffer.
 pub struct Input<'a> {
     pub name: &'a str,
     pub data: &'a [u8],
@@ -166,8 +162,7 @@ fn parse_objects<'a>(arch: ArchKind, inputs: &[Input<'a>]) -> Result<Vec<Object<
     Ok(objects)
 }
 
-/// Three passes: size each bucket, give each bucket one contiguous range, then place
-/// sections inside it. Grouping by bucket keeps the emitted section headers contiguous.
+/// Three passes: size each bucket, give each bucket one contiguous range, then place sections inside it. Grouping by bucket keeps the emitted section headers contiguous.
 fn layout(objects: &[Object<'_>], nrel: usize) -> Result<(Layout, Vec<Vec<u64>>), String> {
     let alloc = || {
         objects
@@ -175,8 +170,7 @@ fn layout(objects: &[Object<'_>], nrel: usize) -> Result<(Layout, Vec<Vec<u64>>)
             .flat_map(|o| o.sections.iter())
             .filter(|s| s.flags & SHF_ALLOC != 0)
     };
-    // A bucket's base must be a multiple of every alignment inside it, or a section
-    // lands past the end of the range sized for it.
+    // A bucket's base must be a multiple of every alignment inside it, or a section lands past the end of the range sized for it.
     let mut base_align = [SECTION_ALIGN; BUCKET_COUNT];
     for sec in alloc() {
         let bi = bucket_of(sec);
@@ -262,9 +256,7 @@ fn bucket_of(sec: &Section<'_>) -> usize {
     }
 }
 
-/// Whether a relocation against this symbol denotes an absolute number rather than
-/// an image address: an undefined weak symbol is 0, and a mapping symbol names a
-/// section rather than a target.
+/// Whether a relocation against this symbol denotes an absolute number rather than an image address: an undefined weak symbol is 0, and a mapping symbol names a section rather than a target.
 fn is_absolute(sym: &Symbol<'_>) -> bool {
     sym.shndx == SHN_UNDEF || is_mapping_symbol(sym)
 }
@@ -282,8 +274,7 @@ fn sym_place(
     sym: &Symbol<'_>,
 ) -> Result<Option<(u16, u64)>, String> {
     if sym.shndx == SHN_UNDEF {
-        // `st_value` is 0 for an undefined symbol; a weak one stays visible as UND,
-        // which is how a guest sees "not provided".
+        // `st_value` is 0 for an undefined symbol; a weak one stays visible as UND, which is how a guest sees "not provided".
         return Ok(Some((SHN_UNDEF, 0)));
     }
     if sym.shndx == SHN_ABS {
@@ -296,8 +287,7 @@ fn sym_place(
     if placed[sym.shndx as usize] == u64::MAX {
         return Ok(None);
     }
-    // A global resolves through the table, so a weak definition that lost still
-    // reports the winner's address.
+    // A global resolves through the table, so a weak definition that lost still reports the winner's address.
     let value = if sym.bind == STB_LOCAL {
         local_sym_value(placed, sym)?
     } else {
@@ -430,8 +420,7 @@ fn apply_relocations(
         for (target_si, relas) in &obj.relas {
             let base = placed[oi][*target_si];
             if base == u64::MAX {
-                // A non-allocatable section (`.debug_info`, `.comment`) is not in
-                // the image, so its relocations have nowhere to land.
+                // A non-allocatable section (`.debug_info`, `.comment`) is not in the image, so its relocations have nowhere to land.
                 continue;
             }
             // Resolve the whole section first: rv64's low half needs the high half's delta.
@@ -447,8 +436,7 @@ fn apply_relocations(
                     .is_none_or(|sym| is_absolute(sym));
                 resolved.push((place, r.rtype, s, r.addend, absolute));
             }
-            // Index by (place, rtype) once: scanning `resolved` per low half made a
-            // section with many pairs quadratic. First entry wins, as the scan did.
+            // Index by (place, rtype) once: scanning `resolved` per low half made a section with many pairs quadratic. First entry wins, as the scan did.
             let mut by_place: HashMap<(u64, u32), usize> = HashMap::new();
             for (i, r) in resolved.iter().enumerate() {
                 by_place.entry((r.0, r.1)).or_insert(i);
@@ -456,8 +444,7 @@ fn apply_relocations(
             for &(place, rtype, s, addend, absolute) in &resolved {
                 let paired = match a.paired_high(rtype) {
                     Some(high) => {
-                        // The low half's symbol value is the address of the high half's
-                        // instruction, not of the target.
+                        // The low half's symbol value is the address of the high half's instruction, not of the target.
                         let hi = by_place
                             .get(&(s, high))
                             .ok_or_else(|| {
@@ -477,8 +464,7 @@ fn apply_relocations(
                     p: place,
                     paired,
                 };
-                // Name the site: the arch only knows the encoding, so a range error is
-                // otherwise unfindable.
+                // Name the site: the arch only knows the encoding, so a range error is otherwise unfindable.
                 a.apply(&reloc, image).map_err(|e| {
                     format!(
                         "section '{}' +{:#x} (type {rtype}): {e}",
@@ -486,8 +472,7 @@ fn apply_relocations(
                         place - base
                     )
                 })?;
-                // Only a real address gets a RELATIVE entry: an absolute value would come
-                // back as `bias + 0`, not the NULL the ABI promises.
+                // Only a real address gets a RELATIVE entry: an absolute value would come back as `bias + 0`, not the NULL the ABI promises.
                 if rtype == a.abs64() && !absolute {
                     relative.push((place, s.wrapping_add(addend as u64) as i64));
                 }
@@ -519,9 +504,7 @@ fn build_symtab(
     let mut entries = vec![(0u32, STB_LOCAL, SHN_UNDEF, 0u64)];
     let mut first_global = 1u32;
     for want_local in [true, false] {
-        // Dedupe within each bind class (a local and a global may share a name): same-named
-        // locals from different objects are distinct symbols, but one entry is enough — the
-        // first wins, as in lld. Unnamed symbols are never deduped.
+        // Dedupe within each bind class (a local and a global may share a name): same-named locals from different objects are distinct symbols, but one entry is enough — the first wins, as in lld. Unnamed symbols are never deduped.
         let mut seen: HashMap<&str, usize> = HashMap::new();
         for (oi, obj) in objects.iter().enumerate() {
             for sym in &obj.symbols {
@@ -535,8 +518,7 @@ fn build_symtab(
                 if !sym.name.is_empty() {
                     match seen.get(sym.name) {
                         Some(_) if want_local => continue,
-                        // A definition replaces an earlier UND reference or a weak one that
-                        // lost the resolution, so the output names the real address.
+                        // A definition replaces an earlier UND reference or a weak one that lost the resolution, so the output names the real address.
                         Some(&i)
                             if sym.bind == STB_GLOBAL
                                 && shndx != SHN_UNDEF
@@ -580,8 +562,7 @@ fn null_shdr() -> Shdr {
     }
 }
 
-/// Assemble the final file: ehdr, phdrs, image, .rela.dyn, .dynamic, .symtab, .strtab,
-/// .shstrtab, shdr table.
+/// Assemble the final file: ehdr, phdrs, image, .rela.dyn, .dynamic, .symtab, .strtab, .shstrtab, shdr table.
 fn emit(
     arch: ArchKind,
     a: &dyn Arch,
@@ -892,8 +873,7 @@ mod tests {
         );
     }
 
-    /// A symbol in a section that was not placed has no address; 0 would point at the
-    /// ELF header.
+    /// A symbol in a section that was not placed has no address; 0 would point at the ELF header.
     #[test]
     fn local_sym_value_rejects_unplaced_and_out_of_range() {
         let placed = [0x1000, u64::MAX];
@@ -929,9 +909,7 @@ mod tests {
         assert!(resolve_globals(&objs, &placed).unwrap().is_empty());
     }
 
-    /// The output symtab keeps one entry per name within a bind class: two same-named locals
-    /// collapse to the first, and a strong global replaces the weak one that lost — so the
-    /// output can be fed back as a link input without a duplicate-symbol error.
+    /// The output symtab keeps one entry per name within a bind class: two same-named locals collapse to the first, and a strong global replaces the weak one that lost — so the output can be fed back as a link input without a duplicate-symbol error.
     #[test]
     fn symtab_is_deduped_by_name_within_a_bind_class() {
         let objs = vec![
@@ -985,8 +963,7 @@ mod tests {
         section("", SHT_NULL, 0, 0, 0)
     }
 
-    /// `st_shndx` indexes the *output* table, so an input object's index would name
-    /// the wrong section: a `.text` symbol would read as `.rodata`.
+    /// `st_shndx` indexes the *output* table, so an input object's index would name the wrong section: a `.text` symbol would read as `.rodata`.
     #[test]
     fn sym_place_translates_the_section_index() {
         let objs = vec![object(
@@ -1026,8 +1003,7 @@ mod tests {
         );
     }
 
-    /// A weak definition that lost must not report its own address: the symbol table
-    /// has to agree with what the relocations resolved to.
+    /// A weak definition that lost must not report its own address: the symbol table has to agree with what the relocations resolved to.
     #[test]
     fn a_losing_weak_definition_reports_the_winner() {
         let text = || section(".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 4, 0x10);
@@ -1067,8 +1043,7 @@ mod tests {
         assert!(err.contains("link TLS guests with lld"), "{err}");
     }
 
-    /// `Region::at` is documented as checked: a cursor near the top of the address
-    /// space must be an error, not `align_up` wrapping the offset back to 0.
+    /// `Region::at` is documented as checked: a cursor near the top of the address space must be an error, not `align_up` wrapping the offset back to 0.
     #[test]
     fn region_at_refuses_a_cursor_that_would_wrap() {
         let mut cursor = u64::MAX;
@@ -1090,8 +1065,7 @@ mod tests {
         assert!(Region::at(&mut cursor, u64::MAX, 16).is_err());
     }
 
-    /// A `.bss` whose size would overflow the layout is a clean error, not a
-    /// wrapped image.
+    /// A `.bss` whose size would overflow the layout is a clean error, not a wrapped image.
     #[test]
     fn layout_refuses_a_bss_that_overflows_64_bits() {
         let objs = vec![object(

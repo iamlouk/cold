@@ -1,6 +1,4 @@
-//! cold-9p — serve a cold layer stack over 9P2000.L, on a unix socket and/or TCP:
-//! `cold-9p --root DIR|--layer SPEC... [--unix PATH] [--tcp HOST:PORT] [--ready-file PATH]`.
-//! One line per bound socket on stdout; `--ready-file` is written once all are bound.
+//! cold-9p — serve a cold layer stack over 9P2000.L, on a unix socket and/or TCP: `cold-9p --root DIR|--layer SPEC... [--unix PATH] [--tcp HOST:PORT] [--ready-file PATH]`. One line per bound socket on stdout; `--ready-file` is written once all are bound.
 
 use std::io::{self, Write};
 use std::net::{TcpListener, ToSocketAddrs};
@@ -27,9 +25,7 @@ struct Cli {
     /// host directory to serve read-write (shorthand for `--layer dir:DIR:rw`)
     #[arg(long, value_name = "DIR", conflicts_with = "layer")]
     root: Option<PathBuf>,
-    /// a layer spec, repeatable, in stack order (first = topmost) — the same grammar as cold's
-    /// `--layer`: `proc` | `dir:PATH[:ro|:rw]` | `overlay:BASE:RW` | `9p:unix:SOCK[:ro|:rw]` |
-    /// `9p:tcp:HOST:PORT[:ro|:rw]`
+    /// a layer spec, repeatable, in stack order (first = topmost) — the same grammar as cold's `--layer`: `proc` | `dir:PATH[:ro|:rw]` | `overlay:BASE:RW` | `9p:unix:SOCK[:ro|:rw]` | `9p:tcp:HOST:PORT[:ro|:rw]`
     #[arg(long = "layer", value_name = "SPEC")]
     layer: Vec<String>,
     /// unix socket to listen on
@@ -92,8 +88,7 @@ fn run(cli: Cli) -> Result<(), String> {
         let srv = Arc::clone(&server);
         accepts.push(thread::spawn(move || srv.serve_tcp(listener)));
     }
-    // The bound-socket lines are the server's "up" signal on stdout; flush before the
-    // ready file so a reader that sees the file also sees the lines.
+    // The bound-socket lines are the server's "up" signal on stdout; flush before the ready file so a reader that sees the file also sees the lines.
     let _ = io::stdout().flush();
     if let Some(path) = &cli.ready_file {
         std::fs::write(path, &ready)

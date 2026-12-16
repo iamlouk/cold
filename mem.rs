@@ -1,5 +1,4 @@
-//! The address space the loader writes into: the process's own on aarch64 (`mmap`/`mprotect`), the
-//! interpreter's flat array on rv64. All loader guest-memory access goes through [`Mem`].
+//! The address space the loader writes into: the process's own on aarch64 (`mmap`/`mprotect`), the interpreter's flat array on rv64. All loader guest-memory access goes through [`Mem`].
 
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -23,9 +22,7 @@ pub const MAP_FIXED: u64 = 0x10;
 pub const MAP_ANONYMOUS: u64 = 0x20;
 pub const MAP_NORESERVE: u64 = 0x4000;
 
-/// Reading and writing guest memory.
-///
-/// Reads and writes are fallible because a flat address space is bounds-checked.
+/// Reading and writing guest memory. Reads and writes are fallible because a flat address space is bounds-checked.
 pub trait MemAccess {
     fn read_u32(&self, addr: u64) -> Result<u32, String>;
     fn read_u64(&self, addr: u64) -> Result<u64, String>;
@@ -34,13 +31,9 @@ pub trait MemAccess {
     fn write_u16(&mut self, addr: u64, v: u16) -> Result<(), String>;
     fn write_u8(&mut self, addr: u64, v: u8) -> Result<(), String>;
     fn copy_to(&mut self, addr: u64, src: &[u8]) -> Result<(), String>;
-    /// Copy `len` bytes from `src` to `dst` inside guest memory, memmove-style (overlapping
-    /// ranges are fine). `bytes` borrows the memory immutably and `copy_to` mutably, so a
-    /// direct copy cannot go through both; this goes through a stack buffer, not a heap one.
+    /// Copy `len` bytes from `src` to `dst` inside guest memory, memmove-style (overlapping ranges are fine). `bytes` borrows the memory immutably and `copy_to` mutably, so a direct copy cannot go through both; this goes through a stack buffer, not a heap one.
     fn copy_within(&mut self, src: u64, dst: u64, len: usize) -> Result<(), String> {
-        // Validate both ends up front, as `bytes` then `copy_to` would, so a bad range
-        // fails before anything is written (a hole in the middle of dst is only possible
-        // on the host backend, but the check is free).
+        // Validate both ends up front, as `bytes` then `copy_to` would, so a bad range fails before anything is written (a hole in the middle of dst is only possible on the host backend, but the check is free).
         self.bytes(src, len)?;
         self.bytes(dst, len)?;
         if len == 0 || src == dst {
@@ -69,47 +62,34 @@ pub trait MemAccess {
     }
     fn bytes(&self, addr: u64, len: usize) -> Result<&[u8], String>;
     fn bytes_mut(&mut self, addr: u64, len: usize) -> Result<&mut [u8], String>;
-    /// Is `addr..addr+len` entirely inside something we handed out? A bad guest pointer becomes
-    /// `EFAULT` rather than a fault.
+    /// Is `addr..addr+len` entirely inside something we handed out? A bad guest pointer becomes `EFAULT` rather than a fault.
     fn contains(&self, addr: u64, len: u64) -> bool;
 }
 
 /// Placing/protecting guest memory, split from [`MemAccess`] (contents): nothing may assume a page size or an enforced protection.
 pub trait MemMap {
-    /// The granularity the *guest* sees: mapping, unmapping and protecting are managed at
-    /// 4 KiB ([`elf::PAGE_SIZE`]) under every backend, HVF included. All guest-visible logic —
-    /// validation, mapping registries, [`Mem::page_range`] — uses this.
+    /// The granularity the *guest* sees: mapping, unmapping and protecting are managed at 4 KiB ([`elf::PAGE_SIZE`]) under every backend, HVF included. All guest-visible logic — validation, mapping registries, [`Mem::page_range`] — uses this.
     fn guest_page_size(&self) -> u64 {
         PAGE_SIZE
     }
 
-    /// The granularity the *backing* maps in: the host's own page (16 KiB on Apple Silicon)
-    /// where guest pages are host pages, the guest's 4 KiB for the flat interpreter memory.
-    /// Only the physical ops (host `mmap`/`mprotect`/`munmap`, `hv_vm_map`/`hv_vm_allocate`)
-    /// round to this — see [`Mem::backing_page_range`].
+    /// The granularity the *backing* maps in: the host's own page (16 KiB on Apple Silicon) where guest pages are host pages, the guest's 4 KiB for the flat interpreter memory. Only the physical ops (host `mmap`/`mprotect`/`munmap`, `hv_vm_map`/`hv_vm_allocate`) round to this — see [`Mem::backing_page_range`].
     fn backing_page_size(&self) -> u64;
     /// Reserve `len` zeroed bytes and return their address.
     fn alloc(&mut self, len: usize) -> Result<u64, String>;
     /// Like [`MemMap::alloc`], but the result will be sealed executable later.
     fn alloc_code(&mut self, len: usize) -> Result<u64, String>;
-    /// Place `len` bytes at exactly `addr`. Only the flat address space can: a native `ET_EXEC`
-    /// would need `MAP_FIXED`, which XNU rejects for JIT memory.
+    /// Place `len` bytes at exactly `addr`. Only the flat address space can: a native `ET_EXEC` would need `MAP_FIXED`, which XNU rejects for JIT memory.
     fn reserve(&mut self, addr: u64, len: usize) -> Result<u64, String>;
-    /// Make `addr..addr+len` executable and no longer writable. May be a no-op; nothing above the
-    /// seam may rely on a write to sealed memory failing.
+    /// Make `addr..addr+len` executable and no longer writable. May be a no-op; nothing above the seam may rely on a write to sealed memory failing.
     fn seal_exec(&mut self, addr: u64, len: u64) -> Result<(), String>;
-    /// Is any of `addr..addr+len` cold-managed code memory — a range cold has filled and patched
-    /// (or could), so it may be (re-)sealed executable at runtime? Backend-independent even
-    /// where no JIT dance is involved (hvf sets stage-2 permissions itself). The default says no.
+    /// Is any of `addr..addr+len` cold-managed code memory — a range cold has filled and patched (or could), so it may be (re-)sealed executable at runtime? Backend-independent even where no JIT dance is involved (hvf sets stage-2 permissions itself). The default says no.
     fn is_code(&self, _addr: u64, _len: u64) -> bool {
         false
     }
-    /// The guest's `mmap`: map `len` bytes at `addr` (0 for "anywhere"). Always anonymous — a
-    /// file-backed mapping is filled in by the caller.
+    /// The guest's `mmap`: map `len` bytes at `addr` (0 for "anywhere"). Always anonymous — a file-backed mapping is filled in by the caller.
     fn map_guest(&mut self, addr: u64, len: usize, prot: u64, flags: u64) -> Result<u64, String>;
-    /// The guest's file-backed `mmap` with `MAP_SHARED`: map `len` bytes of host fd `fd` at
-    /// offset `off` so writes reach the file. The default refuses; the caller falls back to
-    /// the anonymous copy-in path.
+    /// The guest's file-backed `mmap` with `MAP_SHARED`: map `len` bytes of host fd `fd` at offset `off` so writes reach the file. The default refuses; the caller falls back to the anonymous copy-in path.
     fn map_guest_shared_file(
         &mut self,
         _addr: u64,
@@ -129,36 +109,27 @@ pub trait MemMap {
 
 /// One address space the loader can place things in.
 pub trait Mem: MemAccess + MemMap {
-    /// Round `addr..addr+len` out to whole guest pages ([`MemMap::guest_page_size`], 4 KiB
-    /// everywhere): the range guest-visible operations — validation, mapping registries —
-    /// treat as touched. Saturating, because `len` can come from the guest.
+    /// Round `addr..addr+len` out to whole guest pages ([`MemMap::guest_page_size`], 4 KiB everywhere): the range guest-visible operations — validation, mapping registries — treat as touched. Saturating, because `len` can come from the guest.
     fn page_range(&self, addr: u64, len: u64) -> (u64, u64) {
         round_to_pages(addr, len, self.guest_page_size())
     }
 
-    /// Round `addr..addr+len` out to whole *backing* pages ([`MemMap::backing_page_size`]):
-    /// the range a physical op (host `mmap`/`mprotect`/`munmap`, `hv_vm_map`) actually touches.
-    /// Saturating, because `len` can come from the guest.
+    /// Round `addr..addr+len` out to whole *backing* pages ([`MemMap::backing_page_size`]): the range a physical op (host `mmap`/`mprotect`/`munmap`, `hv_vm_map`) actually touches. Saturating, because `len` can come from the guest.
     fn backing_page_range(&self, addr: u64, len: u64) -> (u64, u64) {
         round_to_pages(addr, len, self.backing_page_size())
     }
 
-    /// The guest's `madvise`: act on `addr..addr+len` in *this* address space. The default
-    /// passes the address to the host, which is right when the guest's pages are the host's;
-    /// backends with their own address space translate first.
+    /// The guest's `madvise`: act on `addr..addr+len` in *this* address space. The default passes the address to the host, which is right when the guest's pages are the host's; backends with their own address space translate first.
     fn madvise(&self, addr: u64, len: usize, advice: i32) -> Result<(), i32> {
         sys::madvise_range(addr, len, advice)
     }
 
-    /// Whether this backend's guest memory *is* host memory. When true, a host `read`/`write`
-    /// can target the guest's buffer directly (pinned by [`Mem::pin`]); the interpreter's flat
-    /// array is a separate allocation, so it keeps the bounce path.
+    /// Whether this backend's guest memory *is* host memory. When true, a host `read`/`write` can target the guest's buffer directly (pinned by [`Mem::pin`]); the interpreter's flat array is a separate allocation, so it keeps the bounce path.
     fn host_mapped(&self) -> bool {
         false
     }
 
-    /// Pin `addr..addr+len` as a host slice for a direct host call; the pin keeps the pages mapped
-    /// against a concurrent `munmap`/`mmap`. The caller holds the region-table lock but must drop it across the host call.
+    /// Pin `addr..addr+len` as a host slice for a direct host call; the pin keeps the pages mapped against a concurrent `munmap`/`mmap`. The caller holds the region-table lock but must drop it across the host call.
     fn pin(&self, addr: u64, len: usize) -> Option<Pinned> {
         let _ = (addr, len);
         None
@@ -170,19 +141,13 @@ pub trait Mem: MemAccess + MemMap {
     }
 }
 
-/// Round `addr..addr+len` out to whole `page` pages. Saturating, because `len` can come from
-/// the guest: a range that runs off the end rounds to the last page instead of wrapping.
+/// Round `addr..addr+len` out to whole `page` pages. Saturating, because `len` can come from the guest: a range that runs off the end rounds to the last page instead of wrapping.
 fn round_to_pages(addr: u64, len: u64, page: u64) -> (u64, u64) {
     let end = checked_align_up(addr.saturating_add(len), page).unwrap_or(!(page - 1));
     (addr & !(page - 1), end)
 }
 
-/// How a guest request `addr..req_end` meets one backing page `p..p+page`: the sub-range of the
-/// page the request covers (possibly empty), and whether the uncovered remainder belongs to an
-/// existing mapping, per `mapped(a, b)`. When the remainder is shared, a physical op must leave
-/// the whole page alone — zeroing, de-permissioning or unmapping it would take away bytes the
-/// request does not name. This is the one place the partial-backing-page rule lives; every
-/// backend's physical op calls it.
+/// How a guest request `addr..req_end` meets one backing page `p..p+page`: the sub-range of the page the request covers (possibly empty), and whether the uncovered remainder belongs to an existing mapping, per `mapped(a, b)`. When the remainder is shared, a physical op must leave the whole page alone — zeroing, de-permissioning or unmapping it would take away bytes the request does not name. This is the one place the partial-backing-page rule lives; every backend's physical op calls it.
 pub(crate) fn backing_page_cover(
     p: u64,
     page: u64,
@@ -196,23 +161,19 @@ pub(crate) fn backing_page_cover(
     (covered, shared)
 }
 
-/// A guest range pinned as a host slice: the guard keeps the pages mapped (and unreused) for
-/// as long as this value lives, so a host `read`/`write` can target the guest's buffer
-/// directly without a bounce copy. Only host-mapped backends produce one.
+/// A guest range pinned as a host slice: the guard keeps the pages mapped (and unreused) for as long as this value lives, so a host `read`/`write` can target the guest's buffer directly without a bounce copy. Only host-mapped backends produce one.
 pub struct Pinned {
     ptr: *mut u8,
     len: usize,
     _guard: PinGuard,
 }
 
-/// What keeps a [`Pinned`] range's pages alive. The guards are held for their side effect
-/// (the lock stays taken until drop), never read.
+/// What keeps a [`Pinned`] range's pages alive. The guards are held for their side effect (the lock stays taken until drop), never read.
 #[allow(dead_code)]
 pub(crate) enum PinGuard {
     /// The native backend's mapping-registry read guard.
     Registry(RwLockReadGuard<'static, Vec<Mapping>>),
-    /// A process-global pin lock's read guard (the HVF backend's): its guest `mmap`/`munmap`
-    /// take the write guard before freeing or reusing host pages.
+    /// A process-global pin lock's read guard (the HVF backend's): its guest `mmap`/`munmap` take the write guard before freeing or reusing host pages.
     Global(RwLockReadGuard<'static, ()>),
     /// A zero-length pin: nothing to guard.
     None,
@@ -228,9 +189,7 @@ impl Pinned {
         }
     }
 
-    /// A pinned range at `ptr..ptr+len`.
-    /// # Safety
-    /// `guard` must keep the pages at `ptr..ptr+len` mapped for the value's lifetime.
+    /// A pinned range at `ptr..ptr+len`. # Safety `guard` must keep the pages at `ptr..ptr+len` mapped for the value's lifetime.
     pub(crate) unsafe fn new(ptr: *mut u8, len: usize, guard: PinGuard) -> Pinned {
         Pinned {
             ptr,
@@ -252,12 +211,9 @@ impl Pinned {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The process's own address space.
-// ---------------------------------------------------------------------------
+// --------------------------------------------------------------------------- The process's own address space. ---------------------------------------------------------------------------
 
-/// Guest memory that *is* the process's memory: every allocation is an `mmap`, so the guest's
-/// pointers are real pointers.
+/// Guest memory that *is* the process's memory: every allocation is an `mmap`, so the guest's pointers are real pointers.
 pub struct HostMem;
 
 /// One guest mapping: what `contains` answers for, and what `munmap` takes back out.
@@ -266,13 +222,10 @@ pub(crate) struct Mapping {
     end: u64,
 }
 
-/// The guest's mappings, so a bad pointer is `EFAULT` instead of a fault in the signal handler.
-/// A sorted, disjoint `Vec` (see [`replace_range`]) under an `RwLock` that is never held across
-/// guest code or nested inside another lock — binary-searched on every access.
+/// The guest's mappings, so a bad pointer is `EFAULT` instead of a fault in the signal handler. A sorted, disjoint `Vec` (see [`replace_range`]) under an `RwLock` that is never held across guest code or nested inside another lock — binary-searched on every access.
 static MAPPINGS: RwLock<Vec<Mapping>> = RwLock::new(Vec::new());
 
-/// The registry for reading, recovering from a poisoned lock: aborting inside a signal handler is
-/// worse.
+/// The registry for reading, recovering from a poisoned lock: aborting inside a signal handler is worse.
 fn mappings() -> RwLockReadGuard<'static, Vec<Mapping>> {
     MAPPINGS.read().unwrap_or_else(|e| e.into_inner())
 }
@@ -312,8 +265,7 @@ fn replace_range_in(
     if let Some((s, e)) = replacement {
         kept.push(Mapping { start: s, end: e });
     }
-    // Sorted and disjoint, which is what lets `mapped_range_ok` walk a run of adjacent entries
-    // instead of searching the whole list for each one.
+    // Sorted and disjoint, which is what lets `mapped_range_ok` walk a run of adjacent entries instead of searching the whole list for each one.
     kept.sort_unstable_by_key(|m| m.start);
     *maps = kept;
 }
@@ -322,11 +274,9 @@ fn replace_range(start: u64, end: u64, replacement: Option<(u64, u64)>) {
     replace_range_in(&mut mappings_mut(), start, end, replacement);
 }
 
-/// Whether any part of `start..end` is in `maps`. Sorted and disjoint, so the first
-/// entry that can overlap is the first with `end > start`.
+/// Whether any part of `start..end` is in `maps`. Sorted and disjoint, so the first entry that can overlap is the first with `end > start`.
 fn any_in(maps: &[Mapping], start: u64, end: u64) -> bool {
-    // Entries before the first with `end > start` all end at or before `start`, so only
-    // that one can overlap `start..end`.
+    // Entries before the first with `end > start` all end at or before `start`, so only that one can overlap `start..end`.
     maps.get(maps.partition_point(|m| m.end <= start))
         .is_some_and(|m| m.start < end)
 }
@@ -395,20 +345,16 @@ fn map_fixed(addr: u64, len: u64, prot: u64, host_flags: i32, page: u64) -> Resu
     Ok(addr)
 }
 
-/// [`mapped_range_ok`], against a registry borrow the caller already holds, so a pinned
-/// access can validate without re-taking the lock.
+/// [`mapped_range_ok`], against a registry borrow the caller already holds, so a pinned access can validate without re-taking the lock.
 fn mapped_range_ok_in(maps: &[Mapping], addr: u64, len: u64) -> bool {
-    // Linux does not validate the pointer for a zero-length access, and musl's `__stdio_write`
-    // passes a `{NULL, 0}` iovec on every flush.
+    // Linux does not validate the pointer for a zero-length access, and musl's `__stdio_write` passes a `{NULL, 0}` iovec on every flush.
     if len == 0 {
         return true;
     }
     let Some(end) = addr.checked_add(len) else {
         return false;
     };
-    // A run of adjacent entries covers the range too: unmapping the middle of a mapping leaves a
-    // head and a tail, and a later `mmap` can fill the hole. The list is sorted and disjoint, so
-    // the run starts at the first entry with `end > addr`, not at the head of the list.
+    // A run of adjacent entries covers the range too: unmapping the middle of a mapping leaves a head and a tail, and a later `mmap` can fill the hole. The list is sorted and disjoint, so the run starts at the first entry with `end > addr`, not at the head of the list.
     let start_at = maps.partition_point(|m| m.end <= addr);
     let mut covered = addr;
     for m in &maps[start_at..] {
@@ -558,8 +504,7 @@ impl MemMap for HostMem {
                 p += page;
                 continue;
             }
-            // This host accepts `mprotect(RWX)` on JIT memory but does not honour the X bit, so a
-            // guest asking for write+exec on code would get an unexecutable page: drop the W.
+            // This host accepts `mprotect(RWX)` on JIT memory but does not honour the X bit, so a guest asking for write+exec on code would get an unexecutable page: drop the W.
             let prot = if any_code(p, p + page)
                 && prot & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC)
             {
@@ -567,8 +512,7 @@ impl MemMap for HostMem {
             } else {
                 prot
             };
-            // A JIT page only gains write or exec through the write-protect dance; a plain
-            // `mprotect` would fail with `EPERM` for the dynamic loader's re-protections.
+            // A JIT page only gains write or exec through the write-protect dance; a plain `mprotect` would fail with `EPERM` for the dynamic loader's re-protections.
             let host_prot = host_prot(prot);
             let res = if any_code(p, p + page) && prot & (PROT_WRITE | PROT_EXEC) != 0 {
                 sys::mprotect_jit(p as usize, page as usize, host_prot)
@@ -649,9 +593,7 @@ impl MemAccess for HostMem {
 }
 
 impl HostMem {
-    /// The pin for `addr..addr+len`: the registry's read guard, held for the pin's lifetime,
-    /// so a guest `munmap`/`mmap` (which take the write guard) cannot take or reuse the pages
-    /// mid-call. `None` when the range is not guest memory.
+    /// The pin for `addr..addr+len`: the registry's read guard, held for the pin's lifetime, so a guest `munmap`/`mmap` (which take the write guard) cannot take or reuse the pages mid-call. `None` when the range is not guest memory.
     fn pin_impl(
         &self,
         addr: u64,
@@ -665,8 +607,7 @@ impl HostMem {
         if !mapped_range_ok_in(&maps, addr, len as u64) {
             return None;
         }
-        // SAFETY: the guard pins the mapping the range was found in, so the pages stay
-        // mapped for as long as the pin lives.
+        // SAFETY: the guard pins the mapping the range was found in, so the pages stay mapped for as long as the pin lives.
         Some(unsafe { Pinned::new(addr as *mut u8, len, PinGuard::Registry(maps)) })
     }
 
@@ -687,18 +628,14 @@ impl Mem for HostMem {
     }
 
     fn pin_mut(&self, addr: u64, len: usize) -> Option<Pinned> {
-        // The loader is the only writer while the guest is stopped in a syscall, so the same
-        // pin serves a host `read` into the guest's buffer.
+        // The loader is the only writer while the guest is stopped in a syscall, so the same pin serves a host `read` into the guest's buffer.
         self.pin(addr, len)
     }
 }
 
-// ---------------------------------------------------------------------------
-// The interpreter's flat address space.
-// ---------------------------------------------------------------------------
+// --------------------------------------------------------------------------- The interpreter's flat address space. ---------------------------------------------------------------------------
 
-/// Guest memory that is a plain byte array: what an interpreted guest sees. There is no protection
-/// to enforce, so `seal_exec` is a no-op.
+/// Guest memory that is a plain byte array: what an interpreted guest sees. There is no protection to enforce, so `seal_exec` is a no-op.
 #[cfg(feature = "rv64")]
 impl MemMap for Memory {
     fn backing_page_size(&self) -> u64 {
@@ -794,9 +731,7 @@ impl MemAccess for Memory {
     }
 
     fn contains(&self, addr: u64, len: u64) -> bool {
-        // Nothing below MEMORY_BASE is guest memory, so a guest NULL dereference is an EFAULT.
-        // Above it the whole array counts: there is no per-mapping registry, so the bounds check on
-        // the access is what rejects a bad pointer.
+        // Nothing below MEMORY_BASE is guest memory, so a guest NULL dereference is an EFAULT. Above it the whole array counts: there is no per-mapping registry, so the bounds check on the access is what rejects a bad pointer.
         len == 0
             || (addr >= MEMORY_BASE
                 && addr
@@ -833,8 +768,7 @@ mod tests {
         assert!(!mapped_range_ok(seam + 0x800, 0x1801), "runs past the seam");
     }
 
-    /// `munmap` and `MAP_FIXED` both punch a hole; the parts outside it stay mapped, or a pointer
-    /// that was fine becomes a spurious `EFAULT`.
+    /// `munmap` and `MAP_FIXED` both punch a hole; the parts outside it stay mapped, or a pointer that was fine becomes a spurious `EFAULT`.
     #[test]
     fn a_hole_keeps_the_parts_of_a_mapping_that_stick_out() {
         let base = 0x4000_0000u64;
@@ -864,8 +798,7 @@ mod tests {
         assert!(!mapped_range_ok(base + 0x2000, 1), "the tail is gone");
     }
 
-    /// The two granularities are split: the guest always sees 4 KiB, the backing is the host's
-    /// own page (16 KiB on this Apple Silicon host), and each rounding uses its own.
+    /// The two granularities are split: the guest always sees 4 KiB, the backing is the host's own page (16 KiB on this Apple Silicon host), and each rounding uses its own.
     #[test]
     fn guest_pages_are_4k_and_backing_pages_are_the_hosts() {
         let host = HostMem;
@@ -895,8 +828,7 @@ mod tests {
         assert_eq!(host.page_range(u64::MAX - 1, 8), (last_guest, last_guest));
     }
 
-    /// The flat address space has no host pages behind it, so both granularities are the
-    /// guest's own 4 KiB and both roundings agree.
+    /// The flat address space has no host pages behind it, so both granularities are the guest's own 4 KiB and both roundings agree.
     #[cfg(feature = "rv64")]
     #[test]
     fn the_flat_address_space_rounds_in_guest_pages() {
@@ -908,8 +840,7 @@ mod tests {
         assert_eq!(flat.backing_page_range(0x1001, 1), (0x1000, 0x2000));
     }
 
-    /// The one partial-backing-page rule: the covered sub-range and whether the rest of the
-    /// page belongs to another mapping (0x8000..0xC000 mapped here).
+    /// The one partial-backing-page rule: the covered sub-range and whether the rest of the page belongs to another mapping (0x8000..0xC000 mapped here).
     #[test]
     fn backing_page_cover_names_the_covered_part_and_a_shared_rest() {
         let mapped = |a: u64, b: u64| a < 0xC000 && b > 0x8000;
@@ -935,16 +866,13 @@ mod tests {
         );
     }
 
-    /// `copy_within` moves bytes inside the address space, memmove-style for overlapping
-    /// ranges (the copy is larger than one chunk, so a chunked copy has to pick a direction),
-    /// and refuses a range that is not guest memory before writing anything.
+    /// `copy_within` moves bytes inside the address space, memmove-style for overlapping ranges (the copy is larger than one chunk, so a chunked copy has to pick a direction), and refuses a range that is not guest memory before writing anything.
     #[cfg(feature = "rv64")]
     #[test]
     fn copy_within_moves_bytes_and_refuses_a_bad_range() {
         let mut mem = simrv64i::Memory::with_size(1 << 20);
         let base = MemMap::alloc(&mut mem, 0x4000).unwrap();
-        // Longer than COPY_WITHIN_CHUNK, and with a non-repeating tail so a wrong
-        // chunk lands somewhere detectable.
+        // Longer than COPY_WITHIN_CHUNK, and with a non-repeating tail so a wrong chunk lands somewhere detectable.
         let n = 0x2000;
         let pattern: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
         mem.copy_to(base, &pattern).unwrap();
@@ -998,12 +926,10 @@ mod tests {
         );
     }
 
-    /// A zero-length access does not validate the pointer: musl's `__stdio_write` passes a `{NULL,
-    /// 0}` iovec on every flush and would get `EFAULT`.
+    /// A zero-length access does not validate the pointer: musl's `__stdio_write` passes a `{NULL, 0}` iovec on every flush and would get `EFAULT`.
     #[test]
     fn a_zero_length_access_needs_no_mapping() {
-        // Registered first: with an empty registry `mapped_range_ok` answers true for everything.
-        // Its own range, because the registry is process-global and the tests run in parallel.
+        // Registered first: with an empty registry `mapped_range_ok` answers true for everything. Its own range, because the registry is process-global and the tests run in parallel.
         register_mapping(0x8000_0000, 0x1000).unwrap();
         let mem = HostMem;
         assert!(mapped_range_ok(0, 0), "an empty range is inside anything");

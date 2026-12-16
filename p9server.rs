@@ -1,5 +1,4 @@
-//! 9P2000.L server core: sync, std-only, generic over [`Layer`], one thread per connection
-//! (`handle_conn` = frame, decode, dispatch, reply). Mutating messages get `Rerror(EROFS)` unless the layer is writable; `Rerror.ecode` is a Linux errno.
+//! 9P2000.L server core: sync, std-only, generic over [`Layer`], one thread per connection (`handle_conn` = frame, decode, dispatch, reply). Mutating messages get `Rerror(EROFS)` unless the layer is writable; `Rerror.ecode` is a Linux errno.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -37,11 +36,9 @@ const ROOT_PATH: &[u8] = b"/";
 const QID_VERSION: u32 = 0;
 /// `Rlopen.iounit`: 0 = the server picks, and the client reads in msize chunks anyway.
 const IOUNIT: u32 = 0;
-/// The `Rversion` version string for a client that did not offer 9P2000.L, with `msize`
-/// `u32::MAX` ("not negotiated"), per the 9P2000 spec.
+/// The `Rversion` version string for a client that did not offer 9P2000.L, with `msize` `u32::MAX` ("not negotiated"), per the 9P2000 spec.
 const UNKNOWN_VERSION: &[u8] = b"unknown";
-/// The `dev`/`muid` stat strings: 9P2000.L carries them as strings; the client only parses
-/// uid/gid, so these are fixed labels.
+/// The `dev`/`muid` stat strings: 9P2000.L carries them as strings; the client only parses uid/gid, so these are fixed labels.
 const WIRE_DEV: &[u8] = b"0";
 const WIRE_MUID: &[u8] = b"cold";
 /// The `count:4` field of Rread/Rreaddir.
@@ -88,8 +85,7 @@ fn rerr(tag: u16, e: LErr) -> Msg {
     }
 }
 
-/// Resolve `fid` to its path for a handler, or produce the `Rerror` answer so the
-/// call site is one `match` instead of a repeated block.
+/// Resolve `fid` to its path for a handler, or produce the `Rerror` answer so the call site is one `match` instead of a repeated block.
 fn fid_path(s: &Session, fid: u32) -> Result<Vec<u8>, LErr> {
     s.fid(fid).map(|f| f.path.clone())
 }
@@ -147,8 +143,7 @@ fn join_path(parent: &[u8], name: &[u8]) -> Vec<u8> {
     }
 }
 
-/// A walk name must be a single sane component — the client's resolver never sends `.`/`..`,
-/// so the server refuses them rather than growing the fid path past the root.
+/// A walk name must be a single sane component — the client's resolver never sends `.`/`..`, so the server refuses them rather than growing the fid path past the root.
 fn valid_name(name: &[u8]) -> bool {
     !name.is_empty() && !name.contains(&b'/') && name != b"." && name != b".."
 }
@@ -158,8 +153,7 @@ fn max_reply_data(msize: u32) -> usize {
     (msize as usize).saturating_sub(p9::HEADER_LEN + COUNT_LEN)
 }
 
-/// A sync 9P2000.L server over a [`Layer`]. Cheap to build; share it across the accept threads
-/// as an `Arc` (see [`P9Server::serve_unix`]/[`P9Server::serve_tcp`]).
+/// A sync 9P2000.L server over a [`Layer`]. Cheap to build; share it across the accept threads as an `Arc` (see [`P9Server::serve_unix`]/[`P9Server::serve_tcp`]).
 pub struct P9Server<L: Layer> {
     layer: L,
 }
@@ -169,8 +163,7 @@ impl<L: Layer + 'static> P9Server<L> {
         P9Server { layer }
     }
 
-    /// Accept loop on a unix listener, one thread per connection. Blocks until the listener
-    /// errors (e.g. is closed).
+    /// Accept loop on a unix listener, one thread per connection. Blocks until the listener errors (e.g. is closed).
     pub fn serve_unix(self: &Arc<Self>, listener: UnixListener) -> io::Result<()> {
         loop {
             match listener.accept() {
@@ -364,8 +357,7 @@ impl<L: Layer + 'static> P9Server<L> {
                     rerr(tag, LINUX_EBADF)
                 }
             }
-            // One request is outstanding at a time in this sync loop, so there is nothing
-            // pending to abort.
+            // One request is outstanding at a time in this sync loop, so there is nothing pending to abort.
             Msg::Tflush { tag, .. } => Msg::Rflush { tag },
             Msg::Tremove { tag, fid } => {
                 if let Err(e) = self.require_rw() {
@@ -398,8 +390,7 @@ impl<L: Layer + 'static> P9Server<L> {
                 };
                 let id = |s: &[u8]| std::str::from_utf8(s).ok().and_then(|t| t.parse().ok());
                 let secs = |t: u32| i64::from(t);
-                // A truncate opens the path O_WRONLY, which a directory refuses — and the
-                // client echoes the current length anyway, so dirs simply skip the size.
+                // A truncate opens the path O_WRONLY, which a directory refuses — and the client echoes the current length anyway, so dirs simply skip the size.
                 let is_dir = self
                     .layer
                     .stat(&path, false)
@@ -446,8 +437,7 @@ impl<L: Layer + 'static> P9Server<L> {
                         .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
                         .unwrap_or(0)
                 };
-                // A truncate opens the path O_WRONLY, which a directory refuses — the same
-                // guard the Twstat handler has.
+                // A truncate opens the path O_WRONLY, which a directory refuses — the same guard the Twstat handler has.
                 let is_dir = self
                     .layer
                     .stat(&path, false)
@@ -593,8 +583,7 @@ impl<L: Layer + 'static> P9Server<L> {
         }
     }
 
-    /// Mutating messages against a read-only served layer are refused at the protocol
-    /// boundary, before any layer call (design §3).
+    /// Mutating messages against a read-only served layer are refused at the protocol boundary, before any layer call (design §3).
     fn require_rw(&self) -> Result<(), LErr> {
         if self.layer.writable() {
             Ok(())
@@ -615,9 +604,7 @@ impl<L: Layer + 'static> P9Server<L> {
         let mut qids = Vec::with_capacity(names.len());
         for (i, name) in names.iter().enumerate() {
             let next = join_path(&path, name);
-            // 9P2000.L: the walk follows intermediate components but leaves a final symlink
-            // unfollowed (its qid carries QTSYMLINK) — that is what makes Tlstat/Treadlink on
-            // a link fid, and a dangling link, reachable at all.
+            // 9P2000.L: the walk follows intermediate components but leaves a final symlink unfollowed (its qid carries QTSYMLINK) — that is what makes Tlstat/Treadlink on a link fid, and a dangling link, reachable at all.
             match self.layer.stat(&next, i + 1 < names.len()) {
                 Ok(st) => {
                     qids.push(qid_of(&st));
@@ -627,8 +614,7 @@ impl<L: Layer + 'static> P9Server<L> {
                 Err(_) => return Msg::Rwalk { tag, qids },
             }
         }
-        // newfid == fid moves the fid (dropping any open handle, as a re-walk does); otherwise
-        // newfid is a fresh clone of the walked-to path.
+        // newfid == fid moves the fid (dropping any open handle, as a re-walk does); otherwise newfid is a fresh clone of the walked-to path.
         s.fids.insert(
             newfid,
             Fid {
@@ -689,8 +675,7 @@ impl<L: Layer + 'static> P9Server<L> {
     }
 
     fn lopen(&self, s: &mut Session, tag: u16, fid: u32, flags: u32) -> Msg {
-        // O_PATH is a path-only open: not a mutation, and the layer returns a handle whose
-        // read/write answer EBADF (Linux semantics for a path-only descriptor).
+        // O_PATH is a path-only open: not a mutation, and the layer returns a handle whose read/write answer EBADF (Linux semantics for a path-only descriptor).
         if flags & LINUX_O_PATH != 0 {
             let path = match fid_path(s, fid) {
                 Ok(p) => p,
@@ -715,8 +700,7 @@ impl<L: Layer + 'static> P9Server<L> {
                 Err(e) => rerr(tag, e),
             };
         }
-        // A mutating open (write access, O_CREAT/O_TRUNC) against a RO layer is EROFS at the
-        // boundary; O_CREAT itself belongs to Tlcreate, so here it is EINVAL.
+        // A mutating open (write access, O_CREAT/O_TRUNC) against a RO layer is EROFS at the boundary; O_CREAT itself belongs to Tlcreate, so here it is EINVAL.
         let mutating = flags & LINUX_O_ACCMODE as u32 != 0
             || flags & (LINUX_O_CREAT | LINUX_O_TRUNC) as u32 != 0;
         if mutating {
@@ -837,8 +821,7 @@ impl<L: Layer + 'static> P9Server<L> {
     }
 }
 
-/// Read one framed message: the 4-byte size prefix, then the rest of the frame.
-/// `Ok(None)` is a clean EOF between messages.
+/// Read one framed message: the 4-byte size prefix, then the rest of the frame. `Ok(None)` is a clean EOF between messages.
 fn read_frame<S: Read>(s: &mut S) -> io::Result<Option<Vec<u8>>> {
     let mut first = [0u8; 1];
     match s.read(&mut first) {
@@ -863,9 +846,7 @@ fn read_frame<S: Read>(s: &mut S) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(frame))
 }
 
-// ---------------------------------------------------------------------------
-// Unit tests: a real DiskLayer served over a loopback unix socket pair.
-// ---------------------------------------------------------------------------
+// --------------------------------------------------------------------------- Unit tests: a real DiskLayer served over a loopback unix socket pair. ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -1737,8 +1718,7 @@ mod tests {
                 "tag {tag} must be EROFS"
             );
         }
-        // A mutating Tlopen is EROFS too (O_CREAT included — creation is Tlcreate, and on a
-        // RO layer Tlcreate is EROFS before any layer call).
+        // A mutating Tlopen is EROFS too (O_CREAT included — creation is Tlcreate, and on a RO layer Tlcreate is EROFS before any layer call).
         assert!(matches!(
             rpc(&mut c, Msg::Tlopen { tag: 11, fid: 1, flags: LINUX_O_WRONLY as u32 }),
             Msg::Rerror { ecode, .. } if ecode == LINUX_EROFS as u32

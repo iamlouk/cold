@@ -1,11 +1,8 @@
-//! Guest threads: `clone`/`clone3`, the per-thread thread pointer, and the handover that lets
-//! `pthread_create` run in ordinary context. Creating a host thread is not async-signal-safe, so
-//! the trap handler jumps out and back.
+//! Guest threads: `clone`/`clone3`, the per-thread thread pointer, and the handover that lets `pthread_create` run in ordinary context. Creating a host thread is not async-signal-safe, so the trap handler jumps out and back.
 
 use super::*;
 
-/// Record a thread pointer the guest installed itself, through a rewritten `msr tpidr_el0`. It goes
-/// in the thread's own slot, not [`Process::tp`].
+/// Record a thread pointer the guest installed itself, through a rewritten `msr tpidr_el0`. It goes in the thread's own slot, not [`Process::tp`].
 pub(crate) fn set_thread_tp(tp: u64) {
     with_thread(|thread| thread.set_tp(Some(tp)));
 }
@@ -34,9 +31,7 @@ pub(crate) fn clear_tid_words(words: &[u64], mem: &mut dyn Mem) {
     }
 }
 
-/// Create the guest thread a `clone` asked for, and return the value the guest should see in x0.
-/// Runs in the syscall trampoline, which is ordinary context: `pthread_create` is not
-/// async-signal-safe.
+/// Create the guest thread a `clone` asked for, and return the value the guest should see in x0. Runs in the syscall trampoline, which is ordinary context: `pthread_create` is not async-signal-safe.
 pub(crate) fn create_thread(mut start: Box<ChildStart>) -> u64 {
     let stub = match runtime().thread_stub() {
         Ok(stub) => stub,
@@ -53,16 +48,13 @@ pub(crate) fn create_thread(mut start: Box<ChildStart>) -> u64 {
         start.op.child_tid,
         start.regs,
     );
-    // Both tid words are written here, in the parent, before the thread exists: Linux writes them
-    // before `clone` returns. Linux ignores a failed `put_user` on the parent's word; cold reports
-    // `EFAULT` for either.
+    // Both tid words are written here, in the parent, before the thread exists: Linux writes them before `clone` returns. Linux ignores a failed `put_user` on the parent's word; cold reports `EFAULT` for either.
     if !write_tid_words(child_tid, parent_tid, tid, &mut HostMem) {
         drop(unsafe { Box::from_raw(regs as *mut [u64; THREAD_REGS]) });
         return errno(LINUX_EFAULT);
     }
     let arg = Box::into_raw(start);
-    // Counted before the spawn: the child may exit and reap itself before this parent runs
-    // again, and the count must never go negative.
+    // Counted before the spawn: the child may exit and reap itself before this parent runs again, and the count must never go negative.
     thread_starting();
     // SAFETY: the box is leaked for the child, which takes ownership in `child_entry`.
     match unsafe { sys::spawn_host_thread(child_entry, arg as *mut c_void) } {
@@ -84,15 +76,13 @@ pub(crate) fn create_thread(mut start: Box<ChildStart>) -> u64 {
 /// Process-global (not in [`Process`]) because the main thread waits on it without the runtime lock — a child's exit takes that lock to reap, so waiting under it would deadlock. Detached host threads make this count the only join bookkeeping.
 static LIVE_THREADS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
 
-/// Count a thread being created. Called before the host thread exists, so a child that exits
-/// immediately still balances.
+/// Count a thread being created. Called before the host thread exists, so a child that exits immediately still balances.
 pub(crate) fn thread_starting() {
     let (lock, _) = &LIVE_THREADS;
     *lock.lock().unwrap_or_else(|e| e.into_inner()) += 1;
 }
 
-/// Count a thread gone: reap its `threads` entry if it was registered, and wake the main
-/// thread if this was the last one.
+/// Count a thread gone: reap its `threads` entry if it was registered, and wake the main thread if this was the last one.
 pub(crate) fn thread_exited() {
     let (lock, cv) = &LIVE_THREADS;
     let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -102,8 +92,7 @@ pub(crate) fn thread_exited() {
     }
 }
 
-/// Wait until every guest thread has exited: the main thread is done, and without
-/// `exit_group` the process lives until the last thread exits.
+/// Wait until every guest thread has exited: the main thread is done, and without `exit_group` the process lives until the last thread exits.
 pub(crate) fn wait_guest_threads() {
     let (lock, cv) = &LIVE_THREADS;
     let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -112,8 +101,7 @@ pub(crate) fn wait_guest_threads() {
     }
 }
 
-/// Clear this thread's `clear_child_tid` word and wake whoever is waiting on it, which is what
-/// `pthread_join` does. The write precedes the wake, so a joiner cannot sleep on a zeroed word.
+/// Clear this thread's `clear_child_tid` word and wake whoever is waiting on it, which is what `pthread_join` does. The write precedes the wake, so a joiner cannot sleep on a zeroed word.
 pub(crate) fn clear_tid_on_exit() {
     let addr = with_thread(|t| t.clear_tid());
     if addr != 0 {
@@ -133,22 +121,19 @@ pub(crate) fn reap_thread(tid: u64) {
     thread_exited();
 }
 
-/// The child's thread pointer: `CLONE_SETTLS`'s argument, or `None` to inherit the parent's.
-/// `Some(0)` is a real request for zero, so it is not a sentinel.
+/// The child's thread pointer: `CLONE_SETTLS`'s argument, or `None` to inherit the parent's. `Some(0)` is a real request for zero, so it is not a sentinel.
 pub(crate) fn child_tls(flags: u64, tls: u64) -> Option<u64> {
     (flags & LINUX_CLONE_SETTLS != 0).then_some(tls)
 }
 
-/// Whether `clone`'s flags describe a thread cold can create. Anything outside [`CLONE_SUPPORTED`]
-/// is refused rather than ignored, so a namespace gets `ENOSYS`.
+/// Whether `clone`'s flags describe a thread cold can create. Anything outside [`CLONE_SUPPORTED`] is refused rather than ignored, so a namespace gets `ENOSYS`.
 pub(crate) fn clone_flags_ok(flags: u64) -> bool {
     let thread = LINUX_CLONE_VM | LINUX_CLONE_THREAD | LINUX_CLONE_SIGHAND;
     flags & thread == thread && flags & !CLONE_SUPPORTED == 0
 }
 
 impl Process {
-    /// `fork`/`vfork`: a second process. Refused for a multithreaded guest: the child would inherit
-    /// a runtime lock another thread held and deadlock.
+    /// `fork`/`vfork`: a second process. Refused for a multithreaded guest: the child would inherit a runtime lock another thread held and deadlock.
     pub(crate) fn fork_guest(&mut self) -> SysResult {
         if !self.native() {
             return SysResult::Value(errno(LINUX_ENOSYS));
@@ -173,14 +158,11 @@ impl Process {
         child_tid: u64,
         tls: u64,
     ) -> SysResult {
-        // `CLONE_THREAD` and `CLONE_SIGHAND` both imply a shared address space, so either without
-        // `CLONE_VM` is a contradiction. Linux answers `EINVAL`.
+        // `CLONE_THREAD` and `CLONE_SIGHAND` both imply a shared address space, so either without `CLONE_VM` is a contradiction. Linux answers `EINVAL`.
         if flags & (LINUX_CLONE_THREAD | LINUX_CLONE_SIGHAND) != 0 && flags & LINUX_CLONE_VM == 0 {
             return SysResult::Value(errno(LINUX_EINVAL));
         }
-        // aarch64 has no `fork` syscall: glibc's `_Fork` is `clone(SIGCHLD, 0)`, so a `clone`
-        // without `CLONE_VM` is a new process. `vfork` is answered as `fork` too: POSIX requires
-        // its child to `_exit` or `exec` first.
+        // aarch64 has no `fork` syscall: glibc's `_Fork` is `clone(SIGCHLD, 0)`, so a `clone` without `CLONE_VM` is a new process. `vfork` is answered as `fork` too: POSIX requires its child to `_exit` or `exec` first.
         if flags & LINUX_CLONE_VM == 0 || flags & LINUX_CLONE_VFORK != 0 {
             return self.fork_guest();
         }
@@ -217,8 +199,7 @@ impl Process {
         })
     }
 
-    /// `clone3`: the same thread, described by a `struct clone_args`. glibc prefers it, so refusing
-    /// would mean relying on the guest's `ENOSYS` fallback.
+    /// `clone3`: the same thread, described by a `struct clone_args`. glibc prefers it, so refusing would mean relying on the guest's `ENOSYS` fallback.
     pub(crate) fn clone3_thread(
         &mut self,
         thread: &Thread,
@@ -226,8 +207,7 @@ impl Process {
         size: u64,
         mem: &mut dyn Mem,
     ) -> SysResult {
-        // Linux accepts 64..=PAGE_SIZE; cold refuses anything past the struct it knows, because a
-        // larger one may carry a field it would silently ignore.
+        // Linux accepts 64..=PAGE_SIZE; cold refuses anything past the struct it knows, because a larger one may carry a field it would silently ignore.
         if !(CLONE_ARGS_MIN..=CLONE_ARGS_SIZE).contains(&size) {
             return SysResult::Value(errno(LINUX_EINVAL));
         }

@@ -1,6 +1,4 @@
-//! glibc's internal layout in one place: cold plays ld.so, so every offset into
-//! `_rtld_global`, `link_map`, the DTV slotinfo and the `dlfcn_hook` table (glibc 2.36
-//! aarch64) lives here — the part of the loader with an expiry date.
+//! glibc's internal layout in one place: cold plays ld.so, so every offset into `_rtld_global`, `link_map`, the DTV slotinfo and the `dlfcn_hook` table (glibc 2.36 aarch64) lives here — the part of the loader with an expiry date.
 
 use crate::arch::Arch;
 use crate::elf::*;
@@ -9,9 +7,7 @@ use crate::mem::Mem;
 use crate::runtime;
 use crate::sys;
 
-/// `struct dlfcn_hook`: the table libc's `dlopen`/`dlsym`/... call through — ld.so's
-/// `_dl_start` fills it in, and cold replaces that startup, so it fills it in itself.
-/// Offsets are libc's: `dlopen` `[hook]`, `dlclose` `[hook+8]`, `dlsym` `[hook+0x10]`, etc.
+/// `struct dlfcn_hook`: the table libc's `dlopen`/`dlsym`/... call through — ld.so's `_dl_start` fills it in, and cold replaces that startup, so it fills it in itself. Offsets are libc's: `dlopen` `[hook]`, `dlclose` `[hook+8]`, `dlsym` `[hook+0x10]`, etc.
 pub(crate) mod dlfcn {
     /// `_rtld_global_ro._dlfcn_hook`, glibc 2.36 aarch64.
     pub const HOOK_IN_RTLD_GLOBAL_RO: u64 = 0x288;
@@ -19,8 +15,7 @@ pub(crate) mod dlfcn {
     pub const ENTRIES: usize = 9;
 }
 
-/// `sizeof(struct rtld_global_ro)` on glibc 2.36 aarch64. The last field cold writes is
-/// [`dlfcn::HOOK_IN_RTLD_GLOBAL_RO`], so this bounds every offset in the file.
+/// `sizeof(struct rtld_global_ro)` on glibc 2.36 aarch64. The last field cold writes is [`dlfcn::HOOK_IN_RTLD_GLOBAL_RO`], so this bounds every offset in the file.
 pub(crate) const RTLD_GLOBAL_RO_SIZE: u64 = 0x2a0;
 
 // Every field cold writes has to be inside the span `rtld_global_ro` validates.
@@ -37,8 +32,7 @@ pub(crate) mod linkmap {
     pub const L_PREV: u64 = 0x20;
     pub const L_REAL: u64 = 0x28;
     pub const L_NS: u64 = 0x30;
-    /// `l_info[]`: one `ElfW(Dyn) *` per `DT_*` tag; count = 35+0+16+3+12+11 = 77.
-    /// TODO: glibc remaps high tags (`DT_VERSYM` lands at 77-16); cold fills the low tags only, enough for `__libc_start_main`.
+    /// `l_info[]`: one `ElfW(Dyn) *` per `DT_*` tag; count = 35+0+16+3+12+11 = 77. TODO: glibc remaps high tags (`DT_VERSYM` lands at 77-16); cold fills the low tags only, enough for `__libc_start_main`.
     pub const L_INFO: u64 = 0x40;
     pub const L_INFO_COUNT: i64 = 77;
     pub const L_PHDR: u64 = 0x2a8;
@@ -59,9 +53,7 @@ pub(crate) mod linkmap {
     pub const NAME_MAX: usize = SIZE - NAME as usize;
 }
 
-/// `struct dtv_slotinfo_list` / `struct dtv_slotinfo`: the modid table
-/// `_dl_allocate_tls_init` walks to find each module's TLS block. `slotinfo[0]` is
-/// modid 0, which no module owns, and must stay NULL.
+/// `struct dtv_slotinfo_list` / `struct dtv_slotinfo`: the modid table `_dl_allocate_tls_init` walks to find each module's TLS block. `slotinfo[0]` is modid 0, which no module owns, and must stay NULL.
 pub(crate) mod dtv_slotinfo {
     pub const LEN: u64 = 0x00;
     pub const NEXT: u64 = 0x08;
@@ -79,8 +71,7 @@ pub(crate) mod global {
     pub const NS0_NLOADED: u64 = 0x08;
     /// The three circular `list_t`s `pthread_create` walks; left zeroed, it follows a NULL `next` and faults.
     pub const STACK_LISTS: [u64; 3] = [0x1160, 0x1170, 0x1180];
-    /// `GL(dl_tls_max_dtv_idx)`: the highest modid in use; `allocate_dtv` sizes the
-    /// dtv from it.
+    /// `GL(dl_tls_max_dtv_idx)`: the highest modid in use; `allocate_dtv` sizes the dtv from it.
     pub const TLS_MAX_DTV_IDX: u64 = 0x1120;
     /// `GL(dl_tls_dtv_slotinfo_list)`: the head of the modid table; NULL faults.
     pub const TLS_DTV_SLOTINFO_LIST: u64 = 0x1128;
@@ -92,17 +83,13 @@ pub(crate) mod global {
 pub(crate) mod tls_glibc {
     /// `GLRO(dl_pagesize)`; `__libc_early_init` reads it directly.
     pub const RTLD_GLOBAL_RO_PAGESIZE: u64 = 0x18;
-    /// `GLRO(dl_auxv)`: `getauxval` walks this as the auxv array. Measured from
-    /// `__getauxval` in the Debian arm64 libc 2.36.
+    /// `GLRO(dl_auxv)`: `getauxval` walks this as the auxv array. Measured from `__getauxval` in the Debian arm64 libc 2.36.
     pub const DL_AUXV: u64 = 0x68;
-    /// `GLRO(dl_minsigstacksize)`: glibc 2.36's `sysconf_sigstksz` asserts this is
-    /// non-zero; ld.so's `_dl_aux_init` fills it from `AT_MINSIGSTKSZ`. Measured from
-    /// `_dl_start` in the Debian arm64 ld.so 2.36 (stored right after `dl_pagesize`).
+    /// `GLRO(dl_minsigstacksize)`: glibc 2.36's `sysconf_sigstksz` asserts this is non-zero; ld.so's `_dl_aux_init` fills it from `AT_MINSIGSTKSZ`. Measured from `_dl_start` in the Debian arm64 ld.so 2.36 (stored right after `dl_pagesize`).
     pub const DL_MINSIGSTKSZ: u64 = 0x20;
     pub const RTLD_GLOBAL_RO_TLS_STATIC_SIZE: u64 = 0x1d0;
     pub const RTLD_GLOBAL_RO_TLS_STATIC_ALIGN: u64 = 0x1d8;
-    /// A floor for the block's alignment. glibc's own is `TLS_TCB_ALIGN`;
-    /// over-aligning wastes a few bytes, under-aligning breaks every TP offset.
+    /// A floor for the block's alignment. glibc's own is `TLS_TCB_ALIGN`; over-aligning wastes a few bytes, under-aligning breaks every TP offset.
     pub const MIN_ALIGN: u64 = 32;
 }
 
@@ -132,29 +119,22 @@ pub(crate) fn install_tls_geometry(
     Ok(())
 }
 
-/// The two tables of function pointers ld.so fills in at startup, and that cold
-/// fills in instead. Both live in `.data.rel.ro` just before `_rtld_global_ro`.
+/// The two tables of function pointers ld.so fills in at startup, and that cold fills in instead. Both live in `.data.rel.ro` just before `_rtld_global_ro`.
 pub(crate) mod rtld_hooks {
-    /// `struct rtld_malloc`. ld.so starts on `__minimal_malloc` and
-    /// `__rtld_malloc_init_real` swaps in libc's; nothing performs the swap under
-    /// cold, and `allocate_dtv` then calls a NULL `calloc`.
+    /// `struct rtld_malloc`. ld.so starts on `__minimal_malloc` and `__rtld_malloc_init_real` swaps in libc's; nothing performs the swap under cold, and `allocate_dtv` then calls a NULL `calloc`.
     pub const MALLOC_FROM_RTLD_GLOBAL_RO: u64 = 0x68;
     pub const CALLOC: u64 = 0x00;
     pub const FREE: u64 = 0x08;
     pub const MALLOC: u64 = 0x10;
     pub const REALLOC: u64 = 0x18;
 
-    /// `__rtld_lock_lock_recursive` / `__rtld_lock_unlock_recursive`.
-    /// `_dl_allocate_tls_init` takes `dl_load_lock` through them, so a NULL here is
-    /// a jump to address 0.
+    /// `__rtld_lock_lock_recursive` / `__rtld_lock_unlock_recursive`. `_dl_allocate_tls_init` takes `dl_load_lock` through them, so a NULL here is a jump to address 0.
     pub const MUTEX_FROM_RTLD_GLOBAL_RO: u64 = 0x48;
     pub const LOCK: u64 = 0x00;
     pub const UNLOCK: u64 = 0x08;
 }
 
-/// Fill in ld.so's function-pointer tables from libc, which is what
-/// `__rtld_malloc_init_real` and `__rtld_mutex_init` do. A missing name is an error,
-/// not a skip: the slot would stay NULL and the guest would jump to 0 later.
+/// Fill in ld.so's function-pointer tables from libc, which is what `__rtld_malloc_init_real` and `__rtld_mutex_init` do. A missing name is an error, not a skip: the slot would stay NULL and the guest would jump to 0 later.
 pub(crate) fn install_rtld_hooks(
     images: &[Image],
     scope: &Scope,
@@ -229,9 +209,7 @@ pub(crate) fn rtld_global_ro(images: &[Image], scope: &Scope) -> Result<Option<u
     Ok(Some(ro))
 }
 
-/// Call libc's `__libc_early_init` (which ld.so calls from `_dl_start`): it fills in
-/// `__default_pthread_attr`, without which `pthread_create` computes a zero-sized stack.
-/// It reads `GLRO(dl_pagesize)` and the TLS fields, so run it after [`install_tls_geometry`].
+/// Call libc's `__libc_early_init` (which ld.so calls from `_dl_start`): it fills in `__default_pthread_attr`, without which `pthread_create` computes a zero-sized stack. It reads `GLRO(dl_pagesize)` and the TLS fields, so run it after [`install_tls_geometry`].
 pub(crate) fn call_libc_early_init(images: &[Image], scope: &Scope) -> Result<bool, String> {
     let Some(f) = sym_addr(images, scope, "__libc_early_init") else {
         return Ok(false);
@@ -318,8 +296,7 @@ pub(crate) struct RtldGlobal {
     pub(crate) addr: u64,
     /// One `link_map` per image (0 where none, so the caller can `zip`); `dlopen` hands one back as an already-loaded library's handle.
     pub(crate) maps: Vec<u64>,
-    /// How many dynamic entries were indexed into an `l_info` slot, summed over the
-    /// images. A repeated tag counts once per entry — `DT_NEEDED` does.
+    /// How many dynamic entries were indexed into an `l_info` slot, summed over the images. A repeated tag counts once per entry — `DT_NEEDED` does.
     pub(crate) slots: usize,
 }
 
@@ -339,8 +316,7 @@ pub(crate) fn setup_rtld_global(
     let Some(rtld_global) = sym_addr(images, scope, "_rtld_global") else {
         return Ok(none);
     };
-    // One map per image, chained the way `_dl_map_object` would chain them: the
-    // namespace's list is what `dlsym(RTLD_DEFAULT)` and `_dl_fini` walk.
+    // One map per image, chained the way `_dl_map_object` would chain them: the namespace's list is what `dlsym(RTLD_DEFAULT)` and `_dl_fini` walk.
     let mut maps = Vec::with_capacity(images.len());
     let mut slots = 0;
     for img in images {
@@ -363,8 +339,7 @@ pub(crate) fn setup_rtld_global(
     mem.write_u64(rtld_global + global::NS0_LOADED, main_map)?;
     mem.write_u32(rtld_global + global::NS0_NLOADED, live.len() as u32)?;
 
-    // The modid table. `_dl_allocate_tls_init` walks it to find each module's
-    // block, so a module with a `PT_TLS` and no entry here gets a zeroed block.
+    // The modid table. `_dl_allocate_tls_init` walks it to find each module's block, so a module with a `PT_TLS` and no entry here gets a zeroed block.
     let mut tls_maps = Vec::new();
     for (i, img) in images.iter().enumerate() {
         let (Some(tls), map) = (&img.tls, maps[i]) else {
@@ -383,8 +358,7 @@ pub(crate) fn setup_rtld_global(
         mem.write_u64(map + linkmap::L_TLS_MODID, modid)?;
         tls_maps.push((modid, map));
     }
-    // The table exists even when no module has a `PT_TLS`: `_dl_allocate_tls_init`
-    // dereferences the head unconditionally, so a NULL there faults.
+    // The table exists even when no module has a `PT_TLS`: `_dl_allocate_tls_init` dereferences the head unconditionally, so a NULL there faults.
     let max_modid = tls_maps.last().map_or(0, |&(m, _)| m);
     let len = max_modid + 1;
     let size = (dtv_slotinfo::SLOTINFO + len * dtv_slotinfo::ENTRY_SIZE) as usize;
@@ -400,24 +374,20 @@ pub(crate) fn setup_rtld_global(
     mem.write_u64(rtld_global + global::TLS_DTV_SLOTINFO_LIST, node)?;
     mem.write_u64(rtld_global + global::TLS_GENERATION, 1)?;
 
-    // The thread-stack lists, empty. `pthread_create` scans `_dl_stack_cache` for a
-    // stack it can reuse; a zeroed head is a NULL `next`, not an empty list.
+    // The thread-stack lists, empty. `pthread_create` scans `_dl_stack_cache` for a stack it can reuse; a zeroed head is a NULL `next`, not an empty list.
     for at in global::STACK_LISTS {
         mem.write_u64(rtld_global + at, rtld_global + at)?;
         mem.write_u64(rtld_global + at + 8, rtld_global + at)?;
     }
 
-    // The rest of what libc imports from ld.so. `__libc_enable_secure` is 0 because
-    // nothing here is setuid; the two guards stay 0, a valid (if dull) canary.
+    // The rest of what libc imports from ld.so. `__libc_enable_secure` is 0 because nothing here is setuid; the two guards stay 0, a valid (if dull) canary.
     if let Some(p) = sym_addr(images, scope, "__libc_stack_end") {
         mem.write_u64(p, stack_top)?;
     }
     if let Some(p) = sym_addr(images, scope, "_dl_argv") {
         mem.write_u64(p, stack_top + 8)?;
     }
-    // `getauxval` walks `GLRO(dl_auxv)`, and `sysconf_sigstksz` reads
-    // `GLRO(dl_minsigstacksize)`; ld.so's `_dl_aux_init` normally fills both from the
-    // stack's auxv, and cold plays ld.so, so it fills them itself.
+    // `getauxval` walks `GLRO(dl_auxv)`, and `sysconf_sigstksz` reads `GLRO(dl_minsigstacksize)`; ld.so's `_dl_aux_init` normally fills both from the stack's auxv, and cold plays ld.so, so it fills them itself.
     if let Some(ro) = rtld_global_ro(images, scope)? {
         mem.write_u64(ro + tls_glibc::DL_AUXV, auxv)?;
         mem.write_u64(

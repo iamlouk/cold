@@ -29,9 +29,7 @@ pub const R_AARCH64_IRELATIVE: u32 = 1032;
 
 // Instruction encodings the loader patches (see load.rs).
 pub const AARCH64_SVC0: u32 = 0xD400_0001; // svc #0
-/// The `brk` immediate every `svc #0` is rewritten into. The immediate tells our
-/// traps apart from a guest's own `brk #0`; a `blr x16` trampoline cannot work
-/// because x16/x17 are guest scratch registers.
+/// The `brk` immediate every `svc #0` is rewritten into. The immediate tells our traps apart from a guest's own `brk #0`; a `blr x16` trampoline cannot work because x16/x17 are guest scratch registers.
 pub const BRK_SYSCALL: u16 = 0x100;
 /// The `brk` range the loader's own call stubs use: `BRK_LOADER + i` is `dlfcn` hook `i`.
 pub const BRK_LOADER: u16 = 0x200;
@@ -48,8 +46,7 @@ pub const BRK_RESUME: u16 = 0x700;
 const BRK_SLOT: u16 = 0x100;
 
 const _: () = {
-    // One slice per kind, in order; `BRK_TPIDR`'s holds one immediate per
-    // register (0..=30).
+    // One slice per kind, in order; `BRK_TPIDR`'s holds one immediate per register (0..=30).
     assert!(BRK_SYSCALL / BRK_SLOT < BRK_LOADER / BRK_SLOT);
     assert!(BRK_LOADER / BRK_SLOT < BRK_THREAD_START / BRK_SLOT);
     assert!(BRK_THREAD_START / BRK_SLOT < BRK_TPIDR / BRK_SLOT);
@@ -88,21 +85,16 @@ fn ldr_literal(rt: u32, byte_off: i64) -> u32 {
     0x5800_0000 | (imm19 << 5) | rt
 }
 
-/// The stub every new guest thread starts on: trap, and the handler installs the
-/// register file the parent had at `clone` (a copy, x0 zeroed, sp replaced) —
-/// glibc's `clone` wrapper depends on it. The second `brk` reports a returning stub.
+/// The stub every new guest thread starts on: trap, and the handler installs the register file the parent had at `clone` (a copy, x0 zeroed, sp replaced) — glibc's `clone` wrapper depends on it. The second `brk` reports a returning stub.
 pub const THREAD_STUB_WORDS: [u32; 2] = [brk(BRK_THREAD_START), brk(0)];
 
-/// Initialisers run in the stub, not the loader: they are guest code that may `svc`, so the
-/// rewrite and SIGTRAP handler must already be live. `TPIDR_EL0` is left alone (the handler allocates on it).
+/// Initialisers run in the stub, not the loader: they are guest code that may `svc`, so the rewrite and SIGTRAP handler must already be live. `TPIDR_EL0` is left alone (the handler allocates on it).
 pub fn entry_stub(entry: u64, sp: u64, inits: &[u64], early_init: Option<u64>) -> Vec<u8> {
-    /// `ldr` + `mov` for sp, `ldr` + `blr` per initialiser, `mov x0, 0` and
-    /// `ldr` + `br` for the entry. An `early_init` call adds `mov x0, #1`, `ldr`, `blr`.
+    /// `ldr` + `mov` for sp, `ldr` + `blr` per initialiser, `mov x0, 0` and `ldr` + `br` for the entry. An `early_init` call adds `mov x0, #1`, `ldr`, `blr`.
     const FIXED_WORDS: usize = 5;
     const WORDS_PER_INIT: usize = 2;
     const EARLY_WORDS: usize = 3;
-    /// `ldr x0, [sp]`, `add x1, sp, #8`, `add x2, x1, x0, lsl #3`,
-    /// `add x2, x2, #8`: the `(argc, argv, envp)` an initialiser takes.
+    /// `ldr x0, [sp]`, `add x1, sp, #8`, `add x2, x1, x0, lsl #3`, `add x2, x2, #8`: the `(argc, argv, envp)` an initialiser takes.
     const ARGV_WORDS: usize = 4;
     let argv_words = if inits.is_empty() { 0 } else { ARGV_WORDS };
     let early_words = if early_init.is_some() { EARLY_WORDS } else { 0 };
@@ -119,8 +111,7 @@ pub fn entry_stub(entry: u64, sp: u64, inits: &[u64], early_init: Option<u64>) -
     code.push(AARCH64_MOV_SP_X17);
     lits.push(sp);
     let early_lit = if let Some(f) = early_init {
-        // `__libc_early_init(1)`: the native engine calls it on the host, but under
-        // HVF cold cannot run guest code there, so the stub calls it in the VM first.
+        // `__libc_early_init(1)`: the native engine calls it on the host, but under HVF cold cannot run guest code there, so the stub calls it in the VM first.
         code.push(AARCH64_MOV_X0_ONE);
         ldr(&mut code, 9, 1);
         code.push(AARCH64_BLR_X9);
@@ -130,8 +121,7 @@ pub fn entry_stub(entry: u64, sp: u64, inits: &[u64], early_init: Option<u64>) -
         0
     };
     if !inits.is_empty() {
-        // The ABI calls `DT_INIT`/`DT_INIT_ARRAY` functions as
-        // `(argc, argv, envp)`, exactly as `_dl_init` does.
+        // The ABI calls `DT_INIT`/`DT_INIT_ARRAY` functions as `(argc, argv, envp)`, exactly as `_dl_init` does.
         code.push(AARCH64_LDR_X0_SP);
         code.push(AARCH64_ADD_X1_SP_8);
         code.push(AARCH64_ADD_X2_X1_X0_LSL3);
@@ -142,9 +132,7 @@ pub fn entry_stub(entry: u64, sp: u64, inits: &[u64], early_init: Option<u64>) -
         code.push(AARCH64_BLR_X9);
         lits.push(*init);
     }
-    // x0 is `rtld_fini` at entry, and glibc's `_start` hands it straight to
-    // `__cxa_atexit`, so it must not be garbage. After the initialisers, which
-    // clobber x0 like any other caller-saved register.
+    // x0 is `rtld_fini` at entry, and glibc's `_start` hands it straight to `__cxa_atexit`, so it must not be garbage. After the initialisers, which clobber x0 like any other caller-saved register.
     code.push(AARCH64_MOV_X0_ZERO);
     ldr(&mut code, 9, 1 + early_lit + inits.len());
     code.push(AARCH64_BR_X9);
@@ -160,8 +148,7 @@ pub fn entry_stub(entry: u64, sp: u64, inits: &[u64], early_init: Option<u64>) -
     out
 }
 
-/// The thread control block: `TP[0]` the DTV, `TP[8]` reserved; variant-1 TLS puts
-/// the static block after it. `TP[0]` is the DTV, not a self-pointer (that is x86-64).
+/// The thread control block: `TP[0]` the DTV, `TP[8]` reserved; variant-1 TLS puts the static block after it. `TP[0]` is the DTV, not a self-pointer (that is x86-64).
 pub const AARCH64_TCB_SIZE: u64 = 2 * 8;
 
 /// `mrs x<rt>, tpidr_el0` and `msr tpidr_el0, x<rt>`; the register is the low five bits.
@@ -276,8 +263,7 @@ pub fn native_stub(shim: u64) -> [u32; NATIVE_STUB_WORDS] {
     ]
 }
 
-/// HVF cannot intercept the `pthread_self` symbol, so nop glibc's `sub x0, x0, #0x740`
-/// (it returns `struct pthread` = TP-0x740, not TP); returns the patched-site count (0 or 1).
+/// HVF cannot intercept the `pthread_self` symbol, so nop glibc's `sub x0, x0, #0x740` (it returns `struct pthread` = TP-0x740, not TP); returns the patched-site count (0 or 1).
 pub fn patch_pthread_self(code: &mut [u8]) -> usize {
     let mut patched = 0;
     let mut off = 0usize;
@@ -288,8 +274,7 @@ pub fn patch_pthread_self(code: &mut [u8]) -> usize {
                 .try_into()
                 .unwrap(),
         );
-        // `mrs x0, tpidr_el0` followed by `sub x0, x0, #imm` (any imm): the sub is
-        // the struct-pthread offset and must go.
+        // `mrs x0, tpidr_el0` followed by `sub x0, x0, #imm` (any imm): the sub is the struct-pthread offset and must go.
         if w0 == AARCH64_MRS_TPIDR_EL0 && w1 & 0xFFE0_0000 == 0xD100_0000 {
             code[off + INSN_SIZE..off + 2 * INSN_SIZE].copy_from_slice(&AARCH64_NOP.to_le_bytes());
             patched += 1;
@@ -320,9 +305,7 @@ impl Arch for AArch64 {
             other => DynKind::Unsupported(other),
         }
     }
-    /// Variant 1: TP is followed by a two-pointer gap (the TCB), then padding that
-    /// makes `TP + gap` congruent to `p_vaddr` modulo `p_align`. Same formula as
-    /// lld's.
+    /// Variant 1: TP is followed by a two-pointer gap (the TCB), then padding that makes `TP + gap` congruent to `p_vaddr` modulo `p_align`. Same formula as lld's.
     fn tls_tcb_size(&self) -> u64 {
         AARCH64_TCB_SIZE
     }
@@ -358,8 +341,7 @@ impl Arch for AArch64 {
                 let immlo = (imm21 & 0x3) << 29;
                 let immhi = (imm21 >> 2) << 5;
                 let old = read_u32(image, r.p)?;
-                // Keep op, the 10000 discriminator and Rd; immlo is 30:29 and
-                // immhi is 23:5, so bits 7:5 must be cleared too.
+                // Keep op, the 10000 discriminator and Rd; immlo is 30:29 and immhi is 23:5, so bits 7:5 must be cleared too.
                 write_u32(image, r.p, (old & 0x9f00_001f) | immlo | immhi)
             }
             R_AARCH64_ADD_ABS_LO12_NC => {
@@ -367,8 +349,7 @@ impl Arch for AArch64 {
                 let old = read_u32(image, r.p)?;
                 write_u32(image, r.p, (old & 0xffc0_03ff) | imm12)
             }
-            // The `ldr`/`str` forms: the same low 12 bits, scaled by the access
-            // size.
+            // The `ldr`/`str` forms: the same low 12 bits, scaled by the access size.
             R_AARCH64_LDST8_ABS_LO12_NC
             | R_AARCH64_LDST16_ABS_LO12_NC
             | R_AARCH64_LDST32_ABS_LO12_NC
@@ -462,9 +443,7 @@ mod tests {
         assert_eq!(quad(&stub, ldr_target(&stub, 3)), 0x1_0000);
     }
 
-    /// The HVF path passes `early_init = Some(__libc_early_init)`: the stub must call it
-    /// with x0=1 before the initialisers, and every literal (sp, early, inits, entry) must
-    /// stay reachable — the `1 + early_lit + i` indexing is exactly what breaks otherwise.
+    /// The HVF path passes `early_init = Some(__libc_early_init)`: the stub must call it with x0=1 before the initialisers, and every literal (sp, early, inits, entry) must stay reachable — the `1 + early_lit + i` indexing is exactly what breaks otherwise.
     #[test]
     fn entry_stub_calls_early_init_with_one_before_inits() {
         let (entry, sp, early) = (0x1_0000, 0x2_0000, 0x3_0000);
@@ -491,8 +470,7 @@ mod tests {
         assert_eq!(quad(&stub, ldr_target(&stub, 12)), entry);
     }
 
-    /// `page_delta` subtracts two page numbers as `i64`; a top-bit-set value must
-    /// give `None`, not panic.
+    /// `page_delta` subtracts two page numbers as `i64`; a top-bit-set value must give `None`, not panic.
     #[test]
     fn page_delta_refuses_a_delta_that_does_not_fit() {
         // A page near the top of the address space is a large negative `i64`.
@@ -524,8 +502,7 @@ mod tests {
         assert_eq!(word(&code, 3), 0xd65f_03c0, "ret must survive");
     }
 
-    /// Both rewrites apply in the single walk: an `svc` and an `mrs` in one buffer
-    /// count once each.
+    /// Both rewrites apply in the single walk: an `svc` and an `mrs` in one buffer count once each.
     #[test]
     fn patch_code_rewrites_both_kinds_in_one_pass() {
         let mut code = Vec::new();
@@ -537,8 +514,7 @@ mod tests {
         assert_eq!(brk_imm(word(&code, 1)), Some(BRK_TPIDR + 5));
     }
 
-    /// The trap handler tells our traps apart from a guest's own `brk` by the
-    /// immediate alone, so the decoder has to be exact: `brk #0` is `a_crash()`.
+    /// The trap handler tells our traps apart from a guest's own `brk` by the immediate alone, so the decoder has to be exact: `brk #0` is `a_crash()`.
     #[test]
     fn brk_imm_decodes_only_brk() {
         assert_eq!(brk_imm(brk(0)), Some(0));
@@ -560,17 +536,14 @@ mod tests {
             code.extend_from_slice(&w.to_le_bytes());
         }
         assert_eq!(patch_code(&mut code), (0, 2));
-        // The `mrs x8` became a trap naming x8, so the handler knows which slot to
-        // fill.
+        // The `mrs x8` became a trap naming x8, so the handler knows which slot to fill.
         assert_eq!(brk_imm(word(&code, 0)), Some(BRK_TPIDR + 8));
-        // The `msr tpidr_el0, x9` became a trap naming x9, so the handler knows
-        // where to read the new pointer.
+        // The `msr tpidr_el0, x9` became a trap naming x9, so the handler knows where to read the new pointer.
         assert_eq!(brk_imm(word(&code, 1)), Some(BRK_TPIDR_SET + 9));
         assert_eq!(word(&code, 2), 0xd65f_03c0, "ret must survive");
     }
 
-    /// `mrs xzr, tpidr_el0` has no slot to write, and `UC_X0 + 8*31` is `sp`, so it
-    /// must not trap.
+    /// `mrs xzr, tpidr_el0` has no slot to write, and `UC_X0 + 8*31` is `sp`, so it must not trap.
     #[test]
     fn patch_thread_pointer_turns_a_read_into_xzr_into_a_nop() {
         let mut code = (AARCH64_MRS_TPIDR_EL0 | 31).to_le_bytes();
@@ -578,8 +551,7 @@ mod tests {
         assert_eq!(word(&code, 0), AARCH64_NOP);
     }
 
-    /// `msr tpidr_el0, xzr` has no source register, and `UC_X0 + 8*31` is `sp`, so
-    /// it must not trap either.
+    /// `msr tpidr_el0, xzr` has no source register, and `UC_X0 + 8*31` is `sp`, so it must not trap either.
     #[test]
     fn patch_thread_pointer_turns_a_write_of_xzr_into_a_nop() {
         let mut code = (AARCH64_MSR_TPIDR_EL0 | 31).to_le_bytes();
@@ -587,8 +559,7 @@ mod tests {
         assert_eq!(word(&code, 0), AARCH64_NOP);
     }
 
-    /// The mask has to be exact: `tpidrro_el0` is one bit away and holds XNU's CPU
-    /// number.
+    /// The mask has to be exact: `tpidrro_el0` is one bit away and holds XNU's CPU number.
     #[test]
     fn patch_thread_pointer_leaves_other_system_registers_alone() {
         const MRS_TPIDRRO_EL0: u32 = 0xD53B_D060;
@@ -604,8 +575,7 @@ mod tests {
         assert_eq!(word(&code, 2), MRS_CNTVCT_EL0);
     }
 
-    /// The trap immediate alone says which kind of trap this is, so the slices must
-    /// stay disjoint.
+    /// The trap immediate alone says which kind of trap this is, so the slices must stay disjoint.
     #[test]
     fn the_brk_slices_hold_their_tables() {
         assert!(crate::rtld::dlfcn::ENTRIES < BRK_SLOT as usize);
@@ -615,13 +585,11 @@ mod tests {
             assert!(BRK_TPIDR_SET + rt < BRK_TPIDR_SET + BRK_SLOT);
             assert_eq!(brk_imm(brk(BRK_TPIDR_SET + rt)), Some(BRK_TPIDR_SET + rt));
         }
-        // The two per-register ranges must not overlap, or a `mrs` trap reads as an
-        // `msr` trap and the guest writes its own pointer.
+        // The two per-register ranges must not overlap, or a `mrs` trap reads as an `msr` trap and the guest writes its own pointer.
         const { assert!(BRK_TPIDR + 30 < BRK_TPIDR_SET) };
     }
 
-    /// The stub must not write `TPIDR_EL0`: while the guest runs it is the host's,
-    /// and the SIGTRAP handler allocates.
+    /// The stub must not write `TPIDR_EL0`: while the guest runs it is the host's, and the SIGTRAP handler allocates.
     #[test]
     fn entry_stub_leaves_the_thread_pointer_alone() {
         let stub = entry_stub(0x1_0000, 0x2_0000, &[0x3_0000], None);
@@ -644,9 +612,7 @@ mod tests {
         assert_eq!(stub[1], AARCH64_RET);
     }
 
-    /// A new guest thread enters through this stub: trap, and the trap handler
-    /// installs the register file the parent had at `clone`. Pinned against
-    /// hand-assembled words, since the constants would pass for any encoding.
+    /// A new guest thread enters through this stub: trap, and the trap handler installs the register file the parent had at `clone`. Pinned against hand-assembled words, since the constants would pass for any encoding.
     #[test]
     fn thread_stub_traps_with_the_thread_start_immediate() {
         assert_eq!(
@@ -659,8 +625,7 @@ mod tests {
         assert_eq!(brk_imm(THREAD_STUB_WORDS[0]), Some(BRK_THREAD_START));
     }
 
-    /// `mov_sp_x` and `br_x` are how the stubs name a register, so pin their
-    /// encodings.
+    /// `mov_sp_x` and `br_x` are how the stubs name a register, so pin their encodings.
     #[test]
     fn mov_sp_x_and_br_x_encode_the_register() {
         assert_eq!(mov_sp_x(17), 0x9100_023F); // mov sp, x17
@@ -669,8 +634,7 @@ mod tests {
         assert_eq!(br_x(1), 0xD61F_0020); // br x1
     }
 
-    /// glibc's `pthread_self` is `mrs x0, tpidr_el0; sub x0, x0, #imm; ret`: the
-    /// `sub` (the struct-pthread offset) must go, the `mrs` and `ret` must stay.
+    /// glibc's `pthread_self` is `mrs x0, tpidr_el0; sub x0, x0, #imm; ret`: the `sub` (the struct-pthread offset) must go, the `mrs` and `ret` must stay.
     #[test]
     fn patch_pthread_self_nops_only_the_sub() {
         // mrs x0, tpidr_el0 = 0xD53BD040 ; sub x0, x0, #0x740 = 0xD10E8400 ; ret
@@ -689,8 +653,7 @@ mod tests {
         assert_eq!(word(&code, 0), 0xD10E_8400);
     }
 
-    /// The stub tail-calls the shim address from its literal: word 0 loads x16 from
-    /// the literal after the code, word 1 is `br x16` (`blr` would clobber x30).
+    /// The stub tail-calls the shim address from its literal: word 0 loads x16 from the literal after the code, word 1 is `br x16` (`blr` would clobber x30).
     #[test]
     fn native_stub_loads_and_tail_calls_the_shim() {
         let shim = 0x1_2345_6789_abcd_u64;

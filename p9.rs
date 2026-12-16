@@ -1,6 +1,4 @@
-//! The pure 9P2000.L wire codec: encode/decode only. Frames are `[size:4][type:1][tag:2][payload]`
-//! little-endian, `size` counting the whole message; inside `Rlstat`/`Twstat` the embedded stat's
-//! own `size:2` counts the bytes after it. `Rerror.ecode` is a bare Linux errno.
+//! The pure 9P2000.L wire codec: encode/decode only. Frames are `[size:4][type:1][tag:2][payload]` little-endian, `size` counting the whole message; inside `Rlstat`/`Twstat` the embedded stat's own `size:2` counts the bytes after it. `Rerror.ecode` is a bare Linux errno.
 
 /// The tag for messages outside a request/response pair (`Tversion`).
 pub const NOTAG: u16 = 0xFFFF;
@@ -37,11 +35,6 @@ pub const QID_OFF_PATH: usize = QID_OFF_VERSION + QID_VERSION_LEN;
 /// The `qid.type` bits (9P2000.L `QTDIR` and friends).
 pub const QTFILE: u8 = 0x00;
 pub const QTSYMLINK: u8 = 0x02;
-pub const QTTMP: u8 = 0x04;
-pub const QTAUTH: u8 = 0x08;
-pub const QTMOUNT: u8 = 0x10;
-pub const QTEXCL: u8 = 0x20;
-pub const QTAPPEND: u8 = 0x40;
 pub const QTDIR: u8 = 0x80;
 
 // ---- string: [len:2][bytes] ----
@@ -54,12 +47,8 @@ pub const DIRENT_OFF_QID: usize = 0;
 pub const DIRENT_OFF_OFFSET: usize = DIRENT_OFF_QID + QID_LEN;
 pub const DIRENT_OFF_TYPE: usize = DIRENT_OFF_OFFSET + DIRENT_OFFSET_LEN;
 pub const DIRENT_OFF_NAME: usize = DIRENT_OFF_TYPE + DIRENT_TYPE_LEN;
-/// Everything before the name string.
-pub const DIRENT_FIXED_LEN: usize = DIRENT_OFF_NAME;
 
-// ---- stat, as carried by Rlstat/Twstat ----
-// size:2 type:1 qid:13 mode:4 atime:4 mtime:4 length:8 name:s dev:s uid:s gid:s muid:s
-// The leading size field counts the bytes after it, not the whole stat.
+// ---- stat, as carried by Rlstat/Twstat ---- size:2 type:1 qid:13 mode:4 atime:4 mtime:4 length:8 name:s dev:s uid:s gid:s muid:s The leading size field counts the bytes after it, not the whole stat.
 pub const STAT_SIZE_LEN: usize = 2;
 pub const STAT_TYPE_LEN: usize = 1;
 pub const STAT_MODE_LEN: usize = 4;
@@ -118,14 +107,11 @@ pub const T_CLUNK: u8 = 120;
 pub const R_CLUNK: u8 = 121;
 pub const T_REMOVE: u8 = 122;
 pub const R_REMOVE: u8 = 123;
-// 9P2000.L replaced Twstat with Tsetattr (26/27); the classic numbers are kept so the name
-// table covers them and a peer that still speaks them is recognisable (the server answers
-// both, the client sends Tsetattr).
+// 9P2000.L replaced Twstat with Tsetattr (26/27); the classic numbers are kept so the name table covers them and a peer that still speaks them is recognisable (the server answers both, the client sends Tsetattr).
 pub const T_WSTAT: u8 = 126;
 pub const R_WSTAT: u8 = 127;
 
-/// A protocol-level decode error. Deliberately free of errno values: `Rerror.ecode` mapping
-/// is the caller's business, and a malformed frame is not an errno.
+/// A protocol-level decode error. Deliberately free of errno values: `Rerror.ecode` mapping is the caller's business, and a malformed frame is not an errno.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum P9Error {
     /// The buffer ends before the header or before the declared message size.
@@ -144,8 +130,7 @@ pub enum P9Error {
     TooManyElems,
 }
 
-/// The size-field guard shared by [`Msg::decode`] and the transport framing in
-/// `p9client.rs`/`p9server.rs`.
+/// The size-field guard shared by [`Msg::decode`] and the transport framing in `p9client.rs`/`p9server.rs`.
 pub fn check_msg_size(size: u32) -> Result<(), P9Error> {
     if size < HEADER_LEN as u32 || size > MAX_MSG {
         Err(P9Error::BadSize)
@@ -162,8 +147,7 @@ pub struct Qid {
     pub path: u64,
 }
 
-/// The 9P2000 stat carried by `Rlstat`/`Twstat`. `mode` carries the unix `S_IFMT` bits
-/// (S_IFDIR etc.), not Plan 9's DMDIR — that is the locked ninep.md decision.
+/// The 9P2000 stat carried by `Rlstat`/`Twstat`. `mode` carries the unix `S_IFMT` bits (S_IFDIR etc.), not Plan 9's DMDIR — that is the locked ninep.md decision.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Stat {
     pub ty: u8,
@@ -188,8 +172,7 @@ fn stat_body_len(s: &Stat) -> usize {
     STAT_FIXED_LEN - STAT_SIZE_LEN + strings
 }
 
-/// One 9P2000.L message. `Rread`/`Twrite` store only the data: the wire count is
-/// `data.len()`, so the two can never disagree after a decode.
+/// One 9P2000.L message. `Rread`/`Twrite` store only the data: the wire count is `data.len()`, so the two can never disagree after a decode.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Msg {
     Tversion {
@@ -241,8 +224,7 @@ pub enum Msg {
         qid: Qid,
         iounit: u32,
     },
-    /// Create `name` in the directory `fid` and turn `fid` into the new file, opened with
-    /// `flags`/`mode`. `flags` are the `Tlopen` flags; the `O_CREAT` bit itself is implicit.
+    /// Create `name` in the directory `fid` and turn `fid` into the new file, opened with `flags`/`mode`. `flags` are the `Tlopen` flags; the `O_CREAT` bit itself is implicit.
     Tlcreate {
         tag: u16,
         fid: u32,
@@ -305,8 +287,7 @@ pub enum Msg {
     Rwstat {
         tag: u16,
     },
-    /// 9P2000.L `Tsetattr`: change only the fields whose `valid` bit is set. All fields are
-    /// on the wire regardless; `valid` says which are meaningful.
+    /// 9P2000.L `Tsetattr`: change only the fields whose `valid` bit is set. All fields are on the wire regardless; `valid` says which are meaningful.
     Tsetattr {
         tag: u16,
         fid: u32,
@@ -377,8 +358,7 @@ pub enum Msg {
         offset: u64,
         count: u32,
     },
-    /// The data is a sequence of dirent records (`qid` `offset` `type` `name`); the codec
-    /// stores them as raw bytes, exactly as on the wire.
+    /// The data is a sequence of dirent records (`qid` `offset` `type` `name`); the codec stores them as raw bytes, exactly as on the wire.
     Rreaddir {
         tag: u16,
         data: Vec<u8>,
@@ -526,8 +506,7 @@ impl Msg {
         }
     }
 
-    /// Encode as one wire message, in a single allocation: the body length is computed
-    /// first so the `Vec` never reallocates.
+    /// Encode as one wire message, in a single allocation: the body length is computed first so the `Vec` never reallocates.
     pub fn encode(&self) -> Vec<u8> {
         let body = self.body_len();
         let mut w = Writer::with_capacity(HEADER_LEN + body);
@@ -715,9 +694,7 @@ impl Msg {
         }
     }
 
-    /// Decode one message from the front of `buf`, returning it and the consumed length
-    /// (the wire `size`), so a transport can frame a stream. Extra bytes after the message
-    /// are left for the next call.
+    /// Decode one message from the front of `buf`, returning it and the consumed length (the wire `size`), so a transport can frame a stream. Extra bytes after the message are left for the next call.
     pub fn decode(buf: &[u8]) -> Result<(Msg, usize), P9Error> {
         if buf.len() < HEADER_LEN {
             return Err(P9Error::Truncated);
@@ -971,8 +948,7 @@ pub fn type_name(ty: u8) -> Option<&'static str> {
     })
 }
 
-/// Append-only wire writer over a `Vec` (same shape as `elf.rs::Writer`). Every method is
-/// infallible because the buffer grows.
+/// Append-only wire writer over a `Vec` (same shape as `elf.rs::Writer`). Every method is infallible because the buffer grows.
 pub struct Writer {
     buf: Vec<u8>,
 }
@@ -1007,8 +983,7 @@ impl Writer {
     pub fn bytes(&mut self, v: &[u8]) {
         self.buf.extend_from_slice(v);
     }
-    /// A string: `[len:2][bytes]`. The 16-bit length caps a string at 64 KiB, which the
-    /// message cap already implies; a longer one is a caller bug, not a wire case.
+    /// A string: `[len:2][bytes]`. The 16-bit length caps a string at 64 KiB, which the message cap already implies; a longer one is a caller bug, not a wire case.
     pub fn string(&mut self, v: &[u8]) {
         debug_assert!(v.len() <= u16::MAX as usize, "string too long for len:2");
         self.u16(v.len() as u16);
@@ -1038,8 +1013,7 @@ impl Writer {
     }
 }
 
-/// A cursor over a wire buffer (same shape as `elf.rs::Reader`), bounded by the caller to
-/// one message so a frame can never read into the next one.
+/// A cursor over a wire buffer (same shape as `elf.rs::Reader`), bounded by the caller to one message so a frame can never read into the next one.
 pub struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -1395,8 +1369,7 @@ mod tests {
             stat: stat(),
         };
         let enc = msg.encode();
-        // stat: size = 61 = 34 fixed-after-size + 5 strings (3+3+4+3+4 + 5*2);
-        // msg size = 70 = 7 header + 63 stat (61 + the size field itself).
+        // stat: size = 61 = 34 fixed-after-size + 5 strings (3+3+4+3+4 + 5*2); msg size = 70 = 7 header + 63 stat (61 + the size field itself).
         #[rustfmt::skip]
         let want: &[u8] = &[
             0x46, 0x00, 0x00, 0x00,                                     // size = 70

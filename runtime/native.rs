@@ -1,5 +1,4 @@
-//! Native symbols: guest-callable functions cold implements itself. The guest reaches one through a
-//! stub that tail-calls a Rust shim: no trap, just the lock.
+//! Native symbols: guest-callable functions cold implements itself. The guest reaches one through a stub that tail-calls a Rust shim: no trap, just the lock.
 
 use super::*;
 
@@ -27,16 +26,14 @@ macro_rules! native {
     }};
 }
 
-/// The symbols cold answers for, in stub order. `relocate` prefers these over another image's
-/// definition, but only across images.
+/// The symbols cold answers for, in stub order. `relocate` prefers these over another image's definition, but only across images.
 pub(crate) const NATIVE_SYMBOLS: &[Native] = &[
     native!("pthread_self" => native_pthread_self),
     native!("getpid" => native_getpid),
     native!("gettid" => native_gettid),
 ];
 
-/// glibc's `RSEQ_SIG` on aarch64: `0xd428bc00` is `brk #0x45E0`. It must stay outside every range
-/// cold claims, or a sequence abort reads as a TLS load.
+/// glibc's `RSEQ_SIG` on aarch64: `0xd428bc00` is `brk #0x45E0`. It must stay outside every range cold claims, or a sequence abort reads as a TLS load.
 pub(crate) const RSEQ_SIG_BRK_IMM: u16 = 0x45E0;
 
 /// The bytes one stub occupies: `brk`, `ldr` from the literal pool, `br`, and the literal.
@@ -57,9 +54,7 @@ const _: () = assert!(aarch64::BRK_TPIDR < aarch64::BRK_TPIDR_SET);
 const _: () = assert!(aarch64::BRK_TPIDR_SET as u32 + 31 <= u16::MAX as u32);
 const _: () = assert!(aarch64::BRK_TPIDR_SET as u32 + 31 < RSEQ_SIG_BRK_IMM as u32);
 
-/// This thread's thread pointer. The main thread stores `None`, meaning "the process's": its
-/// `Thread` cannot read the runtime. The hot `mrs tpidr_el0` trap uses [`current_tp`] instead,
-/// which reads the mirrored slot without the lock.
+/// This thread's thread pointer. The main thread stores `None`, meaning "the process's": its `Thread` cannot read the runtime. The hot `mrs tpidr_el0` trap uses [`current_tp`] instead, which reads the mirrored slot without the lock.
 pub(crate) fn thread_tp(rt: &Process, thread: &Thread) -> u64 {
     thread.tp.unwrap_or(rt.tp)
 }
@@ -104,8 +99,7 @@ pub(crate) fn native_stub_addr(base: u64, name: &str) -> Option<u64> {
     Some(base + (i * STUB_SIZE) as u64)
 }
 
-/// Allocate the page of native-symbol stubs and return its base. One page holds every stub, sealed
-/// RX: they are code and never change.
+/// Allocate the page of native-symbol stubs and return its base. One page holds every stub, sealed RX: they are code and never change.
 pub(crate) fn install_native_stubs(mem: &mut dyn Mem) -> Result<u64, String> {
     let mut code = Vec::with_capacity(NATIVE_SYMBOLS.len() * STUB_SIZE);
     for n in NATIVE_SYMBOLS {
