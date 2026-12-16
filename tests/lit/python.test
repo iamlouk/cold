@@ -1,10 +1,13 @@
 ; Alpine python3 (dynamic musl, needs libpython3.12.so.1.0) under HVF.
 ;
-; The r12 blocker is fixed: musl's whole-file exec mmap of libpython plus the
-; per-segment MAP_FIXED re-map no longer EFAULTs under hvf, so the guest starts —
-; the loader's "Bad address" / "Error loading shared library" lines must not
-; appear. Python currently still dies in libpython's own early init (SIGSEGV,
-; deterministic), so the pin is the exit code at the frontier, not `hello` yet.
+; Milestone pinned: full `Py_Initialize` plus running `-c` code. Two hvf bugs
+; used to kill this deterministically — (1) an anonymous MAP_FIXED over the `.bss`
+; tail page that shares a host page with the file mapping was a silent no-op, so
+; the tail kept file bytes past `p_filesz` (section headers!) instead of zeros,
+; and libpython's early init indexed a table with that garbage; (2) cold wrote
+; glibc's 152-byte userspace `struct sigaction` to `oldact`, smashing 120 bytes of
+; musl's 32-byte kernel-ABI buffer on its stack, so the next lock word read as NULL.
+; The loader's "Bad address" / "Error loading shared library" lines must not appear.
 ;
 ; REQUIRES: macos-aarch64
 ; REQUIRES: sysroot-alpine
@@ -12,11 +15,12 @@
 ; RUN: mkdir -p %t.d
 ; RUN: cp %cold %t.d/cold-hvf
 ; RUN: codesign -s - -f --entitlements %S/../hv.entitlements %t.d/cold-hvf
-; RUN: sh -c '"$@" || true' -- %t.d/cold-hvf run --backend hvf --sysroot %examples/sysroot-alpine --fs-mode chroot --fs-root %examples/sysroot-alpine --clear-env --verbose 1 %examples/sysroot-alpine/usr/bin/python3 -c 'print("hello")' 2>&1 | %FileCheck %s --check-prefix=HVF
+; RUN: %t.d/cold-hvf run --backend hvf --sysroot %examples/sysroot-alpine --fs-mode chroot --fs-root %examples/sysroot-alpine --clear-env --verbose 1 %examples/sysroot-alpine/usr/bin/python3 -c 'print("hello")' 2>&1 | %FileCheck %s --check-prefix=HVF
 
-
-; The library mapped and the guest ran: no load failure, and it dies in
-; libpython init rather than in the loader.
+; The library mapped, the guest ran to completion, and `-c` code executed:
+; the RUN line itself pins exit 0 (lit fails on a nonzero exit), and the output
+; pins the deterministic print.
 ; HVF-NOT: Bad address
 ; HVF-NOT: Error loading shared library
-; HVF: guest exit code: 139
+; HVF: {{^}}hello{{$}}
+; HVF: guest exit code: 0

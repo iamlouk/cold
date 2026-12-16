@@ -371,6 +371,20 @@ fn sigaction_reads_the_kernel_layout_and_writes_it_back() {
     assert_eq!(mem.read_u64(oldact + FLAGS).unwrap(), LINUX_SA_SIGINFO);
     assert_eq!(mem.read_u64(oldact + RESTORER).unwrap(), 0x1234);
     assert_eq!(mem.read_u64(oldact + MASK).unwrap(), 1 << 10);
+
+    // The syscall ABI is the *kernel* struct — 24 bytes of fields plus the
+    // `setsize`-byte mask, 32 here — not glibc's 152-byte userspace struct a
+    // libc converts from. A musl guest hands a 32-byte stack buffer as
+    // `oldact`; writing 152 bytes smashed the caller's frame (observed as a
+    // NULL lock word read right after `sigaction`). Pin that the bytes past
+    // the kernel struct are left untouched.
+    mem.copy_to(oldact, &[0xAAu8; SIGACTION_SIZE]).unwrap();
+    assert!(matches!(
+        rt.sigaction(12, 0, oldact, 8, &mut mem),
+        SysResult::Value(0)
+    ));
+    let tail = mem.bytes(oldact + 32, SIGACTION_SIZE - 32).unwrap();
+    assert!(tail.iter().all(|&b| b == 0xAA));
 }
 
 /// A blocking syscall hands back a description instead of performing it.

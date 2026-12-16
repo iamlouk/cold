@@ -142,6 +142,13 @@ impl HvfMem {
         }
         let host = vm_allocate(len as usize)
             .map_err(|e| format!("hv_vm_allocate({len:#x}) failed: {e}"))?;
+        // Linux hands out zeroed pages for anonymous mappings and `.bss` tails, and the
+        // native backend gets that from the kernel's `mmap` for free — but
+        // `hv_vm_allocate` does not guarantee zeroed memory (its pages can be recycled
+        // host memory holding e.g. a freed phdr table), so zero explicitly. A guest
+        // reading an unzeroed `.bss` word gets a wild pointer, not a crash it can survive.
+        // SAFETY: `host` is the `len`-byte allocation `vm_allocate` just returned.
+        unsafe { std::slice::from_raw_parts_mut(host, len as usize) }.fill(0);
         self.regions.push(Region {
             ipa,
             host,
@@ -570,7 +577,31 @@ impl MemMap for HvfMem {
                     let shared = !whole
                         && (self.any_mapped(p, p.max(addr))
                             || self.any_mapped(covered_end, p + page));
-                    if !shared {
+                    if shared {
+                        // The page stays as the old mapping's, but the part this request
+                        // covers belongs to the NEW mapping now: an anonymous mapping's
+                        // pages are zeroed (Linux semantics), so the covered sub-range must
+                        // not keep the old content — e.g. musl's anonymous `MAP_FIXED` over
+                        // a `.bss` tail page that a file re-map filled with file bytes past
+                        // `p_filesz`. File-backed requests refill the range themselves.
+                        if flags & crate::mem::MAP_ANONYMOUS != 0 {
+                            if let Some(ri) = self.region_at(p, page) {
+                                let r = &self.regions[ri];
+                                // Offsets are into the region's allocation, not the page.
+                                let start = p.max(addr) - r.ipa;
+                                let end = covered_end - r.ipa;
+                                // SAFETY: the region owns the allocation and the range
+                                // is inside the page it covers.
+                                unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        r.host.add(start as usize),
+                                        (end - start) as usize,
+                                    )
+                                }
+                                .fill(0);
+                            }
+                        }
+                    } else {
                         if self.region_at(p, page).is_some() {
                             // The page is already published in a region: keep its host
                             // pages and only change the protection. Punching and
@@ -957,5 +988,28 @@ mod tests {
         assert!(buf[0x4000..0x8000].iter().all(|&b| b == 0));
         assert!(buf[..0x4000].iter().all(|&b| b == 0xAA));
         assert!(buf[0x8000..].iter().all(|&b| b == 0xAA));
+    }
+
+    #[test]
+    fn map_fixed_anonymous_over_shared_page_zeroes_only_the_covered_part() {
+        let (host, mut m) = region_with_buffer(0x100000, 0x10000);
+        m.register_guest_range(0x100000, 0x110000);
+        // musl's `.bss` tail: an anonymous MAP_FIXED over the last 4 KiB of a host
+        // page that still belongs to the file mapping. The covered sub-range must
+        // become zeros (Linux hands out zeroed anonymous pages); the rest of the
+        // shared host page keeps the old mapping's contents and protection.
+        let addr = 0x100000 + 0x4000;
+        m.map_guest(
+            addr,
+            0x1000,
+            PROT_READ | PROT_WRITE,
+            MAP_FIXED | crate::mem::MAP_ANONYMOUS,
+        )
+        .expect("map_guest");
+        // SAFETY: the buffer is the region's own allocation and outlives the test.
+        let buf = unsafe { std::slice::from_raw_parts(host, 0x10000) };
+        assert!(buf[0x4000..0x5000].iter().all(|&b| b == 0));
+        assert!(buf[..0x4000].iter().all(|&b| b == 0xAA));
+        assert!(buf[0x5000..].iter().all(|&b| b == 0xAA));
     }
 }

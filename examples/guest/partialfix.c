@@ -1,11 +1,13 @@
 // MAP_FIXED over part of a host page: the request names only some of the 4 KiB
-// guest pages inside one 16 KiB host page, so the loader must leave that host
-// page alone — remapping it would take away the parts the request does not name
-// (the same rule as the native backend's `map_fixed`, where a partially covered
-// host page is skipped only when the uncovered remainder is mapped).
+// guest pages inside one 16 KiB host page. The part it does NOT name must keep
+// the old mapping — remapping the whole host page would zero the neighbour.
+// The part it DOES name belongs to the new anonymous mapping now, so on Linux
+// (4 KiB guest granularity) it is zeroed — under hvf the loader zeroes exactly
+// that sub-range of the shared host page (this is what musl's `.bss`-tail
+// anonymous re-map relies on).
 //
-// The old contents surviving is the assertion: a loader that remapped the whole
-// host page would have zeroed the neighbouring word.
+// The sentinel surviving in the uncovered guest page is the assertion: a
+// loader that remapped the whole host page would have zeroed it.
 #include "guest.h"
 
 static const u64 SENTINEL = 0x1122334455667788;
@@ -17,7 +19,8 @@ int guest_main(u64 *stack) {
     if (failed((i64)p)) {
         fail("mmap\n", 1);
     }
-    volatile u64 *word = (volatile u64 *)(p + 0x1000);
+    // Sentinel in the guest page the request does not name.
+    volatile u64 *word = (volatile u64 *)(p + 0x0);
     *word = SENTINEL;
     // MAP_FIXED one guest page in: partially covers the host page at p.
     char *q = (char *)sys6(SYS_MMAP, (u64)(p + 0x1000), 0x1000, PROT_READ | PROT_WRITE,
