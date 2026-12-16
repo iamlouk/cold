@@ -80,10 +80,10 @@ pub(crate) fn install_dlfcn_hook(
     };
     let stub_size = (aarch64::LOADER_STUB_WORDS * 4) as u64;
     let table_at = DlCall::ALL.len() as u64 * stub_size;
-    let page = sys::host_page_size() as u64;
+    let page = mem.backing_page_size();
     if table_at + DlCall::ALL.len() as u64 * 8 > page {
         return Err(format!(
-            "the dlfcn hook does not fit in one host page ({page:#x})"
+            "the dlfcn hook does not fit in one backing page ({page:#x})"
         ));
     }
     let base = mem.alloc_code(page as usize)?;

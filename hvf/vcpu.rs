@@ -36,13 +36,13 @@ pub struct Vectors {
 /// vCPUs taking exceptions concurrently would clobber each other's stashed ELR/SPSR on a shared
 /// stack, and the host would resume the wrong pc with the wrong registers.
 pub fn alloc_scratch_page(mem: &mut HvfMem) -> Result<u64, String> {
-    let page = mem.page_size();
+    let page = mem.backing_page_size();
     mem.alloc(page as usize)
 }
 
 /// Mark one host page EL1-only (`AP=0b00`) in the stage-1 map: HVF faults EL1 accesses from EL0-writable (`AP=0b01`) pages too (measured). Vector page + per-vCPU scratch; runs under the mem lock (child vCPUs allocate theirs later).
 pub fn mark_page_el1(mem: &mut HvfMem, ttbr0: u64, addr: u64) -> Result<(), String> {
-    let page = mem.page_size();
+    let page = mem.backing_page_size();
     let base = addr & !(page - 1);
     for off in (0..page).step_by(4096) {
         mark_4k_el1(mem, ttbr0, base + off)?;
@@ -52,7 +52,7 @@ pub fn mark_page_el1(mem: &mut HvfMem, ttbr0: u64, addr: u64) -> Result<(), Stri
 
 /// Mark a single 4 KiB page EL1-only in the stage-1 map rooted at `ttbr0`.
 fn mark_4k_el1(mem: &mut HvfMem, ttbr0: u64, addr: u64) -> Result<(), String> {
-    let page = mem.page_size();
+    let page = mem.backing_page_size();
     let page_base = addr & !0xfff;
     let mut table = ttbr0;
     let mut shift = 39u64;
@@ -92,7 +92,7 @@ fn mark_4k_el1(mem: &mut HvfMem, ttbr0: u64, addr: u64) -> Result<(), String> {
 /// as an `HVC64` exit. `HCR_EL2` is not writable, so routing `svc` straight to EL2 is not an
 /// option.
 pub fn install_vector_page(mem: &mut HvfMem) -> Result<Vectors, String> {
-    let page = mem.page_size();
+    let page = mem.backing_page_size();
     let at = mem.alloc_code(page as usize)?;
     let mut insns: Vec<u8> = std::iter::repeat_n(0u32.to_le_bytes(), page as usize / 4)
         .flatten()
@@ -136,7 +136,7 @@ const EL1_PAGE_ATTRS: u64 = (1 << 10) | 0b11;
 
 /// Stage-1 identity map → `TTBR0_EL1` root. MMU-off memory is Device-nGnRnE (faults the unaligned loads real guests do), so a stage-1 map is needed even though stage 2 enforces the real permissions. Flat 1 GiB `AP=0b01` blocks except `el1_pages`, which descend to 4 KiB `AP=0b00` (HVF won't fetch EL1 code from an EL0-writable page, measured).
 pub fn install_identity_map(mem: &mut HvfMem, el1_pages: &[u64]) -> Result<u64, String> {
-    let page = mem.page_size();
+    let page = mem.backing_page_size();
     assert!(page >= 4096, "a host page must hold a 4 KiB table");
     let at = mem.alloc(page as usize)?;
     let (l0, l1) = (at, at + 4096);

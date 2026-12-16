@@ -1,8 +1,9 @@
 //! Guest address space under HVF: host pages published at guest IPAs. `host == ipa` is unavailable (XNU refuses `MAP_FIXED` there), so accesses translate through the region table; pages are allocated once and only published, letting `fork` rebuild the VM without copying.
 
 use super::api::*;
-use crate::elf::PAGE_SIZE;
-use crate::mem::{Mem, MemAccess, MemMap, Pinned, MAP_FIXED, PROT_EXEC, PROT_READ, PROT_WRITE};
+use crate::mem::{
+    backing_page_cover, Mem, MemAccess, MemMap, Pinned, MAP_FIXED, PROT_EXEC, PROT_READ, PROT_WRITE,
+};
 use crate::runtime::LINUX_ENOMEM;
 use crate::sys;
 use std::sync::RwLock;
@@ -31,9 +32,10 @@ struct Region {
 pub struct HvfMem {
     regions: Vec<Region>,
     next_ipa: u64,
-    /// Guest-granular (4 KiB, unrounded) record of what the guest has mapped, like the native
-    /// backend's mapping registry. A MAP_FIXED request over a partially covered host page must
-    /// consult this, not the host-page regions: a hole inside a host page counts as unmapped.
+    /// Guest-granular ([`MemMap::guest_page_size`], 4 KiB, unrounded) record of what the guest
+    /// has mapped, like the native backend's mapping registry. A MAP_FIXED request over a
+    /// partially covered backing page must consult this, not the backing-page regions: a hole
+    /// inside a backing page counts as unmapped.
     maps: Vec<(u64, u64)>,
     /// Whether a VM exists, so a new region has to be mapped as it is created.
     live: bool,
@@ -91,11 +93,6 @@ impl HvfMem {
         self.maps = kept;
     }
 
-    /// The host page size, which is also the granularity `hv_vm_map` accepts.
-    fn page(&self) -> u64 {
-        sys::host_page_size() as u64
-    }
-
     /// Advance the bump pointer by `len` host pages and return the old `next_ipa`,
     /// refusing a wrap or a range past the stage-1 identity map.
     fn bump(&mut self, len: u64) -> Result<u64, String> {
@@ -114,7 +111,7 @@ impl HvfMem {
 
     /// Allocate `len` host pages and record them at `ipa`. Does not publish.
     fn carve(&mut self, ipa: u64, len: u64, prot: u64) -> Result<(), String> {
-        if !len.is_multiple_of(self.page()) {
+        if !len.is_multiple_of(self.backing_page_size()) {
             return Err(format!("a region must be whole host pages ({len:#x})"));
         }
         let Some(end) = ipa.checked_add(len) else {
@@ -476,13 +473,13 @@ impl MemAccess for HvfMem {
 }
 
 impl MemMap for HvfMem {
-    fn page_size(&self) -> u64 {
-        self.page()
+    fn backing_page_size(&self) -> u64 {
+        sys::host_page_size() as u64
     }
 
     fn alloc(&mut self, len: usize) -> Result<u64, String> {
         let raw_len = len as u64;
-        let len = round_up(raw_len, self.page());
+        let len = round_up(raw_len, self.backing_page_size());
         let ipa = self.bump(len)?;
         self.carve(ipa, len, PROT_READ | PROT_WRITE)?;
         // Recorded at guest granularity, like the native registry, and only once the
@@ -509,10 +506,10 @@ impl MemMap for HvfMem {
         let Some(end) = addr.checked_add(len as u64) else {
             return Err(format!("reserve({addr:#x}, {len:#x}) wraps"));
         };
-        if !addr.is_multiple_of(self.page()) {
+        if !addr.is_multiple_of(self.backing_page_size()) {
             return Err(format!("reserve({addr:#x}) is not page-aligned"));
         }
-        let len = round_up(len as u64, self.page());
+        let len = round_up(len as u64, self.backing_page_size());
         self.carve(addr, len, PROT_READ | PROT_WRITE)?;
         self.register_guest_range(addr, end);
         Ok(addr)
@@ -532,34 +529,33 @@ impl MemMap for HvfMem {
             return Err(format!("mmap({addr:#x}, {len:#x}) wraps"));
         };
         let raw_len = len as u64;
-        let len = round_up(len as u64, self.page());
+        let len = round_up(raw_len, self.backing_page_size());
         let ipa = if flags & MAP_FIXED != 0 {
-            // Linux aligns MAP_FIXED at the guest's 4 KiB page, not the host's 16 KiB
-            // one: the loop below remaps per host page and skips partial ones.
-            if !addr.is_multiple_of(PAGE_SIZE) {
+            // Linux aligns MAP_FIXED at the guest's 4 KiB page, not the backing page's:
+            // the loop below remaps per backing page and skips partial ones.
+            if !addr.is_multiple_of(self.guest_page_size()) {
                 return Err(format!("MAP_FIXED at {addr:#x} is not page-aligned"));
             }
-            let (first, last) = self.page_range(addr, len);
-            let page = self.page();
+            let (first, last) = self.backing_page_range(addr, raw_len);
+            let page = self.backing_page_size();
             let mut p = first;
             while p < last {
-                let covered_end = (p + page).min(req_end);
-                if covered_end > p.max(addr) {
-                    // Like the native `map_fixed`: remapping a partially covered host page
-                    // would take away the parts the request does not name, so skip it only
-                    // when those parts belong to an existing mapping.
-                    let whole = p >= addr && p + page <= req_end;
-                    let shared = !whole
-                        && (self.any_mapped(p, p.max(addr))
-                            || self.any_mapped(covered_end, p + page));
+                let (covered, shared) =
+                    backing_page_cover(p, page, addr, req_end, |a, b| self.any_mapped(a, b));
+                if covered.0 < covered.1 {
                     if shared {
-                        // The covered sub-range belongs to the NEW mapping now: anonymous pages are zeroed (Linux semantics), so it must not keep old content — e.g. musl's anon `MAP_FIXED` over a file-filled `.bss`-tail page past `p_filesz`.
+                        // Like the native `map_fixed`: remapping a partially covered backing
+                        // page would take away the parts the request does not name, so it is
+                        // left alone — except that the covered sub-range belongs to the NEW
+                        // mapping now: anonymous pages are zeroed (Linux semantics), so it
+                        // must not keep old content — e.g. musl's anon `MAP_FIXED` over a
+                        // file-filled `.bss`-tail page past `p_filesz`.
                         if flags & crate::mem::MAP_ANONYMOUS != 0 {
                             if let Some(ri) = self.region_at(p, page) {
                                 let r = &self.regions[ri];
                                 // Offsets are into the region's allocation, not the page.
-                                let start = p.max(addr) - r.ipa;
-                                let end = covered_end - r.ipa;
+                                let start = covered.0 - r.ipa;
+                                let end = covered.1 - r.ipa;
                                 // SAFETY: the region owns the allocation and the range
                                 // is inside the page it covers.
                                 unsafe {
@@ -590,7 +586,7 @@ impl MemMap for HvfMem {
                             self.punch(p, p + page);
                             self.carve(p, page, prot)?;
                         }
-                        self.register_guest_range(p.max(addr), covered_end);
+                        self.register_guest_range(covered.0, covered.1);
                     }
                 }
                 p += page;
@@ -614,17 +610,14 @@ impl MemMap for HvfMem {
         };
         self.unregister_guest_range(addr, end);
         crate::mem::unregister_code(addr, end);
-        // Only host pages the request fully covers are taken back, as on the native
+        // Only backing pages the request fully covers are taken back, as on the native
         // backend: a partially covered one may hold a neighbouring guest mapping, and
-        // punching the whole host page would destroy it (and make `locate` deny it).
-        let page = self.page();
-        let (start, stop) = self.page_range(addr, len as u64);
+        // punching the whole backing page would destroy it (and make `locate` deny it).
+        let page = self.backing_page_size();
+        let (start, stop) = self.backing_page_range(addr, len as u64);
         let mut p = start;
         while p < stop {
-            let whole = p >= addr && p + page <= end;
-            let shared = !whole
-                && (self.any_mapped(p, addr.max(p))
-                    || self.any_mapped(end.min(p + page), p + page));
+            let (_, shared) = backing_page_cover(p, page, addr, end, |a, b| self.any_mapped(a, b));
             if !shared {
                 if self.live {
                     // Like the native `munmap` of a hole: not an error, so the host
@@ -653,7 +646,7 @@ impl MemMap for HvfMem {
         // The host mmap picks the address; the guest's `addr` only matters when it is
         // MAP_FIXED, and then the IPA is the requested one.
         let raw_len = len as u64;
-        let len = round_up(raw_len, self.page());
+        let len = round_up(raw_len, self.backing_page_size());
         let mut host_prot_bits = 0;
         if prot & PROT_READ != 0 {
             host_prot_bits |= sys::PROT_READ;
@@ -667,7 +660,7 @@ impl MemMap for HvfMem {
         let host = sys::mmap_file_at(0, len as usize, host_prot_bits, sys::MAP_SHARED, fd, off)
             .map_err(|e| format!("file mmap({len:#x}, fd {fd}, off {off:#x}) failed: errno {e}"))?;
         let ipa = if flags & MAP_FIXED != 0 || addr != 0 {
-            if !addr.is_multiple_of(self.page()) {
+            if !addr.is_multiple_of(self.backing_page_size()) {
                 let _ = sys::munmap_range(host, len as usize);
                 return Err(format!(
                     "MAP_FIXED file mmap at {addr:#x} is not host-page-aligned"
@@ -695,20 +688,18 @@ impl MemMap for HvfMem {
         let Some(req_end) = addr.checked_add(len as u64) else {
             return Err(format!("mprotect({addr:#x}, {len:#x}) wraps"));
         };
-        // Host page by host page, with the same rule as the native backend and `map_guest`:
-        // a partially covered page is left alone when the uncovered part belongs to a mapping
-        // and the request would strip all write/exec from the page (granting is always safe).
-        let (start, end) = self.page_range(addr, len as u64);
-        let page = self.page();
+        // Backing page by backing page, with the same rule as the native backend and
+        // `map_guest`: a partially covered page is left alone when the uncovered part
+        // belongs to a mapping and the request would strip all write/exec from the page
+        // (granting is always safe).
+        let (start, end) = self.backing_page_range(addr, len as u64);
+        let page = self.backing_page_size();
         let deperms = prot & (PROT_WRITE | PROT_EXEC) == 0;
         let mut p = start;
         while p < end {
-            let whole = p >= addr && p + page <= req_end;
-            if !whole
-                && deperms
-                && (self.any_mapped(p, addr.max(p))
-                    || self.any_mapped(req_end.min(p + page), p + page))
-            {
+            let (_, shared) =
+                backing_page_cover(p, page, addr, req_end, |a, b| self.any_mapped(a, b));
+            if shared && deperms {
                 p += page;
                 continue;
             }
@@ -785,8 +776,8 @@ impl MemAccess for HvfMemGuard<'_> {
 }
 
 impl MemMap for HvfMemGuard<'_> {
-    fn page_size(&self) -> u64 {
-        (**self).page_size()
+    fn backing_page_size(&self) -> u64 {
+        (**self).backing_page_size()
     }
     fn alloc(&mut self, len: usize) -> Result<u64, String> {
         (**self).alloc(len)
@@ -936,7 +927,7 @@ mod tests {
         // A 4 KiB-aligned interior re-map, like musl's data-segment re-map: the
         // pages it fully covers must keep the region's host pages (only the prot
         // changes and the pages are zeroed), not become one-page allocations.
-        let page = m.page();
+        let page = m.backing_page_size();
         let addr = 0x100000 + page / 4; // 4 KiB-aligned, interior to a host page
         let len = (page * 2) as usize;
         let got = m

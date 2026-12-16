@@ -2298,7 +2298,7 @@ pub(crate) fn run_guest_hvf(
     let ttbr0 = crate::hvf::install_identity_map(mem, &[vectors.vbar])?;
     let scratch = crate::hvf::alloc_scratch_page(mem)?;
     crate::hvf::mark_page_el1(mem, ttbr0, scratch)?;
-    let scratch_top = scratch + mem.page_size();
+    let scratch_top = scratch + mem.backing_page_size();
     let start = crate::hvf::HvfStart {
         entry: stub,
         sp: stack_top,
@@ -2768,10 +2768,10 @@ pub(crate) fn insn_bytes(words: &[u32]) -> Vec<u8> {
 /// non-contiguous RX seal per JIT mapping, which is why each stub gets its own page rather than
 /// sharing the image's.
 pub(crate) fn emit_code(mem: &mut dyn Mem, code: &[u8]) -> Result<u64, String> {
-    let page = sys::host_page_size();
+    let page = mem.backing_page_size() as usize;
     if code.len() > page {
         return Err(format!(
-            "stub is {} bytes, more than one host page ({page})",
+            "stub is {} bytes, more than one backing page ({page})",
             code.len()
         ));
     }

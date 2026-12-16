@@ -76,9 +76,18 @@ pub trait MemAccess {
 
 /// Placing/protecting guest memory, split from [`MemAccess`] (contents): nothing may assume a page size or an enforced protection.
 pub trait MemMap {
-    /// The granularity this address space maps and protects in. Not the guest's 4 KiB: the native
-    /// host is 16 KiB, and `mprotect` refuses anything else.
-    fn page_size(&self) -> u64;
+    /// The granularity the *guest* sees: mapping, unmapping and protecting are managed at
+    /// 4 KiB ([`elf::PAGE_SIZE`]) under every backend, HVF included. All guest-visible logic —
+    /// validation, mapping registries, [`Mem::page_range`] — uses this.
+    fn guest_page_size(&self) -> u64 {
+        PAGE_SIZE
+    }
+
+    /// The granularity the *backing* maps in: the host's own page (16 KiB on Apple Silicon)
+    /// where guest pages are host pages, the guest's 4 KiB for the flat interpreter memory.
+    /// Only the physical ops (host `mmap`/`mprotect`/`munmap`, `hv_vm_map`/`hv_vm_allocate`)
+    /// round to this — see [`Mem::backing_page_range`].
+    fn backing_page_size(&self) -> u64;
     /// Reserve `len` zeroed bytes and return their address.
     fn alloc(&mut self, len: usize) -> Result<u64, String>;
     /// Like [`MemMap::alloc`], but the result will be sealed executable later.
@@ -120,12 +129,18 @@ pub trait MemMap {
 
 /// One address space the loader can place things in.
 pub trait Mem: MemAccess + MemMap {
-    /// Round `addr..addr+len` out to whole [`MemMap::page_size`] pages: the range a protection or
-    /// an unmap actually touches. Saturating, because `len` can come from the guest.
+    /// Round `addr..addr+len` out to whole guest pages ([`MemMap::guest_page_size`], 4 KiB
+    /// everywhere): the range guest-visible operations — validation, mapping registries —
+    /// treat as touched. Saturating, because `len` can come from the guest.
     fn page_range(&self, addr: u64, len: u64) -> (u64, u64) {
-        let page = self.page_size();
-        let end = checked_align_up(addr.saturating_add(len), page).unwrap_or(!(page - 1));
-        (addr & !(page - 1), end)
+        round_to_pages(addr, len, self.guest_page_size())
+    }
+
+    /// Round `addr..addr+len` out to whole *backing* pages ([`MemMap::backing_page_size`]):
+    /// the range a physical op (host `mmap`/`mprotect`/`munmap`, `hv_vm_map`) actually touches.
+    /// Saturating, because `len` can come from the guest.
+    fn backing_page_range(&self, addr: u64, len: u64) -> (u64, u64) {
+        round_to_pages(addr, len, self.backing_page_size())
     }
 
     /// The guest's `madvise`: act on `addr..addr+len` in *this* address space. The default
@@ -153,6 +168,32 @@ pub trait Mem: MemAccess + MemMap {
     fn pin_mut(&self, addr: u64, len: usize) -> Option<Pinned> {
         self.pin(addr, len)
     }
+}
+
+/// Round `addr..addr+len` out to whole `page` pages. Saturating, because `len` can come from
+/// the guest: a range that runs off the end rounds to the last page instead of wrapping.
+fn round_to_pages(addr: u64, len: u64, page: u64) -> (u64, u64) {
+    let end = checked_align_up(addr.saturating_add(len), page).unwrap_or(!(page - 1));
+    (addr & !(page - 1), end)
+}
+
+/// How a guest request `addr..req_end` meets one backing page `p..p+page`: the sub-range of the
+/// page the request covers (possibly empty), and whether the uncovered remainder belongs to an
+/// existing mapping, per `mapped(a, b)`. When the remainder is shared, a physical op must leave
+/// the whole page alone — zeroing, de-permissioning or unmapping it would take away bytes the
+/// request does not name. This is the one place the partial-backing-page rule lives; every
+/// backend's physical op calls it.
+pub(crate) fn backing_page_cover(
+    p: u64,
+    page: u64,
+    addr: u64,
+    req_end: u64,
+    mapped: impl Fn(u64, u64) -> bool,
+) -> ((u64, u64), bool) {
+    let covered = (p.max(addr), (p + page).min(req_end));
+    let whole = p >= addr && p + page <= req_end;
+    let shared = !whole && (mapped(p, covered.0) || mapped(covered.1, p + page));
+    (covered, shared)
 }
 
 /// A guest range pinned as a host slice: the guard keeps the pages mapped (and unreused) for
@@ -334,35 +375,22 @@ fn map_fixed(addr: u64, len: u64, prot: u64, host_flags: i32, page: u64) -> Resu
     let end = addr
         .checked_add(len)
         .ok_or_else(|| format!("mmap({addr:#x}, {len:#x}) wraps"))?;
-    let (first, last) = HostMem.page_range(addr, len);
-    let mut skipped = false;
+    let (first, last) = HostMem.backing_page_range(addr, len);
     let mut p = first;
     while p < last {
-        let covered = p.max(addr)..(p + page).min(end);
-        if covered.start >= covered.end {
-            // The request does not reach this host page at all.
-            p += page;
-            continue;
+        let (covered, shared) = backing_page_cover(p, page, addr, end, any_mapped);
+        // Remapping a shared page would take away the parts the request does not name.
+        if covered.0 < covered.1 && !shared {
+            sys::mmap_at(
+                p,
+                page as usize,
+                host_prot(prot),
+                host_flags | sys::MAP_FIXED,
+            )
+            .map_err(|e| format!("mmap({p:#x}, {page:#x}, prot {prot:#x}) failed: errno {e}"))?;
+            register_mapping(covered.0, covered.1 - covered.0)?;
         }
-        // Remapping this page would take away the parts the request does not name.
-        let whole = p >= addr && p + page <= end;
-        if !whole && (any_mapped(p, covered.start) || any_mapped(covered.end, p + page)) {
-            skipped = true;
-            p += page;
-            continue;
-        }
-        sys::mmap_at(
-            p,
-            page as usize,
-            host_prot(prot),
-            host_flags | sys::MAP_FIXED,
-        )
-        .map_err(|e| format!("mmap({p:#x}, {page:#x}, prot {prot:#x}) failed: errno {e}"))?;
-        register_mapping(covered.start, covered.end - covered.start)?;
         p += page;
-    }
-    if skipped {
-        warn_partial_page("mmap(MAP_FIXED)", addr, len);
     }
     Ok(addr)
 }
@@ -415,7 +443,7 @@ fn host_prot(prot: u64) -> i32 {
 }
 
 impl MemMap for HostMem {
-    fn page_size(&self) -> u64 {
+    fn backing_page_size(&self) -> u64 {
         sys::host_page_size() as u64
     }
 
@@ -459,7 +487,7 @@ impl MemMap for HostMem {
             host_flags |= sys::MAP_NORESERVE;
         }
         if flags & MAP_FIXED != 0 {
-            return map_fixed(addr, len as u64, prot, host_flags, self.page_size());
+            return map_fixed(addr, len as u64, prot, host_flags, self.backing_page_size());
         }
         let base = sys::mmap_at(addr, len, host_prot(prot), host_flags).map_err(|e| {
             format!("mmap({addr:#x}, {len:#x}, prot {prot:#x}, flags {flags:#x}) failed: errno {e}")
@@ -497,14 +525,12 @@ impl MemMap for HostMem {
         let Some(req_end) = addr.checked_add(len as u64) else {
             return Err(format!("munmap({addr:#x}, {len:#x}) wraps"));
         };
-        // Only fully covered host pages are unmapped: a partial one may hold a neighbour (`map_fixed` creates those at 4 KiB); the guest's range is unregistered either way, so `contains` answers as Linux does.
-        let (start, end) = self.page_range(addr, len as u64);
-        let page = self.page_size();
+        // Only fully covered backing pages are unmapped: a partial one may hold a neighbour (`map_fixed` creates those at 4 KiB); the guest's range is unregistered either way, so `contains` answers as Linux does.
+        let (start, end) = self.backing_page_range(addr, len as u64);
+        let page = self.backing_page_size();
         let mut p = start;
         while p < end {
-            let whole = p >= addr && p + page <= req_end;
-            let shared = !whole
-                && (any_mapped(p, addr.max(p)) || any_mapped(req_end.min(p + page), p + page));
+            let (_, shared) = backing_page_cover(p, page, addr, req_end, any_mapped);
             if !shared {
                 // `munmap` of a hole is a no-op on Linux, so a host failure is not an error.
                 let _ = sys::munmap_range(p, page as usize);
@@ -522,18 +548,13 @@ impl MemMap for HostMem {
             return Err(format!("mprotect({addr:#x}, {len:#x}) wraps"));
         };
         // Darwin's `mprotect` is whole-host-page only: a partially covered page is left alone when it would strip all W/X from a shared mapping (granting may always widen).
-        let (start, end) = self.page_range(addr, len as u64);
-        let page = self.page_size();
+        let (start, end) = self.backing_page_range(addr, len as u64);
+        let page = self.backing_page_size();
         let deperms = prot & (PROT_WRITE | PROT_EXEC) == 0;
-        let mut skipped = false;
         let mut p = start;
         while p < end {
-            let whole = p >= addr && p + page <= req_end;
-            if !whole
-                && deperms
-                && (any_mapped(p, addr.max(p)) || any_mapped(req_end.min(p + page), p + page))
-            {
-                skipped = true;
+            let (_, shared) = backing_page_cover(p, page, addr, req_end, any_mapped);
+            if shared && deperms {
                 p += page;
                 continue;
             }
@@ -556,9 +577,6 @@ impl MemMap for HostMem {
             };
             res.map_err(|e| format!("mprotect({addr:#x}, {len:#x}, {prot:#x}) failed: {e}"))?;
             p += page;
-        }
-        if skipped {
-            warn_partial_page("mprotect", addr, len as u64);
         }
         Ok(())
     }
@@ -675,30 +693,6 @@ impl Mem for HostMem {
     }
 }
 
-/// Warn-once flag for the partial-host-page warnings: they run inside the SIGTRAP handler,
-/// so a `Mutex` is not available, but an atomic is. Async-signal-safe.
-static WARNED_PARTIAL_PAGE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Say that `op` left a partially covered host page alone, because another mapping owns the
-/// rest of it. Once per process: a dynamic loader emits dozens of these.
-fn warn_partial_page(op: &str, addr: u64, len: u64) {
-    use std::sync::atomic::Ordering;
-    if WARNED_PARTIAL_PAGE.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    sys::write_str(2, "warning: guest ");
-    sys::write_str(2, op);
-    sys::write_str(2, "(");
-    sys::write_hex(2, addr);
-    sys::write_str(2, ", ");
-    sys::write_hex(2, len);
-    sys::write_str(
-        2,
-        ") shares a host page with another mapping; the shared page is left alone\n",
-    );
-}
-
 // ---------------------------------------------------------------------------
 // The interpreter's flat address space.
 // ---------------------------------------------------------------------------
@@ -707,7 +701,7 @@ fn warn_partial_page(op: &str, addr: u64, len: u64) {
 /// to enforce, so `seal_exec` is a no-op.
 #[cfg(feature = "rv64")]
 impl MemMap for Memory {
-    fn page_size(&self) -> u64 {
+    fn backing_page_size(&self) -> u64 {
         PAGE_SIZE
     }
 
@@ -870,39 +864,75 @@ mod tests {
         assert!(!mapped_range_ok(base + 0x2000, 1), "the tail is gone");
     }
 
-    /// `page_range` rounds out to the address space's own granularity, which is *not* the guest's
-    /// 4 KiB on the native host. A protection or an unmap uses this, so getting it wrong either
-    /// leaves a page unprotected or takes away a neighbour's.
+    /// The two granularities are split: the guest always sees 4 KiB, the backing is the host's
+    /// own page (16 KiB on this Apple Silicon host), and each rounding uses its own.
     #[test]
-    fn page_range_rounds_out_to_the_address_spaces_granularity() {
+    fn guest_pages_are_4k_and_backing_pages_are_the_hosts() {
         let host = HostMem;
-        let page = host.page_size();
-        assert!(page.is_power_of_two(), "a page size must be a power of two");
-        assert_eq!(
-            page,
-            sys::host_page_size() as u64,
-            "the host's own page size"
-        );
+        assert_eq!(host.guest_page_size(), 4096);
+        assert_eq!(host.guest_page_size(), PAGE_SIZE);
+        assert_eq!(host.backing_page_size(), sys::host_page_size() as u64);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        assert_eq!(host.backing_page_size(), 16384, "this host's page size");
 
-        // A range inside one page rounds out to that whole page.
-        assert_eq!(host.page_range(page + 1, 1), (page, 2 * page));
-        // An aligned range is left alone.
-        assert_eq!(host.page_range(page, page), (page, 2 * page));
+        // `page_range` rounds at the guest's 4 KiB...
+        assert_eq!(host.page_range(0x1001, 1), (0x1000, 0x2000));
+        assert_eq!(host.page_range(0x1000, 0x1000), (0x1000, 0x2000));
         // A zero-length range still names the page it starts in.
-        assert_eq!(host.page_range(page, 0), (page, page));
+        assert_eq!(host.page_range(0x1000, 0), (0x1000, 0x1000));
+        // ...while `backing_page_range` rounds at the host's own page.
+        let page = host.backing_page_size();
+        assert!(page.is_power_of_two(), "a page size must be a power of two");
+        // A range inside one page rounds out to that whole page.
+        assert_eq!(host.backing_page_range(page + 1, 1), (page, 2 * page));
+        // An aligned range is left alone.
+        assert_eq!(host.backing_page_range(page, page), (page, 2 * page));
+        assert_eq!(host.backing_page_range(page, 0), (page, page));
         // A range that runs off the end saturates on the last page instead of wrapping to zero.
         let last = !(page - 1);
-        assert_eq!(host.page_range(u64::MAX - 1, 8), (last, last));
+        assert_eq!(host.backing_page_range(u64::MAX - 1, 8), (last, last));
+        let last_guest = !(PAGE_SIZE - 1);
+        assert_eq!(host.page_range(u64::MAX - 1, 8), (last_guest, last_guest));
     }
 
-    /// The flat address space maps in the guest's own 4 KiB, so the same rounding is a no-op there.
+    /// The flat address space has no host pages behind it, so both granularities are the
+    /// guest's own 4 KiB and both roundings agree.
     #[cfg(feature = "rv64")]
     #[test]
     fn the_flat_address_space_rounds_in_guest_pages() {
         let flat = simrv64i::Memory::with_size(1 << 18);
-        assert_eq!(flat.page_size(), PAGE_SIZE);
+        assert_eq!(flat.guest_page_size(), PAGE_SIZE);
+        assert_eq!(flat.backing_page_size(), PAGE_SIZE);
         assert_eq!(flat.page_range(0x1001, 1), (0x1000, 0x2000));
         assert_eq!(flat.page_range(0x1000, 0x1000), (0x1000, 0x2000));
+        assert_eq!(flat.backing_page_range(0x1001, 1), (0x1000, 0x2000));
+    }
+
+    /// The one partial-backing-page rule: the covered sub-range and whether the rest of the
+    /// page belongs to another mapping (0x8000..0xC000 mapped here).
+    #[test]
+    fn backing_page_cover_names_the_covered_part_and_a_shared_rest() {
+        let mapped = |a: u64, b: u64| a < 0xC000 && b > 0x8000;
+        // Fully covered: the whole page is the request's, nothing is shared.
+        assert_eq!(
+            backing_page_cover(0x4000, 0x4000, 0x4000, 0x8000, mapped),
+            ((0x4000, 0x8000), false)
+        );
+        // Partially covered, uncovered rest unmapped: not shared, the page may be remapped.
+        assert_eq!(
+            backing_page_cover(0x4000, 0x4000, 0x5000, 0x9000, mapped),
+            ((0x5000, 0x8000), false)
+        );
+        // Partially covered, uncovered rest mapped: shared, the page must be left alone.
+        assert_eq!(
+            backing_page_cover(0x8000, 0x4000, 0x6000, 0xA000, mapped),
+            ((0x8000, 0xA000), true)
+        );
+        // Not reached at all: an empty cover.
+        assert_eq!(
+            backing_page_cover(0x4000, 0x4000, 0x8000, 0xC000, mapped),
+            ((0x8000, 0x8000), false)
+        );
     }
 
     /// `copy_within` moves bytes inside the address space, memmove-style for overlapping
