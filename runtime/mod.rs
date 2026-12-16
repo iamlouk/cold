@@ -144,6 +144,10 @@ pub(crate) const LINUX_SYS_GETTID: u64 = 178;
 pub(crate) const LINUX_SYS_SYSINFO: u64 = 179;
 pub(crate) const LINUX_SYS_BRK: u64 = 214;
 pub(crate) const LINUX_SYS_MUNMAP: u64 = 215;
+pub(crate) const LINUX_SYS_MREMAP: u64 = 216;
+/// Linux `mremap` flag bits; the only ones the guest's allocators use.
+pub(crate) const MREMAP_MAYMOVE: u64 = 1;
+pub(crate) const MREMAP_FIXED: u64 = 2;
 pub(crate) const LINUX_SYS_CLONE: u64 = 220;
 pub(crate) const LINUX_SYS_EXECVE: u64 = 221;
 pub(crate) const LINUX_SYS_MMAP: u64 = 222;

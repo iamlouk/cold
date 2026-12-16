@@ -24,3 +24,12 @@
 ; HVF-NOT: Error loading shared library
 ; HVF: {{^}}hello{{$}}
 ; HVF: guest exit code: 0
+
+; `import json` exercises `mremap` (musl's realloc of an mmap'd chunk), which cold
+; answers cold-side (map a fresh range, copy, unmap the old) — no ENOSYS warning,
+; and a json round-trip prints deterministic output.
+; RUN: %t.d/cold-hvf run --backend hvf --sysroot %examples/sysroot-alpine --fs-mode chroot --fs-root %examples/sysroot-alpine --clear-env --verbose 1 %examples/sysroot-alpine/usr/bin/python3 -c 'import json; print(json.dumps({"a": [1,2,3]})); print(json.loads(json.dumps({"b": [4,5]})) == {"b": [4,5]})' 2>&1 | %FileCheck %s --check-prefix=JSON
+; JSON-NOT: warning: mremap
+; JSON: {{^}}{"a": [1, 2, 3]}{{$}}
+; JSON: {{^}}True{{$}}
+; JSON: guest exit code: 0

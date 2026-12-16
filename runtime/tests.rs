@@ -384,6 +384,129 @@ fn a_blocking_syscall_hands_back_an_op_instead_of_performing_it() {
     assert!(!lock_held(), "the runtime lock is still held");
 }
 
+/// `mremap` is a pure cold-side move: grow maps a fresh range, copies the old contents,
+/// unmaps the old range; shrink stays in place; the malformed calls answer Linux's errnos.
+#[test]
+fn mremap_moves_shrinks_and_validates_like_linux() {
+    let mut mem = HostMem;
+    let page = mem.guest_page_size() as usize;
+    let old = mem
+        .map_guest(
+            0,
+            2 * page,
+            crate::mem::PROT_READ | PROT_WRITE,
+            MAP_ANONYMOUS | crate::mem::MAP_PRIVATE,
+        )
+        .unwrap();
+    let pattern: Vec<u8> = (0..2 * page).map(|i| (i % 251) as u8).collect();
+    mem.copy_to(old, &pattern).unwrap();
+    let mremap = |mem: &mut HostMem, a: [u64; 6]| {
+        with_thread(|thread| runtime().translate(thread, LINUX_SYS_MREMAP, a, mem))
+    };
+    let value = |r: SysResult| match r {
+        SysResult::Value(v) => v,
+        _ => panic!("mremap did not return a value"),
+    };
+
+    // Grow with MREMAP_MAYMOVE: a new range, same contents, the old one gone.
+    let new = value(mremap(
+        &mut mem,
+        [old, 2 * page as u64, 4 * page as u64, MREMAP_MAYMOVE, 0, 0],
+    ));
+    assert_ne!(new, old, "MAYMOVE picked a fresh range");
+    assert!(
+        mem.contains(new, 4 * page as u64),
+        "the new range is mapped"
+    );
+    assert!(
+        !mem.contains(old, 2 * page as u64),
+        "the old range is unmapped"
+    );
+    assert_eq!(
+        mem.bytes(new, 2 * page).unwrap(),
+        &pattern[..],
+        "the contents moved"
+    );
+    // The grown tail reads as zeros.
+    assert!(mem
+        .bytes(new + 2 * page as u64, 2 * page)
+        .unwrap()
+        .iter()
+        .all(|&b| b == 0));
+
+    // Shrink in place: same address, the tail unmapped.
+    let shrunk = value(mremap(
+        &mut mem,
+        [new, 4 * page as u64, page as u64, 0, 0, 0],
+    ));
+    assert_eq!(shrunk, new);
+    assert!(mem.contains(new, page as u64));
+    assert!(!mem.contains(new + page as u64, 3 * page as u64));
+
+    // A zero new size is a munmap.
+    assert_eq!(
+        value(mremap(
+            &mut mem,
+            [new, page as u64, 0, MREMAP_MAYMOVE, 0, 0]
+        )),
+        0
+    );
+    assert!(!mem.contains(new, page as u64));
+
+    // The old range must be mapped and the addresses page-aligned; the flags must be known,
+    // and MREMAP_FIXED needs MREMAP_MAYMOVE — `EFAULT`/`EINVAL` as on Linux.
+    let unmapped = mem.alloc(page).unwrap();
+    mem.unmap_guest(unmapped, page).unwrap();
+    assert_eq!(
+        value(mremap(
+            &mut mem,
+            [unmapped, page as u64, page as u64, MREMAP_MAYMOVE, 0, 0]
+        )),
+        errno(LINUX_EFAULT),
+        "an old range that was never mapped faults"
+    );
+    let base = mem
+        .map_guest(
+            0,
+            2 * page,
+            crate::mem::PROT_READ | PROT_WRITE,
+            MAP_ANONYMOUS | crate::mem::MAP_PRIVATE,
+        )
+        .unwrap();
+    assert_eq!(
+        value(mremap(
+            &mut mem,
+            [base + 1, page as u64, page as u64, MREMAP_MAYMOVE, 0, 0]
+        )),
+        errno(LINUX_EINVAL),
+        "an unaligned old address is refused"
+    );
+    assert_eq!(
+        value(mremap(
+            &mut mem,
+            [base, page as u64, 2 * page as u64, 0, 0, 0]
+        )),
+        errno(LINUX_EINVAL),
+        "growing without MAYMOVE into the mapped neighbour refuses"
+    );
+    assert_eq!(
+        value(mremap(
+            &mut mem,
+            [base, page as u64, 2 * page as u64, MREMAP_FIXED, 0x20000, 0]
+        )),
+        errno(LINUX_EINVAL),
+        "FIXED without MAYMOVE is refused"
+    );
+    assert_eq!(
+        value(mremap(
+            &mut mem,
+            [base, page as u64, 2 * page as u64, 8, 0, 0]
+        )),
+        errno(LINUX_EINVAL),
+        "unknown flag bits are refused"
+    );
+}
+
 /// The restorer stub with no handler running is a guest bug, and the caller
 /// is told so rather than restoring from address 0.
 #[test]
