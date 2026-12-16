@@ -1732,12 +1732,16 @@ pub(crate) fn patch_and_seal(
     Ok(Some((patched, tp_patched)))
 }
 
-/// `mprotect` rounds out to the host's own page granularity (16 KiB on Apple Silicon), so a seal can reach into a writable segment and fault on first store — reject up front. Must match `Mem::page_range`.
+/// The physical seal (`seal_exec` → host `mprotect`) rounds out to the *backing* page
+/// granularity (16 KiB on Apple Silicon), so a seal can reach into a writable segment and
+/// fault on first store — reject up front. Must match `Mem::backing_page_range`, not the
+/// guest's 4 KiB `Mem::page_range`: the check guards the physical widening, not the
+/// guest-visible range.
 fn check_seal_ranges(images: &[Image], mem: &dyn Mem) -> Result<(), String> {
-    let page = mem.page_size();
+    let page = mem.backing_page_size();
     for img in images {
         for x in img.exec_loads() {
-            let (seal_start, seal_end) = mem.page_range(img.addr(x.vaddr), x.memsz);
+            let (seal_start, seal_end) = mem.backing_page_range(img.addr(x.vaddr), x.memsz);
             for p in img.loads().filter(|p| p.flags & PF_W != 0) {
                 let start = img.addr(p.vaddr);
                 let end = start + p.memsz;

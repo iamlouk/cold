@@ -21,8 +21,8 @@
 ; host's is 16 KiB, and Darwin refuses a range that is not a whole number of host
 ; pages, so cold works host page by host page. A de-permissioning request on a
 ; partially covered host page is skipped for that page (the neighbour keeps its
-; permissions) and announced once; the fixture's 16383-byte call rounds to
-; exactly one host page, so the `CHECK-NOT` pins that it does not warn.
+; permissions); that partial-page rule is generic now, so it is silent. The
+; fixture's 16383-byte call rounds to exactly one host page, so it is applied.
 ;
 ; The two error cases are Linux's: a range that wraps the address space is
 ; `ENOMEM` (not `EINVAL`), and a zero length is a no-op that returns 0.
@@ -31,10 +31,9 @@
 
 ; The de-permissioning `mprotect` (PROT_READ on one 4 KiB guest page inside a shared
 ; 16 KiB host page) is refused for that host page — the neighbour keeps its write
-; bit — and warns once. The read-write call grants a permission, so it is applied,
-; and the rounded 16383-byte call covers a whole host page, so neither warns again.
-; SYSCALLS_AARCH64: warning: guest mprotect({{0x[0-9a-f]+}}, {{0x[0-9a-f]+}}) shares a host page with another mapping; the shared page is left alone
-; SYSCALLS_AARCH64-NOT: warning: guest mprotect(
+; bit — and says nothing about it. The read-write call grants a permission, so it
+; is applied, and the rounded 16383-byte call covers a whole host page too.
+; SYSCALLS_AARCH64-NOT: shares a host page
 ; SYSCALLS_AARCH64: {{^}}syscalls{{$}}
 ; SYSCALLS_AARCH64: guest exit code: 0
 

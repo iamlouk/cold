@@ -369,7 +369,7 @@ struct SavedFrame {
 /// The `brk` a deferred step's `ret` lands on: one page holding `brk #0; ret`, sealed RX.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn emit_done_stub(mem: &mut dyn Mem) -> Result<u64, String> {
-    let page = sys::host_page_size() as u64;
+    let page = mem.backing_page_size();
     let at = mem.alloc_code(page as usize)?;
     let mut bytes = Vec::with_capacity(8);
     for w in crate::aarch64::loader_stub(0) {
@@ -841,7 +841,7 @@ pub(crate) fn run_child(start_regs: u64, tls: Option<u64>) -> Result<i32, String
     // The page is mapped EL1-only on allocation, like the vector page.
     let scratch_top = {
         let mut mem = lock_mem();
-        let page = mem.page_size();
+        let page = mem.backing_page_size();
         let scratch = alloc_scratch_page(&mut mem)?;
         mark_page_el1(&mut mem, start.ttbr0, scratch)?;
         scratch + page
